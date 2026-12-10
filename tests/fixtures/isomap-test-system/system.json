@@ -1,0 +1,13 @@
+{
+  "id": "isomap-test-system",
+  "title": "Isomap Test System",
+  "description": "A minimal game system used only by the foundry-isomap end-to-end tests.",
+  "version": "1.0.0",
+  "compatibility": { "minimum": "14", "verified": "14" },
+  "authors": [{ "name": "foundry-isomap tests" }],
+  "esmodules": ["system.mjs"],
+  "documentTypes": { "Actor": { "character": {}, "npc": {} }, "Item": { "item": {} } },
+  "grid": { "type": 1, "distance": 5, "units": "ft" },
+  "primaryTokenAttribute": null,
+  "secondaryTokenAttribute": null
+}

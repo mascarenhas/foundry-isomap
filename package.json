@@ -1,0 +1,13 @@
+{
+  "name": "foundry-isomap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Foundry VTT V14 module: isometric map scenes rendered with titan-gpu + titan-cui (WebGL2 Wasm)",
+  "scripts": {
+    "test": "node tests/run.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.0"
+  }
+}
