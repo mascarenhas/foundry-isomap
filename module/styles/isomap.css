@@ -1,0 +1,47 @@
+/* The isometric stage: a canvas over Foundry's own, under its interface. */
+#isomap-stage {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-index-canvas);
+  background: #030305;
+  overflow: hidden;
+}
+#isomap-stage > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+#isomap-stage > textarea {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+#isomap-stage > .isomap-message {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  max-width: 34rem;
+  padding: 0.9rem 1.2rem;
+  border-radius: 8px;
+  background: rgb(11 12 16 / 88%);
+  color: #f0ede4;
+  font-size: var(--font-size-16, 1rem);
+  line-height: 1.4;
+  text-align: center;
+  pointer-events: none;
+}
+#isomap-stage > .isomap-message.error {
+  border: 1px solid #c9593f;
+}
+#isomap-stage > .isomap-message[hidden] {
+  display: none;
+}
+.isomap-browse {
+  flex: 0 0 var(--input-height, 2rem);
+}
+/* Foundry's own canvas stays alive (its Token objects hold the selection) but out of sight. */
+body.isomap-active #board {
+  visibility: hidden;
+}

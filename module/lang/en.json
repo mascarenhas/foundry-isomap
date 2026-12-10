@@ -1,0 +1,33 @@
+{
+  "ISOMAP": {
+    "Loading": "Loading the isometric map…",
+    "Unsupported": "Isometric Maps cannot show the Scene “{scene}”: it needs WebGL2 with 3D (hardware) acceleration, and this browser provides no WebGL2. {how}",
+    "Software": "Isometric Maps is drawing “{scene}” without 3D (hardware) acceleration, on the CPU: it will be slow. {how}",
+    "Failed": "The isometric map of “{scene}” could not be shown: {message}",
+    "NotBuilt": "the renderer (modules/foundry-isomap/wasm) is missing from this installation",
+    "Blocked": "{type} documents cannot be created in “{scene}”: its isometric map bundle defines them.",
+    "Fitted": "“{scene}” now measures {cols} × {rows} grid spaces, like its isometric map.",
+    "Paused": "The game is paused.",
+    "DoorDenied": "That door cannot be changed.",
+    "BackgroundHint": "Isometric Maps: a map bundle (.zip) here draws the Scene isometrically. Its walls, doors and lights come from the bundle.",
+    "BrowseBundles": "Browse for an isometric map bundle (.zip)",
+    "NotABundle": "An isometric map bundle is a .zip file.",
+    "Spritesheet": {
+      "Label": "Isometric Spritesheet",
+      "Hint": "The image that draws this token on isometric maps: a grid of frames, one row per facing. Without one, the token is a pawn in its disposition's color."
+    },
+    "Settings": {
+      "Flicker": {
+        "Name": "Flickering lights",
+        "Hint": "Animate the flames of an isometric map's lights."
+      }
+    },
+    "Keys": {
+      "moveUp": "Isometric map: step up-right",
+      "moveDown": "Isometric map: step down-left",
+      "moveLeft": "Isometric map: step up-left",
+      "moveRight": "Isometric map: step down-right"
+    },
+    "EnableAcceleration": "To turn it on in Chrome: open chrome://settings/system, switch on “Use graphics acceleration when available”, and press Relaunch. Afterwards chrome://gpu lists WebGL2 as “Hardware accelerated”."
+  }
+}
