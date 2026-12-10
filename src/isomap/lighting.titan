@@ -34,29 +34,88 @@ end
 
 --- How far a viewer sees lit things, in cells (the polygon's square).
 const LINE_OF_SIGHT: float = 72.0
+--- Soft shadows: a flame and an eye are small discs, not points. Each is sampled at several
+-- points of its disc, and the visibility polygons of the samples are averaged, so a shadow's
+-- edge is a penumbra that is sharp at the wall casting it and widens with distance.
+--- The radius of a light's disc, in cells.
+const LIGHT_SIZE: float = 0.28
+--- The radius of a viewer's disc, in cells.
+const EYE_SIZE: float = 0.14
+--- Samples of a viewer's disc.
+const SIGHT_SAMPLES: integer = 12
+-- Samples of a light's disc: as many as a budget of polygons allows, for maps with many lights.
+local const MAX_LIGHT_SAMPLES: integer = 16
+local const MIN_LIGHT_SAMPLES: integer = 4
+local const LIGHT_POLYGONS: integer = 192
+local const GOLDEN_ANGLE: float = 2.399963229728653
 
 record Lighting
   local const scratch: sight.Scratch
-  --- One per map light, in the map's order.
+  --- One per map light, in the map's order: what its center lights.
   const light_fans: {Fan}
+  --- Samples per light, and the samples' polygons (`light_samples` per light, in the lights' order).
+  light_samples: integer
+  const light_soft: {Fan}
   local lights_revision: integer
-  --- The viewers of the last `update`, and one polygon per viewer.
+  --- The viewers of the last `update`, and one polygon per viewer: what its center sees.
   viewers: {Viewer}
   const viewer_fans: {Fan}
+  --- The samples' polygons (`SIGHT_SAMPLES` per viewer, in the viewers' order).
+  const viewer_soft: {Fan}
   local viewers_revision: integer
   --- Changes whenever a viewer's polygon does.
   revision: integer
 end
 
 function new(): Lighting
-  return Lighting { scratch = sight.scratch(), light_fans = {}, lights_revision = -1, viewers = {}, viewer_fans = {},
-                    viewers_revision = -1, revision = 0 }
+  return Lighting { scratch = sight.scratch(), light_fans = {}, light_samples = MAX_LIGHT_SAMPLES, light_soft = {},
+                    lights_revision = -1, viewers = {}, viewer_fans = {}, viewer_soft = {}, viewers_revision = -1,
+                    revision = 0 }
+end
+
+-- Whether the open segment (ax, ay)-(bx, by) crosses one of `segments`.
+local function crosses(segments: const? {float}, ax: float, ay: float, bx: float, by: float): boolean
+  const dx, dy = bx - ax, by - ay
+  for i = 1, #segments, 4 do
+    const cx, cy = segments[i], segments[i + 1]
+    const ex, ey = segments[i + 2] - cx, segments[i + 3] - cy
+    const det = dx * ey - dy * ex
+    if det ~= 0.0 then
+      const t = ((cx - ax) * ey - (cy - ay) * ex) / det
+      const u = ((cx - ax) * dy - (cy - ay) * dx) / det
+      if t >= 0.0 and t <= 1.0 and u >= 0.0 and u <= 1.0 then return true end
+    end
+  end
+  return false
+end
+
+-- Makes the polygons of the `samples` samples of the disc of radius `size` around (`x`, `y`):
+-- fans `first + 1 .. first + samples` of `fans`. A sample a wall separates from the center
+-- stays at the center.
+local function Lighting:sample(fans: {Fan}, first: integer, samples: integer, segments: const? {float}, x: float,
+                               y: float, size: float, radius: float)
+  for k = 1, samples do
+    const r = size * math.sqrt((k - 0.5) / samples)
+    const angle = k * GOLDEN_ANGLE
+    local sx, sy = x + r * math.cos(angle), y + r * math.sin(angle)
+    if crosses(segments, x, y, sx + (sx - x) * 0.25, sy + (sy - y) * 0.25) then sx, sy = x, y end
+    local f? = fans[first + k]
+    if f == nil then
+      const made = Fan { points = {}, count = 0, x = sx, y = sy, radius = radius }
+      fans[first + k] = made
+      f = made
+    end
+    f.x, f.y, f.radius = sx, sy, radius
+    f.count = sight.polygon(self.scratch, segments, sx, sy, radius, f.points)
+  end
 end
 
 --- Brings the polygons up to date with `map`'s doors and with `viewers`.
 function Lighting:update(map: model.Map, viewers: {Viewer})
   const segments = map:sight_segments()
   if self.lights_revision ~= map.revision then
+    const samples = math.max(MIN_LIGHT_SAMPLES, math.min(MAX_LIGHT_SAMPLES, LIGHT_POLYGONS // math.max(1, #map.lights)))
+    self.light_samples = samples
     for i = 1, #map.lights do
       const l = map.lights[i]
       local f? = self.light_fans[i]
@@ -66,6 +125,7 @@ function Lighting:update(map: model.Map, viewers: {Viewer})
         f = made
       end
       f.count = sight.polygon(self.scratch, segments, l.x, l.y, l.radius, f.points)
+      self:sample(self.light_soft, (i - 1) * samples, samples, segments, l.x, l.y, LIGHT_SIZE, l.radius + LIGHT_SIZE)
     end
     self.lights_revision = map.revision
   end
@@ -80,11 +140,13 @@ function Lighting:update(map: model.Map, viewers: {Viewer})
     if f.x ~= v.x or f.y ~= v.y or self.viewers_revision ~= map.revision then
       f.x, f.y = v.x, v.y
       f.count = sight.polygon(self.scratch, segments, v.x, v.y, LINE_OF_SIGHT, f.points)
+      self:sample(self.viewer_soft, (i - 1) * SIGHT_SAMPLES, SIGHT_SAMPLES, segments, v.x, v.y, EYE_SIZE, LINE_OF_SIGHT)
       self.revision = self.revision + 1
     end
   end
   if #self.viewer_fans ~= #viewers or #self.viewers ~= #viewers then self.revision = self.revision + 1 end
   for i = #self.viewer_fans, #viewers + 1, -1 do self.viewer_fans[i] = nil end
+  for i = #self.viewer_soft, #viewers * SIGHT_SAMPLES + 1, -1 do self.viewer_soft[i] = nil end
   for i = 1, #viewers do
     const old? = self.viewers[i]
     if old ~= nil and (old.cone ~= viewers[i].cone or old.dir_x ~= viewers[i].dir_x or old.dir_y ~= viewers[i].dir_y) then

@@ -21,6 +21,11 @@ Hooks.once("init", () => {
     name: "ISOMAP.Settings.Flicker.Name", hint: "ISOMAP.Settings.Flicker.Hint",
     scope: "client", config: true, type: Boolean, default: true,
   });
+  game.settings.register(MODULE_ID, "cutaway", {
+    name: "ISOMAP.Settings.Cutaway.Name", hint: "ISOMAP.Settings.Cutaway.Hint",
+    scope: "client", config: true, type: Boolean, default: true,
+    onChange: () => currentStage()?.bridge?.changed("setting"),
+  });
   // On an isometric Scene the movement keys step the controlled Tokens along the map's axes,
   // around its walls and doors; elsewhere they fall through to Foundry's own bindings.
   for (const [action, [direction, keys]] of Object.entries(MOVE_KEYS)) {

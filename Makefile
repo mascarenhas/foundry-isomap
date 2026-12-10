@@ -1,6 +1,7 @@
 # foundry-isomap: builds the WebAssembly renderer into the Foundry module (module/wasm/), the
-# sample assets, and runs the checks. Needs the Titan browser SDK and the titan-cui / titan-gpu
-# browser providers: `source .wip-providers/env.sh` first.
+# sample assets, and runs the checks. Needs the Titan browser SDK on PATH and the titan-cui and
+# titan-gpu browser providers: CUI_PROVIDER and GPU_PROVIDER are the directories holding cui.a
+# and gpu.a, BINDINGS the directory holding their cui/ and gpu/ *.bindings.mjs.
 
 CUI_PROVIDER ?= $(FOUNDRY_ISOMAP_CUI_PROVIDER)
 GPU_PROVIDER ?= $(FOUNDRY_ISOMAP_GPU_PROVIDER)

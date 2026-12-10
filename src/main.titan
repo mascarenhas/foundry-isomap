@@ -9,6 +9,7 @@
 --
 --   --map=URL   the map bundle (.zip)
 --   --still     no animated light flicker (a picture changes only when the Scene does)
+--   --view=X,Y,ZOOM  start with iso-plane point (X, Y) at the center, at ZOOM (else the whole map)
 -- @module main
 local cui = import "cui"
 local app = import "cui.app"
@@ -88,6 +89,8 @@ local record View
   -- The first pawn sprite in `layout` (after the tiles).
   const pawns: integer
   const still: boolean
+  -- The `--view` argument ("" for none, and once it has been applied).
+  start_view: string
   scene: renderer.Renderer?
   snap: state.Snapshot
   -- Set by the bridge between frames.
@@ -146,6 +149,8 @@ local record View
   last_stats: string
   mouse_x: float
   mouse_y: float
+  -- Whether the pointer is over the map rather than over the page's interface.
+  pointer_inside: boolean
 end
 
 -- An error value as text for the user.
@@ -187,6 +192,14 @@ local function flag(args: {string}, name: string): boolean
     if args[i] == name then return true end
   end
   return false
+end
+
+-- The number `text` spells, or nil.
+local function float_of(text: string): float?
+  const v = math.tonumber(text)
+  if v is integer then return (v as integer) * 1.0 end
+  if v is float then return v as float end
+  return nil
 end
 
 local function clamp(v: float, lo: float, hi: float): float
@@ -338,7 +351,8 @@ local function View:load_sheet(url: string)
       bridge.notify("warn", "Isometric Maps: the token spritesheet " .. url .. " could not be loaded ("
                             .. error_text(error) .. "); showing a placeholder.")
     end
-    ui:request_redraw()
+    -- (The Scene may have been left meanwhile.)
+    if not ui:is_closed() then ui:request_redraw() end
     return not entry.failed
   end)
 end
@@ -517,13 +531,14 @@ local function View:click(ui: cui.Context, cx: float, cy: float)
   end
   const id = self.press_token
   if id ~= "" then
-    if id == self.last_click_token and self.time - self.last_click_time <= DOUBLE_CLICK then
+    const now = timer.monotonic_ns() / 1.0e9
+    if id == self.last_click_token and now - self.last_click_time <= DOUBLE_CLICK then
       bridge.open_actor_sheet(id)
       self.last_click_token = ""
       return
     end
     self.last_click_token = id
-    self.last_click_time = self.time
+    self.last_click_time = now
     bridge.control_token(id, ui:key_mods() & cui.MOD_SHIFT ~= 0)
     return
   end
@@ -588,15 +603,23 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
   -- Hover: the cell, the token and the door under the pointer.
   self.hover_token = ""
   self.hover_door = ""
-  if r.hovered then
+  self.hover_x, self.hover_y = -1, -1
+  if r.hovered and self.pointer_inside then
     const gx, gy = self:ground_at(mx, my)
     self.hover_x, self.hover_y = model.cell_of(gx, gy)
     self.hover_token = self:token_at(mx, my)
     if self.hover_token == "" and self.mode ~= renderer.MODE_BLANK then
-      const d? = self.map:door_near(gx, gy, 0.42)
-      if d ~= nil and (self.mode ~= renderer.MODE_SIGHT or self.light:in_sight(gx, gy)
-                       or self.light:in_sight((d.ax + d.bx) * 0.5 + 0.2, (d.ay + d.by) * 0.5 + 0.2)) then
-        self.hover_door = d.id
+      -- A door is pointed at on its threshold or anywhere up its panel.
+      for lift = 0, 2 do
+        const dx, dy = self:ground_at(mx, my + lift * 30.0 * self.zoom)
+        const d? = self.map:door_near(dx, dy, 0.42)
+        if d ~= nil and self.hover_door == "" then
+          const cx, cy = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
+          if self.mode ~= renderer.MODE_SIGHT or self.light:in_sight(cx + 0.25, cy + 0.25)
+             or self.light:in_sight(cx - 0.25, cy - 0.25) then
+            self.hover_door = d.id
+          end
+        end
       end
     end
   end
@@ -820,7 +843,8 @@ local function View:render(target: gpu.Target, dt: float)
       if visible and mode == renderer.MODE_SIGHT and not t.controlled then
         visible = self.light:sees(map, a.x, a.y, snap.global_light)
       elseif visible and mode == renderer.MODE_BLANK then
-        visible = t.controlled
+        -- A player with nothing selected still sees their own tokens, to select one.
+        visible = t.controlled or t.owner
       end
       if visible then
         const size = math.max(t.width, t.height) * unit
@@ -862,7 +886,7 @@ local function View:render(target: gpu.Target, dt: float)
   end
   sc:render(target, renderer.Frame { cam_x = self.cam_x, cam_y = self.cam_y, scale = self.zoom * self.scale,
                                      mode = mode, ambient_r = ar, ambient_g = ag, ambient_b = ab,
-                                     ghost = snap.is_gm and 0.07 or 0.0, cutaway = true,
+                                     ghost = snap.is_gm and 0.07 or 0.0, cutaway = snap.cutaway,
                                      time = self.still and 0.0 or self.time, dt = dt }, figures, self.light)
 end
 
@@ -1018,6 +1042,21 @@ local function View:frame(ui: cui.Context, dt: float)
     self.zoom_target = self.zoom
     self.cam_x, self.cam_y = self.map:iso((self.map.cols - 1) * 0.5, (self.map.rows - 1) * 0.5)
     self.cam_y = self.cam_y - 40.0
+    const start = self.start_view
+    self.start_view = ""
+    const a? = strings.find(start, ",", 1, true)
+    local b: integer? = nil
+    if a ~= nil then b = strings.find(start, ",", a + 1, true) end
+    if a ~= nil and b ~= nil then
+      const x? = float_of(strings.sub(start, 1, a - 1))
+      const y? = float_of(strings.sub(start, a + 1, b - 1))
+      const z? = float_of(strings.sub(start, b + 1))
+      if x ~= nil and y ~= nil and z ~= nil then
+        self.cam_x, self.cam_y = x, y
+        self.zoom = clamp(z, self.zoom, MAX_ZOOM)
+        self.zoom_target = self.zoom
+      end
+    end
     self.anchor_x, self.anchor_y, self.anchor_px, self.anchor_py = self.cam_x, self.cam_y, r.w * 0.5, r.h * 0.5
   end
   self:input(ui, r, wheel, dt)
@@ -1097,20 +1136,28 @@ local function run(args: {string}): integer
   defer view:close()
   const v = View {
     window = window, host = host, view = view, map = map, layout = packed, light = lighting.new(), pawns = pawns,
-    still = flag(args, "--still"), scene = nil, snap = state.empty(), stale = true, nudge_x = 0, nudge_y = 0,
+    still = flag(args, "--still"), start_view = option(args, "--view=") or "", scene = nil, snap = state.empty(),
+    stale = true, nudge_x = 0, nudge_y = 0,
     actors = {}, sheet_cache = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
     anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0, height = 0.0,
     scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0, last_y = 0.0,
     press_token = "", last_click_token = "", last_click_time = -10.0, right_was_down = false,
     middle_was_down = false, path = {}, path_ok = false, path_label = "", path_key = "", hover_x = -1, hover_y = -1,
     hover_token = "", hover_door = "", mode = renderer.MODE_FULL, viewers = 0, time = 0.0, frames = 0,
-    animating = false, last_view = "", last_stats = "", mouse_x = 0.0, mouse_y = 0.0 }
+    animating = false, last_view = "", last_stats = "", mouse_x = 0.0, mouse_y = 0.0,
+    pointer_inside = true }
   defer do
     const sc? = v.scene
     if sc ~= nil then sc:close() end
   end
   bridge.watch(function (name: string, payload: string)
-    if name == "nudge" then
+    if name == "pointer" then
+      v.pointer_inside = payload == "enter"
+    elseif name == "view" then
+      -- Back to the whole map.
+      v.fitted = false
+      v.pan_vx, v.pan_vy = 0.0, 0.0
+    elseif name == "nudge" then
       const comma? = strings.find(payload, ",", 1, true)
       if comma ~= nil then
         v.nudge_x = math.tointeger(math.tonumber(strings.sub(payload, 1, comma - 1))) or 0

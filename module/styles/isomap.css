@@ -3,7 +3,7 @@
   position: absolute;
   inset: 0;
   z-index: var(--z-index-canvas);
-  background: #030305;
+  background: #000;
   overflow: hidden;
 }
 #isomap-stage > canvas {

@@ -79,14 +79,19 @@ export class Bridge {
     this.listener = null;
   }
 
+  /** Sends the renderer an event (see `watch` in bridge.d.ts). */
+  send(name, payload) {
+    this.listener?.call(name, payload).catch(() => {});
+  }
+
   /** Tells the renderer the snapshot changed. */
   changed(reason) {
-    this.listener?.call("change", reason).catch(() => {});
+    this.send("change", reason);
   }
 
   /** A keyboard step of the controlled Tokens, in grid cells. */
   nudge(dx, dy) {
-    this.listener?.call("nudge", `${dx},${dy}`).catch(() => {});
+    this.send("nudge", `${dx},${dy}`);
   }
 
   token(id) {
@@ -135,6 +140,7 @@ export class Bridge {
       originX: dimensions.sceneX,
       originY: dimensions.sceneY,
       tool: tokenTools ? (controls.tool?.name ?? "select") : "select",
+      cutaway: game.settings.get(MODULE_ID, "cutaway"),
       unconstrained: game.user.isGM && tokenTools && controls.control.tools.unconstrainedMovement?.active === true,
       doors: doorStates(scene),
       tokens,

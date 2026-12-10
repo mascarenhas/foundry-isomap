@@ -20,6 +20,10 @@
       "Flicker": {
         "Name": "Flickering lights",
         "Hint": "Animate the flames of an isometric map's lights."
+      },
+      "Cutaway": {
+        "Name": "Wall cutaway",
+        "Hint": "Make walls and tall furniture near a selected token translucent where they hide it or what it sees."
       }
     },
     "Keys": {

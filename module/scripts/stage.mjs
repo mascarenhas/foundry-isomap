@@ -35,6 +35,9 @@ export function accelerationNotice(key, scene) {
   return game.i18n.format(key, { scene: scene.name, how: game.i18n.localize("ISOMAP.EnableAcceleration") });
 }
 
+/** Where the user left each Scene (its id -> the renderer's "view"), for the next time it is drawn. */
+const lastViews = new Map();
+
 /** The stage of the Scene being viewed, or null. */
 let current = null;
 /** Mounts and unmounts run one after the other. */
@@ -114,6 +117,9 @@ export class Stage {
 
     const signal = this.listeners.signal;
     element.addEventListener("contextmenu", event => event.preventDefault(), { signal });
+    // The interface over the stage takes the pointer without the canvas hearing of it.
+    element.addEventListener("pointerleave", () => this.bridge?.send("pointer", "leave"), { signal });
+    element.addEventListener("pointerenter", () => this.bridge?.send("pointer", "enter"), { signal });
     element.addEventListener("dragover", event => event.preventDefault(), { signal });
     element.addEventListener("drop", event => this.onDrop(event), { signal });
 
@@ -147,6 +153,8 @@ export class Stage {
     await instance.initialize();
     const args = [`--map=${new URL(foundry.utils.getRoute(this.bundle), location.href).href}`];
     if (!game.settings.get(MODULE_ID, "flicker")) args.push("--still");
+    const view = lastViews.get(this.scene.id);
+    if (view) args.push(`--view=${view.camX},${view.camY},${view.zoom}`);
     this.running = instance.run(args).then(result => {
       if (this.instance !== instance) return;
       if (result.kind === "failed") {
@@ -166,6 +174,7 @@ export class Stage {
 
   async unmount() {
     this.listeners.abort();
+    if (this.state.view) lastViews.set(this.scene.id, this.state.view);
     const instance = this.instance;
     this.instance = null;
     this.bridge?.dispose();
@@ -202,6 +211,11 @@ export class Stage {
     if (game.users.activeGM !== game.user) return;
     ui.notifications.info(game.i18n.format("ISOMAP.Fitted", { scene: scene.name, cols: map.cols, rows: map.rows }));
     scene.update(update);
+  }
+
+  /** Shows the whole map again. */
+  fitView() {
+    this.bridge?.send("view", "fit");
   }
 
   /** The cell coordinates (fractional; cell centers are integers) under client point (x, y). */
@@ -247,19 +261,19 @@ export class Stage {
 
 // Keyboard steps: the keys Foundry moves Tokens and pans with step along the map's axes.
 const held = new Set();
+/** Directions pressed since the last step: a quick tap steps once even if the key is up by then. */
+const tapped = new Set();
 let stepTimer = null;
 let lastStep = 0;
 
 function step() {
   stepTimer = null;
   const stage = current;
-  if (!stage?.bridge || !held.size) return;
-  let dx = 0;
-  let dy = 0;
-  if (held.has("left")) dx -= 1;
-  if (held.has("right")) dx += 1;
-  if (held.has("up")) dy -= 1;
-  if (held.has("down")) dy += 1;
+  const keys = new Set([...held, ...tapped]);
+  tapped.clear();
+  if (!stage?.bridge || !keys.size) return;
+  const dx = (keys.has("right") ? 1 : 0) - (keys.has("left") ? 1 : 0);
+  const dy = (keys.has("down") ? 1 : 0) - (keys.has("up") ? 1 : 0);
   if (!dx && !dy) return;
   lastStep = Date.now();
   stage.bridge.nudge(dx, dy);
@@ -272,6 +286,7 @@ function step() {
 export function onMoveKey(direction, context) {
   if (!current?.bridge) {
     held.clear();
+    tapped.clear();
     return false;
   }
   if (context.up) {
@@ -279,6 +294,7 @@ export function onMoveKey(direction, context) {
     return true;
   }
   held.add(direction);
+  tapped.add(direction);
   // Wait a moment for a second key (a diagonal), and step at most eight times a second.
   if (stepTimer === null) stepTimer = setTimeout(step, Math.max(50, 125 - (Date.now() - lastStep)));
   return true;

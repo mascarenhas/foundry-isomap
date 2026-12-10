@@ -14,8 +14,8 @@
 -- 4. **Picture**: the sprite batch with its own colors, the light buffer multiplied over it,
 --    additive flame halos, then the silhouettes of tokens that tiles hide.
 --
--- Cutaway: a tall piece fades when it covers a selected token, or stands in front of ground a
--- selected token has in its line of sight; it still blocks light.
+-- Cutaway: a tall piece fades when it covers a selected token, and where it covers ground that a
+-- selected token sees, less and less with its distance from the token; it still blocks light.
 -- @module isomap.renderer
 local gpu = import "gpu"
 local gbatch = import "gpu.batch"
@@ -38,13 +38,17 @@ local const SPRITE_FLOATS: integer = 9
 -- Where a figure is probed for tiles hiding it, as shares of its width and height.
 local const SAMPLE_X: const {float} = { 0.5, 0.5, 0.5, 0.3, 0.7 }
 local const SAMPLE_Y: const {float} = { 0.2, 0.45, 0.75, 0.55, 0.55 }
-local const FAN_FLOATS: integer = 12
-local const MAX_FAN_VERTICES: integer = 32768
-local const MAX_FAN_INDICES: integer = 98304
+local const FAN_FLOATS: integer = 13
+local const MAX_FAN_VERTICES: integer = 65536
+local const MAX_FAN_INDICES: integer = 196608
 local const GLOW_FLOATS: integer = 7
 local const MAX_GLOWS: integer = 256
 --- Opacity of a piece that is cut away.
-const CUTAWAY_ALPHA: float = 0.26
+const CUTAWAY_ALPHA: float = 0.34
+--- Cutaway falls off with the distance (in cells) from the nearest selected token: full within
+-- `CUTAWAY_NEAR`, none beyond `CUTAWAY_FAR`. Far walls stay solid.
+const CUTAWAY_NEAR: float = 1.5
+const CUTAWAY_FAR: float = 5.0
 
 -- The per-frame uniform block: u_view = iso-plane center (x, y) and clip units per iso pixel
 -- (x, y); u_world = 1 / map columns, 1 / map rows, time, brightness of the unseen map;
@@ -146,8 +150,10 @@ void main() {
 }
 ]]
 
--- Light seen: the lightmap where a viewer has line of sight, a faint constant elsewhere. Alpha:
--- how well a viewer sees that ground (in sight, and lit), which drives the cutaway.
+-- Light seen: the lightmap where a viewer has line of sight; elsewhere a faint constant for a
+-- Gamemaster, and for a player black, exactly the picture's background, so that nothing of the
+-- unseen map shows, not even its outline. Alpha: how well a viewer sees that ground (in sight,
+-- and lit), which drives the cutaway.
 local const SEEN_FS: string = VIEW_BLOCK .. [[
 uniform sampler2D u_light;
 uniform sampler2D u_sight;
@@ -169,6 +175,7 @@ in float a_radius;
 in vec2 a_dir;
 in float a_cone;
 in float a_atten;
+in float a_seed;
 out vec2 v_pos;
 out vec2 v_center;
 out vec3 v_color;
@@ -176,6 +183,7 @@ out float v_radius;
 out vec2 v_dir;
 out float v_cone;
 out float v_atten;
+out float v_seed;
 void main() {
   v_pos = a_pos;
   v_center = a_center;
@@ -184,6 +192,7 @@ void main() {
   v_dir = a_dir;
   v_cone = a_cone;
   v_atten = a_atten;
+  v_seed = a_seed;
   gl_Position = vec4((a_pos + 0.5) * u_world.xy * 2.0 - 1.0, 0.0, 1.0);
 }
 ]]
@@ -196,10 +205,16 @@ in float v_radius;
 in vec2 v_dir;
 in float v_cone;
 in float v_atten;
+in float v_seed;
 out vec4 frag;
 float cone(vec2 d, float len) {
   if (v_cone < -1.5 || len < 0.0001) return 1.0;
   return smoothstep(v_cone - 0.03, v_cone + 0.03, dot(d / len, v_dir));
+}
+// The fans of one light's samples add up in an 8-bit target: each rounds up or down at random
+// (differently per fan), so that their sum has fine noise instead of bands.
+float dither() {
+  return (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + v_seed * 43.17) * 43758.5453) - 0.5) / 255.0;
 }
 ]]
 
@@ -209,15 +224,15 @@ void main() {
   vec2 d = v_pos - v_center;
   float len = length(d);
   float f = clamp((1.0 - len / max(v_radius, 0.0001)) / max(v_atten, 0.001), 0.0, 1.0);
-  frag = vec4(v_color * (f * (2.0 - f)) * cone(d, len), 1.0);
+  frag = vec4(v_color * (f * (2.0 - f)) * cone(d, len) + dither(), 1.0);
 }
 ]]
 
--- Line of sight: everything inside the polygon and the sight angle.
-local const SIGHT_FAN_FS: string = FAN_COMMON .. [[
+-- Line of sight: everything inside the polygon and the sight angle, as this sample's share.
+local const SIGHT_FAN_FS: string = FAN_COMMON .. "const float SHARE = 1.0 / " .. lighting.SIGHT_SAMPLES .. ".0;\n" .. [[
 void main() {
   vec2 d = v_pos - v_center;
-  frag = vec4(vec3(cone(d, length(d))), 1.0);
+  frag = vec4(vec3(cone(d, length(d)) * SHARE + dither()), 1.0);
 }
 ]]
 
@@ -284,7 +299,7 @@ record Frame
   const ambient_r: float
   const ambient_g: float
   const ambient_b: float
-  --- `MODE_SIGHT`: brightness of what no viewer sees (0: black).
+  --- `MODE_SIGHT`: brightness of what no viewer sees (0: black, like the background).
   const ghost: float
   const cutaway: boolean
   --- Seconds since start, and since the last frame.
@@ -404,6 +419,8 @@ end
 local record Batch
   local const data: gpu.Floats
   local const half_w: float
+  -- The selected tokens' ground points (x, y pairs): where cutaway is measured from.
+  local const eyes: {float}
   quads: integer
   dropped: integer
   const run_texture: {integer}
@@ -423,7 +440,7 @@ end
 -- bottom-left corners.
 local function Batch:quad(x0: float, y0: float, x1: float, y1: float, u0: float, v0: float, u1: float, v1: float,
                           g1x: float, g1y: float, g2x: float, g2y: float, g3x: float, g3y: float, g4x: float,
-                          g4y: float, a: float, e: float, c: float)
+                          g4y: float, a: float, e: float, c_left: float, c_right: float)
   if self.quads >= MAX_QUADS then
     self.dropped = self.dropped + 1
     return
@@ -432,20 +449,31 @@ local function Batch:quad(x0: float, y0: float, x1: float, y1: float, u0: float,
   const i = self.quads * 4 * SPRITE_FLOATS
   d:set4(i, x0, y0, u0, v0)
   d:set4(i + 4, g1x, g1y, a, e)
-  d:set(i + 8, c)
+  d:set(i + 8, c_left)
   d:set4(i + 9, x1, y0, u1, v0)
   d:set4(i + 13, g2x, g2y, a, e)
-  d:set(i + 17, c)
+  d:set(i + 17, c_right)
   d:set4(i + 18, x1, y1, u1, v1)
   d:set4(i + 22, g3x, g3y, a, e)
-  d:set(i + 26, c)
+  d:set(i + 26, c_right)
   d:set4(i + 27, x0, y1, u0, v1)
   d:set4(i + 31, g4x, g4y, a, e)
-  d:set(i + 35, c)
+  d:set(i + 35, c_left)
   self.quads = self.quads + 1
 end
 
--- The columns x0 .. x1 of an upright sprite, lit along `s`.
+-- How much of the cutaway applies at ground point (x, y): 1 near a selected token, 0 far from all.
+local function Batch:near(x: float, y: float): float
+  local best = 1.0e18
+  for i = 1, #self.eyes, 2 do
+    const dx, dy = x - self.eyes[i], y - self.eyes[i + 1]
+    best = math.min(best, dx * dx + dy * dy)
+  end
+  const t = math.max(0.0, math.min(1.0, (math.sqrt(best) - CUTAWAY_NEAR) / (CUTAWAY_FAR - CUTAWAY_NEAR)))
+  return 1.0 - t * t * (3.0 - 2.0 * t)
+end
+
+-- The columns x0 .. x1 of an upright sprite, lit along `s`; `cut` is its cutaway share.
 local function Batch:columns(x0: float, x1: float, top: float, bottom: float, left: float, width: float, u0: float,
                              v0: float, u1: float, v1: float, s: Span, a: float, unlit: float, cut: float)
   if x1 <= x0 then return end
@@ -453,7 +481,9 @@ local function Batch:columns(x0: float, x1: float, top: float, bottom: float, le
   const ub = u0 + (u1 - u0) * ((x1 - left) / width)
   const gax, gay = s:at(x0, self.half_w)
   const gbx, gby = s:at(x1, self.half_w)
-  self:quad(x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, cut)
+  local ca, cb = 0.0, 0.0
+  if cut > 0.0 then ca, cb = cut * self:near(gax, gay), cut * self:near(gbx, gby) end
+  self:quad(x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, ca, cb)
 end
 
 --- Everything drawn with one device.
@@ -523,7 +553,7 @@ local function fan_layout(): gpu.VertexLayout
   return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_center", gpu.ATTR_FLOAT2),
                               gpu.attr("a_color", gpu.ATTR_FLOAT3), gpu.attr("a_radius", gpu.ATTR_FLOAT),
                               gpu.attr("a_dir", gpu.ATTR_FLOAT2), gpu.attr("a_cone", gpu.ATTR_FLOAT),
-                              gpu.attr("a_atten", gpu.ATTR_FLOAT) })
+                              gpu.attr("a_atten", gpu.ATTR_FLOAT), gpu.attr("a_seed", gpu.ATTR_FLOAT) })
 end
 
 --- Texels of the ground-space maps per cell, for a map of `cols` x `rows` cells on a device
@@ -682,7 +712,7 @@ local function flicker(t: float, phase: float): float
   return 0.92 + 0.05 * math.sin(t * 11.3 + phase) + 0.03 * math.sin(t * 23.7 + phase * 2.1)
 end
 
--- Appends the triangle fan of `f` around (cx, cy).
+-- Appends the triangle fan of polygon `f`, lit or seen from (cx, cy).
 local function Renderer:fan(f: lighting.Fan, cx: float, cy: float, r: float, g: float, b: float, radius: float,
                             dir_x: float, dir_y: float, cone: float, atten: float, nv: integer,
                             ni: integer): (integer, integer)
@@ -692,15 +722,17 @@ local function Renderer:fan(f: lighting.Fan, cx: float, cy: float, r: float, g: 
     return nv, ni
   end
   const d = self.fan_data
+  const seed = (nv % 977) * 1.0
   for i = -1, f.count - 1 do
     const o = (nv + 1 + i) * FAN_FLOATS
     if i < 0 then
-      d:set4(o, cx, cy, cx, cy)
+      d:set4(o, f.x, f.y, cx, cy)
     else
       d:set4(o, f.points[2 * i + 1], f.points[2 * i + 2], cx, cy)
     end
     d:set4(o + 4, r, g, b, radius)
     d:set4(o + 8, dir_x, dir_y, cone, atten)
+    d:set(o + 12, seed)
   end
   const idx = self.fan_index_data
   for i = 0, f.count - 1 do
@@ -758,7 +790,14 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   st.occluded = 0
   st.animating = false
 
-  const batch = Batch { data = self.sprite_data, half_w = half_w, quads = 0, dropped = 0,
+  const eyes: {float} = {}
+  for k = 1, #figures do
+    if figures[k].selected then
+      eyes[#eyes + 1] = figures[k].x
+      eyes[#eyes + 1] = figures[k].y
+    end
+  end
+  const batch = Batch { data = self.sprite_data, half_w = half_w, eyes = eyes, quads = 0, dropped = 0,
                         run_texture = self.run_texture, run_first = self.run_first, runs = 0 }
   -- Ground tiles.
   if not blank then
@@ -775,7 +814,7 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
         const bx, by = map:ground(x1, y0 + fl.lift)
         const cx, cy = map:ground(x1, y1 + fl.lift)
         const dx, dy = map:ground(x0, y1 + fl.lift)
-        batch:quad(x0, y0, x1, y1, sp.u0, sp.v0, sp.u1, sp.v1, ax, ay, bx, by, cx, cy, dx, dy, 1.0, 0.0, 0.0)
+        batch:quad(x0, y0, x1, y1, sp.u0, sp.v0, sp.u1, sp.v1, ax, ay, bx, by, cx, cy, dx, dy, 1.0, 0.0, 0.0, 0.0)
       end
     end
   end
@@ -902,7 +941,7 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
         if hidden >= 2 then
           batch:use(fg.texture)
           batch:quad(left, top, left + fg.w, top + fg.h, fg.u0, fg.v0, fg.u1, fg.v1, fg.r, fg.g, fg.r, fg.g, fg.r,
-                     fg.g, fg.r, fg.g, fg.b, 0.9, 0.0)
+                     fg.g, fg.r, fg.g, fg.b, 0.9, 0.0, 0.0)
           st.occluded = st.occluded + 1
         end
       end
@@ -911,14 +950,20 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   st.quads = batch.quads
   st.dropped = st.dropped + batch.dropped
 
-  -- Lights: each fan flickers in color. Viewers: their own range, then their line of sight.
+  -- Lights: the fans of each one's samples, flickering in color. Viewers: their own range, then
+  -- their line of sight.
   local nv, ni = 0, 0
   local glows = 0
   if not blank then
+    const n = light.light_samples
     for i = 1, #map.lights do
       const l = map.lights[i]
       const k = flicker(f.time, l.phase)
-      nv, ni = self:fan(light.light_fans[i], l.x, l.y, l.r * k, l.g * k, l.b * k, l.radius, 1.0, 0.0, -2.0, 1.0, nv, ni)
+      const share = k / n
+      for sample = 1, n do
+        nv, ni = self:fan(light.light_soft[(i - 1) * n + sample], l.x, l.y, l.r * share, l.g * share, l.b * share,
+                          l.radius, 1.0, 0.0, -2.0, 1.0, nv, ni)
+      end
       if not sighted or light:in_sight(l.x, l.y) then
         const gx, gy = map:iso(l.x, l.y)
         const size = (34.0 + 6.0 * k) * half_w / 64.0
@@ -930,8 +975,12 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   if sighted then
     for i = 1, #light.viewers do
       const v = light.viewers[i]
-      nv, ni = self:fan(light.viewer_fans[i], v.x, v.y, v.r, v.g, v.b, v.range, v.dir_x, v.dir_y, v.cone,
-                        math.max(v.attenuation, 0.02), nv, ni)
+      const share = 1.0 / lighting.SIGHT_SAMPLES
+      for sample = 1, lighting.SIGHT_SAMPLES do
+        nv, ni = self:fan(light.viewer_soft[(i - 1) * lighting.SIGHT_SAMPLES + sample], v.x, v.y, v.r * share,
+                          v.g * share, v.b * share, v.range, v.dir_x, v.dir_y, v.cone,
+                          math.max(v.attenuation, 0.02), nv, ni)
+      end
     end
   end
   const viewer_indices = ni - light_indices
@@ -1043,6 +1092,6 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
       pass:set_indices(self.quad_indices)
       draw_runs(pass, main_runs, batch.runs, batch.quads)
     end
-  end, gpu.rgba(0.012, 0.012, 0.02, 1.0))
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
   st.draw_calls = calls
 end

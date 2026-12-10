@@ -4,15 +4,17 @@
 // Token state of its own. The JavaScript side is module/scripts/bridge.mjs.
 
 /**
- * The viewed Scene as JSON: user, grid, environment, active tool, door states, and every Token
+ * The viewed Scene as JSON: user, settings, grid, environment, active tool, door states, and every Token
  * (position, size, rotation, disposition, sight, spritesheet, ownership, control).
  */
 declare function snapshot(): string;
 
 /**
  * Subscribes to the page's events: `event("change", reason)` after each change of what
- * `snapshot` returns, and `event("nudge", "dx,dy")` when the user steps the controlled Tokens
- * with the keyboard. There is one subscriber; it lives until the page disposes the program.
+ * `snapshot` returns, `event("nudge", "dx,dy")` when the user steps the controlled Tokens with
+ * the keyboard, and `event("pointer", "enter" | "leave")` as the pointer enters and leaves the
+ * map (the page's interface floats over it), and `event("view", "fit")` to show the whole map
+ * again. There is one subscriber; it lives until the page disposes the program.
  */
 declare function watch(/** @titan-async-callback */ event: (name: string, payload: string) => void): void;
 
