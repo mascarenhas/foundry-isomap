@@ -56,6 +56,8 @@ record Snapshot
   const tool: string
   --- The GM's "unconstrained movement" toggle.
   const unconstrained: boolean
+  --- Whether the Scene remembers what tokens have explored (its fog exploration mode).
+  const fog: boolean
   --- The user's "wall cutaway" setting.
   const cutaway: boolean
   --- Door states the Scene overrides, by door id.
@@ -88,7 +90,7 @@ end
 function empty(): Snapshot
   return Snapshot { scene = "", is_gm = false, token_vision = true, darkness = 0.0, global_light = false,
                     grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", origin_x = 0.0, origin_y = 0.0,
-                    tool = "select", unconstrained = false, cutaway = true, doors = {}, tokens = {} }
+                    tool = "select", unconstrained = false, fog = false, cutaway = true, doors = {}, tokens = {} }
 end
 
 --- Parses a snapshot. Raises `isomap.state: ...` when it is not the JSON the bridge writes.
@@ -130,6 +132,6 @@ function parse(source: string): Snapshot
                     global_light = flag(doc["globalLight"], false), grid_size = size, grid_distance = distance,
                     grid_units = text(grid["units"], ""), origin_x = number(doc["originX"], 0.0),
                     origin_y = number(doc["originY"], 0.0), tool = text(doc["tool"], "select"),
-                    unconstrained = flag(doc["unconstrained"], false), cutaway = flag(doc["cutaway"], true),
+                    unconstrained = flag(doc["unconstrained"], false), cutaway = flag(doc["cutaway"], true), fog = flag(doc["fog"], false),
                     doors = doors, tokens = tokens }
 end

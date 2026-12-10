@@ -21,6 +21,7 @@ local gpu = import "gpu"
 local gbatch = import "gpu.batch"
 local math = import "math"
 local atlas = import "isomap.atlas"
+local explored = import "isomap.explored"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 
@@ -49,6 +50,8 @@ const CUTAWAY_ALPHA: float = 0.34
 -- `CUTAWAY_NEAR`, none beyond `CUTAWAY_FAR`. Far walls stay solid.
 const CUTAWAY_NEAR: float = 1.5
 const CUTAWAY_FAR: float = 5.0
+--- The light on explored ground that no viewer sees now.
+const EXPLORED_LEVEL: float = 0.3
 
 -- The per-frame uniform block: u_view = iso-plane center (x, y) and clip units per iso pixel
 -- (x, y); u_world = 1 / map columns, 1 / map rows, time, brightness of the unseen map;
@@ -150,20 +153,23 @@ void main() {
 }
 ]]
 
--- Light seen: the lightmap where a viewer has line of sight; elsewhere a faint constant for a
--- Gamemaster, and for a player black, exactly the picture's background, so that nothing of the
--- unseen map shows, not even its outline. Alpha: how well a viewer sees that ground (in sight,
--- and lit), which drives the cutaway.
-local const SEEN_FS: string = VIEW_BLOCK .. [[
+-- Light seen: the lightmap where a viewer has line of sight. Elsewhere: a dim cool light on
+-- ground the user's tokens have explored, a fainter one for a Gamemaster on the rest, and for a
+-- player black, exactly the picture's background, so that nothing of the unexplored map shows,
+-- not even its outline. Alpha: how well a viewer sees that ground (in sight, and lit), which
+-- drives the cutaway.
+local const SEEN_FS: string = VIEW_BLOCK .. "const float EXPLORED = " .. EXPLORED_LEVEL .. ";\n" .. [[
 uniform sampler2D u_light;
 uniform sampler2D u_sight;
+uniform sampler2D u_explored;
 out vec4 frag;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   float s = texelFetch(u_sight, p, 0).r;
   vec3 l = texelFetch(u_light, p, 0).rgb;
-  frag = vec4(l * s + vec3(0.72, 0.8, 1.0) * (u_world.w * (1.0 - s)),
-              s * smoothstep(0.04, 0.3, max(l.r, max(l.g, l.b))));
+  float e = texture(u_explored, gl_FragCoord.xy / vec2(textureSize(u_light, 0))).r;
+  vec3 remembered = vec3(0.72, 0.8, 1.0) * max(u_world.w, smoothstep(0.1, 0.9, e) * EXPLORED);
+  frag = vec4(max(l * s, remembered), s * smoothstep(0.04, 0.3, max(l.r, max(l.g, l.b))));
 }
 ]]
 
@@ -533,6 +539,10 @@ record Renderer
   local const low: {integer}
   local const high: {integer}
   local const order: {integer}
+  -- The explored grid as a texture (`blank` when there is none), and the revision it shows.
+  local const blank: gpu.Texture
+  local explored_tex: gpu.Texture?
+  local explored_revision: integer
   local closed: boolean
   --- The last frame's counters.
   const stats: Stats
@@ -596,7 +606,7 @@ function new(dev: gpu.Device, map: model.Map, layout: atlas.Layout): Renderer
   const composite = dev:create_pipeline { shader = shader(FULLSCREEN_VS, COMPOSITE_FS), samplers = { "u_light" },
                                           blend = gpu.BLEND_MULTIPLY }
   const seen = dev:create_pipeline { shader = shader(FULLSCREEN_VS, SEEN_FS), uniform_blocks = view_block,
-                                     samplers = { "u_light", "u_sight" } }
+                                     samplers = { "u_light", "u_sight", "u_explored" } }
   const fan = fan_layout()
   const light_fan = dev:create_pipeline { shader = shader(FAN_VS, LIGHT_FAN_FS), vertices = fan,
                                           uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE }
@@ -633,7 +643,8 @@ function new(dev: gpu.Device, map: model.Map, layout: atlas.Layout): Renderer
     fan_data = gpu.floats(MAX_FAN_VERTICES * FAN_FLOATS), fan_index_data = gpu.indices(MAX_FAN_INDICES),
     glow_data = gpu.floats(MAX_GLOWS * 6 * GLOW_FLOATS), run_texture = {}, run_first = {}, left_spans = {},
     right_spans = {}, splits = {}, place = {}, low = {}, high = {},
-    order = {}, closed = false,
+    order = {}, blank = dev:create_texture(1, 1, "\0", gpu.FORMAT_R8), explored_tex = nil, explored_revision = -1,
+    closed = false,
     stats = Stats { draw_calls = 0, quads = 0, pieces = 0, faded = 0, occluded = 0, dropped = 0, animating = false } }
   for i = 1, #map.pieces do
     const a, b, split = piece_spans(map.pieces[i], map.half_w)
@@ -665,6 +676,9 @@ end
 function Renderer:close()
   if self.closed then return end
   self.closed = true
+  const et? = self.explored_tex
+  if et ~= nil then et:close() end
+  self.blank:close()
   const t? = self.light_target
   if t ~= nil then t:close() end
   const lt? = self.light_tex
@@ -765,8 +779,9 @@ local function Renderer:texture(number: integer, level: integer): gpu.Texture
 end
 
 --- Draws the frame into `target`: the map as `f` says, `figures` (the tokens), lit and seen as
--- `light` has it.
-function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light: lighting.Lighting)
+-- `light` has it, with the ground `memory` holds shown dimly where it is out of sight.
+function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light: lighting.Lighting,
+                         memory: explored.Explored?)
   const dev = self.dev
   const map = self.map
   const st = self.stats
@@ -986,6 +1001,20 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   const viewer_indices = ni - light_indices
 
   -- Uploads (never inside a pass).
+  local explored_tex = self.blank
+  if memory ~= nil and sighted then
+    local et? = self.explored_tex
+    if et == nil then
+      const made = dev:create_texture(memory.width, memory.height, memory:pixels(), gpu.FORMAT_R8)
+      self.explored_tex = made
+      self.explored_revision = memory.revision
+      et = made
+    elseif self.explored_revision ~= memory.revision then
+      et:write(0, 0, memory.width, memory.height, memory:pixels())
+      self.explored_revision = memory.revision
+    end
+    explored_tex = et
+  end
   self.view:write_floats(0, self.view_data)
   if batch.quads > 0 then self.sprites:write_floats(0, self.sprite_data, 0, batch.quads * 4 * SPRITE_FLOATS) end
   if nv > 0 then
@@ -1025,6 +1054,7 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
         pass:set_uniforms(0, self.view)
         pass:set_texture(0, self.maps[1], self.nearest)
         pass:set_texture(1, self.maps[2], self.nearest)
+        pass:set_texture(2, explored_tex, self.linear)
         pass:draw(0, 3)
         calls = calls + 1
       end)

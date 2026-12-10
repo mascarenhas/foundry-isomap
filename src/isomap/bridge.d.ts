@@ -13,8 +13,8 @@ declare function snapshot(): string;
  * Subscribes to the page's events: `event("change", reason)` after each change of what
  * `snapshot` returns, `event("nudge", "dx,dy")` when the user steps the controlled Tokens with
  * the keyboard, and `event("pointer", "enter" | "leave")` as the pointer enters and leaves the
- * map (the page's interface floats over it), and `event("view", "fit")` to show the whole map
- * again. There is one subscriber; it lives until the page disposes the program.
+ * map (the page's interface floats over it), `event("view", "fit")` to show the whole map
+ * again, and `event("fog", "load" | "reset")` when the stored exploration arrives or is reset. There is one subscriber; it lives until the page disposes the program.
  */
 declare function watch(/** @titan-async-callback */ event: (name: string, payload: string) => void): void;
 
@@ -44,6 +44,15 @@ declare function setDoor(id: string, state: string): void;
  * [x0, y0, x1, y1, ...] of Scene pixel coordinates (`BaseGrid#measurePath`).
  */
 declare function measurePath(waypoints: string): number;
+
+/**
+ * What the user's Tokens have explored of the viewed Scene, as the renderer last stored it with
+ * `saveExplored` ("" when nothing is stored, or not loaded yet: `event("fog", "load")` follows).
+ */
+declare function explored(): string;
+
+/** Stores what the user's Tokens have explored of the viewed Scene (the user's FogExploration). */
+declare function saveExplored(record: string): void;
 
 /** Shows a Foundry notification; `level` is "info", "warn" or "error". */
 declare function notify(level: string, message: string): void;

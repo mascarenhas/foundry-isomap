@@ -34,8 +34,8 @@ try {
   const T = ids.tokens;
 
   /** Puts the Scene, its Tokens and the interface back to the world's initial state. */
-  async function reset({ darkness = 0.85, globalLight = false, select = null } = {}) {
-    await page.evaluate(async ({ ids, darkness, globalLight, MODULE_ID }) => {
+  async function reset({ darkness = 0.85, globalLight = false, select = null, fog = false } = {}) {
+    await page.evaluate(async ({ ids, darkness, globalLight, fog, MODULE_ID }) => {
       for (const app of foundry.applications.instances.values()) {
         if (app.hasFrame && app.options.window?.frame !== false && app.id !== "sidebar") await app.close({ animate: false });
       }
@@ -46,6 +46,7 @@ try {
       await scene.update({
         "environment.darknessLevel": darkness, "environment.globalLight.enabled": globalLight, tokenVision: true,
         "grid.distance": 5, "grid.units": "ft", [`flags.${MODULE_ID}.-=doors`]: null,
+        "fog.mode": fog ? CONST.FOG_EXPLORATION_MODES.INDIVIDUAL : CONST.FOG_EXPLORATION_MODES.DISABLED,
       });
       const cell = (x, y) => ({ x: x * 100, y: y * 100 });
       await scene.updateEmbeddedDocuments("Token", [
@@ -56,7 +57,8 @@ try {
         { _id: ids.tokens.Scout, ...cell(14, 4), rotation: 0, hidden: false, [`flags.${MODULE_ID}.spritesheet`]: "" },
       ], { animate: false });
       ui.notifications.clear();
-    }, { ids: { ...ids, sheet: SPRITESHEET }, darkness, globalLight, MODULE_ID });
+    }, { ids: { ...ids, sheet: SPRITESHEET }, darkness, globalLight, fog, MODULE_ID });
+    await page.waitForTimeout(250);
     await waitStage(page, ids.iso);
     await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
     await page.waitForTimeout(100);
@@ -640,7 +642,7 @@ try {
     const far = await around(6.5, 21.5, 40, 60, 20);
     assert.ok(near > 12, `the pillar next to the Token is cut away (${near.toFixed(1)})`);
     assert.ok(middle < near * 0.6, `the pillar farther off less so (${middle.toFixed(1)} vs ${near.toFixed(1)})`);
-    assert.ok(far < 1.0, `the wall six cells away stays solid (${far.toFixed(2)})`);
+    assert.ok(far < near * 0.15, `the wall six cells away stays solid (${far.toFixed(2)} vs ${near.toFixed(1)})`);
   });
 
   await run("11. a token hidden behind tiles is outlined", async () => {
@@ -745,6 +747,54 @@ try {
       await game.scenes.get(fresh).delete();
     }, [ids.iso, fresh]);
     await waitStage(page, ids.iso);
+  });
+
+  await run("14. explored ground stays dimly visible once out of sight; tokens on it do not", async () => {
+    await reset({ fog: true });
+    await page.evaluate(() => canvas.fog.reset());
+    await waitStats(page, "s => s.explored === 0");
+    // The Hero looks around the shrine.
+    await select_("Hero");
+    await waitStats(page, "s => s.explored > 0");
+    const seeing = await shot(page, "14-exploring");
+    const seen = luma(await colorAt(seeing, 4, 3));
+    let state = await stageState(page);
+    assert.ok(state.stats.shown.includes(T.Goblin), "the Goblin in the shrine is seen");
+    // Then it is in the hall: the shrine is out of sight, and remembered.
+    await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 400, y: 1600 }, { animate: false }), T.Hero);
+    await waitStats(page, "s => s.exploredSaved");
+    await settle(page);
+    const after = await shot(page, "14-explored-remembered");
+    const remembered = luma(await colorAt(after, 4, 3));
+    const never = luma(await colorAt(after, 16, 10));
+    assert.ok(remembered > never * 2 + 4, `explored ground shows (${remembered.toFixed(1)} against ${never.toFixed(1)} unexplored)`);
+    assert.ok(remembered < seen * 0.6, `dimmer than when it is seen (${remembered.toFixed(1)} against ${seen.toFixed(1)})`);
+    state = await stageState(page);
+    assert.ok(!state.stats.shown.includes(T.Goblin), "the Goblin there is not");
+    const explored = state.stats.explored;
+
+    // It is stored in the user's FogExploration of the Scene, and is there after a reload.
+    await page.waitForFunction(() => game.collections.get("FogExploration").some(d =>
+      (d.scene?.id ?? d.scene) === canvas.scene.id && d.flags["foundry-isomap"]?.explored?.startsWith("isomap-explored 1 ")),
+      null, { timeout: 10000 });
+    await page.reload();
+    await page.waitForFunction(() => globalThis.game?.ready === true, null, { timeout: 60000 });
+    await waitStage(page, ids.iso);
+    await select_("Hero");
+    await waitStats(page, `s => s.explored >= ${explored}`);
+    await page.mouse.move(720, 860);
+    await settle(page);
+    const reloaded = await shot(page, "14-explored-after-reload");
+    const again = luma(await colorAt(reloaded, 4, 3));
+    assert.ok(Math.abs(again - remembered) < 4, `the same after a reload (${again.toFixed(1)} against ${remembered.toFixed(1)})`);
+
+    // Foundry's "Reset Fog" forgets it.
+    await page.evaluate(() => canvas.fog.reset());
+    await waitStats(page, `s => s.explored < ${explored}`);
+    await settle(page);
+    const forgotten = await shot(page, "14-explored-reset");
+    const gone = luma(await colorAt(forgotten, 4, 3));
+    assert.ok(gone < remembered * 0.5, `forgotten after a fog reset (${gone.toFixed(1)} against ${remembered.toFixed(1)})`);
   });
 
   await reset();

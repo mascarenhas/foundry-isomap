@@ -1,0 +1,248 @@
+--- What a user's tokens have seen of the map so far: a grid over the ground, a few texels per
+-- cell, of which each is explored or not. Like Foundry's fog exploration, it remembers the map
+-- only (never what stood on it), and the renderer shows explored ground that is out of sight
+-- dimly.
+--
+-- It is kept on the CPU: each time a viewer's line of sight changes, its polygon is scan-filled
+-- into the grid where the ground is lit. That makes the record exact, cheap to keep, and easy to
+-- store: as run lengths.
+-- @module isomap.explored
+local math = import "math"
+local strings = import "string"
+local inflate = import "isomap.inflate"
+local lighting = import "isomap.lighting"
+local model = import "isomap.model"
+
+--- The longest side of the grid, in texels.
+local const MAX_SIDE: integer = 512
+--- A light counts as lighting the ground out to this share of its radius (beyond, it is too
+-- dim to make anything out).
+local const LIT_SHARE: float = 0.9
+
+record Explored
+  --- The grid: `width` x `height` texels, `texels` per cell.
+  const width: integer
+  const height: integer
+  const texels: integer
+  -- One byte per texel, row by row from ground y = -0.5: 255 explored, 0 not.
+  local const data: inflate.Bytes
+  -- Which texels the map's lights reach, as of `lit_revision`.
+  local const lit: inflate.Bytes
+  local lit_revision: integer
+  -- The line of sight last filled.
+  local seen_revision: integer
+  local seen_global: boolean
+  -- Scratch: where a row crosses a polygon.
+  local const crossings: {float}
+  --- Counts the changes of the grid.
+  revision: integer
+end
+
+--- An empty record for `map`.
+function new(map: model.Map): Explored
+  local texels = MAX_SIDE // math.max(map.cols, map.rows)
+  if texels > 8 then texels = 8 end
+  if texels < 2 then texels = 2 end
+  const w, h = map.cols * texels, map.rows * texels
+  return Explored { width = w, height = h, texels = texels, data = inflate.bytes(w * h), lit = inflate.bytes(w * h),
+                    lit_revision = -1, seen_revision = -1, seen_global = false, crossings = {}, revision = 0 }
+end
+
+--- The grid as `width * height` bytes, for a single-channel texture.
+function Explored:pixels(): string
+  return inflate.text_of(self.data, 0, self.width * self.height)
+end
+
+--- Forgets everything.
+function Explored:clear()
+  const d = self.data
+  for i = 0, self.width * self.height - 1 do d[i] = 0 as foreign unsigned char end
+  self.seen_revision = -1
+  self.revision = self.revision + 1
+end
+
+-- Calls `span(row, first, last)` for the texels of each row whose centers are inside polygon
+-- `points` (`count` x, y pairs, in cells).
+local function Explored:fill(points: const? {float}, count: integer, span: function (integer, integer, integer))
+  if count < 3 then return end
+  const e = self.texels * 1.0
+  local y0, y1 = points[2], points[2]
+  for i = 2, count do
+    y0, y1 = math.min(y0, points[2 * i]), math.max(y1, points[2 * i])
+  end
+  const first = math.max(0, math.tointeger(math.floor((y0 + 0.5) * e)) or 0)
+  const last = math.min(self.height - 1, math.tointeger(math.ceil((y1 + 0.5) * e)) or 0)
+  const xs = self.crossings
+  for row = first, last do
+    const y = (row + 0.5) / e - 0.5
+    local n = 0
+    local j = count
+    for i = 1, count do
+      const yi, yj = points[2 * i], points[2 * j]
+      if (yi > y) ~= (yj > y) then
+        const xi, xj = points[2 * i - 1], points[2 * j - 1]
+        -- Insertion keeps the crossings in order.
+        const x = (xj - xi) * (y - yi) / (yj - yi) + xi
+        local k = n
+        while k >= 1 and xs[k] > x do
+          xs[k + 1] = xs[k]
+          k = k - 1
+        end
+        xs[k + 1] = x
+        n = n + 1
+      end
+      j = i
+    end
+    for k = 1, n - 1, 2 do
+      -- Texel centers in [xs[k], xs[k + 1]].
+      const a = math.max(0, math.tointeger(math.ceil((xs[k] + 0.5) * e - 0.5)) or 0)
+      const b = math.min(self.width - 1, math.tointeger(math.floor((xs[k + 1] + 0.5) * e - 0.5)) or 0)
+      if b >= a then span(row, a, b) end
+    end
+  end
+end
+
+-- Marks what the map's lights reach.
+local function Explored:light(map: model.Map, light: lighting.Lighting)
+  const lit = self.lit
+  const w = self.width
+  const e = self.texels * 1.0
+  for i = 0, w * self.height - 1 do lit[i] = 0 as foreign unsigned char end
+  for k = 1, #map.lights do
+    const l = map.lights[k]
+    const f = light.light_fans[k]
+    const reach = l.radius * LIT_SHARE
+    self:fill(f.points, f.count, function (row: integer, a: integer, b: integer)
+      const dy = (row + 0.5) / e - 0.5 - l.y
+      for x = a, b do
+        const dx = (x + 0.5) / e - 0.5 - l.x
+        if dx * dx + dy * dy <= reach * reach then lit[row * w + x] = 255 as foreign unsigned char end
+      end
+    end)
+  end
+  self.lit_revision = map.revision
+end
+
+--- Adds what `light`'s viewers see now: ground in their line of sight that is lit by a map
+-- light, by the Scene's global light (`global`), or within their own range. Returns whether the
+-- record grew.
+function Explored:reveal(map: model.Map, light: lighting.Lighting, global: boolean): boolean
+  if self.seen_revision == light.revision and self.lit_revision == map.revision and self.seen_global == global then
+    return false
+  end
+  if self.lit_revision ~= map.revision then self:light(map, light) end
+  self.seen_revision = light.revision
+  self.seen_global = global
+  const data, lit = self.data, self.lit
+  const w = self.width
+  const e = self.texels * 1.0
+  local grew = false
+  for i = 1, #light.viewers do
+    const v = light.viewers[i]
+    const f = light.viewer_fans[i]
+    self:fill(f.points, f.count, function (row: integer, a: integer, b: integer)
+      const dy = (row + 0.5) / e - 0.5 - v.y
+      for x = a, b do
+        const at = row * w + x
+        if (data[at] as integer) == 0 then
+          const dx = (x + 0.5) / e - 0.5 - v.x
+          const d2 = dx * dx + dy * dy
+          if global or (lit[at] as integer) ~= 0 or d2 <= v.range * v.range then
+            -- Inside the viewer's sight angle.
+            if v.cone <= -1.0 or d2 < 1.0e-6 or (dx * v.dir_x + dy * v.dir_y) >= v.cone * math.sqrt(d2) then
+              data[at] = 255 as foreign unsigned char
+              grew = true
+            end
+          end
+        end
+      end
+    end)
+  end
+  if grew then self.revision = self.revision + 1 end
+  return grew
+end
+
+--- The record as text: "isomap-explored 1 WIDTH HEIGHT" and the lengths of its runs of
+-- unexplored and explored texels in turn, row by row.
+function Explored:encode(): string
+  const out = strings.writer()
+  out:write(strings.format("isomap-explored 1 %d %d", self.width, self.height))
+  const d = self.data
+  local current = 0
+  local run = 0
+  for i = 0, self.width * self.height - 1 do
+    const v = ((d[i] as integer) ~= 0) and 1 or 0
+    if v == current then
+      run = run + 1
+    else
+      out:write(strings.format(" %d", run))
+      current = v
+      run = 1
+    end
+  end
+  out:write(strings.format(" %d", run))
+  return out:drain()
+end
+
+local const HEADER: string = "isomap-explored 1 "
+
+--- Adds the texels explored in `text` (what `encode` returned). A record of another grid, or
+-- text that is not a record, adds nothing. Returns whether the record grew.
+function Explored:merge(text: string): boolean
+  if strings.sub(text, 1, #HEADER) ~= HEADER then return false end
+  const d = self.data
+  const size = self.width * self.height
+  -- The numbers after the header: width, height, then the runs.
+  local index = 0
+  local number = -1
+  local at = 0
+  local explored = false
+  local grew = false
+  for i = #HEADER + 1, #text + 1 do
+    const c = strings.byte(text, i) or 32
+    if c >= 48 and c <= 57 then
+      number = math.max(number, 0) * 10 + (c - 48)
+    elseif number >= 0 then
+      index = index + 1
+      if index == 1 then
+        if number ~= self.width then return false end
+      elseif index == 2 then
+        if number ~= self.height then return false end
+      else
+        if at + number > size then break end
+        if explored then
+          for k = at, at + number - 1 do
+            if (d[k] as integer) == 0 then
+              d[k] = 255 as foreign unsigned char
+              grew = true
+            end
+          end
+        end
+        at = at + number
+        explored = not explored
+      end
+      number = -1
+    end
+  end
+  if grew then self.revision = self.revision + 1 end
+  return grew
+end
+
+--- Whether ground point (`x`, `y`) is explored.
+function Explored:at(x: float, y: float): boolean
+  const e = self.texels * 1.0
+  const i = math.tointeger(math.floor((x + 0.5) * e)) or -1
+  const j = math.tointeger(math.floor((y + 0.5) * e)) or -1
+  if i < 0 or j < 0 or i >= self.width or j >= self.height then return false end
+  return (self.data[j * self.width + i] as integer) ~= 0
+end
+
+--- How many texels are explored.
+function Explored:count(): integer
+  local n = 0
+  const d = self.data
+  for i = 0, self.width * self.height - 1 do
+    if (d[i] as integer) ~= 0 then n = n + 1 end
+  end
+  return n
+end

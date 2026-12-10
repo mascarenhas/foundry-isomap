@@ -6,6 +6,9 @@ import { MODULE_ID } from "./scene.mjs";
 import { spritesheetOf } from "./token-config.mjs";
 
 const DOOR_STATES = new Set(["open", "closed", "locked"]);
+const EXPLORED_FLAG = "explored";
+/** A FogExploration needs an image; Foundry's own fog replaces this empty one when it saves. */
+const NO_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
 const DOORS_FLAG = "doors";
 const SOCKET = `module.${MODULE_ID}`;
 
@@ -71,11 +74,25 @@ export class Bridge {
     this.onPublish = onPublish;
     this.listener = null;
     this.hooks = CHANGE_HOOKS.map(name => [name, Hooks.on(name, () => this.changed(name))]);
+    /** The user's FogExploration of the Scene (null: none yet) and the record stored in it. */
+    this.fog = null;
+    this.exploredRecord = "";
+    this.fogQueue = this.loadExplored();
+    this.onFogReset = ({ sceneId }) => {
+      if (sceneId !== this.scene.id) return;
+      this.fogQueue = this.fogQueue.then(() => {
+        this.fog = null;
+        this.exploredRecord = "";
+        this.send("fog", "reset");
+      });
+    };
+    game.socket.on("resetFog", this.onFogReset);
   }
 
   dispose() {
     for (const [name, id] of this.hooks) Hooks.off(name, id);
     this.hooks = [];
+    game.socket.off("resetFog", this.onFogReset);
     this.listener = null;
   }
 
@@ -96,6 +113,43 @@ export class Bridge {
 
   token(id) {
     return this.scene.tokens.get(id) ?? null;
+  }
+
+  /** Whether the Scene remembers what Tokens have explored. */
+  get remembers() {
+    return this.scene.tokenVision && (this.scene.fog.mode > CONST.FOG_EXPLORATION_MODES.DISABLED);
+  }
+
+  /** Loads the user's FogExploration of the Scene, where the explored record is kept. */
+  async loadExplored() {
+    try {
+      this.fog = await foundry.documents.FogExploration.implementation.load({ scene: this.scene });
+      this.exploredRecord = this.fog?.getFlag(MODULE_ID, EXPLORED_FLAG) ?? "";
+      if (this.exploredRecord) this.send("fog", "load");
+    } catch (error) {
+      console.error(`${MODULE_ID} |`, error);
+    }
+  }
+
+  explored() {
+    return this.exploredRecord;
+  }
+
+  /** Stores `record` in the user's FogExploration of the Scene, creating it if there is none. */
+  saveExplored(record) {
+    if (record === this.exploredRecord) return;
+    this.exploredRecord = record;
+    this.fogQueue = this.fogQueue.then(async () => {
+      if (record !== this.exploredRecord) return;   // A newer record, or a reset, came meanwhile.
+      const cls = foundry.documents.FogExploration.implementation;
+      if (!this.fog?.id) this.fog = await cls.load({ scene: this.scene });
+      if (this.fog?.id) {
+        await this.fog.update({ [`flags.${MODULE_ID}.${EXPLORED_FLAG}`]: record }, { loadFog: false });
+      } else {
+        this.fog = await cls.create({ scene: this.scene.id, user: game.user.id, level: this.scene._view ?? null,
+          explored: NO_IMAGE, flags: { [MODULE_ID]: { [EXPLORED_FLAG]: record } } });
+      }
+    }).catch(error => console.error(`${MODULE_ID} |`, error));
   }
 
   snapshot() {
@@ -140,6 +194,7 @@ export class Bridge {
       originX: dimensions.sceneX,
       originY: dimensions.sceneY,
       tool: tokenTools ? (controls.tool?.name ?? "select") : "select",
+      fog: this.remembers,
       cutaway: game.settings.get(MODULE_ID, "cutaway"),
       unconstrained: game.user.isGM && tokenTools && controls.control.tools.unconstrainedMovement?.active === true,
       doors: doorStates(scene),
@@ -215,6 +270,8 @@ export class Bridge {
       setDoor: (id, state) => this.setDoor(id, state),
       measurePath: waypoints => this.measurePath(waypoints),
       notify: (level, message) => this.notify(level, message),
+      explored: () => this.explored(),
+      saveExplored: record => this.saveExplored(record),
       publish: (topic, payload) => this.publish(topic, payload),
     };
   }

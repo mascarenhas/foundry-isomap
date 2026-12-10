@@ -24,6 +24,7 @@ local math = import "math"
 local strings = import "string"
 local timer = import "timer"
 local atlas = import "isomap.atlas"
+local explored = import "isomap.explored"
 local bridge = import "isomap.bridge"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
@@ -86,6 +87,14 @@ local record View
   const map: model.Map
   const layout: atlas.Layout
   const light: lighting.Lighting
+  -- What the user's tokens have explored; the revision last stored, and when; what the page
+  -- said of the stored record ("load", "reset" or "").
+  const memory: explored.Explored
+  memory_saved: integer
+  memory_time: float
+  memory_count: integer
+  memory_counted: integer
+  fog_event: string
   -- The first pawn sprite in `layout` (after the tiles).
   const pawns: integer
   const still: boolean
@@ -818,6 +827,11 @@ local function View:render(target: gpu.Target, dt: float)
   end
   self.mode = mode
   self.viewers = #viewers
+  local remembered: explored.Explored? = nil
+  if snap.fog and mode == renderer.MODE_SIGHT then
+    self.memory:reveal(map, self.light, snap.global_light)
+    remembered = self.memory
+  end
 
   -- Ambient light: the Scene's global light, else what its darkness level leaves.
   local ar, ag, ab = 1.0, 1.0, 1.0
@@ -887,7 +901,8 @@ local function View:render(target: gpu.Target, dt: float)
   sc:render(target, renderer.Frame { cam_x = self.cam_x, cam_y = self.cam_y, scale = self.zoom * self.scale,
                                      mode = mode, ambient_r = ar, ambient_g = ag, ambient_b = ab,
                                      ghost = snap.is_gm and 0.07 or 0.0, cutaway = snap.cutaway,
-                                     time = self.still and 0.0 or self.time, dt = dt }, figures, self.light)
+                                     time = self.still and 0.0 or self.time, dt = dt }, figures, self.light,
+            remembered)
 end
 
 local const WHITE: cui.Color = cui.rgba(0xffffffff)
@@ -990,7 +1005,12 @@ local function View:report()
   for _, a in iteration.pairs(self.actors) do
     if a.moving then moving = true end
   end
+  if self.memory_counted ~= self.memory.revision then
+    self.memory_counted = self.memory.revision
+    self.memory_count = self.memory:count()
+  end
   const fields: {string: value} = {
+    ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,
     ["mode"] = (self.mode == renderer.MODE_FULL) and "full" or ((self.mode == renderer.MODE_SIGHT) and "sight" or "blank"),
     ["viewers"] = self.viewers, ["shown"] = shown, ["doors"] = doors, ["faded"] = sc.stats.faded,
     ["occluded"] = sc.stats.occluded, ["dropped"] = sc.stats.dropped, ["pieces"] = sc.stats.pieces,
@@ -1009,6 +1029,17 @@ local function View:frame(ui: cui.Context, dt: float)
   self.frames = self.frames + 1
   self.time = self.time + dt
   if self.stale then self:refresh() end
+  if self.fog_event ~= "" then
+    -- The stored exploration arrived (it joins what was explored meanwhile), or was reset.
+    if self.fog_event == "reset" then
+      self.memory:clear()
+    else
+      self.memory:merge(bridge.explored())
+    end
+    self.fog_event = ""
+    self.memory_saved = self.memory.revision
+    self.animating = true
+  end
   if self.nudge_x ~= 0 or self.nudge_y ~= 0 then
     self:nudge(self.nudge_x, self.nudge_y)
     self.nudge_x, self.nudge_y = 0, 0
@@ -1074,6 +1105,17 @@ local function View:frame(ui: cui.Context, dt: float)
   if sc ~= nil and sc.stats.animating then animating = true end
   -- Sheets still loading show up when they arrive (their Task asks for a redraw).
   self.animating = animating
+  -- Store what was explored once things are still, at most every two seconds.
+  if self.snap.fog and self.memory.revision ~= self.memory_saved then
+    const now = timer.monotonic_ns() / 1.0e9
+    if not animating and now - self.memory_time >= 2.0 then
+      self.memory_saved = self.memory.revision
+      self.memory_time = now
+      bridge.save_explored(self.memory:encode())
+    else
+      ui:request_wakeup(0.5)
+    end
+  end
   self:report()
   if animating or self.stale then
     ui:request_redraw()
@@ -1135,7 +1177,8 @@ local function run(args: {string}): integer
   const view = host:viewport(false)
   defer view:close()
   const v = View {
-    window = window, host = host, view = view, map = map, layout = packed, light = lighting.new(), pawns = pawns,
+    window = window, host = host, view = view, map = map, layout = packed, light = lighting.new(), memory = explored.new(map),
+    memory_saved = 0, memory_time = 0.0, memory_count = 0, memory_counted = -1, fog_event = "load", pawns = pawns,
     still = flag(args, "--still"), start_view = option(args, "--view=") or "", scene = nil, snap = state.empty(),
     stale = true, nudge_x = 0, nudge_y = 0,
     actors = {}, sheet_cache = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
@@ -1151,7 +1194,9 @@ local function run(args: {string}): integer
     if sc ~= nil then sc:close() end
   end
   bridge.watch(function (name: string, payload: string)
-    if name == "pointer" then
+    if name == "fog" then
+      v.fog_event = payload
+    elseif name == "pointer" then
       v.pointer_inside = payload == "enter"
     elseif name == "view" then
       -- Back to the whole map.

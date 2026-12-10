@@ -70,8 +70,8 @@ end
 --- Subscribes to the page's events: `event("change", reason)` after each change of what
 -- `snapshot` returns, `event("nudge", "dx,dy")` when the user steps the controlled Tokens with
 -- the keyboard, and `event("pointer", "enter" | "leave")` as the pointer enters and leaves the
--- map (the page's interface floats over it), and `event("view", "fit")` to show the whole map
--- again. There is one subscriber; it lives until the page disposes the program.
+-- map (the page's interface floats over it), `event("view", "fit")` to show the whole map
+-- again, and `event("fog", "load" | "reset")` when the stored exploration arrives or is reset. There is one subscriber; it lives until the page disposes the program.
 -- Corresponds to `declare function watch(event: (name: string, payload: string) => void): void` from `isomap/bridge.d.ts:19`, and calls custom binding `watch`.
 -- @dts_origin bridge.d.ts:19:18:23
 function watch(event: function (string, string))
@@ -141,9 +141,25 @@ function measure_path(waypoints: string): float
   return __dts_expect_float(__dts_cached_binding("measurePath"):call(__dts_a1))
 end
 
+--- What the user's Tokens have explored of the viewed Scene, as the renderer last stored it with
+-- `saveExplored` ("" when nothing is stored, or not loaded yet: `event("fog", "load")` follows).
+-- Corresponds to `declare function explored(): string` from `isomap/bridge.d.ts:52`, and calls custom binding `explored`.
+-- @dts_origin bridge.d.ts:52:18:26
+function explored(): string
+  return __dts_expect_string(__dts_cached_binding("explored"):call())
+end
+
+--- Stores what the user's Tokens have explored of the viewed Scene (the user's FogExploration).
+-- Corresponds to `declare function saveExplored(record: string): void` from `isomap/bridge.d.ts:55`, and calls custom binding `saveExplored`.
+-- @dts_origin bridge.d.ts:55:18:30
+function save_explored(record_: string)
+  const __dts_a1 = browser.BrowserValue.is_string(record_)
+  __dts_discard(__dts_cached_binding("saveExplored"):call(__dts_a1))
+end
+
 --- Shows a Foundry notification; `level` is "info", "warn" or "error".
--- Corresponds to `declare function notify(level: string, message: string): void` from `isomap/bridge.d.ts:49`, and calls custom binding `notify`.
--- @dts_origin bridge.d.ts:49:18:24
+-- Corresponds to `declare function notify(level: string, message: string): void` from `isomap/bridge.d.ts:58`, and calls custom binding `notify`.
+-- @dts_origin bridge.d.ts:58:18:24
 function notify(level: string, message: string)
   const __dts_a1 = browser.BrowserValue.is_string(level)
   const __dts_a2 = browser.BrowserValue.is_string(message)
@@ -153,8 +169,8 @@ end
 --- Publishes renderer state to the page as JSON under `topic`: "phase" (loading progress and
 -- failures), "map" (the bundle's name and size) and "view" (the projection, for mapping page
 -- coordinates to Scene coordinates).
--- Corresponds to `declare function publish(topic: string, payload: string): void` from `isomap/bridge.d.ts:56`, and calls custom binding `publish`.
--- @dts_origin bridge.d.ts:56:18:25
+-- Corresponds to `declare function publish(topic: string, payload: string): void` from `isomap/bridge.d.ts:65`, and calls custom binding `publish`.
+-- @dts_origin bridge.d.ts:65:18:25
 function publish(topic: string, payload: string)
   const __dts_a1 = browser.BrowserValue.is_string(topic)
   const __dts_a2 = browser.BrowserValue.is_string(payload)
