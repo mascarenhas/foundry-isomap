@@ -9,5 +9,8 @@
   "styles": ["styles/isomap.css"],
   "languages": [{ "lang": "en", "name": "English", "path": "lang/en.json" }],
   "socket": true,
-  "url": "https://github.com/mascarenhas/foundry-isomap"
+  "url": "https://github.com/mascarenhas/foundry-isomap",
+  "manifest": "https://github.com/mascarenhas/foundry-isomap/releases/latest/download/module.json",
+  "download": "https://github.com/mascarenhas/foundry-isomap/releases/download/0.1.0/foundry-isomap.zip",
+  "readme": "https://github.com/mascarenhas/foundry-isomap/blob/main/README.md"
 }

@@ -10,7 +10,7 @@ and input. Foundry stays the source of truth for everything but the map itself.
 
 > **Status: prototype.** Chrome only, and it needs 3D (hardware) acceleration.
 
-![The sample map as the Gamemaster sees it](doc/images/gm-full-map.png)
+![The sample map as the Gamemaster sees it](shots/01-gm-full-map.png)
 
 ## What it does
 
@@ -27,11 +27,16 @@ and input. Foundry stays the source of truth for everything but the map itself.
 | **Camera** | The wheel zooms toward the pointer; drag the floor (or right-drag anywhere) to pan. |
 | **Gamemaster** | Sees the whole map with nothing selected, and through a token's eyes when one is selected. |
 | **Players** | See nothing of the map until they select a token they own. |
+| **Exploration** | With the Scene's *Fog Exploration* on, ground a user's tokens have seen stays dimly visible once it is out of sight: the map only, never the tokens on it. It is kept in the user's `FogExploration` for the Scene, and *Reset Fog* clears it. |
 | **Cutaway** | Walls and tall furniture near a selected token turn translucent where they cover it or ground it sees; the effect fades with distance, so far walls stay solid. A token hidden behind a wall shows through as a silhouette in its disposition color. |
 
-| Cutaway from a selected token | A token hidden by a wall | Soft shadows |
-|---|---|---|
-| ![](doc/images/wall-cutaway.png) | ![](doc/images/occluded-token.png) | ![](doc/images/soft-shadows.png) |
+| Cutaway from a selected token | A token hidden by a wall |
+|---|---|
+| ![](shots/10-cutaway-falloff.png) | ![](shots/11-occluded-token-gm.png) |
+| **Soft shadows** | **Explored rooms, remembered** |
+| ![](shots/12-soft-shadow.png) | ![](shots/14-explored-remembered.png) |
+
+More in [the gallery](shots/README.md).
 
 Wall, light and region tools are removed on an isometric Scene, and creating those documents
 there is refused: the bundle defines them.
@@ -71,10 +76,23 @@ explains why. To turn acceleration on: open `chrome://settings/system`, switch o
 graphics acceleration when available**, and press **Relaunch**. Afterwards `chrome://gpu`
 lists WebGL2 as *Hardware accelerated*.
 
+### Installing
+
+In Foundry's *Add-on Modules → Install Module*, paste the manifest URL of a
+[release](https://github.com/mascarenhas/foundry-isomap/releases):
+
+```
+https://github.com/mascarenhas/foundry-isomap/releases/latest/download/module.json
+```
+
+or unpack a release's `foundry-isomap.zip` into `Data/modules/foundry-isomap/`. The release
+holds the compiled renderer, the sample map (`maps/arcane-library.zip`) and the sample
+spritesheet (`tokens/kenney-adventurer.png`).
+
 ### Settings
 
-Both are per client, under *Configure Settings → Isometric Maps*: **Wall cutaway** (on by
-default) and **Flickering lights** (on by default).
+Both are per client, under *Configure Settings → Isometric Maps*: **Wall cutaway** and
+**Flickering lights**, on by default.
 
 ## How it works
 
@@ -104,6 +122,10 @@ Foundry VTT page                                   WebAssembly (Titan)
   the map's walls, as a fan with a radial falloff. A light is a small disc, sampled at several
   points, which gives shadows a penumbra that widens with distance. Sightlines are the same
   polygons from a token's position, limited to its sight angle and range.
+- **Exploration.** Each time a line of sight changes, its polygon is scan-filled into a grid
+  over the ground (a few texels per cell) where the ground is lit. The renderer samples that
+  grid for ground out of sight; the bridge stores it, run-length encoded, as a flag on the
+  user's `FogExploration` document.
 - **Cutaway** is decided per pixel: a piece marked `cutaway` fades where the ground behind
   that pixel is seen and lit, scaled by how near the piece stands to the selected token, and
   wholly when it covers the token.
@@ -120,6 +142,7 @@ make lint         # titanc --lint for the browser target
 make check-js     # node --check on the module and the tests
 make assets       # rebuilds the sample bundle and spritesheet (needs Kenney's packs and Pillow)
 make install FOUNDRY_DATA=~/foundrydata    # links module/ into a Foundry data directory
+make package      # build/release/: foundry-isomap.zip and module.json, as a release ships them
 ```
 
 `module/wasm/` is a build product and is not committed.
@@ -135,7 +158,8 @@ The tests start the local Foundry VTT install (`~/foundryvtt`, with its license)
 port with a scratch data directory, and drive it with headless Chromium: the real module, the
 compiled renderer, the sample bundle and spritesheet. They check each behavior above against
 Foundry's document state and against the pixels on screen, on the machine's GPU, and check the
-two acceleration notices with acceleration turned off. Screenshots go to `shots/`.
+two acceleration notices with acceleration turned off. Screenshots go to `shots/`
+([gallery](shots/README.md)).
 
 ## Limits
 
@@ -145,7 +169,8 @@ two acceleration notices with acceleration turned off. Screenshots go to `shots/
 - One Level per Scene is drawn: the one being viewed.
 - Doors, walls and lights come only from the bundle; Foundry's own walls, lights, tiles,
   drawings and regions are not drawn on an isometric Scene.
-- Fog of exploration is not kept: what a token does not see now is not shown.
+- Exploration is remembered per user; Foundry's shared fog mode is treated like the individual
+  one.
 
 ## Credits
 

@@ -13,7 +13,10 @@ WASM         := module/wasm
 SOURCES      := $(shell find src -name '*.titan' -o -name '*.d.ts')
 LINT         := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hints
 
-.PHONY: all gen gen-check build lint check-js assets test install clean
+VERSION      := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' module/module.json)
+RELEASE      := build/release
+
+.PHONY: all gen gen-check build lint check-js assets test install package clean
 
 all: build
 
@@ -53,6 +56,17 @@ test: build
 install: build
 	@test -n "$(FOUNDRY_DATA)" || { echo "usage: make install FOUNDRY_DATA=<Foundry user data directory>"; exit 1; }
 	ln -sfn "$(CURDIR)/module" "$(FOUNDRY_DATA)/Data/modules/foundry-isomap"
+
+# What a release ships: the module with its compiled renderer as foundry-isomap.zip (module.json
+# at its root, as Foundry unpacks it into Data/modules/foundry-isomap/), and the manifest beside it.
+package: build
+	rm -rf $(RELEASE)
+	mkdir -p $(RELEASE)/foundry-isomap
+	cp -r module/. $(RELEASE)/foundry-isomap/
+	rm -f $(RELEASE)/foundry-isomap/wasm/.titan-build.lock $(RELEASE)/foundry-isomap/wasm/*.map
+	cd $(RELEASE)/foundry-isomap && zip -q -r -9 ../foundry-isomap.zip .
+	cp module/module.json $(RELEASE)/module.json
+	@echo "packaged $(VERSION): $(RELEASE)/foundry-isomap.zip, $(RELEASE)/module.json"
 
 clean:
 	rm -rf build/obj $(WASM)
