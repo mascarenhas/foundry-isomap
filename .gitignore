@@ -6,5 +6,4 @@ build/
 .titan-build.lock
 *.relocation
 node_modules/
-shots/
 module/wasm/
