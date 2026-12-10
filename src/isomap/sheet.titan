@@ -1,0 +1,122 @@
+--- Token spritesheets: one PNG holding a grid of equally sized frames, one row per facing, with
+-- its layout as JSON in a `tEXt` chunk named `isomap`:
+--
+--   {"frame": [w, h], "anchor": [x, y], "facings": ["nw", "w", "sw", "s", "se", "e", "ne", "n"],
+--    "animations": {"idle": {"start": 0, "count": 1}, "run": {"start": 1, "count": 10, "fps": 14}}}
+--
+-- `anchor` is the frame pixel on the token's ground point. An image without the chunk is one
+-- frame, standing on its bottom center.
+-- @module isomap.sheet
+local json = import "json"
+local math = import "math"
+local png = import "isomap.png"
+
+local const NAMES: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+
+record Sheet
+  const image: png.Image
+  const frame_w: integer
+  const frame_h: integer
+  const anchor_x: float
+  const anchor_y: float
+  -- The row of each facing (1 .. 8).
+  local const rows: {integer}
+  local const idle_start: integer
+  local const idle_count: integer
+  local const run_start: integer
+  local const run_count: integer
+  --- Frames per second of the run animation.
+  const run_fps: float
+end
+
+local function number(v: value, default: float): float
+  if v is integer then return (v as integer) * 1.0 end
+  if v is float then return v as float end
+  return default
+end
+
+local function whole(v: value, default: integer): integer
+  return math.tointeger(math.floor(number(v, default * 1.0))) or default
+end
+
+local function single(image: png.Image): Sheet
+  return Sheet { image = image, frame_w = image.width, frame_h = image.height, anchor_x = image.width * 0.5,
+                 anchor_y = image.height * 1.0, rows = { 0, 0, 0, 0, 0, 0, 0, 0 }, idle_start = 0, idle_count = 1,
+                 run_start = 0, run_count = 1, run_fps = 1.0 }
+end
+
+--- Reads the layout of `image`. Never raises: a chunk it cannot use makes a single frame.
+function new(image: png.Image): Sheet
+  const meta? = image.text["isomap"]
+  if meta == nil then return single(image) end
+  do
+    const doc: {string: value} = json.decode(meta)
+    const frame: {value} = doc["frame"]
+    const fw, fh = whole(frame[1], 0), whole(frame[2], 0)
+    if fw < 1 or fh < 1 or fw > image.width or fh > image.height then return single(image) end
+    const columns, lines = image.width // fw, image.height // fh
+    local ax, ay = fw * 0.5, fh * 1.0
+    if doc["anchor"] is {value} then
+      const anchor: {value} = doc["anchor"]
+      ax, ay = number(anchor[1], ax), number(anchor[2], ay)
+    end
+    -- Facings named by the sheet; the others borrow the nearest one it has.
+    const have: {integer} = {}
+    if doc["facings"] is {value} then
+      const facings: {value} = doc["facings"]
+      for row = 1, #facings do
+        for f = 1, 8 do
+          if facings[row] == NAMES[f] and row <= lines then have[f] = row - 1 end
+        end
+      end
+    end
+    const rows: {integer} = {}
+    for f = 1, 8 do
+      local row = 0
+      for step = 0, 4 do
+        const a? = have[(f - 1 + step) % 8 + 1]
+        const b? = have[(f - 1 - step + 8) % 8 + 1]
+        if a ~= nil then
+          row = a
+          break
+        elseif b ~= nil then
+          row = b
+          break
+        end
+      end
+      rows[f] = row
+    end
+    local idle_start, idle_count, run_start, run_count, fps = 0, 1, 0, 1, 12.0
+    if doc["animations"] is {string: value} then
+      const animations: {string: value} = doc["animations"]
+      if animations["idle"] is {string: value} then
+        const idle: {string: value} = animations["idle"]
+        idle_start, idle_count = whole(idle["start"], 0), whole(idle["count"], 1)
+      end
+      run_start, run_count = idle_start, idle_count
+      if animations["run"] is {string: value} then
+        const run: {string: value} = animations["run"]
+        run_start, run_count, fps = whole(run["start"], 0), whole(run["count"], 1), number(run["fps"], 12.0)
+      end
+    end
+    if idle_count < 1 or run_count < 1 or idle_start < 0 or run_start < 0 or idle_start + idle_count > columns
+       or run_start + run_count > columns or fps <= 0.0 then
+      return single(image)
+    end
+    return Sheet { image = image, frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay, rows = rows,
+                   idle_start = idle_start, idle_count = idle_count, run_start = run_start, run_count = run_count,
+                   run_fps = fps }
+  catch
+    return single(image)
+  end
+end
+
+--- The frame (column, row) of `facing` (1 .. 8): of the run animation at `time` seconds while
+-- `moving`, else of the idle animation.
+function Sheet:frame(facing: integer, moving: boolean, time: float): (integer, integer)
+  const row = self.rows[facing]
+  if moving then
+    return self.run_start + (math.tointeger(math.floor(time * self.run_fps)) or 0) % self.run_count, row
+  end
+  return self.idle_start, row
+end

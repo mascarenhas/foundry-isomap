@@ -1,0 +1,95 @@
+--- Reads ZIP archives held in memory: the central directory, and entries that are stored or
+-- deflated (the two methods every ZIP tool writes). No ZIP64, encryption or multi-disk archives.
+-- @module isomap.zip
+local strings = import "string"
+local inflate = import "isomap.inflate"
+
+--- One file in the archive.
+record Entry
+  const name: string
+  --- Uncompressed size in bytes.
+  const size: integer
+  local const method: integer
+  local const packed: integer
+  local const header: integer
+end
+
+--- An opened archive.
+record Archive
+  local const data: inflate.Bytes
+  local const entries: {string: Entry}
+  --- Entry names in directory order.
+  const names: const {string}
+end
+
+local function u16(d: inflate.Bytes, at: integer): integer
+  return (d[at] as integer) | ((d[at + 1] as integer) << 8)
+end
+
+local function u32(d: inflate.Bytes, at: integer): integer
+  return u16(d, at) | (u16(d, at + 2) << 16)
+end
+
+--- Opens the archive in `data`. Raises `isomap.zip: ...` when it is not a readable ZIP file.
+function open(data: string): Archive
+  const d = inflate.bytes_of(data)
+  const n = #d
+  -- The end-of-central-directory record: 22 bytes plus a comment of up to 65535.
+  local eocd = -1
+  local at = n - 22
+  const stop = (n - 22 - 65535 > 0) and (n - 22 - 65535) or 0
+  while at >= stop do
+    if u32(d, at) == 0x06054b50 then
+      eocd = at
+      break
+    end
+    at = at - 1
+  end
+  if eocd < 0 then raise "isomap.zip: not a ZIP archive (no end-of-central-directory record)" end
+  const count = u16(d, eocd + 10)
+  local p = u32(d, eocd + 16)
+  if count == 0xFFFF or p == 0xFFFFFFFF then raise "isomap.zip: ZIP64 archives are not supported" end
+  const entries: {string: Entry} = {}
+  const names: {string} = {}
+  for _ = 1, count do
+    if p + 46 > n or u32(d, p) ~= 0x02014b50 then raise "isomap.zip: damaged central directory" end
+    const flags = u16(d, p + 8)
+    const method = u16(d, p + 10)
+    const packed = u32(d, p + 20)
+    const size = u32(d, p + 24)
+    const name_len, extra_len, comment_len = u16(d, p + 28), u16(d, p + 30), u16(d, p + 32)
+    const header = u32(d, p + 42)
+    if p + 46 + name_len > n then raise "isomap.zip: damaged central directory" end
+    const name = inflate.text_of(d, p + 46, name_len)
+    if flags & 1 ~= 0 then raise "isomap.zip: " .. name .. " is encrypted" end
+    if strings.sub(name, -1) ~= "/" then
+      entries[name] = Entry { name = name, size = size, method = method, packed = packed, header = header }
+      names[#names + 1] = name
+    end
+    p = p + 46 + name_len + extra_len + comment_len
+  end
+  return Archive { data = d, entries = entries, names = names as const {string} }
+end
+
+--- The entry named `name`, or nil.
+function Archive:entry(name: string): Entry?
+  return self.entries[name]
+end
+
+--- The contents of the entry named `name`. Raises when there is none or it cannot be decoded.
+function Archive:read(name: string): string
+  const e? = self.entries[name]
+  if e == nil then raise "isomap.zip: no file named " .. name .. " in the archive" end
+  const d = self.data
+  const h = e.header
+  if h + 30 > #d or u32(d, h) ~= 0x04034b50 then raise "isomap.zip: damaged entry " .. name end
+  const start = h + 30 + u16(d, h + 26) + u16(d, h + 28)
+  if start + e.packed > #d then raise "isomap.zip: damaged entry " .. name end
+  if e.method == 0 then
+    if e.packed ~= e.size then raise "isomap.zip: damaged entry " .. name end
+    return inflate.text_of(d, start, e.size)
+  elseif e.method == 8 then
+    return inflate.text_of(inflate.inflate(d, start, e.packed, e.size), 0, e.size)
+  end
+  raise "isomap.zip: " .. name .. " uses compression method " .. e.method .. " (only stored and deflated are supported)"
+end

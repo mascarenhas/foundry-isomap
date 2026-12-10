@@ -1,0 +1,190 @@
+--- Sprite atlases: images packed into one texture with a hand-made level chain (full, half and
+-- quarter resolution: `gpu` v1 has no mipmaps), sampled at the level that matches the zoom.
+-- Textures are premultiplied: blend them with `gpu.BLEND_PREMULTIPLIED`.
+-- @module isomap.atlas
+local gpu = import "gpu"
+local math = import "math"
+local strings = import "string"
+local png = import "isomap.png"
+
+--- One sprite: its rectangle in the atlas (level-1 pixels), the offset of its top-left corner
+-- from its anchor, and its texture coordinates (v = 0 at the atlas's first row).
+record Sprite
+  const w: float
+  const h: float
+  const ox: float
+  const oy: float
+  const u0: float
+  const v0: float
+  const u1: float
+  const v1: float
+end
+
+-- Where an image goes in the atlas.
+local record Slot
+  const image: png.Image
+  const x: integer
+  const y: integer
+end
+
+--- Images placed in an atlas, on the CPU (kept, so that a restored context can upload again).
+record Layout
+  const width: integer
+  const height: integer
+  --- One sprite per image, in the order given to `pack`.
+  const sprites: const {Sprite}
+  local const slots: {Slot}
+end
+
+-- Sprites start on multiples of GRID pixels with at least GAP transparent pixels between them,
+-- so that no texel of the quarter-resolution level mixes two sprites.
+local const GRID: integer = 4
+local const GAP: integer = 4
+
+local function align(v: integer): integer
+  return (v + GRID - 1) // GRID * GRID
+end
+
+--- Packs `images` (anchors as x, y pairs in `anchors`) into one atlas at most `limit` pixels
+-- wide and high. Raises when they do not fit.
+function pack(images: {png.Image}, anchors: {float}, limit: integer): Layout
+  local area = 0
+  local widest = 0
+  for i = 1, #images do
+    const im = images[i]
+    area = area + (align(im.width) + GAP) * (align(im.height) + GAP)
+    if im.width > widest then widest = im.width end
+  end
+  local width = 512
+  while (width * width < area * 5 // 4 or width < widest + GAP) and width < limit do width = width * 2 end
+  if width > limit then width = limit end
+  -- Tallest first, onto shelves.
+  const order: {integer} = {}
+  for i = 1, #images do
+    local j = i
+    while j > 1 and images[order[j - 1]].height < images[i].height do
+      order[j] = order[j - 1]
+      j = j - 1
+    end
+    order[j] = i
+  end
+  const xs: {integer} = {}
+  const ys: {integer} = {}
+  local x, y, shelf = 0, 0, 0
+  for k = 1, #order do
+    const i = order[k]
+    const im = images[i]
+    if im.width + GAP > width then raise "isomap.atlas: an image is " .. im.width .. " pixels wide; the limit is " .. (width - GAP) end
+    if x + im.width > width then
+      x = 0
+      y = y + shelf
+      shelf = 0
+    end
+    xs[i] = x
+    ys[i] = y
+    x = align(x + im.width + GAP)
+    const tall = align(im.height + GAP)
+    if tall > shelf then shelf = tall end
+  end
+  local height = align(y + shelf)
+  if height < GRID then height = GRID end
+  if height > limit then
+    raise "isomap.atlas: the images need a " .. width .. " x " .. height .. " atlas; this GPU's limit is " .. limit
+  end
+  const sprites: {Sprite} = {}
+  const slots: {Slot} = {}
+  const fw, fh = width * 1.0, height * 1.0
+  for i = 1, #images do
+    const im = images[i]
+    slots[i] = Slot { image = im, x = xs[i], y = ys[i] }
+    sprites[i] = Sprite { w = im.width * 1.0, h = im.height * 1.0, ox = -anchors[2 * i - 1], oy = -anchors[2 * i],
+                          u0 = xs[i] / fw, v0 = ys[i] / fh, u1 = (xs[i] + im.width) / fw,
+                          v1 = (ys[i] + im.height) / fh }
+  end
+  return Layout { width = width, height = height, sprites = sprites as const {Sprite}, slots = slots }
+end
+
+--- The opacity (0 .. 255) of sprite `index` at (`x`, `y`) pixels from its top-left corner; 0
+-- outside it.
+function Layout:alpha_at(index: integer, x: float, y: float): integer
+  const s? = self.slots[index]
+  if s == nil then return 0 end
+  const im = s.image
+  const ix, iy = math.tointeger(math.floor(x)) or -1, math.tointeger(math.floor(y)) or -1
+  if ix < 0 or iy < 0 or ix >= im.width or iy >= im.height then return 0 end
+  return strings.byte(im.pixels, (iy * im.width + ix) * 4 + 4) or 0
+end
+
+local const FULLSCREEN_VS: string = [[
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+local const HALVE_FS: string = [[
+uniform sampler2D u_source;
+out vec4 frag;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) * 2;
+  frag = 0.25 * (texelFetch(u_source, p, 0) + texelFetch(u_source, p + ivec2(1, 0), 0)
+               + texelFetch(u_source, p + ivec2(0, 1), 0) + texelFetch(u_source, p + ivec2(1, 1), 0));
+}
+]]
+
+--- An atlas on one device: level 1 is full resolution, 2 is half, 3 is a quarter. Sprite
+-- texture coordinates are the same on every level.
+record Textures
+  const levels: const {gpu.Texture}
+  local closed: boolean
+end
+
+--- Uploads `layout` to `dev` and builds its level chain.
+function upload(dev: gpu.Device, layout: Layout): Textures
+  const w, h = layout.width, layout.height
+  const levels: {gpu.Texture} = {}
+  local ok = false
+  defer if not ok then
+    for i = 1, #levels do levels[i]:close() end
+  end
+  const full = dev:create_texture(w, h)
+  levels[1] = full
+  for i = 1, #layout.slots do
+    const s = layout.slots[i]
+    full:write(s.x, s.y, s.image.width, s.image.height, s.image.pixels)
+  end
+  const sampler = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  defer sampler:close()
+  const shader = dev:create_shader(FULLSCREEN_VS, HALVE_FS)
+  defer shader:close()
+  const halve = dev:create_pipeline { shader = shader, samplers = { "u_source" } }
+  defer halve:close()
+  for level = 2, 3 do
+    const tex = dev:create_texture(w >> (level - 1), h >> (level - 1))
+    levels[level] = tex
+    const target = dev:create_target(tex, false, false)
+    defer target:close()
+    const source = levels[level - 1]
+    dev:pass(target, function (pass: gpu.Pass)
+      pass:set_pipeline(halve)
+      pass:set_texture(0, source, sampler)
+      pass:draw(0, 3)
+    end)
+  end
+  ok = true
+  return Textures { levels = levels as const {gpu.Texture}, closed = false }
+end
+
+--- The level to sample when one atlas pixel covers `scale` device pixels.
+function level_for(scale: float): integer
+  if scale < 0.375 then return 3 end
+  if scale < 0.75 then return 2 end
+  return 1
+end
+
+--- Idempotent.
+function Textures:close()
+  if self.closed then return end
+  self.closed = true
+  for i = 1, #self.levels do self.levels[i]:close() end
+end

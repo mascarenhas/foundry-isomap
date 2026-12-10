@@ -1,0 +1,132 @@
+--- The viewed Foundry Scene as the renderer sees it: one snapshot of what `bridge.snapshot`
+-- returns. Foundry is the source of truth; this is read, never written.
+-- @module isomap.state
+local json = import "json"
+local math = import "math"
+local iteration = import "iteration"
+
+--- A Token of the Scene (`TokenDocument`).
+record Token
+  const id: string
+  const name: string
+  --- Top-left corner in Scene pixels, and size in grid cells.
+  const x: float
+  const y: float
+  const width: float
+  const height: float
+  --- Degrees, 0 facing +y (down in Foundry's top view), clockwise.
+  const rotation: float
+  const lock_rotation: boolean
+  const hidden: boolean
+  --- `CONST.TOKEN_DISPOSITIONS`: -2 secret, -1 hostile, 0 neutral, 1 friendly.
+  const disposition: integer
+  --- The spritesheet URL (the module's token flag), or "".
+  const sheet: string
+  --- The user may control and move it.
+  const owner: boolean
+  const controlled: boolean
+  const has_actor: boolean
+  --- `TokenDocument.sight`.
+  const sight_enabled: boolean
+  --- In grid distance units; negative: unlimited.
+  const sight_range: float
+  const sight_angle: float
+  const vision_mode: string
+  const attenuation: float
+end
+
+--- The whole snapshot.
+record Snapshot
+  const scene: string
+  const is_gm: boolean
+  --- `Scene.tokenVision`: sightlines apply.
+  const token_vision: boolean
+  --- `Scene.environment.darknessLevel`, 0 .. 1.
+  const darkness: float
+  --- `Scene.environment.globalLight` is enabled and applies at this darkness level.
+  const global_light: boolean
+  --- `Scene.grid`: pixels per cell, and what a cell measures ("5 ft").
+  const grid_size: float
+  const grid_distance: float
+  const grid_units: string
+  --- Where the Scene rectangle starts in Scene pixels (the padding).
+  const origin_x: float
+  const origin_y: float
+  --- The active tool of Foundry's token controls: "select", "target", "ruler".
+  const tool: string
+  --- The GM's "unconstrained movement" toggle.
+  const unconstrained: boolean
+  --- Door states the Scene overrides, by door id.
+  const doors: {string: string}
+  const tokens: {Token}
+end
+
+local function number(v: value, default: float): float
+  if v is integer then return (v as integer) * 1.0 end
+  if v is float then return v as float end
+  return default
+end
+
+local function text(v: value, default: string): string
+  if v is string then return v as string end
+  return default
+end
+
+local function flag(v: value, default: boolean): boolean
+  if v is boolean then return v as boolean end
+  return default
+end
+
+local function object(v: value): {string: value}
+  if v is {string: value} then return v as {string: value} end
+  return {}
+end
+
+--- An empty Scene, before the first snapshot.
+function empty(): Snapshot
+  return Snapshot { scene = "", is_gm = false, token_vision = true, darkness = 0.0, global_light = false,
+                    grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", origin_x = 0.0, origin_y = 0.0,
+                    tool = "select", unconstrained = false, doors = {}, tokens = {} }
+end
+
+--- Parses a snapshot. Raises `isomap.state: ...` when it is not the JSON the bridge writes.
+function parse(source: string): Snapshot
+  local doc: {string: value} = {}
+  do
+    doc = object(json.decode(source))
+  catch
+    raise "isomap.state: the Scene snapshot is not valid JSON"
+  end
+  const grid = object(doc["grid"])
+  const doors: {string: string} = {}
+  for id, state in iteration.pairs(object(doc["doors"])) do
+    if state is string then doors[id] = state as string end
+  end
+  const tokens: {Token} = {}
+  if doc["tokens"] is {value} then
+    const list: {value} = doc["tokens"]
+    for _, tv in iteration.ipairs(list) do
+      const t = object(tv)
+      const sight = object(t["sight"])
+      tokens[#tokens + 1] = Token {
+        id = text(t["id"], ""), name = text(t["name"], ""), x = number(t["x"], 0.0), y = number(t["y"], 0.0),
+        width = number(t["width"], 1.0), height = number(t["height"], 1.0), rotation = number(t["rotation"], 0.0),
+        lock_rotation = flag(t["lockRotation"], false), hidden = flag(t["hidden"], false),
+        disposition = math.tointeger(math.floor(number(t["disposition"], 0.0))) or 0, sheet = text(t["sheet"], ""),
+        owner = flag(t["owner"], false), controlled = flag(t["controlled"], false),
+        has_actor = flag(t["actor"], false), sight_enabled = flag(sight["enabled"], false),
+        sight_range = number(sight["range"], -1.0), sight_angle = number(sight["angle"], 360.0),
+        vision_mode = text(sight["visionMode"], "basic"), attenuation = number(sight["attenuation"], 0.1) }
+    end
+  end
+  local size = number(grid["size"], 100.0)
+  if size < 1.0 then size = 100.0 end
+  local distance = number(grid["distance"], 5.0)
+  if distance <= 0.0 then distance = 1.0 end
+  return Snapshot { scene = text(doc["scene"], ""), is_gm = flag(doc["isGM"], false),
+                    token_vision = flag(doc["tokenVision"], true), darkness = number(doc["darkness"], 0.0),
+                    global_light = flag(doc["globalLight"], false), grid_size = size, grid_distance = distance,
+                    grid_units = text(grid["units"], ""), origin_x = number(doc["originX"], 0.0),
+                    origin_y = number(doc["originY"], 0.0), tool = text(doc["tool"], "select"),
+                    unconstrained = flag(doc["unconstrained"], false), doors = doors, tokens = tokens }
+end

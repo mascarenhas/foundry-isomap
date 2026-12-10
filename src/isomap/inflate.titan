@@ -1,0 +1,234 @@
+--- Byte buffers and a raw DEFLATE (RFC 1951) decoder in Titan, for the ZIP map bundle and the
+-- PNG images inside it. The decoder follows zlib's `puff.c`: canonical Huffman codes decoded a
+-- bit at a time; the output buffer is its own sliding window.
+-- @module isomap.inflate
+foreign import "string.h"
+
+--- A fixed-size byte buffer (zero-based indices).
+type Bytes = owned unsigned char[]
+
+--- A new zeroed buffer of `size` bytes.
+function bytes(size: integer): Bytes
+  const b: Bytes = foreign unsigned char.new_array(size)
+  if size > 0 then ffi.memset(b, 0, size as foreign size_t) end
+  return b
+end
+
+--- The bytes `first .. last` (1-based, inclusive) of `text` as a buffer.
+function bytes_of(text: string, first: integer?, last: integer?): Bytes
+  const a = first or 1
+  const z = last or #text
+  if a < 1 or z > #text or z < a - 1 then raise "isomap.inflate: byte range outside the string" end
+  const n = z - a + 1
+  const b: Bytes = foreign unsigned char.new_array(n)
+  if n > 0 then
+    const p: foreign const *char = text
+    ffi.memcpy(b, p + (a - 1), n as foreign size_t)
+  end
+  return b
+end
+
+--- `count` bytes of `b` from `offset` as a string.
+function text_of(b: Bytes, offset: integer, count: integer): string
+  if offset < 0 or count < 0 or offset + count > #b then raise "isomap.inflate: byte range outside the buffer" end
+  if count == 0 then return "" end
+  const p: foreign *unsigned char = b
+  const q = (p + offset) as foreign *char
+  return q as string(count)
+end
+
+local record Inflater
+  local const data: Bytes
+  local const size: integer
+  local pos: integer
+  local bitbuf: integer
+  local bitcnt: integer
+  local const out: Bytes
+  local const limit: integer
+  local written: integer
+end
+
+-- A canonical Huffman code: `counts[len + 1]` codes of each length, symbols by code.
+local record Huffman
+  local const counts: {integer}
+  local const symbols: {integer}
+end
+
+local const LENGTH_BASE: const {integer} = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+                                              67, 83, 99, 115, 131, 163, 195, 227, 258 }
+local const LENGTH_EXTRA: const {integer} = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+                                               5, 5, 5, 5, 0 }
+local const DIST_BASE: const {integer} = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+                                            769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 }
+local const DIST_EXTRA: const {integer} = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10,
+                                             11, 11, 12, 12, 13, 13 }
+local const ORDER: const {integer} = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+
+local function Inflater:bits(n: integer): integer
+  while self.bitcnt < n do
+    if self.pos >= self.size then raise "isomap.inflate: input ends early" end
+    const b = self.data[self.pos] as integer
+    self.pos = self.pos + 1
+    self.bitbuf = self.bitbuf | (b << self.bitcnt)
+    self.bitcnt = self.bitcnt + 8
+  end
+  const v = self.bitbuf & ((1 << n) - 1)
+  self.bitbuf = self.bitbuf >> n
+  self.bitcnt = self.bitcnt - n
+  return v
+end
+
+-- `lengths[first + 1 .. first + n]` are the code lengths of symbols 0 .. n - 1.
+local function build(lengths: {integer}, first: integer, n: integer): Huffman
+  const counts: {integer} = {}
+  for i = 1, 16 do counts[i] = 0 end
+  for s = 1, n do
+    const len = lengths[first + s]
+    counts[len + 1] = counts[len + 1] + 1
+  end
+  counts[1] = 0
+  const offsets: {integer} = { 0 }
+  for len = 1, 14 do offsets[len + 1] = offsets[len] + counts[len + 1] end
+  const symbols: {integer} = {}
+  for s = 1, n do
+    const len = lengths[first + s]
+    if len ~= 0 then
+      offsets[len] = offsets[len] + 1
+      symbols[offsets[len]] = s - 1
+    end
+  end
+  return Huffman { counts = counts, symbols = symbols }
+end
+
+local function Inflater:decode(h: Huffman): integer
+  local code, first, index = 0, 0, 0
+  for len = 1, 15 do
+    code = code | self:bits(1)
+    const count = h.counts[len + 1]
+    if code - count < first then return h.symbols[index + (code - first) + 1] end
+    index = index + count
+    first = (first + count) << 1
+    code = code << 1
+  end
+  raise "isomap.inflate: invalid Huffman code"
+end
+
+local function Inflater:codes(lengths: Huffman, distances: Huffman)
+  const out = self.out
+  while true do
+    const sym = self:decode(lengths)
+    if sym < 256 then
+      if self.written >= self.limit then raise "isomap.inflate: output larger than expected" end
+      out[self.written] = sym as foreign unsigned char
+      self.written = self.written + 1
+    elseif sym == 256 then
+      return
+    else
+      const li = sym - 257 + 1
+      if li > 29 then raise "isomap.inflate: invalid length symbol" end
+      const len = LENGTH_BASE[li] + self:bits(LENGTH_EXTRA[li])
+      const di = self:decode(distances) + 1
+      if di > 30 then raise "isomap.inflate: invalid distance symbol" end
+      const dist = DIST_BASE[di] + self:bits(DIST_EXTRA[di])
+      local at = self.written
+      if dist > at then raise "isomap.inflate: distance before the start" end
+      if at + len > self.limit then raise "isomap.inflate: output larger than expected" end
+      for _ = 1, len do
+        out[at] = out[at - dist]
+        at = at + 1
+      end
+      self.written = at
+    end
+  end
+end
+
+local function Inflater:stored()
+  self.bitbuf = 0
+  self.bitcnt = 0
+  if self.pos + 4 > self.size then raise "isomap.inflate: input ends early" end
+  const d = self.data
+  const len = (d[self.pos] as integer) | ((d[self.pos + 1] as integer) << 8)
+  const inv = (d[self.pos + 2] as integer) | ((d[self.pos + 3] as integer) << 8)
+  self.pos = self.pos + 4
+  if len ~= ((~inv) & 0xFFFF) then raise "isomap.inflate: stored block length mismatch" end
+  if self.pos + len > self.size then raise "isomap.inflate: input ends early" end
+  if self.written + len > self.limit then raise "isomap.inflate: output larger than expected" end
+  for i = 0, len - 1 do self.out[self.written + i] = d[self.pos + i] end
+  self.pos = self.pos + len
+  self.written = self.written + len
+end
+
+local function Inflater:fixed()
+  const lengths: {integer} = {}
+  for s = 0, 287 do
+    local len = 8
+    if s >= 144 and s < 256 then len = 9 elseif s >= 256 and s < 280 then len = 7 end
+    lengths[s + 1] = len
+  end
+  for s = 0, 29 do lengths[288 + s + 1] = 5 end
+  self:codes(build(lengths, 0, 288), build(lengths, 288, 30))
+end
+
+local function Inflater:dynamic()
+  const nlen = self:bits(5) + 257
+  const ndist = self:bits(5) + 1
+  const ncode = self:bits(4) + 4
+  if nlen > 286 or ndist > 30 then raise "isomap.inflate: bad code counts" end
+  const lengths: {integer} = {}
+  for i = 1, 320 do lengths[i] = 0 end
+  for i = 1, ncode do lengths[ORDER[i] + 1] = self:bits(3) end
+  const lencode = build(lengths, 0, 19)
+  local index = 0
+  while index < nlen + ndist do
+    const sym = self:decode(lencode)
+    if sym < 16 then
+      index = index + 1
+      lengths[index] = sym
+    else
+      local len = 0
+      local rep = 0
+      if sym == 16 then
+        if index == 0 then raise "isomap.inflate: repeat with no previous length" end
+        len = lengths[index]
+        rep = 3 + self:bits(2)
+      elseif sym == 17 then
+        rep = 3 + self:bits(3)
+      else
+        rep = 11 + self:bits(7)
+      end
+      if index + rep > nlen + ndist then raise "isomap.inflate: too many code lengths" end
+      for _ = 1, rep do
+        index = index + 1
+        lengths[index] = len
+      end
+    end
+  end
+  if lengths[257] == 0 then raise "isomap.inflate: no end-of-block code" end
+  self:codes(build(lengths, 0, nlen), build(lengths, nlen, ndist))
+end
+
+--- Inflates the raw DEFLATE stream in `data[offset .. offset + length - 1]` (no zlib or gzip
+-- header) into a new buffer of exactly `size` bytes.
+function inflate(data: Bytes, offset: integer, length: integer, size: integer): Bytes
+  if offset < 0 or length < 0 or offset + length > #data or size < 0 then
+    raise "isomap.inflate: byte range outside the buffer"
+  end
+  const z = Inflater { data = data, size = offset + length, pos = offset, bitbuf = 0, bitcnt = 0, out = bytes(size),
+                       limit = size, written = 0 }
+  local last = 0
+  repeat
+    last = z:bits(1)
+    const kind = z:bits(2)
+    if kind == 0 then
+      z:stored()
+    elseif kind == 1 then
+      z:fixed()
+    elseif kind == 2 then
+      z:dynamic()
+    else
+      raise "isomap.inflate: invalid block type"
+    end
+  until last == 1
+  if z.written ~= size then raise "isomap.inflate: output has " .. z.written .. " bytes, expected " .. size end
+  return z.out
+end

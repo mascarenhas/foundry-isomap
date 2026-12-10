@@ -1,0 +1,136 @@
+--- What is lit and what is seen, on the CPU: the visibility polygon of every map light and of
+-- every token whose sightlines apply, kept between frames and remade only when a door or a
+-- viewer changes. The renderer draws these polygons; the view asks them which tokens show.
+-- @module isomap.lighting
+local math = import "math"
+local model = import "isomap.model"
+local sight = import "isomap.sight"
+
+--- A visibility polygon: `count` boundary points (x, y pairs) around (x, y).
+record Fan
+  const points: {float}
+  count: integer
+  x: float
+  y: float
+  radius: float
+end
+
+--- One token's sight (from its `TokenDocument`): where it stands, how far it sees in darkness
+-- (`range` cells, with the last `attenuation` share of it fading out), which way it faces
+-- (a unit ground vector) and how wide (`cone` is the cosine of half the angle; -2: all around),
+-- and the light its vision mode gives what it sees in darkness.
+record Viewer
+  const x: float
+  const y: float
+  const range: float
+  const attenuation: float
+  const dir_x: float
+  const dir_y: float
+  const cone: float
+  const r: float
+  const g: float
+  const b: float
+end
+
+--- How far a viewer sees lit things, in cells (the polygon's square).
+const LINE_OF_SIGHT: float = 72.0
+
+record Lighting
+  local const scratch: sight.Scratch
+  --- One per map light, in the map's order.
+  const light_fans: {Fan}
+  local lights_revision: integer
+  --- The viewers of the last `update`, and one polygon per viewer.
+  viewers: {Viewer}
+  const viewer_fans: {Fan}
+  local viewers_revision: integer
+  --- Changes whenever a viewer's polygon does.
+  revision: integer
+end
+
+function new(): Lighting
+  return Lighting { scratch = sight.scratch(), light_fans = {}, lights_revision = -1, viewers = {}, viewer_fans = {},
+                    viewers_revision = -1, revision = 0 }
+end
+
+--- Brings the polygons up to date with `map`'s doors and with `viewers`.
+function Lighting:update(map: model.Map, viewers: {Viewer})
+  const segments = map:sight_segments()
+  if self.lights_revision ~= map.revision then
+    for i = 1, #map.lights do
+      const l = map.lights[i]
+      local f? = self.light_fans[i]
+      if f == nil then
+        const made = Fan { points = {}, count = 0, x = l.x, y = l.y, radius = l.radius }
+        self.light_fans[i] = made
+        f = made
+      end
+      f.count = sight.polygon(self.scratch, segments, l.x, l.y, l.radius, f.points)
+    end
+    self.lights_revision = map.revision
+  end
+  for i = 1, #viewers do
+    const v = viewers[i]
+    local f? = self.viewer_fans[i]
+    if f == nil then
+      const made = Fan { points = {}, count = 0, x = v.x + 1.0e9, y = 0.0, radius = LINE_OF_SIGHT }
+      self.viewer_fans[i] = made
+      f = made
+    end
+    if f.x ~= v.x or f.y ~= v.y or self.viewers_revision ~= map.revision then
+      f.x, f.y = v.x, v.y
+      f.count = sight.polygon(self.scratch, segments, v.x, v.y, LINE_OF_SIGHT, f.points)
+      self.revision = self.revision + 1
+    end
+  end
+  if #self.viewer_fans ~= #viewers or #self.viewers ~= #viewers then self.revision = self.revision + 1 end
+  for i = #self.viewer_fans, #viewers + 1, -1 do self.viewer_fans[i] = nil end
+  for i = 1, #viewers do
+    const old? = self.viewers[i]
+    if old ~= nil and (old.cone ~= viewers[i].cone or old.dir_x ~= viewers[i].dir_x or old.dir_y ~= viewers[i].dir_y) then
+      self.revision = self.revision + 1
+    end
+  end
+  self.viewers = viewers
+  self.viewers_revision = map.revision
+end
+
+local function in_cone(v: Viewer, x: float, y: float): boolean
+  if v.cone <= -1.0 then return true end
+  const dx, dy = x - v.x, y - v.y
+  const d = math.sqrt(dx * dx + dy * dy)
+  if d < 1.0e-4 then return true end
+  return (dx * v.dir_x + dy * v.dir_y) / d >= v.cone
+end
+
+--- Whether some viewer has ground point (`x`, `y`) in its line of sight.
+function Lighting:in_sight(x: float, y: float): boolean
+  for i = 1, #self.viewers do
+    const f = self.viewer_fans[i]
+    if in_cone(self.viewers[i], x, y) and sight.contains(f.points, f.count, x, y) then return true end
+  end
+  return false
+end
+
+--- Whether a viewer sees what stands at (`x`, `y`): in its line of sight, and lit by a map
+-- light, by the Scene's global light (`global`), or within the viewer's own range.
+function Lighting:sees(map: model.Map, x: float, y: float, global: boolean): boolean
+  for i = 1, #self.viewers do
+    const v = self.viewers[i]
+    const f = self.viewer_fans[i]
+    if in_cone(v, x, y) and sight.contains(f.points, f.count, x, y) then
+      if global then return true end
+      const dx, dy = x - v.x, y - v.y
+      if dx * dx + dy * dy <= v.range * v.range then return true end
+      for k = 1, #map.lights do
+        const l = map.lights[k]
+        const lx, ly = x - l.x, y - l.y
+        if lx * lx + ly * ly <= l.radius * l.radius * 0.81 then
+          const lf = self.light_fans[k]
+          if sight.contains(lf.points, lf.count, x, y) then return true end
+        end
+      end
+    end
+  end
+  return false
+end

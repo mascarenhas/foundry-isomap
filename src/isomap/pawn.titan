@@ -1,0 +1,152 @@
+--- The placeholder drawn for a token without a spritesheet: a pawn on a disc in its
+-- disposition's color, with an arrow on the disc and a visor on the head showing its facing.
+-- Drawn here pixel by pixel (3 x 3 samples each) at the tiles' resolution, so it stays crisp.
+-- @module isomap.pawn
+local math = import "math"
+local inflate = import "isomap.inflate"
+local png = import "isomap.png"
+
+--- Image size and the pixel that stands on the token's ground point.
+const WIDTH: integer = 104
+const HEIGHT: integer = 108
+const ANCHOR_X: float = 52.0
+const ANCHOR_Y: float = 86.0
+
+--- Facings, in drawing order: the screen direction each of the eight images faces.
+const FACINGS: integer = 8
+--- Dispositions: `CONST.TOKEN_DISPOSITIONS` SECRET (-2), HOSTILE (-1), NEUTRAL (0), FRIENDLY (1).
+const DISPOSITIONS: integer = 4
+
+-- `CONFIG.Canvas.dispositionColors`: SECRET, HOSTILE, NEUTRAL, FRIENDLY.
+local const COLORS: const {float} = { 0.651, 0.071, 0.831, 0.906, 0.129, 0.141, 0.945, 0.847, 0.212, 0.263, 0.875, 0.875 }
+
+-- The unit ground vector of facing `f` (1 .. 8: nw, w, sw, s, se, e, ne, n on screen).
+local const DIR_X: const {float} = { -1.0, -0.7071, 0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071 }
+local const DIR_Y: const {float} = { 0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071 }
+
+--- The unit ground vector facing `facing` (1 .. 8) looks along.
+function direction(facing: integer): (float, float)
+  return DIR_X[facing], DIR_Y[facing]
+end
+
+-- Half a cell's diamond in pixels: the pawn is drawn for 128 x 64 tiles and scaled otherwise.
+local const HALF_W: float = 64.0
+local const HALF_H: float = 32.0
+
+-- Composites premultiplied (r, g, b, a) over the accumulator.
+local record Pixel
+  r: float
+  g: float
+  b: float
+  a: float
+end
+
+local function Pixel:over(r: float, g: float, b: float, a: float)
+  const k = 1.0 - a
+  self.r = r * a + self.r * k
+  self.g = g * a + self.g * k
+  self.b = b * a + self.b * k
+  self.a = a + self.a * k
+end
+
+-- One sample at (px, py) pixels from the anchor (y down).
+local function sample(p: Pixel, px: float, py: float, cr: float, cg: float, cb: float, dx: float, dy: float)
+  p.r, p.g, p.b, p.a = 0.0, 0.0, 0.0, 0.0
+  -- The disc: a ground circle of 0.33 cells.
+  const gx = (px / HALF_W + py / HALF_H) * 0.5
+  const gy = (py / HALF_H - px / HALF_W) * 0.5
+  const rr = math.sqrt(gx * gx + gy * gy) / 0.33
+  if rr <= 1.0 then
+    if rr >= 0.8 then p:over(cr, cg, cb, 1.0) else p:over(0.05, 0.05, 0.07, 0.6) end
+  end
+  -- The arrow, along the facing.
+  const u = gx * dx + gy * dy
+  const v = gy * dx - gx * dy
+  if u >= 0.3 and u <= 0.53 and math.abs(v) <= (0.53 - u) * 0.8 then
+    p:over(math.min(1.0, cr * 1.15 + 0.1), math.min(1.0, cg * 1.15 + 0.1), math.min(1.0, cb * 1.15 + 0.1), 1.0)
+  end
+  -- The body: a tapered column with a rounded foot.
+  local half = 0.0
+  if py <= 0.0 and py >= -56.0 then
+    half = 13.0 - 6.0 * (-py / 56.0)
+  elseif py > 0.0 and py <= 6.5 then
+    half = 13.0 * math.sqrt(1.0 - (py / 6.5) * (py / 6.5))
+  end
+  if half > 0.0 and math.abs(px) <= half then
+    const n = px / half
+    const shade = (0.98 - 0.3 * n) * (1.0 - 0.3 * n * n)
+    const edge = (math.abs(n) > 0.86) and 0.6 or 1.0
+    p:over((0.42 + 0.3 * cr) * shade * edge, (0.42 + 0.3 * cg) * shade * edge, (0.45 + 0.3 * cb) * shade * edge, 1.0)
+  end
+  -- The head, with a visor toward the facing when it faces the viewer.
+  const hx, hy = px, py + 66.0
+  const hr = math.sqrt(hx * hx + hy * hy) / 11.5
+  if hr <= 1.0 then
+    const n = hx / 11.5
+    const shade = (1.0 - 0.28 * n - 0.12 * (hy / 11.5)) * ((hr > 0.86) and 0.62 or 1.0)
+    p:over((0.55 + 0.35 * cr) * shade, (0.55 + 0.35 * cg) * shade, (0.58 + 0.35 * cb) * shade, 1.0)
+    local sx, sy = dx - dy, (dx + dy) * 0.5
+    const sl = math.sqrt(sx * sx + sy * sy)
+    sx, sy = sx / sl, sy / sl
+    if sy > -0.25 then
+      const vx, vy = (hx - sx * 5.5) / 5.5, (hy - 0.5 - sy * 3.5) / 3.0
+      if vx * vx + vy * vy <= 1.0 then p:over(0.06, 0.06, 0.09, 1.0) end
+    end
+  end
+end
+
+-- The byte of a channel summed over the nine samples of a pixel.
+local function channel(sum: float): foreign unsigned char
+  local v = math.tointeger(math.floor(sum / 9.0 * 255.0 + 0.5)) or 0
+  if v < 0 then v = 0 elseif v > 255 then v = 255 end
+  return v as foreign unsigned char
+end
+
+--- The placeholder image of a token of `disposition` (1 .. 4: secret, hostile, neutral, friendly)
+-- facing `facing` (1 .. 8).
+function image(disposition: integer, facing: integer): png.Image
+  const c = (disposition - 1) * 3
+  const cr, cg, cb = COLORS[c + 1], COLORS[c + 2], COLORS[c + 3]
+  const dx, dy = DIR_X[facing], DIR_Y[facing]
+  const out = inflate.bytes(WIDTH * HEIGHT * 4)
+  const p = Pixel { r = 0.0, g = 0.0, b = 0.0, a = 0.0 }
+  local o = 0
+  for y = 0, HEIGHT - 1 do
+    for x = 0, WIDTH - 1 do
+      local r, g, b, a = 0.0, 0.0, 0.0, 0.0
+      for sy = 0, 2 do
+        for sx = 0, 2 do
+          sample(p, x + (sx + 0.5) / 3.0 - ANCHOR_X, y + (sy + 0.5) / 3.0 - ANCHOR_Y, cr, cg, cb, dx, dy)
+          r, g, b, a = r + p.r, g + p.g, b + p.b, a + p.a
+        end
+      end
+      out[o] = channel(r)
+      out[o + 1] = channel(g)
+      out[o + 2] = channel(b)
+      out[o + 3] = channel(a)
+      o = o + 4
+    end
+  end
+  return png.Image { width = WIDTH, height = HEIGHT, pixels = inflate.text_of(out, 0, WIDTH * HEIGHT * 4), text = {} }
+end
+
+--- The color (r, g, b) of disposition index `index` (1 .. 4).
+function color(index: integer): (float, float, float)
+  const c = (index - 1) * 3
+  return COLORS[c + 1], COLORS[c + 2], COLORS[c + 3]
+end
+
+--- The index (1 .. 4) of `CONST.TOKEN_DISPOSITIONS` value `disposition` (-2 .. 1).
+function disposition_index(disposition: integer): integer
+  if disposition <= -2 then return 1 end
+  if disposition >= 1 then return 4 end
+  return disposition + 3
+end
+
+--- The facing (1 .. 8) of ground direction (`dx`, `dy`).
+function facing_of(dx: float, dy: float): integer
+  const sx, sy = dx - dy, (dx + dy) * 0.5
+  if sx == 0.0 and sy == 0.0 then return 4 end
+  const steps = math.tointeger(math.floor(math.atan(sy, sx) / (math.pi / 4.0) + 0.5)) or 0
+  return (5 - steps) % 8 + 1
+end

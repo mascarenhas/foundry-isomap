@@ -7,3 +7,4 @@ build/
 *.relocation
 node_modules/
 shots/
+module/wasm/
