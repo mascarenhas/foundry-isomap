@@ -1,21 +1,29 @@
 --- The live renderer. Nothing is pre-rendered: every frame it depth-sorts and batches every
--- visible ground tile, wall piece, prop and token into one dynamic vertex buffer, and draws the
--- lighting from scratch:
+-- visible ground tile, wall piece, prop and token into dynamic vertex buffers, and lights them
+-- from ground-space maps it keeps up to date:
 --
--- 1. **Lightmap** (top-down, one texel grid over the whole map): cleared to the ambient color;
---    every light's visibility polygon is drawn as a triangle fan with a radial falloff, blended
---    additively. Walls, closed doors and tall props bound the polygons, so shadows are hard.
+-- 1. **Lightmap** (top-down, one texel grid over the whole map): cleared to the ambient light;
+--    every light's visibility polygons (one per sample of its disc, for soft shadows) are drawn
+--    as triangle fans with a radial falloff, blended additively; flames flicker in the shader.
 --    When sightlines apply, each viewer's own range is one more fan.
 -- 2. **Sight map** (same grid, only when sightlines apply): the viewers' line-of-sight polygons,
---    limited to their sight angle. A third pass multiplies it into the lightmap.
--- 3. **Screen light buffer** (the size of the viewport): the sprite batch, drawn with a shader
---    that writes, for each visible texel, the light at the ground point under it (ground tiles:
---    the texel's own ground point; upright sprites: their base line).
--- 4. **Picture**: the sprite batch with its own colors, the light buffer multiplied over it,
---    additive flame halos, then the silhouettes of tokens that tiles hide.
+--    limited to their sight angle.
+-- 3. **Seen map**: the lightmap where a viewer sees, remembered ground elsewhere. Its alpha says
+--    how well that ground is seen, which drives the cutaway.
+-- 4. **Picture**: one pass. Each sprite samples the light at the ground point it stands on (ground
+--    tiles: their own ground point; upright sprites: their base line) and is lit in linear light
+--    before it is blended over what is behind it. Then the flames' halos, and the silhouettes of
+--    tokens that tiles hide: a stencil mask marks, in drawing order, the pixels of those tokens
+--    that an opaque piece covers afterwards (and no nearer token covers again); the silhouettes
+--    are drawn there only.
 --
--- Cutaway: a tall piece fades when it covers a selected token, and where it covers ground that a
--- selected token sees, less and less with its distance from the token; it still blocks light.
+-- The lightmap is redrawn only while flames flicker or when the lights, the viewers or the
+-- ambient light change; the sight and seen maps only when the viewers or the memory change. The
+-- fans' vertices are uploaded only when their polygons change.
+--
+-- Cutaway: a tall piece fades as a whole when its opaque pixels cover a selected token, and per
+-- pixel where it covers ground that a selected token sees, less and less with its distance from
+-- the token; the lower of the two applies. It still blocks light.
 -- @module isomap.renderer
 local gpu = import "gpu"
 local gbatch = import "gpu.batch"
@@ -33,246 +41,31 @@ const MODE_SIGHT: integer = 2
 --- No map at all: only the figures.
 const MODE_BLANK: integer = 3
 
--- Limits of the dynamic buffers.
-local const MAX_QUADS: integer = 16384
-local const SPRITE_FLOATS: integer = 9
--- Where a figure is probed for tiles hiding it, as shares of its width and height.
-local const SAMPLE_X: const {float} = { 0.5, 0.5, 0.5, 0.3, 0.7 }
-local const SAMPLE_Y: const {float} = { 0.2, 0.45, 0.75, 0.55, 0.55 }
-local const FAN_FLOATS: integer = 13
-local const MAX_FAN_VERTICES: integer = 65536
-local const MAX_FAN_INDICES: integer = 196608
-local const GLOW_FLOATS: integer = 7
-local const MAX_GLOWS: integer = 256
 --- Opacity of a piece that is cut away.
 const CUTAWAY_ALPHA: float = 0.34
 --- Cutaway falls off with the distance (in cells) from the nearest selected token: full within
 -- `CUTAWAY_NEAR`, none beyond `CUTAWAY_FAR`. Far walls stay solid.
 const CUTAWAY_NEAR: float = 1.5
 const CUTAWAY_FAR: float = 5.0
---- The light on explored ground that no viewer sees now.
+--- The light on explored ground that no viewer sees now, in display terms.
 const EXPLORED_LEVEL: float = 0.3
-
--- The per-frame uniform block: u_view = iso-plane center (x, y) and clip units per iso pixel
--- (x, y); u_world = 1 / map columns, 1 / map rows, time, brightness of the unseen map;
--- u_tile = half a cell's diamond in iso pixels (x, y), how far pieces are cut away (0: not).
-local const VIEW: gpu.UniformLayout = gpu.uniform_block("View", { gpu.field("u_view", gpu.UNIFORM_VEC4),
-                                                                  gpu.field("u_world", gpu.UNIFORM_VEC4),
-                                                                  gpu.field("u_tile", gpu.UNIFORM_VEC4) })
-local const VIEW_BLOCK: string = VIEW.glsl
-
-local const SPRITE_VS: string = VIEW_BLOCK .. [[
-in vec2 a_pos;
-in vec2 a_uv;
-in vec2 a_ground;
-in vec3 a_params;
-out vec2 v_uv;
-out vec2 v_light;
-out vec2 v_behind;
-out vec3 v_params;
-void main() {
-  v_uv = a_uv;
-  v_light = (a_ground + 0.5) * u_world.xy;
-  // The ground point this vertex covers on screen: what the sprite hides there.
-  vec2 t = a_pos / u_tile.xy;
-  v_behind = (vec2(t.x + t.y, t.y - t.x) * 0.5 + 0.5) * u_world.xy;
-  v_params = a_params;
-  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
-}
-]]
-
--- v_params: opacity, unlit share, cutaway share. A piece that may be cut away fades where the
--- ground it hides is seen and lit (the alpha of the seen-light map).
-local const SPRITE_FS_COMMON: string = VIEW_BLOCK .. [[
-in vec2 v_uv;
-in vec2 v_light;
-in vec2 v_behind;
-in vec3 v_params;
-out vec4 frag;
-float opacity() {
-  float cut = v_params.z * u_tile.z * texture(u_seen, v_behind).a;
-  return v_params.x * mix(1.0, u_tile.w, cut);
-}
-]]
-
-local const ALBEDO_FS: string = "uniform sampler2D u_atlas;\nuniform sampler2D u_seen;\n" .. SPRITE_FS_COMMON .. [[
-void main() {
-  frag = texture(u_atlas, v_uv) * opacity();
-}
-]]
-
-local const LIGHT_FS: string = "uniform sampler2D u_atlas;\nuniform sampler2D u_lightmap;\nuniform sampler2D u_seen;\n"
-                               .. SPRITE_FS_COMMON .. [[
-void main() {
-  float a = texture(u_atlas, v_uv).a * opacity();
-  frag = vec4(mix(texture(u_lightmap, v_light).rgb, vec3(1.0), v_params.y) * a, a);
-}
-]]
-
-local const SILHOUETTE_VS: string = VIEW_BLOCK .. [[
-in vec2 a_pos;
-in vec2 a_uv;
-in vec4 a_color;
-out vec2 v_uv;
-out vec4 v_color;
-void main() {
-  v_uv = a_uv;
-  v_color = a_color;
-  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
-}
-]]
-
--- A translucent fill with a brighter rim just inside the sprite's outline.
-local const SILHOUETTE_FS: string = [[
-uniform sampler2D u_atlas;
-in vec2 v_uv;
-in vec4 v_color;
-out vec4 frag;
-void main() {
-  vec2 d = 1.6 / vec2(textureSize(u_atlas, 0));
-  float a = texture(u_atlas, v_uv).a;
-  float inner = min(min(texture(u_atlas, v_uv + vec2(d.x, 0.0)).a, texture(u_atlas, v_uv - vec2(d.x, 0.0)).a),
-                    min(texture(u_atlas, v_uv + vec2(0.0, d.y)).a, texture(u_atlas, v_uv - vec2(0.0, d.y)).a));
-  float k = clamp(0.4 * a + 0.6 * max(a - inner, 0.0), 0.0, 1.0) * v_color.a;
-  frag = vec4(v_color.rgb * k, k);
-}
-]]
-
-local const FULLSCREEN_VS: string = [[
-void main() {
-  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-]]
-
-local const COMPOSITE_FS: string = [[
-uniform sampler2D u_light;
-out vec4 frag;
-void main() {
-  frag = vec4(texelFetch(u_light, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
-}
-]]
-
--- Light seen: the lightmap where a viewer has line of sight. Elsewhere: a dim cool light on
--- ground the user's tokens have explored, a fainter one for a Gamemaster on the rest, and for a
--- player black, exactly the picture's background, so that nothing of the unexplored map shows,
--- not even its outline. Alpha: how well a viewer sees that ground (in sight, and lit), which
--- drives the cutaway.
-local const SEEN_FS: string = VIEW_BLOCK .. "const float EXPLORED = " .. EXPLORED_LEVEL .. ";\n" .. [[
-uniform sampler2D u_light;
-uniform sampler2D u_sight;
-uniform sampler2D u_explored;
-out vec4 frag;
-void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
-  float s = texelFetch(u_sight, p, 0).r;
-  vec3 l = texelFetch(u_light, p, 0).rgb;
-  float e = texture(u_explored, gl_FragCoord.xy / vec2(textureSize(u_light, 0))).r;
-  vec3 remembered = vec3(0.72, 0.8, 1.0) * max(u_world.w, smoothstep(0.1, 0.9, e) * EXPLORED);
-  frag = vec4(max(l * s, remembered), s * smoothstep(0.04, 0.3, max(l.r, max(l.g, l.b))));
-}
-]]
-
-local const FAN_VS: string = VIEW_BLOCK .. [[
-in vec2 a_pos;
-in vec2 a_center;
-in vec3 a_color;
-in float a_radius;
-in vec2 a_dir;
-in float a_cone;
-in float a_atten;
-in float a_seed;
-out vec2 v_pos;
-out vec2 v_center;
-out vec3 v_color;
-out float v_radius;
-out vec2 v_dir;
-out float v_cone;
-out float v_atten;
-out float v_seed;
-void main() {
-  v_pos = a_pos;
-  v_center = a_center;
-  v_color = a_color;
-  v_radius = a_radius;
-  v_dir = a_dir;
-  v_cone = a_cone;
-  v_atten = a_atten;
-  v_seed = a_seed;
-  gl_Position = vec4((a_pos + 0.5) * u_world.xy * 2.0 - 1.0, 0.0, 1.0);
-}
-]]
-
-local const FAN_COMMON: string = [[
-in vec2 v_pos;
-in vec2 v_center;
-in vec3 v_color;
-in float v_radius;
-in vec2 v_dir;
-in float v_cone;
-in float v_atten;
-in float v_seed;
-out vec4 frag;
-float cone(vec2 d, float len) {
-  if (v_cone < -1.5 || len < 0.0001) return 1.0;
-  return smoothstep(v_cone - 0.03, v_cone + 0.03, dot(d / len, v_dir));
-}
-// The fans of one light's samples add up in an 8-bit target: each rounds up or down at random
-// (differently per fan), so that their sum has fine noise instead of bands.
-float dither() {
-  return (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + v_seed * 43.17) * 43758.5453) - 0.5) / 255.0;
-}
-]]
-
--- A light: brightest at its center, fading over the last `atten` share of its radius.
-local const LIGHT_FAN_FS: string = FAN_COMMON .. [[
-void main() {
-  vec2 d = v_pos - v_center;
-  float len = length(d);
-  float f = clamp((1.0 - len / max(v_radius, 0.0001)) / max(v_atten, 0.001), 0.0, 1.0);
-  frag = vec4(v_color * (f * (2.0 - f)) * cone(d, len) + dither(), 1.0);
-}
-]]
-
--- Line of sight: everything inside the polygon and the sight angle, as this sample's share.
-local const SIGHT_FAN_FS: string = FAN_COMMON .. "const float SHARE = 1.0 / " .. lighting.SIGHT_SAMPLES .. ".0;\n" .. [[
-void main() {
-  vec2 d = v_pos - v_center;
-  frag = vec4(vec3(cone(d, length(d)) * SHARE + dither()), 1.0);
-}
-]]
-
-local const GLOW_VS: string = VIEW_BLOCK .. [[
-in vec2 a_pos;
-in vec2 a_local;
-in vec3 a_color;
-out vec2 v_local;
-out vec3 v_color;
-void main() {
-  v_local = a_local;
-  v_color = a_color;
-  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
-}
-]]
-
-local const GLOW_FS: string = [[
-in vec2 v_local;
-in vec3 v_color;
-out vec4 frag;
-void main() {
-  float r2 = dot(v_local, v_local);
-  float f = exp(-r2 * 4.0) * clamp(1.0 - r2, 0.0, 1.0);
-  frag = vec4(v_color * f, 1.0);
-}
-]]
+--- A piece at least this opaque hides what is behind it (silhouettes).
+local const OCCLUDER_ALPHA: float = 0.55
+-- An item of the drawing order.
+local const ITEM_FIGURE: integer = 1
+local const ITEM_PIECE: integer = 2
+local const ITEM_RING: integer = 3
 
 --- One token to draw: a sprite standing on a ground point.
 record Figure
-  --- Its ground point.
+  --- Its ground point, and how far above the ground it stands (iso-plane pixels).
   const x: float
   const y: float
-  --- 0: a sprite of the tile atlas; n: of the spritesheet `Renderer:sheet` returned n for.
+  const lift: float
+  --- 0: the tile atlas; n: the spritesheet `Renderer:sheet` returned n for.
   const texture: integer
+  --- Its sprite in that texture's layout.
+  const sprite: integer
   const u0: float
   const v0: float
   const u1: float
@@ -285,8 +78,10 @@ record Figure
   const alpha: float
   --- Drawn at full brightness whatever the light.
   const unlit: boolean
-  --- A selected token: pieces that cover it are cut away, and it never needs a silhouette.
+  --- A selected token: pieces that cover it are cut away.
   const selected: boolean
+  --- The selection ring under it: its size in cells (0: none).
+  const ring: float
   --- Silhouette color, shown where tiles hide the figure.
   const r: float
   const g: float
@@ -295,19 +90,24 @@ end
 
 --- What one frame shows (set by the view).
 record Frame
-  --- Iso-plane point at the viewport's center.
+  --- Iso-plane point at the viewport's center, and points per iso-plane pixel.
   const cam_x: float
   const cam_y: float
-  --- Target pixels per iso-plane pixel.
-  const scale: float
+  const zoom: float
+  --- The size of the picture on the page, in points (the target may have fewer pixels when the
+  -- device limits its size).
+  const width: float
+  const height: float
   const mode: integer
-  --- The lightmap's base color: the ambient level, or the global light.
+  --- The lightmap's base light (linear): the ambient level, or the global light.
   const ambient_r: float
   const ambient_g: float
   const ambient_b: float
-  --- `MODE_SIGHT`: brightness of what no viewer sees (0: black, like the background).
+  --- `MODE_SIGHT`: brightness of what no viewer sees, in display terms (0: black, like the
+  -- background).
   const ghost: float
   const cutaway: boolean
+  const flicker: boolean
   --- Seconds since start, and since the last frame.
   const time: float
   const dt: float
@@ -315,181 +115,30 @@ end
 
 --- Counters of the last frame.
 record Stats
-  draw_calls: integer
   quads: integer
   pieces: integer
   --- Pieces cut away (or fading).
   faded: integer
-  --- Figures drawn with a silhouette because tiles hide them.
+  --- Figures with a silhouette because tiles hide some of them.
   occluded: integer
-  --- Sprites left out because a buffer was full.
+  --- Sprites left out because the buffers were full.
   dropped: integer
   --- Something is still fading: draw another frame.
   animating: boolean
 end
 
--- Ground mapping of an upright sprite's columns: iso x -> ground point along segment A -> B
--- (by iso x), offset by (nx, ny).
-local record Span
-  const ax: float
-  const ay: float
-  const bx: float
-  const by: float
-  const nx: float
-  const ny: float
+-- A growable stream of floats with its vertex buffer.
+local record Stream
+  data: gpu.Floats
+  buffer: gpu.Buffer?
+  count: integer
 end
 
-local function span(ax: float, ay: float, bx: float, by: float, nx: float, ny: float): Span
-  return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny }
-end
-
-local function Span:at(x: float, half_w: float): (float, float)
-  const xa = (self.ax - self.ay) * half_w
-  const xb = (self.bx - self.by) * half_w
-  local t = 0.0
-  -- Clamped: where pieces overlap past a corner, their columns stay lit like the corner.
-  if xb ~= xa then t = math.max(0.0, math.min(1.0, (x - xa) / (xb - xa))) end
-  return self.ax + (self.bx - self.ax) * t + self.nx, self.ay + (self.by - self.ay) * t + self.ny
-end
-
-local const EDGE: float = 0.1
-
--- The base line along which a piece's columns are lit, and where its two halves split.
-local function piece_spans(p: model.Piece, half_w: float): (Span, Span, float)
-  const x, y = p.x * 1.0, p.y * 1.0
-  const s_span = span(x - 0.5, y - 0.5, x + 0.5, y - 0.5, 0.0, EDGE)
-  const e_span = span(x - 0.5, y + 0.5, x - 0.5, y - 0.5, EDGE, 0.0)
-  const n_span = span(x - 0.5, y + 0.5, x + 0.5, y + 0.5, 0.0, -EDGE)
-  const w_span = span(x + 0.5, y + 0.5, x + 0.5, y - 0.5, -EDGE, 0.0)
-  const k = p.kind
-  const far = 1.0e9
-  if k == model.WALL_S then return s_span, s_span, far end
-  if k == model.WALL_E then return e_span, e_span, far end
-  if k == model.WALL_N then return n_span, n_span, far end
-  if k == model.WALL_W then return w_span, w_span, far end
-  if k == model.CORNER_S then return e_span, s_span, (x - y) * half_w end
-  if k == model.CORNER_N then return n_span, w_span, (x - y) * half_w end
-  if k == model.COLUMN_TOP then
-    const c = span(x - 0.5 + 0.12, y - 0.5 + 0.12, x - 0.5 + 0.12, y - 0.5 + 0.12, 0.0, 0.0)
-    return c, c, far
-  end
-  if k == model.COLUMN_LEFT then
-    const c = span(x - 0.5 + 0.12, y + 0.5 - 0.12, x - 0.5 + 0.12, y + 0.5 - 0.12, 0.0, 0.0)
-    return c, c, far
-  end
-  if k == model.COLUMN_RIGHT then
-    const c = span(x + 0.5 - 0.12, y - 0.5 + 0.12, x + 0.5 - 0.12, y - 0.5 + 0.12, 0.0, 0.0)
-    return c, c, far
-  end
-  -- Props and pillars: the horizontal screen line through the anchor, moved toward the viewer
-  -- past the prop's own light-blocking box, which is dark inside.
-  const b = span(x - 1.0, y + 1.0, x + 1.0, y - 1.0, 0.45, 0.45)
-  return b, b, far
-end
-
--- Whether piece `p` stands in front of a figure at ground point (px, py).
-local function in_front(p: model.Piece, px: float, py: float): boolean
-  const x, y = p.x * 1.0, p.y * 1.0
-  const k = p.kind
-  if k == model.WALL_S then return py < y - 0.5 end
-  if k == model.WALL_E then return px < x - 0.5 end
-  if k == model.WALL_N then return py < y + 0.5 end
-  if k == model.WALL_W then return px < x + 0.5 end
-  if k == model.CORNER_S then return py < y - 0.5 or px < x - 0.5 end
-  if k == model.CORNER_N then return py < y + 0.5 and px < x + 0.5 end
-  if k == model.COLUMN_TOP then return px + py < x + y - 1.0 end
-  return px + py < x + y
-end
-
--- The ground point a piece stands on (the middle of its base).
-local function base_of(p: model.Piece): (float, float)
-  const x, y = p.x * 1.0, p.y * 1.0
-  const k = p.kind
-  if k == model.WALL_S then return x, y - 0.5 end
-  if k == model.WALL_E then return x - 0.5, y end
-  if k == model.WALL_N then return x, y + 0.5 end
-  if k == model.WALL_W then return x + 0.5, y end
-  if k == model.CORNER_S or k == model.COLUMN_TOP then return x - 0.5, y - 0.5 end
-  if k == model.CORNER_N then return x + 0.5, y + 0.5 end
-  if k == model.COLUMN_LEFT then return x - 0.5, y + 0.5 end
-  if k == model.COLUMN_RIGHT then return x + 0.5, y - 0.5 end
-  return x, y
-end
-
-local function overlaps(ax0: float, ay0: float, ax1: float, ay1: float, bx0: float, by0: float, bx1: float,
-                        by1: float): boolean
-  return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
-end
-
--- The sprite batch: quads in drawing order, split into runs of one texture.
-local record Batch
-  local const data: gpu.Floats
-  local const half_w: float
-  -- The selected tokens' ground points (x, y pairs): where cutaway is measured from.
-  local const eyes: {float}
-  quads: integer
-  dropped: integer
-  const run_texture: {integer}
-  const run_first: {integer}
-  runs: integer
-end
-
-local function Batch:use(texture: integer)
-  if self.runs > 0 and self.run_texture[self.runs] == texture then return end
-  self.runs = self.runs + 1
-  self.run_texture[self.runs] = texture
-  self.run_first[self.runs] = self.quads
-end
-
--- One axis-aligned quad: iso rectangle (x0, y0)-(x1, y1), texture rectangle, the four floats
--- after position and texture coordinates for the top-left, top-right, bottom-right and
--- bottom-left corners.
-local function Batch:quad(x0: float, y0: float, x1: float, y1: float, u0: float, v0: float, u1: float, v1: float,
-                          g1x: float, g1y: float, g2x: float, g2y: float, g3x: float, g3y: float, g4x: float,
-                          g4y: float, a: float, e: float, c_left: float, c_right: float)
-  if self.quads >= MAX_QUADS then
-    self.dropped = self.dropped + 1
-    return
-  end
-  const d = self.data
-  const i = self.quads * 4 * SPRITE_FLOATS
-  d:set4(i, x0, y0, u0, v0)
-  d:set4(i + 4, g1x, g1y, a, e)
-  d:set(i + 8, c_left)
-  d:set4(i + 9, x1, y0, u1, v0)
-  d:set4(i + 13, g2x, g2y, a, e)
-  d:set(i + 17, c_right)
-  d:set4(i + 18, x1, y1, u1, v1)
-  d:set4(i + 22, g3x, g3y, a, e)
-  d:set(i + 26, c_right)
-  d:set4(i + 27, x0, y1, u0, v1)
-  d:set4(i + 31, g4x, g4y, a, e)
-  d:set(i + 35, c_left)
-  self.quads = self.quads + 1
-end
-
--- How much of the cutaway applies at ground point (x, y): 1 near a selected token, 0 far from all.
-local function Batch:near(x: float, y: float): float
-  local best = 1.0e18
-  for i = 1, #self.eyes, 2 do
-    const dx, dy = x - self.eyes[i], y - self.eyes[i + 1]
-    best = math.min(best, dx * dx + dy * dy)
-  end
-  const t = math.max(0.0, math.min(1.0, (math.sqrt(best) - CUTAWAY_NEAR) / (CUTAWAY_FAR - CUTAWAY_NEAR)))
-  return 1.0 - t * t * (3.0 - 2.0 * t)
-end
-
--- The columns x0 .. x1 of an upright sprite, lit along `s`; `cut` is its cutaway share.
-local function Batch:columns(x0: float, x1: float, top: float, bottom: float, left: float, width: float, u0: float,
-                             v0: float, u1: float, v1: float, s: Span, a: float, unlit: float, cut: float)
-  if x1 <= x0 then return end
-  const ua = u0 + (u1 - u0) * ((x0 - left) / width)
-  const ub = u0 + (u1 - u0) * ((x1 - left) / width)
-  const gax, gay = s:at(x0, self.half_w)
-  const gbx, gby = s:at(x1, self.half_w)
-  local ca, cb = 0.0, 0.0
-  if cut > 0.0 then ca, cb = cut * self:near(gax, gay), cut * self:near(gbx, gby) end
-  self:quad(x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, ca, cb)
+-- A growable stream of indices with its index buffer.
+local record IndexStream
+  data: gpu.Indices
+  buffer: gpu.Buffer?
+  count: integer
 end
 
 --- Everything drawn with one device.
@@ -497,73 +146,116 @@ record Renderer
   local const dev: gpu.Device
   local const map: model.Map
   local const layout: atlas.Layout
+  local const ring_sprite: integer
   local const tex: atlas.Textures
-  local const sheet_keys: {string}
+  local const sheet_index: {string: integer}
+  local const sheet_layouts: {atlas.Layout}
   local const sheets: {atlas.Textures}
+  -- What `new` made, closed in reverse by `close`.
+  local const closers: {function()}
   local const linear: gpu.Sampler
   local const nearest: gpu.Sampler
-  local const shaders: {gpu.Shader}
-  local const albedo: gpu.Pipeline
-  local const lit: gpu.Pipeline
+  local const sprite_pipe: gpu.Pipeline
+  local const mask_figure: gpu.Pipeline
+  local const mask_piece: gpu.Pipeline
   local const silhouette: gpu.Pipeline
-  local const composite: gpu.Pipeline
   local const seen: gpu.Pipeline
   local const light_fan: gpu.Pipeline
   local const sight_fan: gpu.Pipeline
   local const glow: gpu.Pipeline
   local const view: gpu.Buffer
-  local const sprites: gpu.Buffer
+  local const view_data: gpu.Floats
   local const quad_indices: gpu.Buffer
-  local const fan_vertices: gpu.Buffer
-  local const fan_indices: gpu.Buffer
-  local const glow_vertices: gpu.Buffer
+  local const sprite_chunks: {gpu.Floats}
+  local const sprite_buffers: {gpu.Buffer}
+  local const batch: Batch
+  -- Fans of the lights, and of the viewers; flame halos.
+  local const light_vertices: Stream
+  local const light_indices: IndexStream
+  local const viewer_vertices: Stream
+  local const viewer_indices: IndexStream
+  local const glows: Stream
   -- The three ground-space maps: light, sight, and light seen.
   local const maps: {gpu.Texture}
   local const map_targets: {gpu.Target}
-  local light_tex: gpu.Texture?
-  local light_target: gpu.Target?
-  -- CPU staging.
-  local const view_data: gpu.Floats
-  local const sprite_data: gpu.Floats
-  local const fan_data: gpu.Floats
-  local const fan_index_data: gpu.Indices
-  local const glow_data: gpu.Floats
-  local const run_texture: {integer}
-  local const run_first: {integer}
-  -- Per piece (the map's order): the base lines its columns are lit along.
-  local const left_spans: {Span}
-  local const right_spans: {Span}
-  local const splits: {float}
-  -- Per figure scratch.
-  local const place: {integer}
-  local const low: {integer}
-  local const high: {integer}
-  local const order: {integer}
+  -- What the streams were last made from.
+  local light_fans_revision: integer
+  local viewer_fans_revision: integer
+  local glow_light_revision: integer
+  local glow_viewer_revision: integer
+  local glow_sighted: boolean
+  -- What the maps were last drawn from: the lightmap (redrawn every frame while flames
+  -- flicker), the sight map, the seen map; each counts its versions.
+  local lightmap_light: integer
+  local lightmap_viewers: integer
+  local lightmap_sighted: boolean
+  local lightmap_r: float
+  local lightmap_g: float
+  local lightmap_b: float
+  local lightmap_version: integer
+  local sight_revision: integer
+  local sight_version: integer
+  local seen_lightmap: integer
+  local seen_sight: integer
+  local seen_explored: integer
+  local seen_ghost: float
   -- The explored grid as a texture (`blank` when there is none), and the revision it shows.
   local const blank: gpu.Texture
   local explored_tex: gpu.Texture?
   local explored_revision: integer
+  -- Per piece (the map's order): the base lines its columns are lit along, and its rectangle in
+  -- the iso plane (remade when a door changes a piece's tile).
+  local const left_spans: {Span}
+  local const right_spans: {Span}
+  local const splits: {float}
+  local const piece_box: {float}
+  local piece_revision: integer
+  -- This frame's runs: the picture (1 .. main_last), the mask and the silhouettes.
+  local main_last: integer
+  local mask_first: integer
+  local mask_last: integer
+  local sil_first: integer
+  local sil_last: integer
+  -- Per figure scratch: rectangles, places in the pieces' order, drawing-order items.
+  local const fig_span: Span
+  local const fig_box: {float}
+  local const place: {integer}
+  local const low: {integer}
+  local const high: {integer}
+  local const fig_item: {integer}
+  local const candidate: {boolean}
+  local const item_kind: {integer}
+  local const item_ref: {integer}
+  local const item_first: {integer}
+  local const item_count: {integer}
   local closed: boolean
   --- The last frame's counters.
   const stats: Stats
+  --- The figures of the last frame in drawing order (indices into its `figures`), back to front.
+  const drawn: {integer}
 end
 
-local function sprite_layout(): gpu.VertexLayout
-  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
-                              gpu.attr("a_ground", gpu.ATTR_FLOAT2), gpu.attr("a_params", gpu.ATTR_FLOAT3) })
+-- Makes a stream able to hold `count` floats.
+local function Renderer:grow(s: Stream, count: integer)
+  if count <= s.data.count and s.buffer ~= nil then return end
+  local size = math.max(s.data.count, 1024)
+  while size < count do size = size * 2 end
+  const old? = s.buffer
+  if old ~= nil then old:close() end
+  s.buffer = nil
+  s.data = gpu.floats(size)
+  s.buffer = self.dev:create_buffer(gpu.BUFFER_VERTEX, size * 4, true)
 end
 
--- The same vertices read as position, texture coordinates and a color.
-local function silhouette_layout(): gpu.VertexLayout
-  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
-                              gpu.attr("a_color", gpu.ATTR_FLOAT4), gpu.attr("a_unused", gpu.ATTR_FLOAT) })
-end
-
-local function fan_layout(): gpu.VertexLayout
-  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_center", gpu.ATTR_FLOAT2),
-                              gpu.attr("a_color", gpu.ATTR_FLOAT3), gpu.attr("a_radius", gpu.ATTR_FLOAT),
-                              gpu.attr("a_dir", gpu.ATTR_FLOAT2), gpu.attr("a_cone", gpu.ATTR_FLOAT),
-                              gpu.attr("a_atten", gpu.ATTR_FLOAT), gpu.attr("a_seed", gpu.ATTR_FLOAT) })
+local function Renderer:grow_indices(s: IndexStream, count: integer)
+  if count <= s.data.count and s.buffer ~= nil then return end
+  local size = math.max(s.data.count, 1024)
+  while size < count do size = size * 2 end
+  const old? = s.buffer
+  if old ~= nil then old:close() end
+  s.buffer = nil
+  s.data = gpu.indices(size)
+  s.buffer = self.dev:create_buffer(gpu.BUFFER_INDEX, size * 4, true)
 end
 
 --- Texels of the ground-space maps per cell, for a map of `cols` x `rows` cells on a device
@@ -577,82 +269,117 @@ function map_texels(cols: integer, rows: integer, limit: integer): integer
 end
 
 --- Builds the renderer on `dev`: the atlas levels of `layout`, pipelines, buffers and the
--- ground-space maps.
-function new(dev: gpu.Device, map: model.Map, layout: atlas.Layout): Renderer
-  const made: {gpu.Shader} = {}
+-- ground-space maps; `ring_sprite` is the selection ring's sprite in `layout`. On failure,
+-- whatever it made is closed again.
+function Renderer.new(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring_sprite: integer): Renderer
+  const closers: {function()} = {}
   local ok = false
-  const tex = atlas.upload(dev, layout)
-  defer if not ok then tex:close() end
   defer if not ok then
-    for i = 1, #made do made[i]:close() end
+    for i = #closers, 1, -1 do closers[i]() end
   end
-  const shader = function(vs: string, fs: string): gpu.Shader
+  const r = build(dev, map, layout, ring_sprite, closers)
+  ok = true
+  return r
+end
+
+-- `Renderer.new` without its clean-up (kept apart: a function with a `defer` pays for every
+-- value live across its calls). What it makes is added to `closers`.
+local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring_sprite: integer,
+                     closers: {function()}): Renderer
+  const shader = function (vs: string, fs: string): gpu.Shader
     const s = dev:create_shader(vs, fs)
-    made[#made + 1] = s
+    closers[#closers + 1] = function () s:close() end
     return s
   end
+  const pipeline = function (p: gpu.Pipeline): gpu.Pipeline
+    closers[#closers + 1] = function () p:close() end
+    return p
+  end
+  const tex = atlas.Textures(dev, layout)
+  closers[#closers + 1] = function () tex:close() end
   const view_block = { VIEW.block }
   const sprite = sprite_layout()
-  const albedo = dev:create_pipeline { shader = shader(SPRITE_VS, ALBEDO_FS), vertices = sprite,
-                                       uniform_blocks = view_block, samplers = { "u_atlas", "u_seen" },
-                                       blend = gpu.BLEND_PREMULTIPLIED }
-  const lit = dev:create_pipeline { shader = shader(SPRITE_VS, LIGHT_FS), vertices = sprite,
-                                    uniform_blocks = view_block,
-                                    samplers = { "u_atlas", "u_lightmap", "u_seen" },
-                                    blend = gpu.BLEND_PREMULTIPLIED }
-  const silhouette = dev:create_pipeline { shader = shader(SILHOUETTE_VS, SILHOUETTE_FS),
-                                           vertices = silhouette_layout(), uniform_blocks = view_block,
-                                           samplers = { "u_atlas" }, blend = gpu.BLEND_PREMULTIPLIED }
-  const composite = dev:create_pipeline { shader = shader(FULLSCREEN_VS, COMPOSITE_FS), samplers = { "u_light" },
-                                          blend = gpu.BLEND_MULTIPLY }
-  const seen = dev:create_pipeline { shader = shader(FULLSCREEN_VS, SEEN_FS), uniform_blocks = view_block,
-                                     samplers = { "u_light", "u_sight", "u_explored" } }
+  const sprite_samplers = { "u_atlas", "u_light", "u_seen" }
+  const sprite_pipe = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, SPRITE_FS), vertices = sprite, uniform_blocks = view_block,
+                                                     samplers = sprite_samplers, blend = gpu.BLEND_PREMULTIPLIED })
+  const write_ref = gpu.stencil(gpu.COMPARE_ALWAYS, gpu.STENCIL_REPLACE)
+  const mask_figure = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, MASK_FIGURE_FS), vertices = sprite,
+                                                     uniform_blocks = view_block, samplers = { "u_atlas" },
+                                                     stencil = write_ref, color_write = false })
+  const mask_piece = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, MASK_PIECE_FS), vertices = sprite,
+                                                    uniform_blocks = view_block, samplers = { "u_atlas", "u_seen" },
+                                                    stencil = write_ref, color_write = false })
+  const silhouette = pipeline(dev:create_pipeline { shader = shader(SILHOUETTE_VS, SILHOUETTE_FS),
+                                                    vertices = silhouette_layout(), uniform_blocks = view_block,
+                                                    samplers = { "u_atlas" }, blend = gpu.BLEND_PREMULTIPLIED,
+                                                    stencil = gpu.stencil(gpu.COMPARE_EQUAL, gpu.STENCIL_KEEP) })
+  const seen = pipeline(dev:create_pipeline { shader = shader(FULLSCREEN_VS, SEEN_FS), uniform_blocks = view_block,
+                                              samplers = { "u_light", "u_sight", "u_explored" } })
   const fan = fan_layout()
-  const light_fan = dev:create_pipeline { shader = shader(FAN_VS, LIGHT_FAN_FS), vertices = fan,
-                                          uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE }
-  const sight_fan = dev:create_pipeline { shader = shader(FAN_VS, SIGHT_FAN_FS), vertices = fan,
-                                          uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE }
-  const glow = dev:create_pipeline {
-    shader = shader(GLOW_VS, GLOW_FS),
-    vertices = gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_local", gpu.ATTR_FLOAT2),
-                                    gpu.attr("a_color", gpu.ATTR_FLOAT3) }),
-    uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE }
-  const quad_indices = dev:create_buffer(gpu.BUFFER_INDEX, MAX_QUADS * 6 * 4)
+  const light_fan = pipeline(dev:create_pipeline { shader = shader(FAN_VS, LIGHT_FAN_FS), vertices = fan,
+                                                   uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE })
+  const sight_fan = pipeline(dev:create_pipeline { shader = shader(FAN_VS, SIGHT_FAN_FS), vertices = fan,
+                                                   uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE })
+  const glow = pipeline(dev:create_pipeline { shader = shader(GLOW_VS, GLOW_FS), vertices = glow_layout(),
+                                              uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE })
+  const buffer = function (kind: integer, bytes: integer, dynamic: boolean): gpu.Buffer
+    const b = dev:create_buffer(kind, bytes, dynamic)
+    closers[#closers + 1] = function () b:close() end
+    return b
+  end
+  const quad_indices = buffer(gpu.BUFFER_INDEX, MAX_QUADS * 6 * 4, false)
   quad_indices:write_indices(0, gbatch.quad_indices(MAX_QUADS))
+  const view = buffer(gpu.BUFFER_UNIFORM, VIEW.byte_size, true)
+  const sampler = function (filter: integer): gpu.Sampler
+    const s = dev:create_sampler(filter, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+    closers[#closers + 1] = function () s:close() end
+    return s
+  end
+  const linear, nearest = sampler(gpu.FILTER_LINEAR), sampler(gpu.FILTER_NEAREST)
   const texels = map_texels(map.cols, map.rows, dev:limits().max_texture_size)
   const maps: {gpu.Texture} = {}
   const map_targets: {gpu.Target} = {}
   for i = 1, 3 do
-    maps[i] = dev:create_texture(map.cols * texels, map.rows * texels)
-    map_targets[i] = dev:create_target(maps[i], false, false)
+    const t = dev:create_texture(map.cols * texels, map.rows * texels)
+    closers[#closers + 1] = function () t:close() end
+    maps[i] = t
+    const target = dev:create_target(t, false, false)
+    closers[#closers + 1] = function () target:close() end
+    map_targets[i] = target
   end
-  const r = Renderer {
-    dev = dev, map = map, layout = layout, tex = tex, sheet_keys = {}, sheets = {},
-    linear = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP),
-    nearest = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP),
-    shaders = made, albedo = albedo, lit = lit, silhouette = silhouette, composite = composite, seen = seen,
-    light_fan = light_fan, sight_fan = sight_fan, glow = glow,
-    view = dev:create_buffer(gpu.BUFFER_UNIFORM, VIEW.byte_size, true),
-    sprites = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_QUADS * 4 * SPRITE_FLOATS * 4, true),
-    quad_indices = quad_indices,
-    fan_vertices = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_FAN_VERTICES * FAN_FLOATS * 4, true),
-    fan_indices = dev:create_buffer(gpu.BUFFER_INDEX, MAX_FAN_INDICES * 4, true),
-    glow_vertices = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_GLOWS * 6 * GLOW_FLOATS * 4, true),
-    maps = maps, map_targets = map_targets, light_tex = nil, light_target = nil,
-    view_data = VIEW:floats(), sprite_data = gpu.floats(MAX_QUADS * 4 * SPRITE_FLOATS),
-    fan_data = gpu.floats(MAX_FAN_VERTICES * FAN_FLOATS), fan_index_data = gpu.indices(MAX_FAN_INDICES),
-    glow_data = gpu.floats(MAX_GLOWS * 6 * GLOW_FLOATS), run_texture = {}, run_first = {}, left_spans = {},
-    right_spans = {}, splits = {}, place = {}, low = {}, high = {},
-    order = {}, blank = dev:create_texture(1, 1, "\0", gpu.FORMAT_R8), explored_tex = nil, explored_revision = -1,
-    closed = false,
-    stats = Stats { draw_calls = 0, quads = 0, pieces = 0, faded = 0, occluded = 0, dropped = 0, animating = false } }
+  const blank = dev:create_texture(1, 1, "\0", gpu.FORMAT_R8)
+  closers[#closers + 1] = function () blank:close() end
+  const chunks: {gpu.Floats} = {}
+  const r: Renderer = {
+    dev = dev, map = map, layout = layout, ring_sprite = ring_sprite, tex = tex, sheet_index = {}, sheet_layouts = {},
+    sheets = {}, closers = closers, linear = linear, nearest = nearest, sprite_pipe = sprite_pipe,
+    mask_figure = mask_figure, mask_piece = mask_piece, silhouette = silhouette, seen = seen, light_fan = light_fan,
+    sight_fan = sight_fan, glow = glow, view = view, view_data = VIEW:floats(), quad_indices = quad_indices,
+    sprite_chunks = chunks, sprite_buffers = {},
+    batch = Batch { chunks = chunks, half_w = map.half_w, eyes = {}, quads = 0, dropped = 0, run_texture = {},
+                    run_first = {}, run_ref = {}, runs = 0, sealed = 0 },
+    light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
+    light_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
+    viewer_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
+    viewer_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
+    glows = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
+    maps = maps, map_targets = map_targets, light_fans_revision = -1, viewer_fans_revision = -1,
+    glow_light_revision = -1, glow_viewer_revision = -1, glow_sighted = false, lightmap_light = -1,
+    lightmap_viewers = -1, lightmap_sighted = false, lightmap_r = -1.0, lightmap_g = -1.0, lightmap_b = -1.0,
+    lightmap_version = 0, sight_revision = -1, sight_version = 0, seen_lightmap = -1, seen_sight = -1,
+    seen_explored = -2, seen_ghost = -1.0, blank = blank, explored_tex = nil,
+    explored_revision = -1, left_spans = {}, right_spans = {}, splits = {}, piece_box = {}, piece_revision = -1,
+    main_last = 0, mask_first = 1, mask_last = 0, sil_first = 1, sil_last = 0,
+    fig_span = span(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    fig_box = {}, place = {}, low = {}, high = {}, fig_item = {}, candidate = {}, item_kind = {}, item_ref = {},
+    item_first = {}, item_count = {}, closed = false,
+    stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, dropped = 0, animating = false }, drawn = {} }
   for i = 1, #map.pieces do
     const a, b, split = piece_spans(map.pieces[i], map.half_w)
     r.left_spans[i] = a
     r.right_spans[i] = b
     r.splits[i] = split
   end
-  ok = true
   return r
 end
 
@@ -663,13 +390,23 @@ end
 
 --- The texture number of the spritesheet `key`, uploading `sheet_layout` the first time.
 function Renderer:sheet(key: string, sheet_layout: atlas.Layout): integer
-  for i = 1, #self.sheet_keys do
-    if self.sheet_keys[i] == key then return i end
-  end
-  const t = atlas.upload(self.dev, sheet_layout)
+  const known? = self.sheet_index[key]
+  if known ~= nil then return known end
+  const t = atlas.Textures(self.dev, sheet_layout)
   self.sheets[#self.sheets + 1] = t
-  self.sheet_keys[#self.sheet_keys + 1] = key
+  self.sheet_layouts[#self.sheets] = sheet_layout
+  self.sheet_index[key] = #self.sheets
   return #self.sheets
+end
+
+local function close_stream(s: Stream)
+  const b? = s.buffer
+  if b ~= nil then b:close() end
+end
+
+local function close_index_stream(s: IndexStream)
+  const b? = s.buffer
+  if b ~= nil then b:close() end
 end
 
 --- Idempotent. (Closing the device also frees everything.)
@@ -678,99 +415,20 @@ function Renderer:close()
   self.closed = true
   const et? = self.explored_tex
   if et ~= nil then et:close() end
-  self.blank:close()
-  const t? = self.light_target
-  if t ~= nil then t:close() end
-  const lt? = self.light_tex
-  if lt ~= nil then lt:close() end
-  for i = 1, #self.map_targets do self.map_targets[i]:close() end
-  for i = 1, #self.maps do self.maps[i]:close() end
-  self.view:close()
-  self.sprites:close()
-  self.quad_indices:close()
-  self.fan_vertices:close()
-  self.fan_indices:close()
-  self.glow_vertices:close()
-  self.albedo:close()
-  self.lit:close()
-  self.silhouette:close()
-  self.composite:close()
-  self.seen:close()
-  self.light_fan:close()
-  self.sight_fan:close()
-  self.glow:close()
-  for i = 1, #self.shaders do self.shaders[i]:close() end
-  self.linear:close()
-  self.nearest:close()
+  for i = 1, #self.sprite_buffers do self.sprite_buffers[i]:close() end
+  close_stream(self.light_vertices)
+  close_index_stream(self.light_indices)
+  close_stream(self.viewer_vertices)
+  close_index_stream(self.viewer_indices)
+  close_stream(self.glows)
   for i = 1, #self.sheets do self.sheets[i]:close() end
-  self.tex:close()
+  for i = #self.closers, 1, -1 do self.closers[i]() end
 end
 
--- The screen light buffer, remade when the viewport size changes.
-local function Renderer:light_buffer(width: integer, height: integer): gpu.Target
-  const cur? = self.light_target
-  if cur ~= nil and cur.width == width and cur.height == height then return cur end
-  if cur ~= nil then cur:close() end
-  const old? = self.light_tex
-  if old ~= nil then old:close() end
-  self.light_target = nil
-  self.light_tex = nil
-  const t = self.dev:create_texture(width, height)
-  self.light_tex = t
-  const target = self.dev:create_target(t, false, false)
-  self.light_target = target
-  return target
-end
-
-local function flicker(t: float, phase: float): float
-  return 0.92 + 0.05 * math.sin(t * 11.3 + phase) + 0.03 * math.sin(t * 23.7 + phase * 2.1)
-end
-
--- Appends the triangle fan of polygon `f`, lit or seen from (cx, cy).
-local function Renderer:fan(f: lighting.Fan, cx: float, cy: float, r: float, g: float, b: float, radius: float,
-                            dir_x: float, dir_y: float, cone: float, atten: float, nv: integer,
-                            ni: integer): (integer, integer)
-  if f.count < 2 then return nv, ni end
-  if nv + f.count + 1 > MAX_FAN_VERTICES or ni + f.count * 3 > MAX_FAN_INDICES then
-    self.stats.dropped = self.stats.dropped + 1
-    return nv, ni
-  end
-  const d = self.fan_data
-  const seed = (nv % 977) * 1.0
-  for i = -1, f.count - 1 do
-    const o = (nv + 1 + i) * FAN_FLOATS
-    if i < 0 then
-      d:set4(o, f.x, f.y, cx, cy)
-    else
-      d:set4(o, f.points[2 * i + 1], f.points[2 * i + 2], cx, cy)
-    end
-    d:set4(o + 4, r, g, b, radius)
-    d:set4(o + 8, dir_x, dir_y, cone, atten)
-    d:set(o + 12, seed)
-  end
-  const idx = self.fan_index_data
-  for i = 0, f.count - 1 do
-    const j = (i + 1) % f.count
-    idx:set3(ni + 3 * i, nv, nv + 1 + i, nv + 1 + j)
-  end
-  return nv + f.count + 1, ni + f.count * 3
-end
-
-local const CORNERS: const {float} = { -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0 }
-
-local function Renderer:glow_quad(n: integer, x: float, y: float, size: float, r: float, g: float, b: float): integer
-  if n >= MAX_GLOWS then
-    self.stats.dropped = self.stats.dropped + 1
-    return n
-  end
-  const d = self.glow_data
-  const o = n * 6 * GLOW_FLOATS
-  for k = 0, 5 do
-    const lx, ly = CORNERS[2 * k + 1], CORNERS[2 * k + 2]
-    d:set4(o + k * GLOW_FLOATS, x + lx * size, y + ly * size * 0.8, lx, ly)
-    d:set3(o + k * GLOW_FLOATS + 4, r, g, b)
-  end
-  return n + 1
+-- The layout of texture `number` (0: the tile atlas).
+local function Renderer:layout_of(number: integer): atlas.Layout
+  if number == 0 then return self.layout end
+  return self.sheet_layouts[number]
 end
 
 local function Renderer:texture(number: integer, level: integer): gpu.Texture
@@ -778,350 +436,12 @@ local function Renderer:texture(number: integer, level: integer): gpu.Texture
   return self.sheets[number].levels[level]
 end
 
---- Draws the frame into `target`: the map as `f` says, `figures` (the tokens), lit and seen as
--- `light` has it, with the ground `memory` holds shown dimly where it is out of sight.
-function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light: lighting.Lighting,
-                         memory: explored.Explored?)
-  const dev = self.dev
-  const map = self.map
-  const st = self.stats
-  const sprites = self.layout.sprites
-  const half_w = map.half_w
-  const s = f.scale
-  const sx, sy = 2.0 * s / target.width, -2.0 * s / target.height
-  VIEW:set_vec4(self.view_data, "u_view", f.cam_x, f.cam_y, sx, sy)
-  VIEW:set_vec4(self.view_data, "u_world", 1.0 / map.cols, 1.0 / map.rows, f.time, f.ghost)
-  VIEW:set_vec4(self.view_data, "u_tile", half_w, map.half_h, (f.mode == MODE_SIGHT and f.cutaway) and 1.0 or 0.0,
-                CUTAWAY_ALPHA)
-  -- Visible iso rectangle (plus a margin).
-  const hw, hh = target.width / (2.0 * s), target.height / (2.0 * s)
-  const vx0, vy0, vx1, vy1 = f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0
-  const level = atlas.level_for(s)
-  const blank = f.mode == MODE_BLANK
-  const sighted = f.mode == MODE_SIGHT
-  st.dropped = 0
-  st.pieces = 0
-  st.faded = 0
-  st.occluded = 0
-  st.animating = false
-
-  const eyes: {float} = {}
-  for k = 1, #figures do
-    if figures[k].selected then
-      eyes[#eyes + 1] = figures[k].x
-      eyes[#eyes + 1] = figures[k].y
-    end
-  end
-  const batch = Batch { data = self.sprite_data, half_w = half_w, eyes = eyes, quads = 0, dropped = 0,
-                        run_texture = self.run_texture, run_first = self.run_first, runs = 0 }
-  -- Ground tiles.
-  if not blank then
-    batch:use(0)
-    const flats = map.flats
-    for i = 1, #flats do
-      const fl = flats[i]
-      const sp = sprites[fl.tile]
-      const px, py = map:iso(fl.x * 1.0, fl.y * 1.0)
-      const x0, y0 = px + sp.ox, py + sp.oy - fl.lift
-      const x1, y1 = x0 + sp.w, y0 + sp.h
-      if overlaps(x0, y0, x1, y1, vx0, vy0, vx1, vy1) then
-        const ax, ay = map:ground(x0, y0 + fl.lift)
-        const bx, by = map:ground(x1, y0 + fl.lift)
-        const cx, cy = map:ground(x1, y1 + fl.lift)
-        const dx, dy = map:ground(x0, y1 + fl.lift)
-        batch:quad(x0, y0, x1, y1, sp.u0, sp.v0, sp.u1, sp.v1, ax, ay, bx, by, cx, cy, dx, dy, 1.0, 0.0, 0.0, 0.0)
-      end
-    end
-  end
-
-  -- Where each figure goes in the pieces' depth order, and which pieces are cut away.
-  const pieces = map.pieces
-  const count = #figures
-  const place, low, high, order = self.place, self.low, self.high, self.order
-  for k = 1, count do
-    place[k] = 0
-    low[k] = 0
-    high[k] = #pieces + 1
-  end
-  const fade = math.min(1.0, f.dt * 9.0)
-  if not blank then
-    for i = 1, #pieces do
-      const p = pieces[i]
-      const sp = sprites[p.tile]
-      const px, py = map:iso(p.x * 1.0, p.y * 1.0)
-      const left, top = px + sp.ox, py + sp.oy - p.lift
-      const right, bottom = left + sp.w, top + sp.h
-      local want = 1.0
-      for k = 1, count do
-        const fg = figures[k]
-        if p.depth <= fg.x + fg.y then place[k] = i end
-        const gx, gy = map:iso(fg.x, fg.y)
-        if overlaps(left, top, right, bottom, gx + fg.ox - 6.0, gy + fg.oy - 6.0, gx + fg.ox + fg.w + 6.0,
-                    gy + fg.oy + fg.h + 6.0) then
-          if in_front(p, fg.x, fg.y) then
-            if i < high[k] then high[k] = i end
-            if fg.selected and p.cutaway then want = CUTAWAY_ALPHA end
-          elseif i > low[k] then
-            low[k] = i
-          end
-        end
-      end
-      if not f.cutaway then want = 1.0 end
-      if p.alpha ~= want then
-        p.alpha = p.alpha + (want - p.alpha) * fade
-        if math.abs(p.alpha - want) < 0.01 then p.alpha = want else st.animating = true end
-      end
-      if p.alpha < 0.99 then st.faded = st.faded + 1 end
-    end
-  end
-  for k = 1, count do
-    if place[k] < low[k] then place[k] = low[k] end
-    if place[k] > high[k] - 1 then place[k] = high[k] - 1 end
-    -- Insertion sort by place, then by depth.
-    local j = k
-    const key = figures[k].x + figures[k].y
-    while j > 1 and (place[order[j - 1]] > place[k]
-                     or (place[order[j - 1]] == place[k] and figures[order[j - 1]].x + figures[order[j - 1]].y > key)) do
-      order[j] = order[j - 1]
-      j = j - 1
-    end
-    order[j] = k
-  end
-  const figure = function (fg: Figure)
-    const gx, gy = map:iso(fg.x, fg.y)
-    const left, top = gx + fg.ox, gy + fg.oy
-    batch:use(fg.texture)
-    batch:columns(left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1, fg.v1,
-                  span(fg.x - 1.0, fg.y + 1.0, fg.x + 1.0, fg.y - 1.0, 0.12, 0.12), fg.alpha, fg.unlit and 1.0 or 0.0,
-                  0.0)
-  end
-  local next = 1
-  while next <= count and place[order[next]] == 0 do
-    figure(figures[order[next]])
-    next = next + 1
-  end
-  if not blank then
-    for i = 1, #pieces do
-      const p = pieces[i]
-      const sp = sprites[p.tile]
-      const px, py = map:iso(p.x * 1.0, p.y * 1.0)
-      const left, top = px + sp.ox, py + sp.oy - p.lift
-      const right = left + sp.w
-      if overlaps(left, top, right, top + sp.h, vx0, vy0, vx1, vy1) then
-        batch:use(0)
-        const mid = math.max(left, math.min(right, self.splits[i]))
-        const cut = p.cutaway and 1.0 or 0.0
-        batch:columns(left, mid, top, top + sp.h, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.left_spans[i], p.alpha,
-                      0.0, cut)
-        batch:columns(mid, right, top, top + sp.h, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.right_spans[i],
-                      p.alpha, 0.0, cut)
-        st.pieces = st.pieces + 1
-      end
-      while next <= count and place[order[next]] == i do
-        figure(figures[order[next]])
-        next = next + 1
-      end
-    end
-  end
-  while next <= count do
-    figure(figures[order[next]])
-    next = next + 1
-  end
-  const main_runs = batch.runs
-  const main_quads = batch.quads
-
-  -- Silhouettes: figures that the tiles drawn after them hide (at least two of five points).
-  if not blank then
-    for k = 1, count do
-      const fg = figures[k]
-      if not fg.selected and fg.alpha > 0.0 then
-        const gx, gy = map:iso(fg.x, fg.y)
-        const left, top = gx + fg.ox, gy + fg.oy
-        local hidden = 0
-        for n = 1, 5 do
-          const qx = left + fg.w * SAMPLE_X[n]
-          const qy = top + fg.h * SAMPLE_Y[n]
-          for i = place[k] + 1, #pieces do
-            const p = pieces[i]
-            if p.alpha >= 0.6 then
-              const sp = sprites[p.tile]
-              const px, py = map:iso(p.x * 1.0, p.y * 1.0)
-              if self.layout:alpha_at(p.tile, qx - (px + sp.ox), qy - (py + sp.oy - p.lift)) > 128 then
-                hidden = hidden + 1
-                break
-              end
-            end
-          end
-        end
-        if hidden >= 2 then
-          batch:use(fg.texture)
-          batch:quad(left, top, left + fg.w, top + fg.h, fg.u0, fg.v0, fg.u1, fg.v1, fg.r, fg.g, fg.r, fg.g, fg.r,
-                     fg.g, fg.r, fg.g, fg.b, 0.9, 0.0, 0.0)
-          st.occluded = st.occluded + 1
-        end
-      end
-    end
-  end
-  st.quads = batch.quads
-  st.dropped = st.dropped + batch.dropped
-
-  -- Lights: the fans of each one's samples, flickering in color. Viewers: their own range, then
-  -- their line of sight.
-  local nv, ni = 0, 0
-  local glows = 0
-  if not blank then
-    const n = light.light_samples
-    for i = 1, #map.lights do
-      const l = map.lights[i]
-      const k = flicker(f.time, l.phase)
-      const share = k / n
-      for sample = 1, n do
-        nv, ni = self:fan(light.light_soft[(i - 1) * n + sample], l.x, l.y, l.r * share, l.g * share, l.b * share,
-                          l.radius, 1.0, 0.0, -2.0, 1.0, nv, ni)
-      end
-      if not sighted or light:in_sight(l.x, l.y) then
-        const gx, gy = map:iso(l.x, l.y)
-        const size = (34.0 + 6.0 * k) * half_w / 64.0
-        glows = self:glow_quad(glows, gx, gy - l.height, size, 0.55 * l.r * k, 0.55 * l.g * k, 0.55 * l.b * k)
-      end
-    end
-  end
-  const light_indices = ni
-  if sighted then
-    for i = 1, #light.viewers do
-      const v = light.viewers[i]
-      const share = 1.0 / lighting.SIGHT_SAMPLES
-      for sample = 1, lighting.SIGHT_SAMPLES do
-        nv, ni = self:fan(light.viewer_soft[(i - 1) * lighting.SIGHT_SAMPLES + sample], v.x, v.y, v.r * share,
-                          v.g * share, v.b * share, v.range, v.dir_x, v.dir_y, v.cone,
-                          math.max(v.attenuation, 0.02), nv, ni)
-      end
-    end
-  end
-  const viewer_indices = ni - light_indices
-
-  -- Uploads (never inside a pass).
-  local explored_tex = self.blank
-  if memory ~= nil and sighted then
-    local et? = self.explored_tex
-    if et == nil then
-      const made = dev:create_texture(memory.width, memory.height, memory:pixels(), gpu.FORMAT_R8)
-      self.explored_tex = made
-      self.explored_revision = memory.revision
-      et = made
-    elseif self.explored_revision ~= memory.revision then
-      et:write(0, 0, memory.width, memory.height, memory:pixels())
-      self.explored_revision = memory.revision
-    end
-    explored_tex = et
-  end
-  self.view:write_floats(0, self.view_data)
-  if batch.quads > 0 then self.sprites:write_floats(0, self.sprite_data, 0, batch.quads * 4 * SPRITE_FLOATS) end
-  if nv > 0 then
-    self.fan_vertices:write_floats(0, self.fan_data, 0, nv * FAN_FLOATS)
-    self.fan_indices:write_indices(0, self.fan_index_data, 0, ni)
-  end
-  if glows > 0 then self.glow_vertices:write_floats(0, self.glow_data, 0, glows * 6 * GLOW_FLOATS) end
-  local calls = 0
-
-  local light_map = self.maps[1]
-  if not blank then
-    -- 1. The lightmap.
-    dev:pass(self.map_targets[1], function (pass: gpu.Pass)
-      if ni > 0 then
-        pass:set_pipeline(self.light_fan)
-        pass:set_uniforms(0, self.view)
-        pass:set_vertices(self.fan_vertices)
-        pass:set_indices(self.fan_indices)
-        pass:draw_indexed(0, ni)
-        calls = calls + 1
-      end
-    end, gpu.rgba(f.ambient_r, f.ambient_g, f.ambient_b, 1.0))
-    if sighted then
-      -- 2. The sight map, and the light seen.
-      dev:pass(self.map_targets[2], function (pass: gpu.Pass)
-        if viewer_indices > 0 then
-          pass:set_pipeline(self.sight_fan)
-          pass:set_uniforms(0, self.view)
-          pass:set_vertices(self.fan_vertices)
-          pass:set_indices(self.fan_indices)
-          pass:draw_indexed(light_indices, viewer_indices)
-          calls = calls + 1
-        end
-      end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
-      dev:pass(self.map_targets[3], function (pass: gpu.Pass)
-        pass:set_pipeline(self.seen)
-        pass:set_uniforms(0, self.view)
-        pass:set_texture(0, self.maps[1], self.nearest)
-        pass:set_texture(1, self.maps[2], self.nearest)
-        pass:set_texture(2, explored_tex, self.linear)
-        pass:draw(0, 3)
-        calls = calls + 1
-      end)
-      light_map = self.maps[3]
-    end
-  end
-
-  -- Draws runs `from .. to` of the batch with the bound pipeline.
-  const draw_runs = function (pass: gpu.Pass, from: integer, to: integer, last: integer)
-    for r = from, to do
-      const first = self.run_first[r]
-      local finish = last
-      if r < batch.runs then finish = math.min(last, self.run_first[r + 1]) end
-      if finish > first then
-        pass:set_texture(0, self:texture(self.run_texture[r], level), self.linear)
-        pass:draw_indexed(first * 6, (finish - first) * 6)
-        calls = calls + 1
-      end
-    end
-  end
-
-  -- 3. The screen light buffer.
-  const light_target = self:light_buffer(target.width, target.height)
-  if not blank then
-    dev:pass(light_target, function (pass: gpu.Pass)
-      if main_quads > 0 then
-        pass:set_pipeline(self.lit)
-        pass:set_uniforms(0, self.view)
-        pass:set_texture(1, light_map, self.linear)
-        pass:set_texture(2, self.maps[3], self.linear)
-        pass:set_vertices(self.sprites)
-        pass:set_indices(self.quad_indices)
-        draw_runs(pass, 1, main_runs, main_quads)
-      end
-    end, gpu.rgba(0.0, 0.0, 0.0, 0.0))
-  end
-
-  -- 4. The picture.
-  dev:pass(target, function (pass: gpu.Pass)
-    if main_quads > 0 then
-      pass:set_pipeline(self.albedo)
-      pass:set_texture(1, self.maps[3], self.linear)
-      pass:set_uniforms(0, self.view)
-      pass:set_vertices(self.sprites)
-      pass:set_indices(self.quad_indices)
-      draw_runs(pass, 1, main_runs, main_quads)
-      if not blank then
-        pass:set_pipeline(self.composite)
-        pass:set_texture(0, light_target.color, self.nearest)
-        pass:draw(0, 3)
-        calls = calls + 1
-      end
-    end
-    if glows > 0 then
-      pass:set_pipeline(self.glow)
-      pass:set_uniforms(0, self.view)
-      pass:set_vertices(self.glow_vertices)
-      pass:draw(0, glows * 6)
-      calls = calls + 1
-    end
-    if batch.quads > main_quads then
-      pass:set_pipeline(self.silhouette)
-      pass:set_uniforms(0, self.view)
-      pass:set_vertices(self.sprites)
-      pass:set_indices(self.quad_indices)
-      draw_runs(pass, main_runs, batch.runs, batch.quads)
-    end
-  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
-  st.draw_calls = calls
+--- The opacity (0 .. 255) of figure `fg`'s sprite at iso-plane point (`px`, `py`).
+function Renderer:figure_alpha(fg: Figure, px: float, py: float): integer
+  const l = self:layout_of(fg.texture)
+  const sp = l.sprites[fg.sprite]
+  const gx, gy = self.map:iso(fg.x, fg.y)
+  const left, top = gx + fg.ox, gy + fg.oy - fg.lift
+  if fg.w <= 0.0 or fg.h <= 0.0 then return 0 end
+  return l:alpha_at(fg.sprite, (px - left) * sp.w / fg.w, (py - top) * sp.h / fg.h)
 end

@@ -1,0 +1,468 @@
+--- Contributor of `main`: what the pointer and the keyboard do. Every change is a request to
+-- Foundry (through the bridge); Foundry's answer arrives as the next snapshot.
+
+-- The footprint of token `t` with its center at ground point (gx, gy): its top-left cell, and its
+-- size in whole cells (at least 1).
+local function footprint(t: state.Token, gx: float, gy: float): (integer, integer, integer, integer)
+  const w = math.max(1, math.tointeger(math.ceil(t.width - 1.0e-6)) or 1)
+  const h = math.max(1, math.tointeger(math.ceil(t.height - 1.0e-6)) or 1)
+  return math.tointeger(math.floor(gx - t.width * 0.5 + 1.0)) or 0, math.tointeger(math.floor(gy - t.height * 0.5 + 1.0)) or 0,
+         w, h
+end
+
+-- The center of token `t` when it stands where the pointer is at ground point (gx, gy): the
+-- pointed cell's center for odd sizes, the nearest cell corner for even ones (Foundry snaps a
+-- token's top-left corner to the grid).
+local function View:destination(t: state.Token, gx: float, gy: float): (float, float)
+  const ox = math.tointeger(math.floor(gx - t.width * 0.5 + 1.0)) or 0
+  const oy = math.tointeger(math.floor(gy - t.height * 0.5 + 1.0)) or 0
+  return ox - 0.5 + t.width * 0.5, oy - 0.5 + t.height * 0.5
+end
+
+-- Whether token `t` may stand with its center at (gx, gy).
+local function View:may_stand(t: state.Token, gx: float, gy: float): boolean
+  if self.snap.unconstrained then return true end
+  if t.width < 1.0 and t.height < 1.0 then
+    const cx, cy = model.cell_of(gx, gy)
+    return self.map:walkable(cx, cy)
+  end
+  const x, y, w, h = footprint(t, gx, gy)
+  return self.map:area_open(x, y, w, h)
+end
+
+-- Whether the user may move token `t`.
+local function View:may_move(t: state.Token): boolean
+  return t.owner or self.snap.is_gm
+end
+
+-- Asks Foundry to move `t` so that its center is at ground point (gx, gy), facing where it comes
+-- from.
+local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float)
+  const s = self.snap
+  const x = s.origin_x + (gx + 0.5 - t.width * 0.5) * s.grid_size
+  const y = s.origin_y + (gy + 0.5 - t.height * 0.5) * s.grid_size
+  local rotation = -1.0
+  if not t.lock_rotation and (gx ~= from_x or gy ~= from_y) then rotation = rotation_of(gx - from_x, gy - from_y) end
+  bridge.move_token(t.id, x, y, rotation)
+end
+
+-- The length of `self.path` in the Scene's grid units, as Foundry measures it (asked again only
+-- when the waypoints or the grid's measures change).
+local function View:measure()
+  const points = strings.writer()
+  points:write("[")
+  for i = 1, #self.path, 2 do
+    const px, py = self:scene_point(self.path[i], self.path[i + 1])
+    if i > 1 then points:write(",") end
+    points:write(strings.format("%.2f,%.2f", px, py))
+  end
+  points:write("]")
+  const waypoints = points:drain()
+  const s = self.snap
+  const key = strings.format("%s|%g|%s|%s", waypoints, s.grid_distance, s.grid_units, s.diagonals and "d" or "n")
+  if key == self.label_key then return end
+  self.label_key = key
+  const length = bridge.measure_path(waypoints)
+  local text = strings.format("%.1f", length)
+  if length == math.floor(length) then text = strings.format("%.0f", length) end
+  if s.grid_units ~= "" then text = text .. " " .. s.grid_units end
+  self.path_label = text
+end
+
+-- The path token `t` (now at ground (sx, sy)) takes to stand at (ex, ey): `path` and `path_ok`.
+-- A 1 x 1 token walks around walls and closed doors (unless `straight`); a bigger one goes
+-- straight, and needs room for its whole footprint at the end.
+local function View:plan(t: state.Token, sx: float, sy: float, ex: float, ey: float, straight: boolean)
+  const key = strings.format("%g,%g,%g,%g,%d,%s,%g,%g", sx, sy, ex, ey, self.map.revision, straight and "s" or "r",
+                             t.width, t.height)
+  if key == self.plan_key then return end
+  self.plan_key = key
+  const path: {float} = { sx, sy }
+  local ok = false
+  const small = t.width == 1.0 and t.height == 1.0
+  if straight or not small then
+    ok = self:may_stand(t, ex, ey)
+    path[3], path[4] = ex, ey
+  else
+    const cx, cy = model.cell_of(sx, sy)
+    const tx, ty = model.cell_of(ex, ey)
+    const route? = self.map:route(cx, cy, tx, ty)
+    if route ~= nil and #route > 0 then
+      ok = true
+      for i = 1, #route do path[2 + i] = route[i] end
+    else
+      path[3], path[4] = ex, ey
+    end
+  end
+  self.path = path
+  self.path_ok = ok
+  self:measure()
+end
+
+-- A measurement from cell (cx, cy) to cell (ex, ey), straight.
+local function View:plan_ruler(cx: integer, cy: integer, ex: integer, ey: integer)
+  self.path = { cx * 1.0, cy * 1.0, ex * 1.0, ey * 1.0 }
+  self.path_ok = true
+  self.plan_key = ""
+  self:measure()
+end
+
+local function View:clear_path()
+  self.path = {}
+  self.path_ok = false
+  self.path_label = ""
+  self.plan_key = ""
+  self.label_key = ""
+end
+
+-- Whether figure `fg` is opaque at iso-plane point (px, py) or `r` beside it.
+local function hits(sc: renderer.Renderer, fg: renderer.Figure, px: float, py: float, r: float): boolean
+  return sc:figure_alpha(fg, px, py) >= PICK_ALPHA or sc:figure_alpha(fg, px - r, py) >= PICK_ALPHA
+      or sc:figure_alpha(fg, px + r, py) >= PICK_ALPHA or sc:figure_alpha(fg, px, py - r) >= PICK_ALPHA
+      or sc:figure_alpha(fg, px, py + r) >= PICK_ALPHA
+end
+
+-- The token drawn under canvas point (cx, cy): front to back, the first whose sprite is opaque
+-- there or within `PICK_SLOP` points (a silhouette behind a wall takes clicks as the token does);
+-- "" when none.
+local function View:token_at(cx: float, cy: float): string
+  const sc? = self.scene
+  if sc == nil then return "" end
+  const px, py = self:iso_point(cx, cy)
+  const r = PICK_SLOP / self.zoom
+  const drawn = sc.drawn
+  for n = #drawn, 1, -1 do
+    const k = drawn[n]
+    const fg? = self.figures[k]
+    if fg ~= nil and hits(sc, fg, px, py, r) then return self.figure_ids[k] end
+  end
+  return ""
+end
+
+-- A step of the controlled tokens by (dx, dy) cells; with none controlled, of the camera.
+local function View:nudge(dx: integer, dy: integer)
+  const snap = self.snap
+  local any = false
+  for i = 1, #snap.tokens do
+    const t = snap.tokens[i]
+    if t.controlled and self:may_move(t) then
+      any = true
+      const a? = self.actors[t.id]
+      if a ~= nil then
+        if self:may_step(t, a.tx, a.ty, dx, dy) then
+          self:request_move(t, a.tx + dx, a.ty + dy, a.tx, a.ty)
+        elseif not t.lock_rotation then
+          -- Blocked: turn to face the wall.
+          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0))
+        end
+      end
+    end
+  end
+  if not any then
+    const px, py = self.map:iso(dx * 1.0, dy * 1.0)
+    self.cam_x, self.cam_y = self.cam_x + px, self.cam_y + py
+  end
+end
+
+-- Whether token `t`, centered at (gx, gy), may step by (dx, dy) cells: every cell of its
+-- footprint steps across no wall or closed door onto open floor.
+local function View:may_step(t: state.Token, gx: float, gy: float, dx: integer, dy: integer): boolean
+  if self.snap.unconstrained then return true end
+  if dx ~= 0 and dy ~= 0 and not self.snap.diagonals then return false end
+  if t.width <= 1.0 and t.height <= 1.0 then
+    const cx, cy = model.cell_of(gx, gy)
+    return self.map:step_open(cx, cy, dx, dy)
+  end
+  const x, y, w, h = footprint(t, gx, gy)
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if not self.map:step_open(x + i, y + j, dx, dy) then return false end
+    end
+  end
+  return true
+end
+
+local function View:door(id: string): model.Door?
+  for i = 1, #self.map.doors do
+    if self.map.doors[i].id == id then return self.map.doors[i] end
+  end
+  return nil
+end
+
+local function View:click_door(id: string)
+  const d? = self:door(id)
+  if d == nil then return end
+  if d.state == model.LOCKED then
+    if self.snap.is_gm then
+      bridge.set_door(id, model.CLOSED)
+    else
+      self:notify("info", self:text("DoorLocked"))
+    end
+  elseif d.state == model.CLOSED then
+    bridge.set_door(id, model.OPEN)
+  else
+    bridge.set_door(id, model.CLOSED)
+  end
+end
+
+-- A left click (press and release in place) at canvas point (cx, cy).
+local function View:click(ui: cui.Context, cx: float, cy: float)
+  const snap = self.snap
+  if snap.tool == "ruler" then
+    self:clear_path()
+    return
+  end
+  const id = self.press_token
+  const shift = ui:key_mods() & cui.MOD_SHIFT ~= 0
+  if id ~= "" then
+    const now = timer.monotonic_ns() / 1.0e9
+    if not shift and id == self.last_click_token and now - self.last_click_time <= DOUBLE_CLICK then
+      bridge.open_actor_sheet(id)
+      self.last_click_token = ""
+      return
+    end
+    self.last_click_token = shift and "" or id
+    self.last_click_time = now
+    bridge.control_token(id, shift)
+    return
+  end
+  self.last_click_token = ""
+  if self.hover_door ~= "" then
+    self:click_door(self.hover_door)
+    return
+  end
+  bridge.release_tokens()
+end
+
+-- A right click at canvas point (cx, cy): a token's configuration, a door's lock (GM), or the
+-- controlled tokens walk there.
+local function View:right_click(cx: float, cy: float)
+  const snap = self.snap
+  if snap.tool == "ruler" then
+    self:clear_path()
+    return
+  end
+  const id = self:token_at(cx, cy)
+  if id ~= "" then
+    bridge.open_token_sheet(id)
+    return
+  end
+  if self.hover_door ~= "" then
+    const d? = self:door(self.hover_door)
+    if not snap.is_gm then
+      self:notify("info", self:text("DoorGmOnly"))
+    elseif d ~= nil then
+      bridge.set_door(d.id, (d.state == model.LOCKED) and model.CLOSED or model.LOCKED)
+    end
+    return
+  end
+  const gx, gy = self:ground_at(cx, cy)
+  local moved, blocked = 0, 0
+  for i = 1, #snap.tokens do
+    const t = snap.tokens[i]
+    const a? = self.actors[t.id]
+    if t.controlled and self:may_move(t) and a ~= nil then
+      const ex, ey = self:destination(t, gx, gy)
+      self:plan(t, a.tx, a.ty, ex, ey, snap.unconstrained)
+      if self.path_ok then
+        const n = #self.path
+        local fx, fy = a.tx, a.ty
+        if n >= 4 then fx, fy = self.path[n - 3], self.path[n - 2] end
+        self:request_move(t, ex, ey, fx, fy)
+        moved = moved + 1
+      else
+        blocked = blocked + 1
+      end
+    end
+  end
+  self:clear_path()
+  if blocked > 0 then self:notify("warn", self:text("NoPath")) end
+end
+
+-- Whether the user may see what is at cell (x, y) now or remembers it.
+local function View:knows_cell(x: integer, y: integer): boolean
+  if not self.map:is_floor(x, y) then return false end
+  if self.mode == renderer.MODE_FULL then return true end
+  if self.mode == renderer.MODE_BLANK then return false end
+  if self.light:sees(self.map, x * 1.0, y * 1.0, self.snap.global_light) then return true end
+  return self.snap.fog and self.memory:at(x * 1.0, y * 1.0)
+end
+
+-- Hover: the cell, the token and the door under the pointer (only what the user may see).
+local function View:hover(mx: float, my: float, inside: boolean)
+  self.hover_token = ""
+  self.hover_door = ""
+  self.hover_x, self.hover_y = -1, -1
+  if not inside or not self.pointer_inside then return end
+  const gx, gy = self:ground_at(mx, my)
+  const hx, hy = model.cell_of(gx, gy)
+  if self:knows_cell(hx, hy) then self.hover_x, self.hover_y = hx, hy end
+  -- With the ruler, only the cell.
+  if self.snap.tool == "ruler" then return end
+  self.hover_token = self:token_at(mx, my)
+  if self.hover_token ~= "" or self.mode == renderer.MODE_BLANK then return end
+  -- A door is pointed at on its threshold or anywhere up its panel; with sightlines, only one a
+  -- viewer sees.
+  for lift = 0, 2 do
+    const dx, dy = self:ground_at(mx, my + lift * 30.0 * self.zoom)
+    const d? = self.map:door_near(dx, dy, 0.42)
+    if d ~= nil then
+      const cx, cy = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
+      const global = self.snap.global_light
+      if self.mode ~= renderer.MODE_SIGHT or self.light:sees(self.map, cx + 0.25, cy + 0.25, global)
+         or self.light:sees(self.map, cx - 0.25, cy - 0.25, global) then
+        self.hover_door = d.id
+        return
+      end
+    end
+  end
+end
+
+-- Shift or Ctrl with the wheel turns the controlled tokens (15 degrees; 45 with Shift), as on
+-- Foundry's own canvas.
+local function View:rotate(ui: cui.Context, wheel: float): boolean
+  const mods = ui:key_mods()
+  const shift = mods & cui.MOD_SHIFT ~= 0
+  if not shift and mods & cui.MOD_CTRL == 0 then return false end
+  local any = false
+  const step = shift and 45.0 or 15.0
+  for i = 1, #self.snap.tokens do
+    const t = self.snap.tokens[i]
+    if t.controlled and self:may_move(t) and not t.lock_rotation then
+      any = true
+      local r = t.rotation + (wheel > 0.0 and -step or step)
+      r = math.floor(r / step + 0.5) * step
+      r = r - math.floor(r / 360.0) * 360.0
+      bridge.move_token(t.id, t.x, t.y, r)
+    end
+  end
+  return any
+end
+
+-- One frame of pointer input. `r` is the canvas; coordinates are points from its corner.
+local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, dt: float)
+  const snap = self.snap
+  const mouse = ui:mouse_pos()
+  const mx, my = mouse.x - r.x, mouse.y - r.y
+  const inside = r.hovered or r.pressed
+  const left = r.pressed
+  const right = ui:mouse_down(cui.MOUSE_RIGHT)
+  const middle = ui:mouse_down(cui.MOUSE_MIDDLE)
+  self:hover(mx, my, r.hovered)
+
+  -- Wheel: turn the controlled tokens (with Shift or Ctrl), else zoom toward the pointer.
+  if wheel ~= 0.0 and inside and not self:rotate(ui, wheel) then
+    self.zoom_target = clamp(self.zoom_target * (1.2 ^ wheel), self:min_zoom(), MAX_ZOOM)
+    self.anchor_x, self.anchor_y = self:iso_point(mx, my)
+    self.anchor_px, self.anchor_py = mx, my
+  end
+
+  -- Right and middle buttons: drag to pan (wherever the press starts, and leaving the selection
+  -- alone); a right click without a drag acts.
+  const other = right or middle
+  -- Pressed this frame (also when released again within it).
+  const right_pressed = ui:mouse_clicked(cui.MOUSE_RIGHT)
+  const other_pressed = right_pressed or ui:mouse_clicked(cui.MOUSE_MIDDLE)
+  if other_pressed and r.hovered and self.gesture == IDLE then
+    self.gesture = PRESSED
+    self.button = right_pressed and 2 or 3
+    self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
+    self.pan_vx, self.pan_vy = 0.0, 0.0
+  elseif self.button ~= 1 and self.gesture ~= IDLE then
+    if other then
+      if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
+        self.gesture = PANNING
+      end
+    else
+      if self.gesture == PRESSED and self.button == 2 then self:right_click(mx, my) end
+      self.gesture = IDLE
+    end
+  end
+
+  -- Left button.
+  if r.clicked and not left and self.gesture == IDLE then
+    -- Pressed and released within one frame.
+    self.press_x, self.press_y = mx, my
+    self.press_token = snap.tool == "ruler" and "" or self:token_at(mx, my)
+    self:click(ui, mx, my)
+  elseif left and self.gesture == IDLE and r.hovered then
+    self.gesture = PRESSED
+    self.button = 1
+    self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
+    self.press_token = snap.tool == "ruler" and "" or self:token_at(mx, my)
+    self.pan_vx, self.pan_vy = 0.0, 0.0
+    if snap.tool == "ruler" then self:clear_path() end
+  elseif self.button == 1 and self.gesture ~= IDLE then
+    if left then
+      self:left_drag(mx, my)
+    else
+      self:left_release(ui, mx, my)
+    end
+  end
+
+  -- Panning: the map follows the pointer; released, it glides to a stop.
+  if self.gesture == PANNING then
+    const dx, dy = (mx - self.last_x) / self.zoom, (my - self.last_y) / self.zoom
+    self.cam_x, self.cam_y = self.cam_x - dx, self.cam_y - dy
+    self.zoom_target = self.zoom
+    if dt > 0.0 then
+      const k = math.min(1.0, dt * 20.0)
+      self.pan_vx = self.pan_vx + (-dx / dt - self.pan_vx) * k
+      self.pan_vy = self.pan_vy + (-dy / dt - self.pan_vy) * k
+    end
+  end
+  self.last_x, self.last_y = mx, my
+  if ui:key_pressed(cui.KEY_ESCAPE) then
+    self:clear_path()
+    if self.gesture == DRAGGING_TOKEN or self.gesture == MEASURING then self.gesture = IDLE end
+  end
+end
+
+-- The left button held at (mx, my): a drag measures (ruler), moves a token, or pans.
+local function View:left_drag(mx: float, my: float)
+  const snap = self.snap
+  if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
+    const t? = self:token(self.press_token)
+    if snap.tool == "ruler" then
+      self.gesture = MEASURING
+    elseif t ~= nil and self:may_move(t) and snap.tool == "select" then
+      self.gesture = DRAGGING_TOKEN
+      if not t.controlled then bridge.control_token(t.id, false) end
+    else
+      self.gesture = PANNING
+    end
+  end
+  if self.gesture == MEASURING then
+    const sx, sy = self:ground_at(self.press_x, self.press_y)
+    const cx, cy = model.cell_of(sx, sy)
+    const gx, gy = self:ground_at(mx, my)
+    const ex, ey = model.cell_of(gx, gy)
+    self:plan_ruler(cx, cy, ex, ey)
+  elseif self.gesture == DRAGGING_TOKEN then
+    const t? = self:token(self.press_token)
+    const a? = self.actors[self.press_token]
+    if t ~= nil and a ~= nil then
+      const gx, gy = self:ground_at(mx, my)
+      const ex, ey = self:destination(t, gx, gy)
+      self:plan(t, a.tx, a.ty, ex, ey, snap.unconstrained)
+    end
+  end
+end
+
+-- The left button released at (mx, my): a click, or the end of a token's drag.
+local function View:left_release(ui: cui.Context, mx: float, my: float)
+  if self.gesture == PRESSED then
+    self:click(ui, mx, my)
+  elseif self.gesture == DRAGGING_TOKEN then
+    const t? = self:token(self.press_token)
+    const a? = self.actors[self.press_token]
+    const n = #self.path
+    if t ~= nil and a ~= nil and self.path_ok and n >= 4 then
+      local fx, fy = a.tx, a.ty
+      if n >= 6 then fx, fy = self.path[n - 3], self.path[n - 2] end
+      self:request_move(t, self.path[n - 1], self.path[n], fx, fy)
+    end
+    self:clear_path()
+  end
+  self.gesture = IDLE
+end

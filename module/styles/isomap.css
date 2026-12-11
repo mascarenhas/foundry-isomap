@@ -32,9 +32,19 @@
   text-align: center;
   pointer-events: none;
 }
+/* A failure stays on this one card, whose text can be selected and copied. */
 #isomap-stage > .isomap-message.error {
   border: 1px solid #c9593f;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
+/* The pointer's shape, from what the renderer reports under it. */
+#isomap-stage > canvas[data-cursor="pointer"] { cursor: pointer; }
+#isomap-stage > canvas[data-cursor="grab"] { cursor: grab; }
+#isomap-stage > canvas[data-cursor="grabbing"] { cursor: grabbing; }
+#isomap-stage > canvas[data-cursor="crosshair"] { cursor: crosshair; }
 #isomap-stage > .isomap-message[hidden] {
   display: none;
 }

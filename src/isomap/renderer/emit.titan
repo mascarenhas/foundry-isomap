@@ -1,0 +1,312 @@
+--- Contributor of `isomap.renderer`: what a frame draws, in order. Ground tiles first, then the
+-- pieces in the map's depth order with every figure (and its selection ring) slotted in where
+-- it stands; then the stencil mask and the silhouettes of the figures that pieces hide.
+
+-- Where a figure is probed for tiles hiding it (only for the `occluded` counter: the silhouette
+-- itself is exact), as shares of its width and height.
+local const SAMPLE_X: const {float} = { 0.5, 0.5, 0.5, 0.3, 0.7 }
+local const SAMPLE_Y: const {float} = { 0.2, 0.45, 0.75, 0.55, 0.55 }
+
+-- The pieces' rectangles in the iso plane, remade when a door changes a piece's tile.
+local function Renderer:refresh_pieces()
+  const map = self.map
+  if self.piece_revision == map.revision then return end
+  const sprites = self.layout.sprites
+  const box = self.piece_box
+  for i = 1, #map.pieces do
+    const p = map.pieces[i]
+    const sp = sprites[p.tile]
+    const px, py = map:iso(p.x * 1.0, p.y * 1.0)
+    const left, top = px + sp.ox, py + sp.oy - p.lift
+    box[4 * i - 3], box[4 * i - 2], box[4 * i - 1], box[4 * i] = left, top, left + sp.w, top + sp.h
+  end
+  self.piece_revision = map.revision
+end
+
+local function Renderer:piece_overlaps_figure(i: integer, k: integer): boolean
+  const a, b = self.piece_box, self.fig_box
+  return overlaps(a[4 * i - 3], a[4 * i - 2], a[4 * i - 1], a[4 * i], b[4 * k - 3], b[4 * k - 2], b[4 * k - 1], b[4 * k])
+end
+
+local function Renderer:figures_overlap(j: integer, k: integer): boolean
+  const b = self.fig_box
+  return overlaps(b[4 * j - 3], b[4 * j - 2], b[4 * j - 1], b[4 * j], b[4 * k - 3], b[4 * k - 2], b[4 * k - 1], b[4 * k])
+end
+
+-- The opacity (0 .. 255) of piece `i` at iso-plane point (px, py).
+local function Renderer:piece_alpha(i: integer, px: float, py: float): integer
+  const box = self.piece_box
+  return self.layout:alpha_at(self.map.pieces[i].tile, px - box[4 * i - 3], py - box[4 * i - 2])
+end
+
+-- Whether the opaque pixels of piece `i` cover opaque pixels of figure `k` (on a grid of points
+-- over where their rectangles overlap).
+local function Renderer:covers(i: integer, k: integer, fg: Figure): boolean
+  const a, b = self.piece_box, self.fig_box
+  const x0, y0 = math.max(a[4 * i - 3], b[4 * k - 3]), math.max(a[4 * i - 2], b[4 * k - 2])
+  const x1, y1 = math.min(a[4 * i - 1], b[4 * k - 1]), math.min(a[4 * i], b[4 * k])
+  if x0 >= x1 or y0 >= y1 then return false end
+  for sy = 0, 7 do
+    const py = y0 + (y1 - y0) * (sy + 0.5) / 8.0
+    for sx = 0, 5 do
+      const px = x0 + (x1 - x0) * (sx + 0.5) / 6.0
+      if self:piece_alpha(i, px, py) >= 128 and self:figure_alpha(fg, px, py) >= 128 then return true end
+    end
+  end
+  return false
+end
+
+local function Renderer:item(kind: integer, ref: integer, first: integer)
+  const n = #self.item_kind + 1
+  self.item_kind[n] = kind
+  self.item_ref[n] = ref
+  self.item_first[n] = first
+  self.item_count[n] = self.batch.quads - first
+end
+
+local function Renderer:emit_ground(vx0: float, vy0: float, vx1: float, vy1: float)
+  const map = self.map
+  const sprites = self.layout.sprites
+  const batch = self.batch
+  const flats = map.flats
+  for i = 1, #flats do
+    const fl = flats[i]
+    const sp = sprites[fl.tile]
+    const px, py = map:iso(fl.x * 1.0, fl.y * 1.0)
+    const x0, y0 = px + sp.ox, py + sp.oy - fl.lift
+    const x1, y1 = x0 + sp.w, y0 + sp.h
+    if overlaps(x0, y0, x1, y1, vx0, vy0, vx1, vy1) then
+      const ax, ay = map:ground(x0, y0 + fl.lift)
+      const bx, by = map:ground(x1, y0 + fl.lift)
+      const cx, cy = map:ground(x1, y1 + fl.lift)
+      const dx, dy = map:ground(x0, y1 + fl.lift)
+      batch:quad(0, x0, y0, x1, y1, sp.u0, sp.v0, sp.u1, sp.v1, ax, ay, bx, by, cx, cy, dx, dy, 1.0, 0.0, 0.0, 0.0)
+    end
+  end
+end
+
+-- Where each figure goes in the pieces' depth order (`place`), and how much each piece is cut
+-- away as a whole: the pieces whose opaque pixels cover a selected token fade.
+local function Renderer:place_figures(f: Frame, figures: {Figure})
+  const map = self.map
+  const pieces = map.pieces
+  const st = self.stats
+  const place, low, high = self.place, self.low, self.high
+  const count = #figures
+  for k = 1, count do
+    place[k] = 0
+    low[k] = 0
+    high[k] = #pieces + 1
+  end
+  const fade = math.min(1.0, f.dt * 9.0)
+  for i = 1, #pieces do
+    const p = pieces[i]
+    local want = 1.0
+    for k = 1, count do
+      const fg = figures[k]
+      if p.depth <= fg.x + fg.y then place[k] = i end
+      if self:piece_overlaps_figure(i, k) then
+        if in_front(p, fg.x, fg.y) then
+          if i < high[k] then high[k] = i end
+          if want > CUTAWAY_ALPHA and f.cutaway and fg.selected and p.cutaway and self:covers(i, k, fg) then
+            want = CUTAWAY_ALPHA
+          end
+        elseif i > low[k] then
+          low[k] = i
+        end
+      end
+    end
+    if p.alpha ~= want then
+      p.alpha = p.alpha + (want - p.alpha) * fade
+      if math.abs(p.alpha - want) < 0.01 then p.alpha = want else st.animating = true end
+    end
+    if p.alpha < 0.99 then st.faded = st.faded + 1 end
+  end
+  -- Drawing order: by place, then by depth; equal ones keep the figures' order (stable).
+  const order = self.drawn
+  for k = #order, count + 1, -1 do order[k] = nil end
+  for k = 1, count do
+    if place[k] < low[k] then place[k] = low[k] end
+    if place[k] > high[k] - 1 then place[k] = high[k] - 1 end
+    local j = k
+    const key = figures[k].x + figures[k].y
+    while j > 1 and (place[order[j - 1]] > place[k]
+                     or (place[order[j - 1]] == place[k] and figures[order[j - 1]].x + figures[order[j - 1]].y > key)) do
+      order[j] = order[j - 1]
+      j = j - 1
+    end
+    order[j] = k
+  end
+end
+
+local function Renderer:emit_figure(k: integer, fg: Figure)
+  const map = self.map
+  const batch = self.batch
+  const gx, gy = map:iso(fg.x, fg.y)
+  if fg.ring > 0.0 then
+    const first = batch.quads
+    const sp = self.layout.sprites[self.ring_sprite]
+    const s = fg.ring
+    const left, top = gx + sp.ox * s, gy + sp.oy * s - fg.lift
+    batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y,
+               fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+    self:item(ITEM_RING, k, first)
+  end
+  const first = batch.quads
+  const left, top = gx + fg.ox, gy + fg.oy - fg.lift
+  const s = self.fig_span
+  s.ax, s.ay, s.bx, s.by, s.nx, s.ny = fg.x - 1.0, fg.y + 1.0, fg.x + 1.0, fg.y - 1.0, 0.12, 0.12
+  batch:columns(fg.texture, left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1, fg.v1, s, fg.alpha,
+                fg.unlit and 1.0 or 0.0, 0.0)
+  self.fig_item[k] = #self.item_kind + 1
+  self:item(ITEM_FIGURE, k, first)
+end
+
+-- The ground, the pieces and the figures, in drawing order.
+local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float, vx1: float, vy1: float)
+  const map = self.map
+  const batch = self.batch
+  const blank = f.mode == MODE_BLANK
+  batch:reset()
+  for i = #self.item_kind, 1, -1 do
+    self.item_kind[i], self.item_ref[i], self.item_first[i], self.item_count[i] = nil, nil, nil, nil
+  end
+  const count = #figures
+  for k = 1, count do
+    const fg = figures[k]
+    if fg.selected then
+      batch.eyes[#batch.eyes + 1] = fg.x
+      batch.eyes[#batch.eyes + 1] = fg.y
+    end
+    const gx, gy = map:iso(fg.x, fg.y)
+    const left, top = gx + fg.ox, gy + fg.oy - fg.lift
+    self.fig_box[4 * k - 3], self.fig_box[4 * k - 2], self.fig_box[4 * k - 1], self.fig_box[4 * k] =
+      left, top, left + fg.w, top + fg.h
+    self.fig_item[k] = 0
+  end
+  self:refresh_pieces()
+  if not blank then self:emit_ground(vx0, vy0, vx1, vy1) end
+  self:place_figures(f, figures)
+  const order = self.drawn
+  local next = 1
+  while next <= count and self.place[order[next]] == 0 do
+    self:emit_figure(order[next], figures[order[next]])
+    next = next + 1
+  end
+  if not blank then
+    const pieces = map.pieces
+    const sprites = self.layout.sprites
+    const box = self.piece_box
+    for i = 1, #pieces do
+      const p = pieces[i]
+      const left, top, right, bottom = box[4 * i - 3], box[4 * i - 2], box[4 * i - 1], box[4 * i]
+      if overlaps(left, top, right, bottom, vx0, vy0, vx1, vy1) then
+        const first = batch.quads
+        const sp = sprites[p.tile]
+        const mid = math.max(left, math.min(right, self.splits[i]))
+        const cut = p.cutaway and 1.0 or 0.0
+        batch:columns(0, left, mid, top, bottom, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.left_spans[i], p.alpha, 0.0,
+                      cut)
+        batch:columns(0, mid, right, top, bottom, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.right_spans[i], p.alpha,
+                      0.0, cut)
+        self:item(ITEM_PIECE, i, first)
+        self.stats.pieces = self.stats.pieces + 1
+      end
+      while next <= count and self.place[order[next]] == i do
+        self:emit_figure(order[next], figures[order[next]])
+        next = next + 1
+      end
+    end
+  end
+  while next <= count do
+    self:emit_figure(order[next], figures[order[next]])
+    next = next + 1
+  end
+  self.main_last = batch.runs
+end
+
+-- Whether a piece drawn after figure `k` hides some of its probe points (the `occluded` counter).
+local function Renderer:probe_hidden(k: integer, fg: Figure): boolean
+  const b = self.fig_box
+  const left, top = b[4 * k - 3], b[4 * k - 2]
+  for n = 1, #SAMPLE_X do
+    const qx, qy = left + fg.w * SAMPLE_X[n], top + fg.h * SAMPLE_Y[n]
+    if self:figure_alpha(fg, qx, qy) >= 128 then
+      for m = self.fig_item[k] + 1, #self.item_kind do
+        if self.item_kind[m] == ITEM_PIECE then
+          const i = self.item_ref[m]
+          if self.map.pieces[i].alpha >= OCCLUDER_ALPHA and self:piece_alpha(i, qx, qy) >= 128 then return true end
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- The stencil mask and the silhouettes: for every figure that a piece drawn after it overlaps,
+-- the mask redraws, in drawing order from the first such figure, the figures (reference 0 where
+-- they are opaque) and the opaque pixels of the pieces (reference 1) that overlap such figures;
+-- the silhouettes then draw where the mask is 1.
+local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
+  const batch = self.batch
+  self.mask_first, self.mask_last, self.sil_first, self.sil_last = 1, 0, 1, 0
+  if f.mode == MODE_BLANK then return end
+  const count = #figures
+  const candidate = self.candidate
+  for k = 1, count do candidate[k] = false end
+  const items = #self.item_kind
+  local first_item = items + 1
+  for n = 1, items do
+    if self.item_kind[n] == ITEM_PIECE then
+      const i = self.item_ref[n]
+      if self.map.pieces[i].alpha >= OCCLUDER_ALPHA then
+        for k = 1, count do
+          const at = self.fig_item[k]
+          if not candidate[k] and at > 0 and at < n and figures[k].alpha > 0.0 and self:piece_overlaps_figure(i, k) then
+            candidate[k] = true
+            if at < first_item then first_item = at end
+          end
+        end
+      end
+    end
+  end
+  if first_item > items then return end
+  const near_candidate = function (kind: integer, ref: integer): boolean
+    for k = 1, count do
+      if candidate[k] then
+        if kind == ITEM_PIECE and self:piece_overlaps_figure(ref, k) then return true end
+        if kind == ITEM_FIGURE and self:figures_overlap(ref, k) then return true end
+      end
+    end
+    return false
+  end
+  batch:new_section()
+  self.mask_first = batch.runs + 1
+  for n = first_item, items do
+    const kind, ref = self.item_kind[n], self.item_ref[n]
+    local stencil = -1
+    local texture = 0
+    if kind == ITEM_FIGURE and near_candidate(kind, ref) then
+      stencil, texture = 0, figures[ref].texture
+    elseif kind == ITEM_PIECE and self.map.pieces[ref].alpha >= OCCLUDER_ALPHA and near_candidate(kind, ref) then
+      stencil = 1
+    end
+    if stencil >= 0 then
+      for q = self.item_first[n], self.item_first[n] + self.item_count[n] - 1 do batch:copy(q, texture, stencil) end
+    end
+  end
+  self.mask_last = batch.runs
+  batch:new_section()
+  self.sil_first = batch.runs + 1
+  const st = self.stats
+  for k = 1, count do
+    if candidate[k] then
+      const fg = figures[k]
+      const b = self.fig_box
+      batch:quad(fg.texture, b[4 * k - 3], b[4 * k - 2], b[4 * k - 1], b[4 * k], fg.u0, fg.v0, fg.u1, fg.v1, fg.r, fg.g,
+                 fg.r, fg.g, fg.r, fg.g, fg.r, fg.g, fg.b, 0.9, 0.0, 0.0)
+      if self:probe_hidden(k, fg) then st.occluded = st.occluded + 1 end
+    end
+  end
+  self.sil_last = batch.runs
+end

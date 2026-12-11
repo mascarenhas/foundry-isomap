@@ -1,0 +1,120 @@
+--- Contributor of `main`: what the page learns of each frame (the projection, and what the frame
+-- shows), published only when it changed.
+
+-- What was published last.
+local record Report
+  last_view: string
+  last_stats: string
+  -- The values the stats were made from.
+  cam_x: float
+  cam_y: float
+  zoom: float
+  width: float
+  height: float
+  mode: integer
+  viewers: integer
+  figures: integer
+  hover_token: string
+  hover_door: string
+  path_points: integer
+  path_label: string
+  path_ok: boolean
+  gesture: integer
+  map_revision: integer
+  memory_revision: integer
+  memory_saved: integer
+  animating: boolean
+  tool: string
+  quads: integer
+  occluded: integer
+  faded: integer
+end
+
+local function new_report(): Report
+  return Report { last_view = "", last_stats = "", cam_x = 0.0, cam_y = 0.0, zoom = 0.0, width = 0.0, height = 0.0,
+                  mode = -1, viewers = -1, figures = -1, hover_token = "", hover_door = "", path_points = -1,
+                  path_label = "", path_ok = false, gesture = -1, map_revision = -1, memory_revision = -1,
+                  memory_saved = -1, animating = false, tool = "", quads = -1, occluded = -1, faded = -1 }
+end
+
+-- Whether anything the page is told about changed since the last report (and remembers it).
+local function View:report_changed(sc: renderer.Renderer): boolean
+  const r = self.report
+  const st = sc.stats
+  if r.cam_x == self.cam_x and r.cam_y == self.cam_y and r.zoom == self.zoom and r.width == self.width
+     and r.height == self.height and r.mode == self.mode and r.viewers == self.viewers and r.figures == #self.figures
+     and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.path_points == #self.path
+     and r.path_label == self.path_label and r.path_ok == self.path_ok and r.gesture == self.gesture
+     and r.map_revision == self.map.revision and r.memory_revision == self.memory.revision
+     and r.memory_saved == self.memory_saved and r.animating == self.animating and r.tool == self.snap.tool
+     and r.quads == st.quads and r.occluded == st.occluded and r.faded == st.faded and not self.stale then
+    return false
+  end
+  r.cam_x, r.cam_y, r.zoom, r.width, r.height = self.cam_x, self.cam_y, self.zoom, self.width, self.height
+  r.mode, r.viewers, r.figures = self.mode, self.viewers, #self.figures
+  r.hover_token, r.hover_door, r.path_points, r.path_label = self.hover_token, self.hover_door, #self.path, self.path_label
+  r.path_ok, r.gesture, r.map_revision = self.path_ok, self.gesture, self.map.revision
+  r.memory_revision, r.memory_saved, r.animating, r.tool = self.memory.revision, self.memory_saved, self.animating,
+                                                          self.snap.tool
+  r.quads, r.occluded, r.faded = st.quads, st.occluded, st.faded
+  return true
+end
+
+local function mode_name(mode: integer): string
+  if mode == renderer.MODE_FULL then return "full" end
+  if mode == renderer.MODE_SIGHT then return "sight" end
+  return "blank"
+end
+
+-- Tells the page what changed.
+local function View:report_state()
+  const sc? = self.scene
+  if sc == nil or not self:report_changed(sc) then return end
+  const m = self.map
+  const view = strings.format('{"camX":%.3f,"camY":%.3f,"zoom":%.5f,"width":%.1f,"height":%.1f,"halfW":%.2f,"halfH":%.2f}',
+                              self.cam_x, self.cam_y, self.zoom, self.width, self.height, m.half_w, m.half_h)
+  if view ~= self.report.last_view then
+    self.report.last_view = view
+    bridge.publish("view", view)
+  end
+  -- The tokens shown, in id order (the snapshot's order is Foundry's).
+  const shown: {string} = {}
+  for k = 1, #self.figure_ids do shown[k] = self.figure_ids[k] end
+  for i = 2, #shown do
+    const id = shown[i]
+    local j = i
+    while j > 1 and shown[j - 1] > id do
+      shown[j] = shown[j - 1]
+      j = j - 1
+    end
+    shown[j] = id
+  end
+  const doors: {string: value} = {}
+  for i = 1, #m.doors do doors[m.doors[i].id] = m.doors[i].state end
+  local moving = false
+  for _, a in iteration.pairs(self.actors) do
+    if a.moving then
+      moving = true
+      break
+    end
+  end
+  if self.memory_counted ~= self.memory.revision then
+    self.memory_counted = self.memory.revision
+    self.memory_count = self.memory:count()
+  end
+  const st = sc.stats
+  const fields: {string: value} = {
+    ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,
+    ["mode"] = mode_name(self.mode), ["viewers"] = self.viewers, ["owned"] = self.owned_count,
+    ["controlled"] = self.controlled_count, ["shown"] = shown, ["doors"] = doors, ["faded"] = st.faded,
+    ["occluded"] = st.occluded, ["dropped"] = st.dropped, ["pieces"] = st.pieces, ["quads"] = st.quads,
+    ["tool"] = self.snap.tool, ["path"] = self.path_label, ["pathOk"] = self.path_ok,
+    ["pathPoints"] = #self.path // 2, ["hoverToken"] = self.hover_token, ["hoverDoor"] = self.hover_door,
+    ["hoverCell"] = self.hover_x >= 0, ["gesture"] = self.gesture, ["moving"] = moving,
+    ["settled"] = not self.animating }
+  const stats = json.encode(fields)
+  if stats ~= self.report.last_stats then
+    self.report.last_stats = stats
+    bridge.publish("stats", stats)
+  end
+end

@@ -1,0 +1,226 @@
+--- Contributor of `isomap.renderer`: the sprite batch, and where upright pieces are lit.
+--
+-- The batch holds quads in drawing order, in chunks of `MAX_QUADS` (one vertex buffer each, as
+-- many as a frame needs up to `MAX_CHUNKS`), split into runs that share a texture, a chunk and a
+-- stencil reference. Sections (`new_section`) start runs that never merge with earlier ones:
+-- the picture, the stencil mask and the silhouettes are drawn as separate ranges of runs.
+
+local const MAX_QUADS: integer = 16384
+local const MAX_CHUNKS: integer = 16
+local const SPRITE_FLOATS: integer = 9
+local const QUAD_FLOATS: integer = 36
+
+-- Ground mapping of an upright sprite's columns: iso x -> ground point along segment A -> B
+-- (by iso x), offset by (nx, ny).
+local record Span
+  ax: float
+  ay: float
+  bx: float
+  by: float
+  nx: float
+  ny: float
+end
+
+local function span(ax: float, ay: float, bx: float, by: float, nx: float, ny: float): Span
+  return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny }
+end
+
+local function Span:at(x: float, half_w: float): (float, float)
+  const xa = (self.ax - self.ay) * half_w
+  const xb = (self.bx - self.by) * half_w
+  local t = 0.0
+  -- Clamped: where pieces overlap past a corner, their columns stay lit like the corner.
+  if xb ~= xa then t = math.max(0.0, math.min(1.0, (x - xa) / (xb - xa))) end
+  return self.ax + (self.bx - self.ax) * t + self.nx, self.ay + (self.by - self.ay) * t + self.ny
+end
+
+local const EDGE: float = 0.1
+
+-- The base line along which a piece's columns are lit, and where its two halves split.
+local function piece_spans(p: model.Piece, half_w: float): (Span, Span, float)
+  const x, y = p.x * 1.0, p.y * 1.0
+  const k = p.kind
+  const far = 1.0e9
+  if k == model.WALL_S then
+    const s = span(x - 0.5, y - 0.5, x + 0.5, y - 0.5, 0.0, EDGE)
+    return s, s, far
+  end
+  if k == model.WALL_E then
+    const s = span(x - 0.5, y + 0.5, x - 0.5, y - 0.5, EDGE, 0.0)
+    return s, s, far
+  end
+  if k == model.WALL_N then
+    const s = span(x - 0.5, y + 0.5, x + 0.5, y + 0.5, 0.0, -EDGE)
+    return s, s, far
+  end
+  if k == model.WALL_W then
+    const s = span(x + 0.5, y + 0.5, x + 0.5, y - 0.5, -EDGE, 0.0)
+    return s, s, far
+  end
+  if k == model.CORNER_S then
+    return span(x - 0.5, y + 0.5, x - 0.5, y - 0.5, EDGE, 0.0), span(x - 0.5, y - 0.5, x + 0.5, y - 0.5, 0.0, EDGE),
+           (x - y) * half_w
+  end
+  if k == model.CORNER_N then
+    return span(x - 0.5, y + 0.5, x + 0.5, y + 0.5, 0.0, -EDGE), span(x + 0.5, y + 0.5, x + 0.5, y - 0.5, -EDGE, 0.0),
+           (x - y) * half_w
+  end
+  if k == model.COLUMN_TOP then
+    const c = span(x - 0.38, y - 0.38, x - 0.38, y - 0.38, 0.0, 0.0)
+    return c, c, far
+  end
+  if k == model.COLUMN_LEFT then
+    const c = span(x - 0.38, y + 0.38, x - 0.38, y + 0.38, 0.0, 0.0)
+    return c, c, far
+  end
+  if k == model.COLUMN_RIGHT then
+    const c = span(x + 0.38, y - 0.38, x + 0.38, y - 0.38, 0.0, 0.0)
+    return c, c, far
+  end
+  -- Props and pillars: the horizontal screen line through the anchor, moved toward the viewer
+  -- past the prop's own light-blocking box, which is dark inside.
+  const b = span(x - 1.0, y + 1.0, x + 1.0, y - 1.0, 0.45, 0.45)
+  return b, b, far
+end
+
+-- Whether piece `p` stands in front of a figure at ground point (px, py).
+local function in_front(p: model.Piece, px: float, py: float): boolean
+  const x, y = p.x * 1.0, p.y * 1.0
+  const k = p.kind
+  if k == model.WALL_S then return py < y - 0.5 end
+  if k == model.WALL_E then return px < x - 0.5 end
+  if k == model.WALL_N then return py < y + 0.5 end
+  if k == model.WALL_W then return px < x + 0.5 end
+  if k == model.CORNER_S then return py < y - 0.5 or px < x - 0.5 end
+  if k == model.CORNER_N then return py < y + 0.5 and px < x + 0.5 end
+  if k == model.COLUMN_TOP then return px + py < x + y - 1.0 end
+  return px + py < x + y
+end
+
+local function overlaps(ax0: float, ay0: float, ax1: float, ay1: float, bx0: float, by0: float, bx1: float,
+                        by1: float): boolean
+  return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
+end
+
+local record Batch
+  -- Staging, one per chunk (the renderer's: they live from frame to frame).
+  local const chunks: {gpu.Floats}
+  local const half_w: float
+  -- The selected tokens' ground points (x, y pairs): where cutaway is measured from.
+  local const eyes: {float}
+  quads: integer
+  dropped: integer
+  const run_texture: {integer}
+  const run_first: {integer}
+  const run_ref: {integer}
+  runs: integer
+  -- Runs up to this one belong to an earlier section.
+  local sealed: integer
+end
+
+local function Batch:reset()
+  self.quads = 0
+  self.dropped = 0
+  self.runs = 0
+  self.sealed = 0
+  const eyes = self.eyes
+  for i = #eyes, 1, -1 do eyes[i] = nil end
+end
+
+--- Starts a new section: the next quad opens a run of its own.
+local function Batch:new_section()
+  self.sealed = self.runs
+end
+
+-- The chunk quad `q` is in (1-based), and its first float there.
+local function chunk_of(q: integer): (integer, integer)
+  return q // MAX_QUADS + 1, (q % MAX_QUADS) * QUAD_FLOATS
+end
+
+local function Batch:use(texture: integer, ref: integer)
+  const r = self.runs
+  if r > self.sealed and self.run_texture[r] == texture and self.run_ref[r] == ref and self.quads % MAX_QUADS ~= 0 then
+    return
+  end
+  self.runs = r + 1
+  self.run_texture[r + 1] = texture
+  self.run_ref[r + 1] = ref
+  self.run_first[r + 1] = self.quads
+end
+
+-- Room for one more quad: the chunk it goes in, and its first float; nil when the batch is full.
+local function Batch:slot(): (gpu.Floats?, integer)
+  if self.quads >= MAX_QUADS * MAX_CHUNKS then
+    self.dropped = self.dropped + 1
+    return nil, 0
+  end
+  const c, i = chunk_of(self.quads)
+  local d? = self.chunks[c]
+  if d == nil then
+    const made = gpu.floats(MAX_QUADS * QUAD_FLOATS)
+    self.chunks[c] = made
+    d = made
+  end
+  return d, i
+end
+
+-- One axis-aligned quad of texture `texture`: iso rectangle (x0, y0)-(x1, y1), texture rectangle,
+-- the ground points of the top-left, top-right, bottom-right and bottom-left corners, opacity,
+-- unlit share, and the cutaway share of its left and right edges.
+local function Batch:quad(texture: integer, x0: float, y0: float, x1: float, y1: float, u0: float, v0: float,
+                          u1: float, v1: float, g1x: float, g1y: float, g2x: float, g2y: float, g3x: float,
+                          g3y: float, g4x: float, g4y: float, a: float, e: float, c_left: float, c_right: float)
+  self:use(texture, 0)
+  const d?, i = self:slot()
+  if d == nil then return end
+  d:set4(i, x0, y0, u0, v0)
+  d:set4(i + 4, g1x, g1y, a, e)
+  d:set(i + 8, c_left)
+  d:set4(i + 9, x1, y0, u1, v0)
+  d:set4(i + 13, g2x, g2y, a, e)
+  d:set(i + 17, c_right)
+  d:set4(i + 18, x1, y1, u1, v1)
+  d:set4(i + 22, g3x, g3y, a, e)
+  d:set(i + 26, c_right)
+  d:set4(i + 27, x0, y1, u0, v1)
+  d:set4(i + 31, g4x, g4y, a, e)
+  d:set(i + 35, c_left)
+  self.quads = self.quads + 1
+end
+
+-- Appends a copy of quad `q` (of texture `texture`) with stencil reference `ref`.
+local function Batch:copy(q: integer, texture: integer, ref: integer)
+  self:use(texture, ref)
+  const d?, i = self:slot()
+  if d == nil then return end
+  const sc, si = chunk_of(q)
+  const s = self.chunks[sc]
+  for k = 0, QUAD_FLOATS - 1 do d:set(i + k, s:get(si + k)) end
+  self.quads = self.quads + 1
+end
+
+-- How much of the cutaway applies at ground point (x, y): 1 near a selected token, 0 far from all.
+local function Batch:near(x: float, y: float): float
+  local best = 1.0e18
+  const eyes = self.eyes
+  for i = 1, #eyes, 2 do
+    const dx, dy = x - eyes[i], y - eyes[i + 1]
+    best = math.min(best, dx * dx + dy * dy)
+  end
+  const t = math.max(0.0, math.min(1.0, (math.sqrt(best) - CUTAWAY_NEAR) / (CUTAWAY_FAR - CUTAWAY_NEAR)))
+  return 1.0 - t * t * (3.0 - 2.0 * t)
+end
+
+-- The columns x0 .. x1 of an upright sprite, lit along `s`; `cut` is its cutaway share.
+local function Batch:columns(texture: integer, x0: float, x1: float, top: float, bottom: float, left: float,
+                             width: float, u0: float, v0: float, u1: float, v1: float, s: Span, a: float, unlit: float,
+                             cut: float)
+  if x1 <= x0 then return end
+  const ua = u0 + (u1 - u0) * ((x0 - left) / width)
+  const ub = u0 + (u1 - u0) * ((x1 - left) / width)
+  const gax, gay = s:at(x0, self.half_w)
+  const gbx, gby = s:at(x1, self.half_w)
+  local ca, cb = 0.0, 0.0
+  if cut > 0.0 and #self.eyes > 0 then ca, cb = cut * self:near(gax, gay), cut * self:near(gbx, gby) end
+  self:quad(texture, x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, ca, cb)
+end

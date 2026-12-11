@@ -9,17 +9,23 @@ import {
 import { accelerationNotice, currentStage, onMoveKey, probeWebGL2, showScene } from "./stage.mjs";
 import { addSpritesheetField, spritesheetOf } from "./token-config.mjs";
 
+/** The movement keybindings: the direction each steps, and its default keys (editable). */
 const MOVE_KEYS = {
   moveUp: ["up", ["ArrowUp", "KeyW", "Numpad8"]],
   moveDown: ["down", ["ArrowDown", "KeyS", "Numpad2"]],
   moveLeft: ["left", ["ArrowLeft", "KeyA", "Numpad4"]],
   moveRight: ["right", ["ArrowRight", "KeyD", "Numpad6"]],
+  moveUpLeft: ["up-left", ["Numpad7"]],
+  moveUpRight: ["up-right", ["Numpad9"]],
+  moveDownLeft: ["down-left", ["Numpad1"]],
+  moveDownRight: ["down-right", ["Numpad3"]],
 };
 
 Hooks.once("init", () => {
   game.settings.register(MODULE_ID, "flicker", {
     name: "ISOMAP.Settings.Flicker.Name", hint: "ISOMAP.Settings.Flicker.Hint",
     scope: "client", config: true, type: Boolean, default: true,
+    onChange: () => currentStage()?.bridge?.changed("setting"),
   });
   game.settings.register(MODULE_ID, "cutaway", {
     name: "ISOMAP.Settings.Cutaway.Name", hint: "ISOMAP.Settings.Cutaway.Hint",
@@ -31,13 +37,24 @@ Hooks.once("init", () => {
   for (const [action, [direction, keys]] of Object.entries(MOVE_KEYS)) {
     game.keybindings.register(MODULE_ID, action, {
       name: `ISOMAP.Keys.${action}`,
-      uneditable: keys.map(key => ({ key })),
+      editable: keys.map(key => ({ key })),
       onDown: context => onMoveKey(direction, context),
       onUp: context => onMoveKey(direction, context),
       repeat: true,
       precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
     });
   }
+  game.keybindings.register(MODULE_ID, "fitView", {
+    name: "ISOMAP.Keys.fitView",
+    editable: [{ key: "Digit0" }, { key: "Home" }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage) return false;
+      stage.fitView();
+      return true;
+    },
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
   registerCreationGuards();
   game.modules.get(MODULE_ID).api = {
     /** The mounted stage (its `state` is the renderer's last report), or null. */
@@ -62,7 +79,7 @@ Hooks.on("canvasReady", () => {
 });
 Hooks.on("canvasTearDown", () => showScene(null, null));
 
-Hooks.on("getSceneControlButtons", filterControls);
+Hooks.on("getSceneControlButtons", controls => filterControls(controls, () => currentStage()?.fitView()));
 
 for (const name of ["renderSceneConfig", "renderLevelConfig"]) Hooks.on(name, enhanceBackgroundField);
 for (const name of ["renderTokenConfig", "renderPrototypeTokenConfig"]) Hooks.on(name, addSpritesheetField);

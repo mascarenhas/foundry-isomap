@@ -1,0 +1,283 @@
+--- Contributor of `isomap.renderer`: the shaders and their vertex layouts.
+--
+-- Colors: atlas texels are sRGB-encoded and premultiplied in that encoding (`png` decodes so).
+-- Light is linear: the ground-space maps hold linear light, which adds up as light does. A
+-- sprite's texel is un-premultiplied, decoded to linear, lit, encoded again and premultiplied
+-- by its final coverage, then blended over the picture (`a * Cf * Lf + (1 - a) * picture`), so
+-- that each layer is lit by its own light and coverage counts once.
+
+-- The per-frame uniform block: u_view = iso-plane point at the center (x, y) and clip units per
+-- iso pixel (x, y); u_world = 1 / map columns, 1 / map rows, time, 1 when flames flicker;
+-- u_tile = half a cell's diamond in iso pixels (x, y), how far pieces are cut away (0: not), the
+-- opacity of a cut-away piece; u_memory = the light of unseen ground for a Gamemaster, of
+-- explored ground, both in display terms (0 .. 1, decoded in the shader).
+local const VIEW: gpu.UniformLayout = gpu.uniform_block("View", { gpu.field("u_view", gpu.UNIFORM_VEC4),
+                                                                  gpu.field("u_world", gpu.UNIFORM_VEC4),
+                                                                  gpu.field("u_tile", gpu.UNIFORM_VEC4),
+                                                                  gpu.field("u_memory", gpu.UNIFORM_VEC4) })
+local const VIEW_BLOCK: string = VIEW.glsl
+
+local const COLOR: string = [[
+vec3 to_linear(vec3 c) {
+  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+vec3 to_srgb(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+float flicker(float t, float phase) {
+  return 0.92 + 0.05 * sin(t * 11.3 + phase) + 0.03 * sin(t * 23.7 + phase * 2.1);
+}
+]]
+
+local const SPRITE_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_uv;
+in vec2 a_ground;
+in vec3 a_params;
+out vec2 v_uv;
+out vec2 v_light;
+out vec2 v_behind;
+out vec3 v_params;
+void main() {
+  v_uv = a_uv;
+  v_light = (a_ground + 0.5) * u_world.xy;
+  // The ground point this vertex covers on screen: what the sprite hides there.
+  vec2 t = a_pos / u_tile.xy;
+  v_behind = (vec2(t.x + t.y, t.y - t.x) * 0.5 + 0.5) * u_world.xy;
+  v_params = a_params;
+  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+-- v_params: opacity, unlit share, cutaway share. A piece that may be cut away fades where the
+-- ground it hides is seen and lit (the alpha of the seen-light map), down to the cut-away
+-- opacity; the whole-piece fade and this one are the same cutaway, so the lower of the two
+-- applies (never their product).
+local const SPRITE_COMMON: string = VIEW_BLOCK .. COLOR .. [[
+in vec2 v_uv;
+in vec2 v_light;
+in vec2 v_behind;
+in vec3 v_params;
+out vec4 frag;
+float opacity() {
+  float cut = v_params.z * u_tile.z * texture(u_seen, v_behind).a;
+  return min(v_params.x, mix(1.0, u_tile.w, cut));
+}
+]]
+
+local const SPRITE_FS: string = "uniform sampler2D u_atlas;\nuniform sampler2D u_light;\nuniform sampler2D u_seen;\n"
+                                .. SPRITE_COMMON .. [[
+void main() {
+  vec4 t = texture(u_atlas, v_uv);
+  float a = t.a * opacity();
+  vec3 c = to_linear(t.rgb / max(t.a, 1.0 / 255.0));
+  vec3 l = mix(texture(u_light, v_light).rgb, vec3(1.0), v_params.y);
+  frag = vec4(to_srgb(c * l) * a, a);
+}
+]]
+
+-- Stencil masks (no color): a figure's opaque pixels, and an occluding piece's.
+local const MASK_FIGURE_FS: string = [[
+uniform sampler2D u_atlas;
+in vec2 v_uv;
+out vec4 frag;
+void main() {
+  if (texture(u_atlas, v_uv).a < 0.5) discard;
+  frag = vec4(0.0);
+}
+]]
+
+local const MASK_PIECE_FS: string = "uniform sampler2D u_atlas;\nuniform sampler2D u_seen;\n" .. SPRITE_COMMON .. [[
+void main() {
+  if (texture(u_atlas, v_uv).a * opacity() < 0.55) discard;
+  frag = vec4(0.0);
+}
+]]
+
+local const SILHOUETTE_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_uv;
+in vec4 a_color;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+  v_uv = a_uv;
+  v_color = a_color;
+  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+-- A translucent fill with a brighter rim just inside the sprite's outline (drawn only where the
+-- stencil says a piece hides the figure).
+local const SILHOUETTE_FS: string = [[
+uniform sampler2D u_atlas;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 frag;
+void main() {
+  vec2 d = 1.6 / vec2(textureSize(u_atlas, 0));
+  float a = texture(u_atlas, v_uv).a;
+  float inner = min(min(texture(u_atlas, v_uv + vec2(d.x, 0.0)).a, texture(u_atlas, v_uv - vec2(d.x, 0.0)).a),
+                    min(texture(u_atlas, v_uv + vec2(0.0, d.y)).a, texture(u_atlas, v_uv - vec2(0.0, d.y)).a));
+  float k = clamp(0.4 * a + 0.6 * max(a - inner, 0.0), 0.0, 1.0) * v_color.a;
+  frag = vec4(v_color.rgb * k, k);
+}
+]]
+
+local const FULLSCREEN_VS: string = [[
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+-- Light seen: the lightmap where a viewer has line of sight. Elsewhere: a dim cool light on
+-- ground the user's tokens have explored, a fainter one for a Gamemaster on the rest, and for a
+-- player black, exactly the picture's background, so that nothing of the unexplored map shows,
+-- not even its outline. Alpha: how well a viewer sees that ground (in sight, and lit), which
+-- drives the cutaway.
+local const SEEN_FS: string = VIEW_BLOCK .. [[
+uniform sampler2D u_light;
+uniform sampler2D u_sight;
+uniform sampler2D u_explored;
+out vec4 frag;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float s = texelFetch(u_sight, p, 0).r;
+  vec3 l = texelFetch(u_light, p, 0).rgb;
+  float e = texture(u_explored, gl_FragCoord.xy / vec2(textureSize(u_light, 0))).r;
+  float level = max(u_memory.x, smoothstep(0.1, 0.9, e) * u_memory.y);
+  vec3 remembered = vec3(0.72, 0.8, 1.0) * pow(level, 2.2);
+  frag = vec4(max(l * s, remembered), s * smoothstep(0.002, 0.07, max(l.r, max(l.g, l.b))));
+}
+]]
+
+local const FAN_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_center;
+in vec3 a_color;
+in float a_radius;
+in vec2 a_dir;
+in float a_cone;
+in float a_atten;
+in float a_seed;
+in float a_phase;
+out vec2 v_pos;
+out vec2 v_center;
+out vec3 v_color;
+out float v_radius;
+out vec2 v_dir;
+out float v_cone;
+out float v_atten;
+out float v_seed;
+out float v_phase;
+void main() {
+  v_pos = a_pos;
+  v_center = a_center;
+  v_color = a_color;
+  v_radius = a_radius;
+  v_dir = a_dir;
+  v_cone = a_cone;
+  v_atten = a_atten;
+  v_seed = a_seed;
+  v_phase = a_phase;
+  gl_Position = vec4((a_pos + 0.5) * u_world.xy * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+local const FAN_COMMON: string = VIEW_BLOCK .. COLOR .. [[
+in vec2 v_pos;
+in vec2 v_center;
+in vec3 v_color;
+in float v_radius;
+in vec2 v_dir;
+in float v_cone;
+in float v_atten;
+in float v_seed;
+in float v_phase;
+out vec4 frag;
+float cone(vec2 d, float len) {
+  if (v_cone < -1.5 || len < 0.0001) return 1.0;
+  return smoothstep(v_cone - 0.03, v_cone + 0.03, dot(d / len, v_dir));
+}
+// The fans of one light's samples add up in an 8-bit target: each rounds up or down at random
+// (differently per fan), so that their sum has fine noise instead of bands.
+float dither() {
+  return (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + v_seed * 43.17) * 43758.5453) - 0.5) / 255.0;
+}
+]]
+
+-- A light: brightest at its center, fading over the last `atten` share of its radius; a map
+-- light's flame flickers (a viewer's own range, phase < -100, does not).
+local const LIGHT_FAN_FS: string = FAN_COMMON .. [[
+void main() {
+  vec2 d = v_pos - v_center;
+  float len = length(d);
+  float f = clamp((1.0 - len / max(v_radius, 0.0001)) / max(v_atten, 0.001), 0.0, 1.0);
+  float k = (u_world.w > 0.5 && v_phase > -100.0) ? flicker(u_world.z, v_phase) : 1.0;
+  frag = vec4(v_color * (k * f * (2.0 - f)) * cone(d, len) + dither(), 1.0);
+}
+]]
+
+-- Line of sight: everything inside the polygon and the sight angle, as this sample's share.
+local const SIGHT_FAN_FS: string = FAN_COMMON .. "const float SHARE = 1.0 / " .. lighting.SIGHT_SAMPLES .. ".0;\n" .. [[
+void main() {
+  vec2 d = v_pos - v_center;
+  frag = vec4(vec3(cone(d, length(d)) * SHARE + dither()), 1.0);
+}
+]]
+
+-- A flame's halo: a quad around the flame, its size and brightness flickering with it.
+local const GLOW_VS: string = VIEW_BLOCK .. COLOR .. [[
+in vec2 a_center;
+in vec2 a_local;
+in vec3 a_color;
+in float a_size;
+in float a_phase;
+out vec2 v_local;
+out vec3 v_color;
+void main() {
+  float k = u_world.w > 0.5 ? flicker(u_world.z, a_phase) : 1.0;
+  vec2 p = a_center + a_local * (34.0 + 6.0 * k) * a_size * vec2(1.0, 0.8);
+  v_local = a_local;
+  v_color = a_color * 0.55 * k;
+  gl_Position = vec4((p - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+local const GLOW_FS: string = [[
+in vec2 v_local;
+in vec3 v_color;
+out vec4 frag;
+void main() {
+  float r2 = dot(v_local, v_local);
+  float f = exp(-r2 * 4.0) * clamp(1.0 - r2, 0.0, 1.0);
+  frag = vec4(v_color * f, 1.0);
+}
+]]
+
+local function sprite_layout(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_ground", gpu.ATTR_FLOAT2), gpu.attr("a_params", gpu.ATTR_FLOAT3) })
+end
+
+-- The same vertices read as position, texture coordinates and a color.
+local function silhouette_layout(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_color", gpu.ATTR_FLOAT4), gpu.attr("a_unused", gpu.ATTR_FLOAT) })
+end
+
+local function fan_layout(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_center", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_color", gpu.ATTR_FLOAT3), gpu.attr("a_radius", gpu.ATTR_FLOAT),
+                              gpu.attr("a_dir", gpu.ATTR_FLOAT2), gpu.attr("a_cone", gpu.ATTR_FLOAT),
+                              gpu.attr("a_atten", gpu.ATTR_FLOAT), gpu.attr("a_seed", gpu.ATTR_FLOAT),
+                              gpu.attr("a_phase", gpu.ATTR_FLOAT) })
+end
+
+local function glow_layout(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_center", gpu.ATTR_FLOAT2), gpu.attr("a_local", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_color", gpu.ATTR_FLOAT3), gpu.attr("a_size", gpu.ATTR_FLOAT),
+                              gpu.attr("a_phase", gpu.ATTR_FLOAT) })
+end

@@ -5,6 +5,8 @@ export const MODULE_ID = "foundry-isomap";
 
 /** Scene controls that work on an isometric Scene. The map bundle defines everything else. */
 const KEPT_CONTROLS = new Set(["tokens"]);
+/** The tools of the token controls that work on an isometric Scene. */
+const KEPT_TOOLS = new Set(["select", "ruler", "unconstrainedMovement"]);
 
 /** Documents an isometric Scene does not take: its walls, lights and regions come from the bundle. */
 const BLOCKED_DOCUMENTS = ["Wall", "AmbientLight", "Region"];
@@ -48,21 +50,41 @@ export function isIsometric(scene) {
   return sceneBundle(scene) !== null;
 }
 
-/** Leaves only the controls that work on an isometric Scene (`getSceneControlButtons`). */
-export function filterControls(controls) {
+/**
+ * Leaves only the controls and tools that work on an isometric Scene, and adds one that shows the
+ * whole map (`getSceneControlButtons`). `fitView` shows it.
+ */
+export function filterControls(controls, fitView) {
   if (!isIsometric(canvas.scene)) return;
   for (const name of Object.keys(controls)) {
     if (!KEPT_CONTROLS.has(name)) delete controls[name];
   }
+  const tools = controls.tokens?.tools;
+  if (!tools) return;
+  for (const name of Object.keys(tools)) {
+    if (!KEPT_TOOLS.has(name)) delete tools[name];
+  }
+  tools.isomapFit = {
+    name: "isomapFit", order: 100, title: "ISOMAP.FitView", icon: "fa-solid fa-magnifying-glass-minus", button: true,
+    onChange: () => fitView(),
+  };
 }
 
 /** Refuses the documents the bundle defines (`preCreate<Document>` hooks). */
 export function registerCreationGuards() {
+  // One warning for a burst of refused documents (a paste of many walls, say).
+  let warned = "";
+  let warnedAt = 0;
   for (const name of BLOCKED_DOCUMENTS) {
     Hooks.on(`preCreate${name}`, document => {
       if (!isIsometric(document.parent)) return true;
-      ui.notifications.warn(game.i18n.format("ISOMAP.Blocked", {
-        type: game.i18n.localize(`DOCUMENT.${name}`), scene: document.parent.name }));
+      const key = `${name}.${document.parent.id}`;
+      if (key !== warned || Date.now() - warnedAt > 2000) {
+        ui.notifications.warn(game.i18n.format("ISOMAP.Blocked", {
+          type: game.i18n.localize(`DOCUMENT.${name}`), scene: document.parent.name }));
+      }
+      warned = key;
+      warnedAt = Date.now();
       return false;
     });
   }
@@ -101,10 +123,17 @@ export function enhanceBackgroundField(app, element) {
   }
   if (element.dataset.isomapBackground) return;
   element.dataset.isomapBackground = "true";
-  element.addEventListener("change", event => {
-    const picker = event.target.closest?.('file-picker[name$="background.src"]');
-    if (!picker) return;
+  const normalize = picker => {
     const path = bundlePath(picker.value);
     if (path && !picker.value.startsWith("#")) picker.value = bundleSource(path);
+  };
+  element.addEventListener("change", event => {
+    const picker = event.target.closest?.('file-picker[name$="background.src"]');
+    if (picker) normalize(picker);
+  }, { capture: true });
+  // A path typed and submitted without a change event (Enter in the field) is normalized too.
+  const form = element.matches("form") ? element : element.querySelector("form");
+  form?.addEventListener("submit", () => {
+    for (const picker of form.querySelectorAll('file-picker[name$="background.src"]')) normalize(picker);
   }, { capture: true });
 }

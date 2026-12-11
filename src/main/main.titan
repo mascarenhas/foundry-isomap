@@ -8,13 +8,18 @@
 -- as the next snapshot. Nothing about the Scene is kept here.
 --
 --   --map=URL   the map bundle (.zip)
---   --still     no animated light flicker (a picture changes only when the Scene does)
+--   --still     no animated light flicker, whatever the user's setting (for tests)
 --   --view=X,Y,ZOOM  start with iso-plane point (X, Y) at the center, at ZOOM (else the whole map)
+--
+-- The module is split by concern: `camera` (projection, zoom and pan), `scene` (snapshots,
+-- spritesheets, walking), `input` (pointer and keyboard), `draw` (what a frame shows, and what is
+-- drawn over it), `report` (what the page learns), `load` (the bundle).
 -- @module main
 local cui = import "cui"
 local app = import "cui.app"
 local draw = import "cui.draw"
 local layout = import "cui.layout"
+local theme = import "cui.theme"
 local gpu = import "gpu"
 local gcui = import "gpu.cui"
 local async = import "async"
@@ -23,9 +28,10 @@ local json = import "json"
 local math = import "math"
 local strings = import "string"
 local timer = import "timer"
+local iteration = import "iteration"
 local atlas = import "isomap.atlas"
-local explored = import "isomap.explored"
 local bridge = import "isomap.bridge"
+local explored = import "isomap.explored"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 local pawn = import "isomap.pawn"
@@ -34,9 +40,9 @@ local renderer = import "isomap.renderer"
 local sheets = import "isomap.sheet"
 local state = import "isomap.state"
 local zip = import "isomap.zip"
-local iteration = import "iteration"
 
 local const CANVAS_ID: string = "isomap"
+local const WHEEL_ID: string = "isomap#wheel"
 local const MAX_ZOOM: float = 3.0
 --- Cells a token walks per second.
 local const WALK_SPEED: float = 5.5
@@ -44,6 +50,12 @@ local const WALK_SPEED: float = 5.5
 local const DOUBLE_CLICK: float = 0.45
 --- Points the pointer may move between press and release of a click.
 local const CLICK_SLOP: float = 4.0
+--- Opacity (0 .. 255) of a token's pixel that takes a click.
+local const PICK_ALPHA: integer = 64
+--- Points beside a token's opaque pixels that still take a click on it (thin sprites, far out).
+local const PICK_SLOP: float = 3.0
+--- Seconds between two stores of the explored record.
+local const SAVE_INTERVAL: float = 2.0
 
 -- Pointer gestures.
 local const IDLE: integer = 0
@@ -52,7 +64,8 @@ local const PANNING: integer = 2
 local const DRAGGING_TOKEN: integer = 3
 local const MEASURING: integer = 4
 
--- A token as it is drawn: where it is on its way to where Foundry says it is.
+-- A token as it is drawn: where it is on its way to where Foundry says it is. Only the drawing
+-- walks; what the token sees and reveals is where Foundry has it (`tx`, `ty`).
 local record Actor
   const id: string
   x: float
@@ -65,12 +78,6 @@ local record Actor
   moving: boolean
   facing: integer
   walked: float
-  -- Screen rectangle (iso pixels) of the last frame it was drawn in; `shown` is false otherwise.
-  shown: boolean
-  left: float
-  top: float
-  right: float
-  bottom: float
 end
 
 -- A spritesheet being fetched (`sheet` is nil), ready, or failed.
@@ -86,17 +93,19 @@ local record View
   const view: gcui.Viewport
   const map: model.Map
   const layout: atlas.Layout
+  -- The first pawn sprite in `layout` (after the tiles), and the selection ring's.
+  const pawns: integer
+  const ring: integer
   const light: lighting.Lighting
-  -- What the user's tokens have explored; the revision last stored, and when; what the page
-  -- said of the stored record ("load", "reset" or "").
+  -- What the user's tokens have explored; the revision Foundry has stored (acknowledged), the one
+  -- sent last and when; what the page said of the stored record.
   const memory: explored.Explored
   memory_saved: integer
+  memory_sent: integer
   memory_time: float
   memory_count: integer
   memory_counted: integer
   fog_event: string
-  -- The first pawn sprite in `layout` (after the tiles).
-  const pawns: integer
   const still: boolean
   -- The `--view` argument ("" for none, and once it has been applied).
   start_view: string
@@ -108,6 +117,8 @@ local record View
   nudge_y: integer
   const actors: {string: Actor}
   const sheet_cache: {string: SheetEntry}
+  -- Localized texts already asked for.
+  const texts: {string: string}
   -- Camera: iso-plane point at the canvas center, and points per iso pixel.
   cam_x: float
   cam_y: float
@@ -136,52 +147,63 @@ local record View
   press_token: string
   last_click_token: string
   last_click_time: float
-  right_was_down: boolean
-  middle_was_down: boolean
   -- The path of the gesture: ground points (x, y pairs), whether it can be walked, its length.
   path: {float}
   path_ok: boolean
   path_label: string
-  path_key: string
+  label_key: string
+  plan_key: string
   -- Hover.
   hover_x: integer
   hover_y: integer
   hover_token: string
   hover_door: string
-  -- What the last frame showed.
+  -- What the last frame showed: the figures (with the ids of their tokens), and the counts that
+  -- decide what a blank picture says.
   mode: integer
   viewers: integer
+  owned_count: integer
+  controlled_count: integer
+  const figures: {renderer.Figure}
+  const figure_ids: {string}
   time: float
-  frames: integer
   animating: boolean
-  last_view: string
-  last_stats: string
-  mouse_x: float
-  mouse_y: float
   -- Whether the pointer is over the map rather than over the page's interface.
   pointer_inside: boolean
+  -- What the page was last told.
+  const report: Report
 end
 
 -- An error value as text for the user.
 local function error_text(e: value): string
-  if e is string then return e as string end
-  if e is gpu.Error then
+  if e ~= nil and e is string then return e as string end
+  if e ~= nil and e is gpu.Error then
     const g: gpu.Error = e
     return g.operation .. ": " .. g.message
   end
-  if e is cui.Error then
+  if e ~= nil and e is cui.Error then
     const c: cui.Error = e
     return c.operation .. ": " .. c.message
   end
-  if e is async.Error then
+  if e ~= nil and e is async.Error then
     const wrapped: async.Error = e
     return error_text(wrapped.error)
   end
-  if e is async.OperationError then
+  if e ~= nil and e is async.OperationError then
     const o: async.OperationError = e
     return o.operation .. ": " .. o.message
   end
   return "unexpected error"
+end
+
+-- The text of an error for a notice: without the name of the module that raised it.
+local function reason_of(e: value): string
+  const text = error_text(e)
+  if strings.sub(text, 1, 6) == "isomap" then
+    const at? = strings.find(text, ": ", 1, true)
+    if at ~= nil then return strings.sub(text, at + 2) end
+  end
+  return text
 end
 
 local function fail(message: string)
@@ -206,8 +228,8 @@ end
 -- The number `text` spells, or nil.
 local function float_of(text: string): float?
   const v = math.tonumber(text)
-  if v is integer then return (v as integer) * 1.0 end
-  if v is float then return v as float end
+  if v ~= nil and v is integer then return (v as integer) * 1.0 end
+  if v ~= nil and v is float then return v as float end
   return nil
 end
 
@@ -228,936 +250,20 @@ local function publish(topic: string, fields: {string: value})
   bridge.publish(topic, json.encode(fields))
 end
 
--- Geometry ------------------------------------------------------------------------------------
-
--- The ground point of a token of the snapshot (the center of its footprint).
-local function View:token_ground(t: state.Token): (float, float)
-  const s = self.snap
-  return (t.x - s.origin_x) / s.grid_size + t.width * 0.5 - 0.5, (t.y - s.origin_y) / s.grid_size + t.height * 0.5 - 0.5
+--- The localized text of `ISOMAP.<key>` with `{name}` placeholders filled from `data` (a JSON
+-- object), remembered once asked for.
+local function View:text(key: string, data: string?): string
+  const k = key .. "\0" .. (data or "")
+  const known? = self.texts[k]
+  if known ~= nil then return known end
+  const t = bridge.localize(key, data or "{}")
+  self.texts[k] = t
+  return t
 end
 
--- The Scene pixel under ground point (x, y).
-local function View:scene_point(x: float, y: float): (float, float)
-  const s = self.snap
-  return s.origin_x + (x + 0.5) * s.grid_size, s.origin_y + (y + 0.5) * s.grid_size
-end
-
--- The canvas point (points from its top-left corner) of iso-plane point (px, py).
-local function View:canvas_point(px: float, py: float): (float, float)
-  return self.width * 0.5 + (px - self.cam_x) * self.zoom, self.height * 0.5 + (py - self.cam_y) * self.zoom
-end
-
--- The iso-plane point under canvas point (cx, cy).
-local function View:iso_point(cx: float, cy: float): (float, float)
-  return self.cam_x + (cx - self.width * 0.5) / self.zoom, self.cam_y + (cy - self.height * 0.5) / self.zoom
-end
-
-local function View:ground_at(cx: float, cy: float): (float, float)
-  const px, py = self:iso_point(cx, cy)
-  return self.map:ground(px, py)
-end
-
--- The smallest zoom: the whole map fits in the canvas with a margin.
-local function View:min_zoom(): float
-  const m = self.map
-  const span_x = (m.cols + m.rows) * m.half_w + 256.0
-  const span_y = (m.cols + m.rows) * m.half_h + 320.0
-  if self.width < 1.0 or self.height < 1.0 then return 0.1 end
-  return math.min(1.0, math.min(self.width / span_x, self.height / span_y))
-end
-
--- Foundry's rotation (degrees, 0 facing +y, clockwise) of ground direction (dx, dy).
-local function rotation_of(dx: float, dy: float): float
-  const deg = math.atan(-dx, dy) * 180.0 / math.pi
-  if deg < 0.0 then return deg + 360.0 end
-  return deg
-end
-
--- The unit ground vector a token rotated `rotation` degrees faces.
-local function direction_of(rotation: float): (float, float)
-  const a = rotation * math.pi / 180.0
-  return -math.sin(a), math.cos(a)
-end
-
--- Scene state ---------------------------------------------------------------------------------
-
-local function View:token(id: string): state.Token?
-  const tokens = self.snap.tokens
-  for i = 1, #tokens do
-    if tokens[i].id == id then return tokens[i] end
-  end
-  return nil
-end
-
--- Takes a new snapshot: door states, and where every token is going.
-local function View:refresh()
-  self.stale = false
-  const snap = state.parse(bridge.snapshot())
-  self.snap = snap
-  const map = self.map
-  for i = 1, #map.doors do
-    const d = map.doors[i]
-    map:set_door(d.id, snap.doors[d.id] or d.initial)
-  end
-  const present: {string: boolean} = {}
-  for i = 1, #snap.tokens do
-    const t = snap.tokens[i]
-    present[t.id] = true
-    const gx, gy = self:token_ground(t)
-    const dx, dy = direction_of(t.rotation)
-    const a? = self.actors[t.id]
-    if a ~= nil then
-      if a.tx ~= gx or a.ty ~= gy then
-        a.tx, a.ty = gx, gy
-        -- Walk there along the cells, when there is a way; else straight.
-        local route: {float} = {}
-        if t.width == 1.0 and t.height == 1.0 then
-          const sx, sy = model.cell_of(a.x, a.y)
-          const ex, ey = model.cell_of(gx, gy)
-          const found? = map:route(sx, sy, ex, ey)
-          if found ~= nil and #found <= 240 then route = found end
-        end
-        const n = #route
-        if n >= 2 then
-          route[n - 1], route[n] = gx, gy
-        else
-          route[1], route[2] = gx, gy
-        end
-        a.route = route
-        a.route_at = 1
-        a.moving = true
-      end
-      if not a.moving then a.facing = pawn.facing_of(dx, dy) end
-    else
-      self.actors[t.id] = Actor { id = t.id, x = gx, y = gy, tx = gx, ty = gy, route = {}, route_at = 1, moving = false,
-                                  facing = pawn.facing_of(dx, dy), walked = 0.0, shown = false, left = 0.0, top = 0.0,
-                                  right = 0.0, bottom = 0.0 }
-    end
-    if t.sheet ~= "" and self.sheet_cache[t.sheet] == nil then self:load_sheet(t.sheet) end
-  end
-  for id, _ in iteration.pairs(self.actors) do
-    if present[id] ~= true then self.actors[id] = nil end
-  end
-  if self.press_token ~= "" and present[self.press_token] ~= true then
-    self.press_token = ""
-    if self.gesture == DRAGGING_TOKEN then self.gesture = IDLE end
-  end
-end
-
--- Fetches and decodes spritesheet `url` in its own Task; tokens show a pawn meanwhile.
-local function View:load_sheet(url: string)
-  const entry = SheetEntry { sheet = nil, layout = nil, failed = false }
-  self.sheet_cache[url] = entry
-  const ui = self.window:ui()
-  async.run(function (): boolean
-    do
-      const image = png.decode(fetch(url))
-      const s = sheets.new(image)
-      entry.layout = atlas.pack({ image }, { 0.0, 0.0 }, 8192)
-      entry.sheet = s
-    catch
-      entry.failed = true
-      bridge.notify("warn", "Isometric Maps: the token spritesheet " .. url .. " could not be loaded ("
-                            .. error_text(error) .. "); showing a placeholder.")
-    end
-    -- (The Scene may have been left meanwhile.)
-    if not ui:is_closed() then ui:request_redraw() end
-    return not entry.failed
-  end)
-end
-
--- Walks the actors toward their targets. Returns whether any is still moving.
-local function View:animate(dt: float): boolean
-  local moving = false
-  for _, a in iteration.pairs(self.actors) do
-    if a.moving then
-      local budget = WALK_SPEED * dt
-      -- Far behind (a long route): catch up.
-      const left = (#a.route - a.route_at + 1) // 2
-      if left > 6 then budget = budget * (left / 6.0) end
-      while budget > 0.0 and a.route_at <= #a.route - 1 do
-        const wx, wy = a.route[a.route_at], a.route[a.route_at + 1]
-        const dx, dy = wx - a.x, wy - a.y
-        const d = math.sqrt(dx * dx + dy * dy)
-        if d > 1.0e-4 then a.facing = pawn.facing_of(dx, dy) end
-        if d <= budget then
-          a.x, a.y = wx, wy
-          budget = budget - d
-          a.route_at = a.route_at + 2
-        else
-          a.x, a.y = a.x + dx / d * budget, a.y + dy / d * budget
-          budget = 0.0
-        end
-      end
-      a.walked = a.walked + dt
-      if a.route_at > #a.route - 1 then
-        a.moving = false
-        a.x, a.y = a.tx, a.ty
-        a.walked = 0.0
-        const t? = self:token(a.id)
-        if t ~= nil then
-          const dx, dy = direction_of(t.rotation)
-          a.facing = pawn.facing_of(dx, dy)
-        end
-      else
-        moving = true
-      end
-    end
-  end
-  return moving
-end
-
--- Whether the user may move token `t`.
-local function View:may_move(t: state.Token): boolean
-  return t.owner or self.snap.is_gm
-end
-
--- Asks Foundry to move `t` to the cell at ground point (gx, gy), facing where it comes from.
-local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float)
-  const s = self.snap
-  const x = s.origin_x + (gx + 0.5 - t.width * 0.5) * s.grid_size
-  const y = s.origin_y + (gy + 0.5 - t.height * 0.5) * s.grid_size
-  local rotation = -1.0
-  if not t.lock_rotation and (gx ~= from_x or gy ~= from_y) then rotation = rotation_of(gx - from_x, gy - from_y) end
-  bridge.move_token(t.id, x, y, rotation)
-end
-
--- The path a token at ground (sx, sy) takes to cell (ex, ey): `path` and `path_ok`.
-local function View:plan(sx: float, sy: float, ex: integer, ey: integer, straight: boolean)
-  const path: {float} = { sx, sy }
-  local ok = false
-  const cx, cy = model.cell_of(sx, sy)
-  if straight then
-    ok = self.map:walkable(ex, ey) or self.snap.unconstrained
-    path[3], path[4] = ex * 1.0, ey * 1.0
-  else
-    const route? = self.map:route(cx, cy, ex, ey)
-    if route ~= nil and #route > 0 then
-      ok = true
-      for i = 1, #route do path[2 + i] = route[i] end
-    else
-      path[3], path[4] = ex * 1.0, ey * 1.0
-    end
-  end
-  self.path = path
-  self.path_ok = ok
-  -- Its length, in the Scene's grid units, as Foundry measures it.
-  const key = strings.format("%d,%d,%d,%d,%d,%s", cx, cy, ex, ey, #path, ok and "y" or "n")
-  if key ~= self.path_key then
-    self.path_key = key
-    const points = strings.writer()
-    points:write("[")
-    for i = 1, #path, 2 do
-      const px, py = self:scene_point(path[i], path[i + 1])
-      if i > 1 then points:write(",") end
-      points:write(strings.format("%.2f,%.2f", px, py))
-    end
-    points:write("]")
-    const length = bridge.measure_path(points:drain())
-    local text = strings.format("%.1f", length)
-    if length == math.floor(length) then text = strings.format("%.0f", length) end
-    self.path_label = text .. " " .. self.snap.grid_units
-  end
-end
-
-local function View:clear_path()
-  self.path = {}
-  self.path_ok = false
-  self.path_label = ""
-  self.path_key = ""
-end
-
--- The token drawn under canvas point (cx, cy), front-most first; "" when none.
-local function View:token_at(cx: float, cy: float): string
-  const px, py = self:iso_point(cx, cy)
-  local best = ""
-  local best_depth = -1.0e9
-  for id, a in iteration.pairs(self.actors) do
-    if a.shown then
-      const inset = (a.right - a.left) * 0.18
-      if px >= a.left + inset and px <= a.right - inset and py >= a.top and py <= a.bottom and a.x + a.y > best_depth then
-        best = id
-        best_depth = a.x + a.y
-      end
-    end
-  end
-  return best
-end
-
--- Input ---------------------------------------------------------------------------------------
-
--- A step of the controlled tokens by (dx, dy) cells; with none controlled, of the camera.
-local function View:nudge(dx: integer, dy: integer)
-  const snap = self.snap
-  local any = false
-  for i = 1, #snap.tokens do
-    const t = snap.tokens[i]
-    if t.controlled and self:may_move(t) then
-      any = true
-      const a? = self.actors[t.id]
-      if a ~= nil and not a.moving then
-        const cx, cy = model.cell_of(a.tx, a.ty)
-        if snap.unconstrained or self.map:step_open(cx, cy, dx, dy) then
-          self:request_move(t, a.tx + dx, a.ty + dy, a.tx, a.ty)
-        elseif not t.lock_rotation then
-          -- Blocked: turn to face the wall.
-          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0))
-        end
-      end
-    end
-  end
-  if not any then
-    const px, py = self.map:iso(dx * 1.0, dy * 1.0)
-    self.cam_x, self.cam_y = self.cam_x + px, self.cam_y + py
-  end
-end
-
-local function View:click_door(id: string)
-  for i = 1, #self.map.doors do
-    const d = self.map.doors[i]
-    if d.id == id then
-      if d.state == model.LOCKED then
-        if self.snap.is_gm then
-          bridge.set_door(id, model.CLOSED)
-        else
-          bridge.notify("info", "The door is locked.")
-        end
-      elseif d.state == model.CLOSED then
-        bridge.set_door(id, model.OPEN)
-      else
-        bridge.set_door(id, model.CLOSED)
-      end
-    end
-  end
-end
-
--- A left click (press and release in place) at canvas point (cx, cy).
-local function View:click(ui: cui.Context, cx: float, cy: float)
-  const snap = self.snap
-  if snap.tool == "ruler" then
-    self:clear_path()
-    return
-  end
-  const id = self.press_token
-  if id ~= "" then
-    const now = timer.monotonic_ns() / 1.0e9
-    if id == self.last_click_token and now - self.last_click_time <= DOUBLE_CLICK then
-      bridge.open_actor_sheet(id)
-      self.last_click_token = ""
-      return
-    end
-    self.last_click_token = id
-    self.last_click_time = now
-    bridge.control_token(id, ui:key_mods() & cui.MOD_SHIFT ~= 0)
-    return
-  end
-  self.last_click_token = ""
-  if self.hover_door ~= "" then
-    self:click_door(self.hover_door)
-    return
-  end
-  bridge.release_tokens()
-end
-
--- A right click at canvas point (cx, cy): a token's configuration, a door's lock (GM), or the
--- controlled tokens walk there.
-local function View:right_click(cx: float, cy: float)
-  const snap = self.snap
-  const id = self:token_at(cx, cy)
-  if id ~= "" then
-    bridge.open_token_sheet(id)
-    return
-  end
-  if self.hover_door ~= "" and snap.is_gm then
-    for i = 1, #self.map.doors do
-      const d = self.map.doors[i]
-      if d.id == self.hover_door then
-        bridge.set_door(d.id, (d.state == model.LOCKED) and model.CLOSED or model.LOCKED)
-      end
-    end
-    return
-  end
-  const gx, gy = self:ground_at(cx, cy)
-  const ex, ey = model.cell_of(gx, gy)
-  for i = 1, #snap.tokens do
-    const t = snap.tokens[i]
-    const a? = self.actors[t.id]
-    if t.controlled and self:may_move(t) and a ~= nil then
-      self:plan(a.tx, a.ty, ex, ey, snap.unconstrained)
-      if self.path_ok then
-        const n = #self.path
-        local fx, fy = a.tx, a.ty
-        if n >= 4 then fx, fy = self.path[n - 3], self.path[n - 2] end
-        self:request_move(t, ex * 1.0, ey * 1.0, fx, fy)
-      else
-        bridge.notify("warn", "There is no way there: a wall or a closed door blocks it.")
-      end
-      self:clear_path()
-      return
-    end
-  end
-end
-
--- One frame of pointer input. `r` is the canvas; coordinates are points from its corner.
-local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, dt: float)
-  const snap = self.snap
-  const mouse = ui:mouse_pos()
-  const mx, my = mouse.x - r.x, mouse.y - r.y
-  self.mouse_x, self.mouse_y = mx, my
-  const inside = r.hovered or r.pressed
-  const left = r.pressed
-  const right = ui:mouse_down(cui.MOUSE_RIGHT)
-  const middle = ui:mouse_down(cui.MOUSE_MIDDLE)
-
-  -- Hover: the cell, the token and the door under the pointer.
-  self.hover_token = ""
-  self.hover_door = ""
-  self.hover_x, self.hover_y = -1, -1
-  if r.hovered and self.pointer_inside then
-    const gx, gy = self:ground_at(mx, my)
-    self.hover_x, self.hover_y = model.cell_of(gx, gy)
-    self.hover_token = self:token_at(mx, my)
-    if self.hover_token == "" and self.mode ~= renderer.MODE_BLANK then
-      -- A door is pointed at on its threshold or anywhere up its panel.
-      for lift = 0, 2 do
-        const dx, dy = self:ground_at(mx, my + lift * 30.0 * self.zoom)
-        const d? = self.map:door_near(dx, dy, 0.42)
-        if d ~= nil and self.hover_door == "" then
-          const cx, cy = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
-          if self.mode ~= renderer.MODE_SIGHT or self.light:in_sight(cx + 0.25, cy + 0.25)
-             or self.light:in_sight(cx - 0.25, cy - 0.25) then
-            self.hover_door = d.id
-          end
-        end
-      end
-    end
-  end
-
-  -- Wheel: zoom toward the pointer.
-  if wheel ~= 0.0 and inside then
-    self.zoom_target = clamp(self.zoom_target * (1.2 ^ wheel), self:min_zoom(), MAX_ZOOM)
-    self.anchor_x, self.anchor_y = self:iso_point(mx, my)
-    self.anchor_px, self.anchor_py = mx, my
-  end
-
-  -- Right and middle buttons: drag to pan; a right click acts.
-  const other = right or middle
-  const other_was = self.right_was_down or self.middle_was_down
-  if other and not other_was and r.hovered and self.gesture == IDLE then
-    self.gesture = PRESSED
-    self.button = right and 2 or 3
-    self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
-  elseif self.button ~= 1 and self.gesture ~= IDLE then
-    if other then
-      if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
-        self.gesture = PANNING
-      end
-    else
-      if self.gesture == PRESSED and self.button == 2 then self:right_click(mx, my) end
-      self.gesture = IDLE
-    end
-  end
-  self.right_was_down, self.middle_was_down = right, middle
-
-  -- Left button.
-  if left and self.gesture == IDLE and r.hovered then
-    self.gesture = PRESSED
-    self.button = 1
-    self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
-    self.press_token = self:token_at(mx, my)
-    self.pan_vx, self.pan_vy = 0.0, 0.0
-    if snap.tool == "ruler" then self:clear_path() end
-  elseif self.button == 1 and self.gesture ~= IDLE then
-    if left then
-      if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
-        const t? = self:token(self.press_token)
-        if snap.tool == "ruler" then
-          self.gesture = MEASURING
-        elseif t ~= nil and self:may_move(t) and snap.tool == "select" then
-          self.gesture = DRAGGING_TOKEN
-          if not t.controlled then bridge.control_token(t.id, false) end
-        else
-          self.gesture = PANNING
-        end
-      end
-      if self.gesture == MEASURING then
-        const sx, sy = self:ground_at(self.press_x, self.press_y)
-        const cx, cy = model.cell_of(sx, sy)
-        const gx, gy = self:ground_at(mx, my)
-        const ex, ey = model.cell_of(gx, gy)
-        self.path = { cx * 1.0, cy * 1.0, ex * 1.0, ey * 1.0 }
-        self.path_ok = true
-        self:plan(cx * 1.0, cy * 1.0, ex, ey, true)
-        self.path_ok = true
-      elseif self.gesture == DRAGGING_TOKEN then
-        const a? = self.actors[self.press_token]
-        if a ~= nil then
-          const gx, gy = self:ground_at(mx, my)
-          const ex, ey = model.cell_of(gx, gy)
-          self:plan(a.tx, a.ty, ex, ey, snap.unconstrained)
-        end
-      end
-    else
-      if self.gesture == PRESSED then
-        self:click(ui, mx, my)
-      elseif self.gesture == DRAGGING_TOKEN then
-        const t? = self:token(self.press_token)
-        const a? = self.actors[self.press_token]
-        const n = #self.path
-        if t ~= nil and a ~= nil and self.path_ok and n >= 4 then
-          local fx, fy = a.tx, a.ty
-          if n >= 6 then fx, fy = self.path[n - 3], self.path[n - 2] end
-          self:request_move(t, self.path[n - 1], self.path[n], fx, fy)
-        end
-        self:clear_path()
-      end
-      self.gesture = IDLE
-    end
-  end
-
-  -- Panning: the map follows the pointer; released, it glides to a stop.
-  if self.gesture == PANNING then
-    const dx, dy = (mx - self.last_x) / self.zoom, (my - self.last_y) / self.zoom
-    self.cam_x, self.cam_y = self.cam_x - dx, self.cam_y - dy
-    self.zoom_target = self.zoom
-    if dt > 0.0 then
-      const k = math.min(1.0, dt * 20.0)
-      self.pan_vx = self.pan_vx + (-dx / dt - self.pan_vx) * k
-      self.pan_vy = self.pan_vy + (-dy / dt - self.pan_vy) * k
-    end
-  end
-  self.last_x, self.last_y = mx, my
-  if ui:key_pressed(cui.KEY_ESCAPE) then
-    self:clear_path()
-    if self.gesture == DRAGGING_TOKEN or self.gesture == MEASURING then self.gesture = IDLE end
-  end
-end
-
--- Moves the camera: zoom easing about its anchor, pan inertia, bounds. Returns whether it is
--- still moving.
-local function View:camera(dt: float): boolean
-  local moving = false
-  const lo = self:min_zoom()
-  self.zoom_target = clamp(self.zoom_target, lo, MAX_ZOOM)
-  if math.abs(self.zoom_target - self.zoom) > self.zoom * 0.002 then
-    self.zoom = self.zoom + (self.zoom_target - self.zoom) * math.min(1.0, dt * 14.0)
-    self.cam_x = self.anchor_x - (self.anchor_px - self.width * 0.5) / self.zoom
-    self.cam_y = self.anchor_y - (self.anchor_py - self.height * 0.5) / self.zoom
-    moving = true
-  elseif self.zoom ~= self.zoom_target then
-    self.zoom = self.zoom_target
-    self.cam_x = self.anchor_x - (self.anchor_px - self.width * 0.5) / self.zoom
-    self.cam_y = self.anchor_y - (self.anchor_py - self.height * 0.5) / self.zoom
-  end
-  if self.gesture ~= PANNING and (math.abs(self.pan_vx) > 4.0 or math.abs(self.pan_vy) > 4.0) then
-    self.cam_x, self.cam_y = self.cam_x + self.pan_vx * dt, self.cam_y + self.pan_vy * dt
-    const decay = math.exp(-dt * 6.0)
-    self.pan_vx, self.pan_vy = self.pan_vx * decay, self.pan_vy * decay
-    moving = true
-  elseif self.gesture ~= PANNING then
-    self.pan_vx, self.pan_vy = 0.0, 0.0
-  end
-  -- The map's center stays within the map's own extent.
-  const m = self.map
-  const half_x = (m.cols + m.rows) * 0.5 * m.half_w
-  const mid_x, mid_y = m:iso((m.cols - 1) * 0.5, (m.rows - 1) * 0.5)
-  self.cam_x = clamp(self.cam_x, mid_x - half_x, mid_x + half_x)
-  self.cam_y = clamp(self.cam_y, mid_y - (m.cols + m.rows) * 0.5 * m.half_h, mid_y + (m.cols + m.rows) * 0.5 * m.half_h)
-  return moving
-end
-
--- Drawing -------------------------------------------------------------------------------------
-
--- The light a token's vision mode gives what it sees within its range, in darkness.
-local function vision_light(mode: string): (float, float, float)
-  if mode == "darkvision" then return 0.74, 0.8, 0.9 end
-  if mode == "monochromatic" then return 0.72, 0.72, 0.72 end
-  if mode == "lightAmplification" then return 0.42, 0.92, 0.46 end
-  if mode == "tremorsense" then return 0.7, 0.55, 0.38 end
-  return 0.6, 0.58, 0.54
-end
-
--- Decides what the frame shows and draws it into `target`.
-local function View:render(target: gpu.Target, dt: float)
-  const dev? = self.host:device()
-  if dev == nil then return end
-  local sc: renderer.Renderer
-  const current? = self.scene
-  if current ~= nil and current:device() == dev then
-    sc = current
-  else
-    if current ~= nil then current:close() end
-    const made = renderer.new(dev, self.map, self.layout)
-    self.scene = made
-    sc = made
-  end
-  const snap = self.snap
-  const map = self.map
-
-  -- Whose sightlines apply: the controlled tokens that see.
-  const viewers: {lighting.Viewer} = {}
-  local controlled = 0
-  if snap.token_vision then
-    for i = 1, #snap.tokens do
-      const t = snap.tokens[i]
-      const a? = self.actors[t.id]
-      if t.controlled and a ~= nil then
-        controlled = controlled + 1
-        if t.sight_enabled and t.vision_mode ~= "blindness" then
-          local range = lighting.LINE_OF_SIGHT
-          if t.sight_range >= 0.0 then range = t.sight_range / snap.grid_distance + t.width * 0.5 end
-          const dx, dy = direction_of(t.rotation)
-          local cone = -2.0
-          if t.sight_angle < 360.0 then cone = math.cos(t.sight_angle * math.pi / 360.0) end
-          const lr, lg, lb = vision_light(t.vision_mode)
-          viewers[#viewers + 1] = lighting.Viewer { x = a.x, y = a.y, range = range, attenuation = t.attenuation,
-                                                    dir_x = dx, dir_y = dy, cone = cone, r = lr, g = lg, b = lb }
-        end
-      end
-    end
-  end
-  self.light:update(map, viewers)
-  local mode = renderer.MODE_FULL
-  if snap.token_vision then
-    if #viewers > 0 then
-      mode = renderer.MODE_SIGHT
-    elseif not snap.is_gm then
-      mode = renderer.MODE_BLANK
-    end
-  end
-  self.mode = mode
-  self.viewers = #viewers
-  local remembered: explored.Explored? = nil
-  if snap.fog and mode == renderer.MODE_SIGHT then
-    self.memory:reveal(map, self.light, snap.global_light)
-    remembered = self.memory
-  end
-
-  -- Ambient light: the Scene's global light, else what its darkness level leaves.
-  local ar, ag, ab = 1.0, 1.0, 1.0
-  if not snap.global_light then
-    if mode == renderer.MODE_SIGHT then
-      ar, ag, ab = 0.0, 0.0, 0.0
-    else
-      const d = snap.darkness
-      ar, ag, ab = 1.0 - 0.9 * d, 1.0 - 0.885 * d, 1.0 - 0.84 * d
-    end
-  end
-
-  -- The tokens the user sees.
-  const figures: {renderer.Figure} = {}
-  const sprites = self.layout.sprites
-  const unit = map.half_w / 64.0
-  for _, a in iteration.pairs(self.actors) do a.shown = false end
-  for i = 1, #snap.tokens do
-    const t = snap.tokens[i]
-    const a? = self.actors[t.id]
-    if a ~= nil then
-      local visible = not t.hidden or snap.is_gm
-      if visible and mode == renderer.MODE_SIGHT and not t.controlled then
-        visible = self.light:sees(map, a.x, a.y, snap.global_light)
-      elseif visible and mode == renderer.MODE_BLANK then
-        -- A player with nothing selected still sees their own tokens, to select one.
-        visible = t.controlled or t.owner
-      end
-      if visible then
-        const size = math.max(t.width, t.height) * unit
-        const cr, cg, cb = pawn.color(pawn.disposition_index(t.disposition))
-        local texture = 0
-        local u0, v0, u1, v1, w, h, ox, oy = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-        local entry: SheetEntry? = nil
-        if t.sheet ~= "" then entry = self.sheet_cache[t.sheet] end
-        local drawn = false
-        if entry ~= nil then
-          const s? = entry.sheet
-          const l? = entry.layout
-          if s ~= nil and l ~= nil then
-            texture = sc:sheet(t.sheet, l)
-            const sp = l.sprites[1]
-            const col, row = s:frame(a.facing, a.moving, a.walked)
-            const fu, fv = (sp.u1 - sp.u0) / s.image.width, (sp.v1 - sp.v0) / s.image.height
-            u0, v0 = sp.u0 + col * s.frame_w * fu, sp.v0 + row * s.frame_h * fv
-            u1, v1 = u0 + s.frame_w * fu, v0 + s.frame_h * fv
-            w, h = s.frame_w * size, s.frame_h * size
-            ox, oy = -s.anchor_x * size, -s.anchor_y * size
-            drawn = true
-          end
-        end
-        if not drawn then
-          const sp = sprites[self.pawns + (pawn.disposition_index(t.disposition) - 1) * pawn.FACINGS + a.facing - 1]
-          u0, v0, u1, v1 = sp.u0, sp.v0, sp.u1, sp.v1
-          w, h, ox, oy = sp.w * size, sp.h * size, sp.ox * size, sp.oy * size
-        end
-        figures[#figures + 1] = renderer.Figure {
-          x = a.x, y = a.y, texture = texture, u0 = u0, v0 = v0, u1 = u1, v1 = v1, w = w, h = h, ox = ox, oy = oy,
-          alpha = t.hidden and 0.5 or 1.0, unlit = mode == renderer.MODE_BLANK, selected = t.controlled,
-          r = cr, g = cg, b = cb }
-        const px, py = map:iso(a.x, a.y)
-        a.shown = true
-        a.left, a.top, a.right, a.bottom = px + ox, py + oy, px + ox + w, py + oy + h
-      end
-    end
-  end
-  sc:render(target, renderer.Frame { cam_x = self.cam_x, cam_y = self.cam_y, scale = self.zoom * self.scale,
-                                     mode = mode, ambient_r = ar, ambient_g = ag, ambient_b = ab,
-                                     ghost = snap.is_gm and 0.07 or 0.0, cutaway = snap.cutaway,
-                                     time = self.still and 0.0 or self.time, dt = dt }, figures, self.light,
-            remembered)
-end
-
-local const WHITE: cui.Color = cui.rgba(0xffffffff)
-local const INK: cui.Color = cui.rgba(0x0b0c10d8)
-local const GOOD: cui.Color = cui.rgba(0x8fe3a2ff)
-local const BAD: cui.Color = cui.rgba(0xff6b5eff)
-local const HOVER: cui.Color = cui.rgba(0xffffff66)
-local const DOOR: cui.Color = cui.rgba(0xffd27aff)
-
--- A label on a dark pill, centered at (x, y).
-local function label(d: draw.DrawList, x: float, y: float, text: string, color: cui.Color, size: float)
-  const w = #text * size * 0.56 + 16.0
-  d:rect(x - w * 0.5, y - size * 0.5 - 5.0, w, size + 10.0, INK, (size + 10.0) * 0.5)
-  d:text(x - w * 0.5 + 8.0, y - size * 0.62, text, color, size)
-end
-
--- The outline of cell (x, y) on the ground.
-local function View:diamond(d: draw.DrawList, x: integer, y: integer, color: cui.Color, thickness: float)
-  const m = self.map
-  const ax, ay = self:canvas_point(m:iso(x - 0.5, y - 0.5))
-  const bx, by = self:canvas_point(m:iso(x + 0.5, y - 0.5))
-  const cx, cy = self:canvas_point(m:iso(x + 0.5, y + 0.5))
-  const ex, ey = self:canvas_point(m:iso(x - 0.5, y + 0.5))
-  d:polyline({ ax, ay, bx, by, cx, cy, ex, ey }, thickness, color, true)
-end
-
--- What CUI draws over the picture: the path being measured or walked, hover hints, messages.
-local function View:overlay(d: draw.DrawList, w: float, h: float)
-  const snap = self.snap
-  const map = self.map
-  if self.mode == renderer.MODE_BLANK then
-    label(d, w * 0.5, h * 0.5, "Select one of your tokens to see the map", WHITE, 15.0)
-    return
-  end
-  if #self.path >= 4 then
-    const color = self.path_ok and GOOD or BAD
-    const points: {float} = {}
-    for i = 1, #self.path, 2 do
-      const x, y = self:canvas_point(map:iso(self.path[i], self.path[i + 1]))
-      points[i], points[i + 1] = x, y
-    end
-    d:polyline(points, 3.0, color, false)
-    const n = #self.path
-    const ex, ey = model.cell_of(self.path[n - 1], self.path[n])
-    self:diamond(d, ex, ey, color, 2.0)
-    local text = self.path_label
-    if not self.path_ok then text = "blocked" end
-    label(d, points[n - 1], points[n] - 26.0, text, color, 14.0)
-  elseif self.gesture == IDLE or self.gesture == PRESSED then
-    if self.hover_door ~= "" then
-      for i = 1, #map.doors do
-        const door = map.doors[i]
-        if door.id == self.hover_door then
-          const x, y = self:canvas_point(map:iso((door.ax + door.bx) * 0.5, (door.ay + door.by) * 0.5))
-          label(d, x, y - 52.0 * self.zoom, "Door: " .. door.state, DOOR, 13.0)
-        end
-      end
-    elseif self.hover_token ~= "" then
-      const t? = self:token(self.hover_token)
-      const a? = self.actors[self.hover_token]
-      if t ~= nil and a ~= nil and t.name ~= "" then
-        const x, y = self:canvas_point((a.left + a.right) * 0.5, a.top)
-        label(d, x, y - 14.0, t.name, WHITE, 13.0)
-      end
-    elseif map:is_floor(self.hover_x, self.hover_y) and (snap.tool == "ruler" or self.viewers > 0 or snap.is_gm) then
-      self:diamond(d, self.hover_x, self.hover_y, HOVER, 1.5)
-    end
-  end
-end
-
--- Tells the page what changed: the projection, and what the frame shows.
-local function View:report()
-  const m = self.map
-  const snap = self.snap
-  const view = strings.format('{"camX":%.3f,"camY":%.3f,"zoom":%.5f,"width":%.1f,"height":%.1f,"halfW":%.2f,"halfH":%.2f}',
-                              self.cam_x, self.cam_y, self.zoom, self.width, self.height, m.half_w, m.half_h)
-  if view ~= self.last_view then
-    self.last_view = view
-    bridge.publish("view", view)
-  end
-  const sc? = self.scene
-  if sc == nil then return end
-  const shown: {string} = {}
-  for id, a in iteration.pairs(self.actors) do
-    if a.shown then shown[#shown + 1] = id end
-  end
-  -- In id order (the Map's order is arbitrary).
-  for i = 2, #shown do
-    const id = shown[i]
-    local j = i
-    while j > 1 and shown[j - 1] > id do
-      shown[j] = shown[j - 1]
-      j = j - 1
-    end
-    shown[j] = id
-  end
-  const doors: {string: value} = {}
-  for i = 1, #m.doors do doors[m.doors[i].id] = m.doors[i].state end
-  local moving = false
-  for _, a in iteration.pairs(self.actors) do
-    if a.moving then moving = true end
-  end
-  if self.memory_counted ~= self.memory.revision then
-    self.memory_counted = self.memory.revision
-    self.memory_count = self.memory:count()
-  end
-  const fields: {string: value} = {
-    ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,
-    ["mode"] = (self.mode == renderer.MODE_FULL) and "full" or ((self.mode == renderer.MODE_SIGHT) and "sight" or "blank"),
-    ["viewers"] = self.viewers, ["shown"] = shown, ["doors"] = doors, ["faded"] = sc.stats.faded,
-    ["occluded"] = sc.stats.occluded, ["dropped"] = sc.stats.dropped, ["pieces"] = sc.stats.pieces,
-    ["quads"] = sc.stats.quads, ["tool"] = snap.tool, ["path"] = self.path_label, ["pathOk"] = self.path_ok,
-    ["pathPoints"] = #self.path // 2, ["hoverToken"] = self.hover_token, ["hoverDoor"] = self.hover_door,
-    ["gesture"] = self.gesture, ["moving"] = moving, ["settled"] = not self.animating }
-  const stats = json.encode(fields)
-  if stats ~= self.last_stats then
-    self.last_stats = stats
-    bridge.publish("stats", stats)
-  end
-end
-
--- One frame.
-local function View:frame(ui: cui.Context, dt: float)
-  self.frames = self.frames + 1
-  self.time = self.time + dt
-  if self.stale then self:refresh() end
-  if self.fog_event ~= "" then
-    -- The stored exploration arrived (it joins what was explored meanwhile), or was reset.
-    if self.fog_event == "reset" then
-      self.memory:clear()
-    else
-      self.memory:merge(bridge.explored())
-    end
-    self.fog_event = ""
-    self.memory_saved = self.memory.revision
-    self.animating = true
-  end
-  if self.nudge_x ~= 0 or self.nudge_y ~= 0 then
-    self:nudge(self.nudge_x, self.nudge_y)
-    self.nudge_x, self.nudge_y = 0, 0
-  end
-  const wheel_id = ui:make_id(CANVAS_ID .. "#wheel")
-  const r = draw.canvas { ui = ui, id = CANVAS_ID, width = cui.FILL, height = cui.FILL, focusable = true,
-    component_input = true,
-    paint = function (d: draw.DrawList, w: float, h: float)
-      d:wheel_region(wheel_id, 0.0, 0.0, w, h)
-      self.view:paint(d, 0.0, 0.0, w, h)
-      self:overlay(d, w, h)
-    end }
-  if r.clicked then draw.request_component_focus(ui, ui:make_id(CANVAS_ID)) end
-  local wheel = 0.0
-  const taken? = draw.wheel_take(ui, wheel_id)
-  if taken ~= nil then wheel = taken.y end
-  self.scale = ui:dpi_scale()
-  if r.w ~= self.width or r.h ~= self.height then
-    self.width, self.height = r.w, r.h
-    self.animating = true
-  end
-  if r.w < 1.0 or r.h < 1.0 then
-    -- The first frame: the canvas has no size yet.
-    ui:request_redraw()
-    return
-  end
-  if not self.fitted then
-    -- Start with the whole map in view.
-    self.fitted = true
-    self.zoom = self:min_zoom()
-    self.zoom_target = self.zoom
-    self.cam_x, self.cam_y = self.map:iso((self.map.cols - 1) * 0.5, (self.map.rows - 1) * 0.5)
-    self.cam_y = self.cam_y - 40.0
-    const start = self.start_view
-    self.start_view = ""
-    const a? = strings.find(start, ",", 1, true)
-    local b: integer? = nil
-    if a ~= nil then b = strings.find(start, ",", a + 1, true) end
-    if a ~= nil and b ~= nil then
-      const x? = float_of(strings.sub(start, 1, a - 1))
-      const y? = float_of(strings.sub(start, a + 1, b - 1))
-      const z? = float_of(strings.sub(start, b + 1))
-      if x ~= nil and y ~= nil and z ~= nil then
-        self.cam_x, self.cam_y = x, y
-        self.zoom = clamp(z, self.zoom, MAX_ZOOM)
-        self.zoom_target = self.zoom
-      end
-    end
-    self.anchor_x, self.anchor_y, self.anchor_px, self.anchor_py = self.cam_x, self.cam_y, r.w * 0.5, r.h * 0.5
-  end
-  self:input(ui, r, wheel, dt)
-  local animating = self:camera(dt)
-  if self:animate(dt) then animating = true end
-  const pw = math.tointeger(math.floor(r.w * self.scale + 0.5)) or 0
-  const ph = math.tointeger(math.floor(r.h * self.scale + 0.5)) or 0
-  const dev? = self.host:device()
-  if dev ~= nil and pw >= 1 and ph >= 1 then
-    const side = dev:limits().max_texture_size
-    const target? = self.view:target_for(math.min(pw, side), math.min(ph, side))
-    if target ~= nil then self:render(target, dt) end
-  end
-  const sc? = self.scene
-  if sc ~= nil and sc.stats.animating then animating = true end
-  -- Sheets still loading show up when they arrive (their Task asks for a redraw).
-  self.animating = animating
-  -- Store what was explored once things are still, at most every two seconds.
-  if self.snap.fog and self.memory.revision ~= self.memory_saved then
-    const now = timer.monotonic_ns() / 1.0e9
-    if not animating and now - self.memory_time >= 2.0 then
-      self.memory_saved = self.memory.revision
-      self.memory_time = now
-      bridge.save_explored(self.memory:encode())
-    else
-      ui:request_wakeup(0.5)
-    end
-  end
-  self:report()
-  if animating or self.stale then
-    ui:request_redraw()
-  elseif not self.still and self.mode ~= renderer.MODE_BLANK and #self.map.lights > 0 then
-    -- Flames flicker at a relaxed rate while nothing else moves.
-    ui:request_wakeup(1.0 / 20.0)
-  end
-end
-
--- Start-up ------------------------------------------------------------------------------------
-
--- Fetches and decodes the bundle at `url`: the map, and its tiles and the pawns in one atlas.
-local function load(url: string, limit: integer): (model.Map, atlas.Layout, integer)
-  const t0 = timer.monotonic_ns()
-  const archive = zip.open(fetch(url))
-  if archive:entry("map.json") == nil then fail("the bundle has no map.json") end
-  const map = model.parse(archive:read("map.json"))
-  const images: {png.Image} = {}
-  const anchors: {float} = {}
-  for i = 1, #map.tiles do
-    const tile = map.tiles[i]
-    if archive:entry(tile.image) == nil then fail("the bundle has no " .. tile.image .. " (tile " .. tile.name .. ")") end
-    do
-      images[i] = png.decode(archive:read(tile.image))
-    catch
-      raise "isomap: " .. tile.image .. ": " .. error_text(error)
-    end
-    anchors[2 * i - 1], anchors[2 * i] = tile.anchor_x, tile.anchor_y
-  end
-  const pawns = #images + 1
-  for disposition = 1, pawn.DISPOSITIONS do
-    for facing = 1, pawn.FACINGS do
-      const n = #images + 1
-      images[n] = pawn.image(disposition, facing)
-      anchors[2 * n - 1], anchors[2 * n] = pawn.ANCHOR_X, pawn.ANCHOR_Y
-    end
-  end
-  const packed = atlas.pack(images, anchors, limit)
-  publish("map", { ["name"] = map.name, ["cols"] = map.cols, ["rows"] = map.rows, ["tiles"] = #map.tiles,
-                   ["atlasWidth"] = packed.width, ["atlasHeight"] = packed.height,
-                   ["loadMs"] = (timer.monotonic_ns() - t0) / 1.0e6 })
-  return map, packed, pawns
+-- A notice, unless the stage is going away.
+local function View:notify(level: string, message: string)
+  if not self.window:ui():is_closed() then bridge.notify(level, message) end
 end
 
 local function run(args: {string}): integer
@@ -1166,65 +272,39 @@ local function run(args: {string}): integer
   publish("phase", { ["state"] = "starting" })
   const window = app.create { title = "Isometric map", width = 1280, height = 800, theme = cui.THEME_DARK,
                               renderer = app.RENDERER_OPENGL }
-  defer window:close()
+  local host: gcui.Host? = nil
+  local viewport: gcui.Viewport? = nil
+  local v: View? = nil
+  defer do
+    const vv? = v
+    if vv ~= nil then
+      const sc? = vv.scene
+      if sc ~= nil then sc:close() end
+    end
+    const vp? = viewport
+    if vp ~= nil then vp:close() end
+    const h? = host
+    if h ~= nil then h:close() end
+    window:close()
+  end
   const ui = window:ui()
-  const host = gcui.attach(ui)
-  defer host:close()
-  const dev? = host:device()
+  const made_host = gcui.attach(ui)
+  host = made_host
+  const dev? = made_host:device()
   if dev == nil then fail("WebGL2 is not available") end
   publish("phase", { ["state"] = "loading", ["gpu"] = dev:describe() })
-  const map, packed, pawns = load(url, math.min(dev:limits().max_texture_size, 8192))
-  const view = host:viewport(false)
-  defer view:close()
-  const v = View {
-    window = window, host = host, view = view, map = map, layout = packed, light = lighting.new(), memory = explored.new(map),
-    memory_saved = 0, memory_time = 0.0, memory_count = 0, memory_counted = -1, fog_event = "load", pawns = pawns,
-    still = flag(args, "--still"), start_view = option(args, "--view=") or "", scene = nil, snap = state.empty(),
-    stale = true, nudge_x = 0, nudge_y = 0,
-    actors = {}, sheet_cache = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
-    anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0, height = 0.0,
-    scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0, last_y = 0.0,
-    press_token = "", last_click_token = "", last_click_time = -10.0, right_was_down = false,
-    middle_was_down = false, path = {}, path_ok = false, path_label = "", path_key = "", hover_x = -1, hover_y = -1,
-    hover_token = "", hover_door = "", mode = renderer.MODE_FULL, viewers = 0, time = 0.0, frames = 0,
-    animating = false, last_view = "", last_stats = "", mouse_x = 0.0, mouse_y = 0.0,
-    pointer_inside = true }
-  defer do
-    const sc? = v.scene
-    if sc ~= nil then sc:close() end
-  end
+  const map, packed, pawns, ring = load(url, math.min(dev:limits().max_texture_size, 8192))
+  const vp = made_host:viewport(true)
+  viewport = vp
+  const view = new_view(window, made_host, vp, map, packed, pawns, ring, flag(args, "--still"),
+                        option(args, "--view=") or "")
+  v = view
   bridge.watch(function (name: string, payload: string)
-    if name == "fog" then
-      v.fog_event = payload
-    elseif name == "pointer" then
-      v.pointer_inside = payload == "enter"
-    elseif name == "view" then
-      -- Back to the whole map.
-      v.fitted = false
-      v.pan_vx, v.pan_vy = 0.0, 0.0
-    elseif name == "nudge" then
-      const comma? = strings.find(payload, ",", 1, true)
-      if comma ~= nil then
-        v.nudge_x = math.tointeger(math.tonumber(strings.sub(payload, 1, comma - 1))) or 0
-        v.nudge_y = math.tointeger(math.tonumber(strings.sub(payload, comma + 1))) or 0
-      end
-    else
-      v.stale = true
-    end
-    ui:request_redraw()
+    view:on_event(name, payload)
+    if not ui:is_closed() then ui:request_redraw() end
   end)
   publish("phase", { ["state"] = "ready" })
-  local last = timer.monotonic_ns()
-  window:request_redraw()
-  while window:frame() do
-    const now = timer.monotonic_ns()
-    local dt = (now - last) / 1.0e9
-    last = now
-    if dt > 0.1 then dt = 1.0 / 60.0 end
-    layout.box { ui = window:ui(), id = "stage", dir = cui.STACK, width = cui.FILL, height = cui.FILL, body = function ()
-      v:frame(window:ui(), dt)
-    end }
-  end
+  run_loop(window, view)
   return 0
 end
 

@@ -27,6 +27,16 @@ export function addSpritesheetField(app, element) {
     hint: game.i18n.localize("ISOMAP.Spritesheet.Hint"),
   });
   group.classList.add("isomap-spritesheet");
+  // A spritesheet is a PNG (its frame layout is a PNG text chunk).
+  let accepted = input.value;
+  input.addEventListener("change", () => {
+    if (!input.value || /\.png(\?.*)?$/i.test(input.value)) {
+      accepted = input.value;
+      return;
+    }
+    ui.notifications.warn(game.i18n.localize("ISOMAP.Spritesheet.NotPng"));
+    input.value = accepted;
+  });
   const after = tab.querySelector(".token-image-group") ?? tab.firstElementChild;
   if (after) after.after(group);
   else tab.prepend(group);

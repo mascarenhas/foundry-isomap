@@ -1,0 +1,67 @@
+--- Contributor of `main`: the bundle, fetched and decoded into the map and one atlas of its tiles,
+-- the pawns and the selection ring.
+
+local const RING_COLOR_R: integer = 255
+local const RING_COLOR_G: integer = 214
+local const RING_COLOR_B: integer = 120
+
+-- The selection ring: the outline of a cell's diamond (`w` x `h` pixels), soft-edged,
+-- premultiplied.
+local function ring_image(w: integer, h: integer): png.Image
+  const out = strings.writer()
+  const cx, cy = w * 0.5, h * 0.5
+  -- Distance to the diamond's edge in units of its half height.
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      const u = math.abs((x + 0.5 - cx) / cx) + math.abs((y + 0.5 - cy) / cy)
+      const d = math.abs(u - 0.86) * cy
+      local a = 0
+      if d < 2.6 then a = math.tointeger(math.floor(255.0 * math.min(1.0, 2.6 - d) + 0.5)) or 0 end
+      if u < 0.86 then a = math.max(a, 46) end
+      out:write(strings.char(RING_COLOR_R * a // 255, RING_COLOR_G * a // 255, RING_COLOR_B * a // 255, a))
+    end
+  end
+  return png.Image { width = w, height = h, pixels = out:drain(), text = {} }
+end
+
+-- Tile `tile` of `archive`, decoded; errors name the image.
+local function decode_tile(archive: zip.Archive, tile: model.Tile): png.Image
+  if archive:entry(tile.image) == nil then fail("the bundle has no " .. tile.image .. " (tile " .. tile.name .. ")") end
+  const data, offset, length = archive:read_bytes(tile.image)
+  return png.decode_bytes(data, offset, length)
+catch
+  raise "isomap: " .. tile.image .. ": " .. reason_of(error)
+end
+
+-- Fetches and decodes the bundle at `url`: the map, and its tiles, the pawns and the ring in one
+-- atlas at most `limit` pixels wide; the first pawn's sprite number and the ring's.
+local function load(url: string, limit: integer): (model.Map, atlas.Layout, integer, integer)
+  const t0 = timer.monotonic_ns()
+  const archive = zip.open(fetch(url))
+  if archive:entry("map.json") == nil then fail("the bundle has no map.json") end
+  const map = model.parse(archive:read("map.json"))
+  const images: {png.Image} = {}
+  const anchors: {float} = {}
+  for i = 1, #map.tiles do
+    const tile = map.tiles[i]
+    images[i] = decode_tile(archive, tile)
+    anchors[2 * i - 1], anchors[2 * i] = tile.anchor_x, tile.anchor_y
+  end
+  const pawns = #images + 1
+  const pawn_images = pawn.images()
+  for k = 1, #pawn_images do
+    const n = #images + 1
+    images[n] = pawn_images[k]
+    anchors[2 * n - 1], anchors[2 * n] = pawn.ANCHOR_X, pawn.ANCHOR_Y
+  end
+  const ring = #images + 1
+  const rw = math.tointeger(math.floor(map.half_w * 2.0 + 0.5)) or 128
+  const rh = math.tointeger(math.floor(map.half_h * 2.0 + 0.5)) or 64
+  images[ring] = ring_image(rw, rh)
+  anchors[2 * ring - 1], anchors[2 * ring] = rw * 0.5, rh * 0.5
+  const packed = atlas.pack(images, anchors, limit)
+  publish("map", { ["name"] = map.name, ["cols"] = map.cols, ["rows"] = map.rows, ["tiles"] = #map.tiles,
+                   ["atlasWidth"] = packed.width, ["atlasHeight"] = packed.height,
+                   ["loadMs"] = (timer.monotonic_ns() - t0) / 1.0e6 })
+  return map, packed, pawns, ring
+end

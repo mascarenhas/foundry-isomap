@@ -122,13 +122,26 @@ void main() {
 }
 ]]
 
+-- Each texel of the next level averages four of the level above: in linear light, premultiplied
+-- there, then encoded again (texels are sRGB-encoded and premultiplied in that encoding).
 local const HALVE_FS: string = [[
 uniform sampler2D u_source;
 out vec4 frag;
+vec3 to_linear(vec3 c) {
+  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+vec3 to_srgb(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+vec4 linear_of(vec4 t) {
+  return vec4(to_linear(t.rgb / max(t.a, 1.0 / 255.0)) * t.a, t.a);
+}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy) * 2;
-  frag = 0.25 * (texelFetch(u_source, p, 0) + texelFetch(u_source, p + ivec2(1, 0), 0)
-               + texelFetch(u_source, p + ivec2(0, 1), 0) + texelFetch(u_source, p + ivec2(1, 1), 0));
+  vec4 s = 0.25 * (linear_of(texelFetch(u_source, p, 0)) + linear_of(texelFetch(u_source, p + ivec2(1, 0), 0))
+                 + linear_of(texelFetch(u_source, p + ivec2(0, 1), 0)) + linear_of(texelFetch(u_source, p + ivec2(1, 1), 0)));
+  frag = vec4(to_srgb(s.rgb / max(s.a, 1.0 / 1024.0)) * s.a, s.a);
 }
 ]]
 
@@ -139,40 +152,53 @@ record Textures
   local closed: boolean
 end
 
---- Uploads `layout` to `dev` and builds its level chain.
-function upload(dev: gpu.Device, layout: Layout): Textures
-  const w, h = layout.width, layout.height
-  const levels: {gpu.Texture} = {}
-  local ok = false
-  defer if not ok then
-    for i = 1, #levels do levels[i]:close() end
-  end
-  const full = dev:create_texture(w, h)
+-- Draws level `level` of `levels` from the one above it.
+local function halve(dev: gpu.Device, levels: {gpu.Texture}, level: integer, pipeline: gpu.Pipeline, sampler: gpu.Sampler)
+  const source = levels[level - 1]
+  const tex = dev:create_texture(math.max(1, source.width >> 1), math.max(1, source.height >> 1))
+  levels[level] = tex
+  const target = dev:create_target(tex, false, false)
+  defer target:close()
+  dev:pass(target, function (pass: gpu.Pass)
+    pass:set_pipeline(pipeline)
+    pass:set_texture(0, source, sampler)
+    pass:draw(0, 3)
+  end)
+end
+
+-- Uploads `layout` into `levels[1]` and draws the reduced levels; what is made only for that
+-- goes into `temporary` (closed by the caller).
+local function build_levels(dev: gpu.Device, layout: Layout, levels: {gpu.Texture}, temporary: {function()})
+  const full = dev:create_texture(layout.width, layout.height)
   levels[1] = full
   for i = 1, #layout.slots do
     const s = layout.slots[i]
     full:write(s.x, s.y, s.image.width, s.image.height, s.image.pixels)
   end
   const sampler = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
-  defer sampler:close()
+  temporary[#temporary + 1] = function () sampler:close() end
   const shader = dev:create_shader(FULLSCREEN_VS, HALVE_FS)
-  defer shader:close()
-  const halve = dev:create_pipeline { shader = shader, samplers = { "u_source" } }
-  defer halve:close()
-  for level = 2, 3 do
-    const tex = dev:create_texture(w >> (level - 1), h >> (level - 1))
-    levels[level] = tex
-    const target = dev:create_target(tex, false, false)
-    defer target:close()
-    const source = levels[level - 1]
-    dev:pass(target, function (pass: gpu.Pass)
-      pass:set_pipeline(halve)
-      pass:set_texture(0, source, sampler)
-      pass:draw(0, 3)
-    end)
+  temporary[#temporary + 1] = function () shader:close() end
+  const pipeline = dev:create_pipeline { shader = shader, samplers = { "u_source" } }
+  temporary[#temporary + 1] = function () pipeline:close() end
+  halve(dev, levels, 2, pipeline, sampler)
+  halve(dev, levels, 3, pipeline, sampler)
+end
+
+--- Uploads `layout` to `dev` and builds its level chain. On failure, closes what it made.
+function Textures.new(dev: gpu.Device, layout: Layout): Textures
+  const levels: {gpu.Texture} = {}
+  const temporary: {function()} = {}
+  local ok = false
+  defer do
+    for i = #temporary, 1, -1 do temporary[i]() end
+    if not ok then
+      for i = 1, #levels do levels[i]:close() end
+    end
   end
+  build_levels(dev, layout, levels, temporary)
   ok = true
-  return Textures { levels = levels as const {gpu.Texture}, closed = false }
+  return { levels = levels as const {gpu.Texture}, closed = false }
 end
 
 --- The level to sample when one atlas pixel covers `scale` device pixels.

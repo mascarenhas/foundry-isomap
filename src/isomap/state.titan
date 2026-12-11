@@ -1,19 +1,23 @@
 --- The viewed Foundry Scene as the renderer sees it: one snapshot of what `bridge.snapshot`
--- returns. Foundry is the source of truth; this is read, never written.
+-- returns. Foundry is the source of truth; this is read, never written. The bridge has already
+-- applied Foundry's own rules: only the Tokens of the viewed Level, their effective sight
+-- (blinded Tokens see nothing) and radius, and whether the user may read each name.
 -- @module isomap.state
-local json = import "json"
-local math = import "math"
+local jsonutil = import "isomap.jsonutil"
 local iteration = import "iteration"
 
---- A Token of the Scene (`TokenDocument`).
+--- A Token of the viewed Level (`TokenDocument`).
 record Token
   const id: string
+  --- The name, or "" when the user may not read it (`TokenDocument.displayName`, secret Tokens).
   const name: string
   --- Top-left corner in Scene pixels, and size in grid cells.
   const x: float
   const y: float
   const width: float
   const height: float
+  --- `TokenDocument.elevation`, in grid distance units.
+  const elevation: float
   --- Degrees, 0 facing +y (down in Foundry's top view), clockwise.
   const rotation: float
   const lock_rotation: boolean
@@ -25,11 +29,13 @@ record Token
   --- The user may control and move it.
   const owner: boolean
   const controlled: boolean
-  const has_actor: boolean
-  --- `TokenDocument.sight`.
-  const sight_enabled: boolean
-  --- In grid distance units; negative: unlimited.
-  const sight_range: float
+  --- It stands on the viewed Level (not one merely visible from it): only these see.
+  const located: boolean
+  --- It can see: `sight.enabled`, not blinded, not in the "blindness" vision mode.
+  const sees: boolean
+  --- Foundry's sight radius in cells (the range plus half the Token's smaller side; 0 for a
+  -- range of 0); negative: unlimited.
+  const sight_radius: float
   const sight_angle: float
   const vision_mode: string
   const attenuation: float
@@ -49,89 +55,72 @@ record Snapshot
   const grid_size: float
   const grid_distance: float
   const grid_units: string
+  --- The grid allows diagonal steps (`GRID_DIAGONALS` is not `ILLEGAL`).
+  const diagonals: boolean
   --- Where the Scene rectangle starts in Scene pixels (the padding).
   const origin_x: float
   const origin_y: float
-  --- The active tool of Foundry's token controls: "select", "target", "ruler".
+  --- The active tool of Foundry's token controls: "select" or "ruler".
   const tool: string
   --- The GM's "unconstrained movement" toggle.
   const unconstrained: boolean
   --- Whether the Scene remembers what tokens have explored (its fog exploration mode).
   const fog: boolean
-  --- The user's "wall cutaway" setting.
+  --- The user's "wall cutaway" and "flickering lights" settings.
   const cutaway: boolean
+  const flicker: boolean
   --- Door states the Scene overrides, by door id.
   const doors: {string: string}
   const tokens: {Token}
 end
 
-local function number(v: value, default: float): float
-  if v is integer then return (v as integer) * 1.0 end
-  if v is float then return v as float end
-  return default
-end
-
-local function text(v: value, default: string): string
-  if v is string then return v as string end
-  return default
-end
-
-local function flag(v: value, default: boolean): boolean
-  if v is boolean then return v as boolean end
-  return default
-end
-
-local function object(v: value): {string: value}
-  if v is {string: value} then return v as {string: value} end
-  return {}
-end
-
 --- An empty Scene, before the first snapshot.
 function empty(): Snapshot
   return Snapshot { scene = "", is_gm = false, token_vision = true, darkness = 0.0, global_light = false,
-                    grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", origin_x = 0.0, origin_y = 0.0,
-                    tool = "select", unconstrained = false, fog = false, cutaway = true, doors = {}, tokens = {} }
+                    grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, origin_x = 0.0,
+                    origin_y = 0.0, tool = "select", unconstrained = false, fog = false, cutaway = true, flicker = true,
+                    doors = {}, tokens = {} }
 end
 
---- Parses a snapshot. Raises `isomap.state: ...` when it is not the JSON the bridge writes.
+local function token_of(t: {string: value}): Token
+  const number_or, flag_or, text_or = jsonutil.number_or, jsonutil.flag_or, jsonutil.text_or
+  const sight = jsonutil.object_or_empty(t["sight"])
+  return Token {
+    id = text_or(t["id"], ""), name = text_or(t["name"], ""), x = number_or(t["x"], 0.0), y = number_or(t["y"], 0.0),
+    width = number_or(t["width"], 1.0), height = number_or(t["height"], 1.0), elevation = number_or(t["elevation"], 0.0),
+    rotation = number_or(t["rotation"], 0.0), lock_rotation = flag_or(t["lockRotation"], false),
+    hidden = flag_or(t["hidden"], false), disposition = jsonutil.whole_or(t["disposition"], 0),
+    sheet = text_or(t["sheet"], ""), owner = flag_or(t["owner"], false), controlled = flag_or(t["controlled"], false),
+    located = flag_or(t["located"], true), sees = flag_or(sight["sees"], false),
+    sight_radius = number_or(sight["radius"], 0.0), sight_angle = number_or(sight["angle"], 360.0),
+    vision_mode = text_or(sight["visionMode"], "basic"), attenuation = number_or(sight["attenuation"], 0.1) }
+end
+
+--- Parses a snapshot. Raises `isomap.state: ...` when it is not JSON.
 function parse(source: string): Snapshot
-  local doc: {string: value} = {}
-  do
-    doc = object(json.decode(source))
-  catch
-    raise "isomap.state: the Scene snapshot is not valid JSON"
-  end
-  const grid = object(doc["grid"])
+  const number_or, flag_or, text_or = jsonutil.number_or, jsonutil.flag_or, jsonutil.text_or
+  const doc = jsonutil.object_or_empty(jsonutil.decode(source, "isomap.state", "the Scene snapshot"))
+  const grid = jsonutil.object_or_empty(doc["grid"])
   const doors: {string: string} = {}
-  for id, state in iteration.pairs(object(doc["doors"])) do
+  for id, state in iteration.pairs(jsonutil.object_or_empty(doc["doors"])) do
     if state is string then doors[id] = state as string end
   end
   const tokens: {Token} = {}
-  if doc["tokens"] is {value} then
-    const list: {value} = doc["tokens"]
-    for _, tv in iteration.ipairs(list) do
-      const t = object(tv)
-      const sight = object(t["sight"])
-      tokens[#tokens + 1] = Token {
-        id = text(t["id"], ""), name = text(t["name"], ""), x = number(t["x"], 0.0), y = number(t["y"], 0.0),
-        width = number(t["width"], 1.0), height = number(t["height"], 1.0), rotation = number(t["rotation"], 0.0),
-        lock_rotation = flag(t["lockRotation"], false), hidden = flag(t["hidden"], false),
-        disposition = math.tointeger(math.floor(number(t["disposition"], 0.0))) or 0, sheet = text(t["sheet"], ""),
-        owner = flag(t["owner"], false), controlled = flag(t["controlled"], false),
-        has_actor = flag(t["actor"], false), sight_enabled = flag(sight["enabled"], false),
-        sight_range = number(sight["range"], -1.0), sight_angle = number(sight["angle"], 360.0),
-        vision_mode = text(sight["visionMode"], "basic"), attenuation = number(sight["attenuation"], 0.1) }
-    end
+  const list = jsonutil.list_or_empty(doc["tokens"])
+  for i = 1, #list do
+    const t = list[i]
+    if t is {string: value} then tokens[#tokens + 1] = token_of(t as {string: value}) end
   end
-  local size = number(grid["size"], 100.0)
+  local size = number_or(grid["size"], 100.0)
   if size < 1.0 then size = 100.0 end
-  local distance = number(grid["distance"], 5.0)
+  local distance = number_or(grid["distance"], 5.0)
   if distance <= 0.0 then distance = 1.0 end
-  return Snapshot { scene = text(doc["scene"], ""), is_gm = flag(doc["isGM"], false),
-                    token_vision = flag(doc["tokenVision"], true), darkness = number(doc["darkness"], 0.0),
-                    global_light = flag(doc["globalLight"], false), grid_size = size, grid_distance = distance,
-                    grid_units = text(grid["units"], ""), origin_x = number(doc["originX"], 0.0),
-                    origin_y = number(doc["originY"], 0.0), tool = text(doc["tool"], "select"),
-                    unconstrained = flag(doc["unconstrained"], false), cutaway = flag(doc["cutaway"], true), fog = flag(doc["fog"], false),
-                    doors = doors, tokens = tokens }
+  return Snapshot { scene = text_or(doc["scene"], ""), is_gm = flag_or(doc["isGM"], false),
+                    token_vision = flag_or(doc["tokenVision"], true), darkness = number_or(doc["darkness"], 0.0),
+                    global_light = flag_or(doc["globalLight"], false), grid_size = size, grid_distance = distance,
+                    grid_units = text_or(grid["units"], ""), diagonals = flag_or(grid["diagonals"], true),
+                    origin_x = number_or(doc["originX"], 0.0), origin_y = number_or(doc["originY"], 0.0),
+                    tool = text_or(doc["tool"], "select"), unconstrained = flag_or(doc["unconstrained"], false),
+                    fog = flag_or(doc["fog"], false), cutaway = flag_or(doc["cutaway"], true),
+                    flicker = flag_or(doc["flicker"], true), doors = doors, tokens = tokens }
 end

@@ -1,6 +1,10 @@
 --- What is lit and what is seen, on the CPU: the visibility polygon of every map light and of
 -- every token whose sightlines apply, kept between frames and remade only when a door or a
--- viewer changes. The renderer draws these polygons; the view asks them which tokens show.
+-- viewer's position changes. The renderer draws these polygons; the view asks them which tokens
+-- show, and the explored record which ground was seen.
+--
+-- A viewer's line of sight is bounded only by the map's walls and the map itself; how far it
+-- sees in darkness (its range) is applied separately.
 -- @module isomap.lighting
 local math = import "math"
 local model = import "isomap.model"
@@ -12,7 +16,6 @@ record Fan
   count: integer
   x: float
   y: float
-  radius: float
 end
 
 --- One token's sight (from its `TokenDocument`): where it stands, how far it sees in darkness
@@ -32,8 +35,6 @@ record Viewer
   const b: float
 end
 
---- How far a viewer sees lit things, in cells (the polygon's square).
-const LINE_OF_SIGHT: float = 72.0
 --- Soft shadows: a flame and an eye are small discs, not points. Each is sampled at several
 -- points of its disc, and the visibility polygons of the samples are averaged, so a shadow's
 -- edge is a penumbra that is sharp at the wall casting it and widens with distance.
@@ -48,6 +49,8 @@ local const MAX_LIGHT_SAMPLES: integer = 16
 local const MIN_LIGHT_SAMPLES: integer = 4
 local const LIGHT_POLYGONS: integer = 192
 local const GOLDEN_ANGLE: float = 2.399963229728653
+--- A light lights the ground out to this share of its radius (beyond, too dim to see by).
+const LIT_SHARE: float = 0.9
 
 record Lighting
   local const scratch: sight.Scratch
@@ -63,14 +66,18 @@ record Lighting
   --- The samples' polygons (`SIGHT_SAMPLES` per viewer, in the viewers' order).
   const viewer_soft: {Fan}
   local viewers_revision: integer
-  --- Changes whenever a viewer's polygon does.
+  --- Changes whenever the polygons of the lights do.
+  light_revision: integer
+  --- Changes whenever a viewer's polygon does (geometry), and whenever anything about the
+  -- viewers changes (what they see: range, angle, which viewers there are).
+  geometry_revision: integer
   revision: integer
 end
 
-function new(): Lighting
-  return Lighting { scratch = sight.scratch(), light_fans = {}, light_samples = MAX_LIGHT_SAMPLES, light_soft = {},
-                    lights_revision = -1, viewers = {}, viewer_fans = {}, viewer_soft = {}, viewers_revision = -1,
-                    revision = 0 }
+function Lighting.new(): Lighting
+  return { scratch = sight.Scratch(), light_fans = {}, light_samples = MAX_LIGHT_SAMPLES, light_soft = {},
+           lights_revision = -1, viewers = {}, viewer_fans = {}, viewer_soft = {}, viewers_revision = -1,
+           light_revision = 0, geometry_revision = 0, revision = 0 }
 end
 
 -- Whether the open segment (ax, ay)-(bx, by) crosses one of `segments`.
@@ -89,70 +96,93 @@ local function crosses(segments: const? {float}, ax: float, ay: float, bx: float
   return false
 end
 
--- Makes the polygons of the `samples` samples of the disc of radius `size` around (`x`, `y`):
--- fans `first + 1 .. first + samples` of `fans`. A sample a wall separates from the center
--- stays at the center.
-local function Lighting:sample(fans: {Fan}, first: integer, samples: integer, segments: const? {float}, x: float,
-                               y: float, size: float, radius: float)
+local function copy_fan(dst: Fan, src: Fan)
+  const p, q = dst.points, src.points
+  for i = 1, 2 * src.count do p[i] = q[i] end
+  dst.count = src.count
+  dst.x, dst.y = src.x, src.y
+end
+
+local function fan_at(fans: {Fan}, i: integer): Fan
+  const f? = fans[i]
+  if f ~= nil then return f end
+  const made = Fan { points = {}, count = 0, x = 1.0e30, y = 1.0e30 }
+  fans[i] = made
+  return made
+end
+
+-- The map's rectangle, grown to hold (x, y) (a token standing off the map).
+local function map_box(map: model.Map, x: float, y: float): (float, float, float, float)
+  return math.min(-0.5, x - 0.01), math.min(-0.5, y - 0.01), math.max(map.cols - 0.5, x + 0.01),
+         math.max(map.rows - 0.5, y + 0.01)
+end
+
+-- Makes the polygons of the `samples` samples of the disc of radius `size` around `center`:
+-- fans `first + 1 .. first + samples` of `fans`, clipped to the rectangle. A sample a wall
+-- separates from the center stays at the center (and copies its polygon).
+local function Lighting:sample(fans: {Fan}, first: integer, samples: integer, segments: const? {float}, center: Fan,
+                               size: float, x0: float, y0: float, x1: float, y1: float)
+  const x, y = center.x, center.y
   for k = 1, samples do
     const r = size * math.sqrt((k - 0.5) / samples)
     const angle = k * GOLDEN_ANGLE
-    local sx, sy = x + r * math.cos(angle), y + r * math.sin(angle)
-    if crosses(segments, x, y, sx + (sx - x) * 0.25, sy + (sy - y) * 0.25) then sx, sy = x, y end
-    local f? = fans[first + k]
-    if f == nil then
-      const made = Fan { points = {}, count = 0, x = sx, y = sy, radius = radius }
-      fans[first + k] = made
-      f = made
+    const sx, sy = x + r * math.cos(angle), y + r * math.sin(angle)
+    const f = fan_at(fans, first + k)
+    if crosses(segments, x, y, sx + (sx - x) * 0.25, sy + (sy - y) * 0.25) then
+      copy_fan(f, center)
+    else
+      f.x, f.y = sx, sy
+      f.count = sight.polygon(self.scratch, segments, sx, sy, x0, y0, x1, y1, f.points)
     end
-    f.x, f.y, f.radius = sx, sy, radius
-    f.count = sight.polygon(self.scratch, segments, sx, sy, radius, f.points)
   end
+end
+
+local function same(a: Viewer, b: Viewer): boolean
+  return a.x == b.x and a.y == b.y and a.range == b.range and a.attenuation == b.attenuation and a.dir_x == b.dir_x
+     and a.dir_y == b.dir_y and a.cone == b.cone and a.r == b.r and a.g == b.g and a.b == b.b
+end
+
+-- The lights' polygons, remade when a door changes.
+local function Lighting:update_lights(map: model.Map, segments: const? {float})
+  const samples = math.max(MIN_LIGHT_SAMPLES, math.min(MAX_LIGHT_SAMPLES, LIGHT_POLYGONS // math.max(1, #map.lights)))
+  self.light_samples = samples
+  for i = 1, #map.lights do
+    const l = map.lights[i]
+    const reach = l.radius + LIGHT_SIZE
+    const x0, y0 = math.max(-0.5, l.x - reach), math.max(-0.5, l.y - reach)
+    const x1, y1 = math.min(map.cols - 0.5, l.x + reach), math.min(map.rows - 0.5, l.y + reach)
+    const f = fan_at(self.light_fans, i)
+    f.x, f.y = l.x, l.y
+    f.count = sight.polygon(self.scratch, segments, l.x, l.y, x0, y0, x1, y1, f.points)
+    self:sample(self.light_soft, (i - 1) * samples, samples, segments, f, LIGHT_SIZE, x0, y0, x1, y1)
+  end
+  for i = #self.light_fans, #map.lights + 1, -1 do self.light_fans[i] = nil end
+  self.lights_revision = map.revision
+  self.light_revision = self.light_revision + 1
 end
 
 --- Brings the polygons up to date with `map`'s doors and with `viewers`.
 function Lighting:update(map: model.Map, viewers: {Viewer})
   const segments = map:sight_segments()
-  if self.lights_revision ~= map.revision then
-    const samples = math.max(MIN_LIGHT_SAMPLES, math.min(MAX_LIGHT_SAMPLES, LIGHT_POLYGONS // math.max(1, #map.lights)))
-    self.light_samples = samples
-    for i = 1, #map.lights do
-      const l = map.lights[i]
-      local f? = self.light_fans[i]
-      if f == nil then
-        const made = Fan { points = {}, count = 0, x = l.x, y = l.y, radius = l.radius }
-        self.light_fans[i] = made
-        f = made
-      end
-      f.count = sight.polygon(self.scratch, segments, l.x, l.y, l.radius, f.points)
-      self:sample(self.light_soft, (i - 1) * samples, samples, segments, l.x, l.y, LIGHT_SIZE, l.radius + LIGHT_SIZE)
-    end
-    self.lights_revision = map.revision
-  end
+  if self.lights_revision ~= map.revision then self:update_lights(map, segments) end
+  local changed = #viewers ~= #self.viewers
   for i = 1, #viewers do
     const v = viewers[i]
-    local f? = self.viewer_fans[i]
-    if f == nil then
-      const made = Fan { points = {}, count = 0, x = v.x + 1.0e9, y = 0.0, radius = LINE_OF_SIGHT }
-      self.viewer_fans[i] = made
-      f = made
-    end
+    const f = fan_at(self.viewer_fans, i)
     if f.x ~= v.x or f.y ~= v.y or self.viewers_revision ~= map.revision then
+      const x0, y0, x1, y1 = map_box(map, v.x, v.y)
       f.x, f.y = v.x, v.y
-      f.count = sight.polygon(self.scratch, segments, v.x, v.y, LINE_OF_SIGHT, f.points)
-      self:sample(self.viewer_soft, (i - 1) * SIGHT_SAMPLES, SIGHT_SAMPLES, segments, v.x, v.y, EYE_SIZE, LINE_OF_SIGHT)
-      self.revision = self.revision + 1
+      f.count = sight.polygon(self.scratch, segments, v.x, v.y, x0, y0, x1, y1, f.points)
+      self:sample(self.viewer_soft, (i - 1) * SIGHT_SAMPLES, SIGHT_SAMPLES, segments, f, EYE_SIZE, x0, y0, x1, y1)
+      self.geometry_revision = self.geometry_revision + 1
+      changed = true
     end
+    const old? = self.viewers[i]
+    if old == nil or not same(old, v) then changed = true end
   end
-  if #self.viewer_fans ~= #viewers or #self.viewers ~= #viewers then self.revision = self.revision + 1 end
   for i = #self.viewer_fans, #viewers + 1, -1 do self.viewer_fans[i] = nil end
   for i = #self.viewer_soft, #viewers * SIGHT_SAMPLES + 1, -1 do self.viewer_soft[i] = nil end
-  for i = 1, #viewers do
-    const old? = self.viewers[i]
-    if old ~= nil and (old.cone ~= viewers[i].cone or old.dir_x ~= viewers[i].dir_x or old.dir_y ~= viewers[i].dir_y) then
-      self.revision = self.revision + 1
-    end
-  end
+  if changed then self.revision = self.revision + 1 end
   self.viewers = viewers
   self.viewers_revision = map.revision
 end
@@ -165,18 +195,23 @@ local function in_cone(v: Viewer, x: float, y: float): boolean
   return (dx * v.dir_x + dy * v.dir_y) / d >= v.cone
 end
 
---- Whether some viewer has ground point (`x`, `y`) in its line of sight.
-function Lighting:in_sight(x: float, y: float): boolean
-  for i = 1, #self.viewers do
-    const f = self.viewer_fans[i]
-    if in_cone(self.viewers[i], x, y) and sight.contains(f.points, f.count, x, y) then return true end
+--- Whether ground point (`x`, `y`) is lit by a map light.
+function Lighting:lit(map: model.Map, x: float, y: float): boolean
+  for k = 1, #map.lights do
+    const l = map.lights[k]
+    const lx, ly = x - l.x, y - l.y
+    if lx * lx + ly * ly <= l.radius * l.radius * LIT_SHARE * LIT_SHARE then
+      const lf? = self.light_fans[k]
+      if lf ~= nil and sight.contains(lf.points, lf.count, x, y) then return true end
+    end
   end
   return false
 end
 
---- Whether a viewer sees what stands at (`x`, `y`): in its line of sight, and lit by a map
--- light, by the Scene's global light (`global`), or within the viewer's own range.
+--- Whether a viewer sees what stands at (`x`, `y`): in its line of sight and angle, and lit by a
+-- map light, by the Scene's global light (`global`), or within the viewer's own range.
 function Lighting:sees(map: model.Map, x: float, y: float, global: boolean): boolean
+  local lit_known, lit = false, false
   for i = 1, #self.viewers do
     const v = self.viewers[i]
     const f = self.viewer_fans[i]
@@ -184,15 +219,22 @@ function Lighting:sees(map: model.Map, x: float, y: float, global: boolean): boo
       if global then return true end
       const dx, dy = x - v.x, y - v.y
       if dx * dx + dy * dy <= v.range * v.range then return true end
-      for k = 1, #map.lights do
-        const l = map.lights[k]
-        const lx, ly = x - l.x, y - l.y
-        if lx * lx + ly * ly <= l.radius * l.radius * 0.81 then
-          const lf = self.light_fans[k]
-          if sight.contains(lf.points, lf.count, x, y) then return true end
-        end
+      if not lit_known then
+        lit = self:lit(map, x, y)
+        lit_known = true
       end
+      if lit then return true end
     end
   end
   return false
+end
+
+--- Whether a viewer sees some of a `w` x `h` cell footprint centered at (`x`, `y`): its center or
+-- a point near one of its corners (as Foundry tests a Token's shape).
+function Lighting:sees_area(map: model.Map, x: float, y: float, w: float, h: float, global: boolean): boolean
+  if self:sees(map, x, y, global) then return true end
+  if w < 0.75 and h < 0.75 then return false end
+  const hx, hy = math.max(0.0, w * 0.5 - 0.2), math.max(0.0, h * 0.5 - 0.2)
+  return self:sees(map, x - hx, y - hy, global) or self:sees(map, x + hx, y - hy, global)
+      or self:sees(map, x + hx, y + hy, global) or self:sees(map, x - hx, y + hy, global)
 end

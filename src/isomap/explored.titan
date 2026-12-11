@@ -15,9 +15,7 @@ local model = import "isomap.model"
 
 --- The longest side of the grid, in texels.
 local const MAX_SIDE: integer = 512
---- A light counts as lighting the ground out to this share of its radius (beyond, it is too
--- dim to make anything out).
-local const LIT_SHARE: float = 0.9
+local const LIT_SHARE: float = lighting.LIT_SHARE
 
 record Explored
   --- The grid: `width` x `height` texels, `texels` per cell.
@@ -39,13 +37,13 @@ record Explored
 end
 
 --- An empty record for `map`.
-function new(map: model.Map): Explored
+function Explored.new(map: model.Map): Explored
   local texels = MAX_SIDE // math.max(map.cols, map.rows)
   if texels > 8 then texels = 8 end
   if texels < 2 then texels = 2 end
   const w, h = map.cols * texels, map.rows * texels
-  return Explored { width = w, height = h, texels = texels, data = inflate.bytes(w * h), lit = inflate.bytes(w * h),
-                    lit_revision = -1, seen_revision = -1, seen_global = false, crossings = {}, revision = 0 }
+  return { width = w, height = h, texels = texels, data = inflate.bytes(w * h), lit = inflate.bytes(w * h),
+           lit_revision = -1, seen_revision = -1, seen_global = false, crossings = {}, revision = 0 }
 end
 
 --- The grid as `width * height` bytes, for a single-channel texture.
@@ -186,43 +184,58 @@ end
 
 local const HEADER: string = "isomap-explored 1 "
 
---- Adds the texels explored in `text` (what `encode` returned). A record of another grid, or
--- text that is not a record, adds nothing. Returns whether the record grew.
-function Explored:merge(text: string): boolean
-  if strings.sub(text, 1, #HEADER) ~= HEADER then return false end
-  const d = self.data
-  const size = self.width * self.height
-  -- The numbers after the header: width, height, then the runs.
-  local index = 0
+-- Reads the numbers of a record after its header into `numbers` (none bigger than `limit`).
+-- Returns false when the text is not a list of such numbers separated by single spaces.
+local function numbers_of(text: string, limit: integer, numbers: {integer}): boolean
   local number = -1
-  local at = 0
-  local explored = false
-  local grew = false
   for i = #HEADER + 1, #text + 1 do
     const c = strings.byte(text, i) or 32
     if c >= 48 and c <= 57 then
-      number = math.max(number, 0) * 10 + (c - 48)
-    elseif number >= 0 then
-      index = index + 1
-      if index == 1 then
-        if number ~= self.width then return false end
-      elseif index == 2 then
-        if number ~= self.height then return false end
-      else
-        if at + number > size then break end
-        if explored then
-          for k = at, at + number - 1 do
-            if (d[k] as integer) == 0 then
-              d[k] = 255 as foreign unsigned char
-              grew = true
-            end
-          end
-        end
-        at = at + number
-        explored = not explored
-      end
+      if number < 0 then number = 0 end
+      number = number * 10 + (c - 48)
+      if number > limit then return false end
+    elseif c == 32 and number >= 0 then
+      numbers[#numbers + 1] = number
       number = -1
+    else
+      return false
     end
+  end
+  return true
+end
+
+--- Adds the texels explored in `text` (what `encode` returned). Text that is not a complete
+-- record of this grid (its header, size, and runs that cover the grid exactly) adds nothing.
+-- Returns whether the record grew.
+function Explored:merge(text: string): boolean
+  if strings.sub(text, 1, #HEADER) ~= HEADER then return false end
+  const size = self.width * self.height
+  const numbers: {integer} = {}
+  if not numbers_of(text, math.max(size, MAX_SIDE), numbers) then return false end
+  if #numbers < 3 or numbers[1] ~= self.width or numbers[2] ~= self.height then return false end
+  -- The runs must add up to the grid exactly (each is at most `size`: no overflow).
+  local total = 0
+  for k = 3, #numbers do
+    total = total + numbers[k]
+    if total > size then return false end
+  end
+  if total ~= size then return false end
+  const d = self.data
+  local at = 0
+  local explored = false
+  local grew = false
+  for k = 3, #numbers do
+    const run = numbers[k]
+    if explored then
+      for i = at, at + run - 1 do
+        if (d[i] as integer) == 0 then
+          d[i] = 255 as foreign unsigned char
+          grew = true
+        end
+      end
+    end
+    at = at + run
+    explored = not explored
   end
   if grew then self.revision = self.revision + 1 end
   return grew

@@ -30,6 +30,11 @@ export function probeWebGL2() {
   return attempt({}) === null ? "none" : "software";
 }
 
+/** Whether this browser runs the renderer: WebAssembly with JavaScript Promise Integration. */
+export function hasJSPI() {
+  return typeof globalThis.WebAssembly?.Suspending === "function" && typeof WebAssembly.promising === "function";
+}
+
 /** The notice that 3D acceleration is missing (`key`), with how to turn it on in Chrome. */
 export function accelerationNotice(key, scene) {
   return game.i18n.format(key, { scene: scene.name, how: game.i18n.localize("ISOMAP.EnableAcceleration") });
@@ -37,6 +42,8 @@ export function accelerationNotice(key, scene) {
 
 /** Where the user left each Scene (its id -> the renderer's "view"), for the next time it is drawn. */
 const lastViews = new Map();
+/** The software-rendering warning is shown once per page. */
+let warnedSoftware = false;
 
 /** The stage of the Scene being viewed, or null. */
 let current = null;
@@ -76,7 +83,10 @@ export class Stage {
     this.listeners = new AbortController();
   }
 
-  /** Shows `text` over the stage (null: nothing). */
+  /**
+   * Shows `text` over the stage (null: nothing). An error stays, on one card the user can select
+   * and copy text from (and no notification repeats it).
+   */
   message(text, error = false) {
     const box = this.element?.querySelector(".isomap-message");
     if (!box) return;
@@ -87,9 +97,7 @@ export class Stage {
 
   fail(message) {
     this.state.phase = { state: "failed", message };
-    const text = game.i18n.format("ISOMAP.Failed", { scene: this.scene.name, message });
-    this.message(text, true);
-    ui.notifications.error(text, { permanent: true });
+    this.message(game.i18n.format("ISOMAP.Failed", { scene: this.scene.name, message }), true);
   }
 
   async mount() {
@@ -102,17 +110,24 @@ export class Stage {
     document.body.classList.add("isomap-active");
     this.message(game.i18n.localize("ISOMAP.Loading"));
 
+    if (!hasJSPI()) {
+      this.state.phase = { state: "unsupported" };
+      this.message(game.i18n.format("ISOMAP.NeedsChrome", { scene: this.scene.name }), true);
+      return;
+    }
     const webgl = probeWebGL2();
     this.state.webgl = webgl;
     if (webgl === "none") {
       this.state.phase = { state: "unsupported" };
-      const text = accelerationNotice("ISOMAP.Unsupported", this.scene);
-      this.message(text, true);
-      ui.notifications.error(text, { permanent: true });
+      this.message(accelerationNotice("ISOMAP.Unsupported", this.scene), true);
       return;
     }
-    if (webgl === "software") {
+    if (webgl === "software" && !warnedSoftware) {
+      warnedSoftware = true;
       ui.notifications.warn(accelerationNotice("ISOMAP.Software", this.scene), { permanent: true });
+    }
+    if (this.scene.grid.type !== CONST.GRID_TYPES.SQUARE) {
+      ui.notifications.warn(game.i18n.format("ISOMAP.SquareGrid", { scene: this.scene.name }));
     }
 
     const signal = this.listeners.signal;
@@ -121,6 +136,9 @@ export class Stage {
     element.addEventListener("pointerleave", () => this.bridge?.send("pointer", "leave"), { signal });
     element.addEventListener("pointerenter", () => this.bridge?.send("pointer", "enter"), { signal });
     element.addEventListener("dragover", event => event.preventDefault(), { signal });
+    // A key released while the page had no focus never says so: forget held keys.
+    window.addEventListener("blur", releaseKeys, { signal });
+    document.addEventListener("visibilitychange", releaseKeys, { signal });
     element.addEventListener("drop", event => this.onDrop(event), { signal });
 
     try {
@@ -152,7 +170,6 @@ export class Stage {
     this.instance = instance;
     await instance.initialize();
     const args = [`--map=${new URL(foundry.utils.getRoute(this.bundle), location.href).href}`];
-    if (!game.settings.get(MODULE_ID, "flicker")) args.push("--still");
     const view = lastViews.get(this.scene.id);
     if (view) args.push(`--view=${view.camX},${view.camY},${view.zoom}`);
     this.running = instance.run(args).then(result => {
@@ -174,7 +191,14 @@ export class Stage {
 
   async unmount() {
     this.listeners.abort();
+    releaseKeys();
     if (this.state.view) lastViews.set(this.scene.id, this.state.view);
+    // What the user's Tokens explored since the last store is stored before the renderer goes.
+    try {
+      if (this.state.phase.state === "ready") await this.bridge?.flush();
+    } catch (error) {
+      console.error(`${MODULE_ID} |`, error);
+    }
     const instance = this.instance;
     this.instance = null;
     this.bridge?.dispose();
@@ -191,7 +215,9 @@ export class Stage {
 
   onPublish(topic, payload) {
     this.state[topic] = payload;
-    if (topic === "phase") {
+    if (topic === "stats") {
+      this.updateCursor(payload);
+    } else if (topic === "phase") {
       if (payload.state === "ready") this.message(null);
       else if (payload.state === "failed") this.state.phase.message = String(payload.message ?? "").replace(/^isomap: /, "");
     } else if (topic === "map") {
@@ -211,6 +237,17 @@ export class Stage {
     if (game.users.activeGM !== game.user) return;
     ui.notifications.info(game.i18n.format("ISOMAP.Fitted", { scene: scene.name, cols: map.cols, rows: map.rows }));
     scene.update(update);
+  }
+
+  /** The pointer's shape for what is under it and what the pointer is doing. */
+  updateCursor(stats) {
+    const canvasElement = this.element?.querySelector("canvas");
+    if (!canvasElement) return;
+    let cursor = "";
+    if (stats.gesture === GESTURE_PANNING || stats.gesture === GESTURE_DRAGGING) cursor = "grabbing";
+    else if (stats.tool === "ruler" || stats.gesture === GESTURE_MEASURING) cursor = "crosshair";
+    else if (stats.hoverToken || stats.hoverDoor) cursor = "pointer";
+    canvasElement.dataset.cursor = cursor;
   }
 
   /** Shows the whole map again. */
@@ -259,12 +296,34 @@ export class Stage {
   }
 }
 
+// The renderer's gestures (src/main/main.titan).
+const GESTURE_PANNING = 2;
+const GESTURE_DRAGGING = 3;
+const GESTURE_MEASURING = 4;
+
 // Keyboard steps: the keys Foundry moves Tokens and pans with step along the map's axes.
 const held = new Set();
 /** Directions pressed since the last step: a quick tap steps once even if the key is up by then. */
 const tapped = new Set();
 let stepTimer = null;
 let lastStep = 0;
+/** While a key is held, one step per cell walked (tokens walk 5.5 cells a second). */
+const HELD_STEP_MS = 190;
+
+/** The step (dx, dy) of a set of directions ("up", "left", or both, "up-left", ...). */
+function stepOf(keys) {
+  let dx = 0;
+  let dy = 0;
+  for (const key of keys) {
+    for (const part of key.split("-")) {
+      if (part === "right") dx += 1;
+      else if (part === "left") dx -= 1;
+      else if (part === "down") dy += 1;
+      else if (part === "up") dy -= 1;
+    }
+  }
+  return [Math.sign(dx), Math.sign(dy)];
+}
 
 function step() {
   stepTimer = null;
@@ -272,11 +331,21 @@ function step() {
   const keys = new Set([...held, ...tapped]);
   tapped.clear();
   if (!stage?.bridge || !keys.size) return;
-  const dx = (keys.has("right") ? 1 : 0) - (keys.has("left") ? 1 : 0);
-  const dy = (keys.has("down") ? 1 : 0) - (keys.has("up") ? 1 : 0);
-  if (!dx && !dy) return;
-  lastStep = Date.now();
-  stage.bridge.nudge(dx, dy);
+  const [dx, dy] = stepOf(keys);
+  if (dx || dy) {
+    lastStep = Date.now();
+    stage.bridge.nudge(dx, dy);
+  }
+  // Held keys keep stepping, at walking pace.
+  if (held.size) stepTimer = setTimeout(step, HELD_STEP_MS);
+}
+
+/** Forgets the movement keys held (the page lost focus, or the stage went away). */
+export function releaseKeys() {
+  held.clear();
+  tapped.clear();
+  if (stepTimer !== null) clearTimeout(stepTimer);
+  stepTimer = null;
 }
 
 /**
@@ -285,17 +354,18 @@ function step() {
  */
 export function onMoveKey(direction, context) {
   if (!current?.bridge) {
-    held.clear();
-    tapped.clear();
+    releaseKeys();
     return false;
   }
   if (context.up) {
     held.delete(direction);
     return true;
   }
+  // Key repeats: the held key already steps at walking pace.
+  if (context.repeat && held.has(direction)) return true;
   held.add(direction);
   tapped.add(direction);
-  // Wait a moment for a second key (a diagonal), and step at most eight times a second.
+  // Wait a moment for a second key (a diagonal).
   if (stepTimer === null) stepTimer = setTimeout(step, Math.max(50, 125 - (Date.now() - lastStep)));
   return true;
 }

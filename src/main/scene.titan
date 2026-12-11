@@ -1,0 +1,296 @@
+--- Contributor of `main`: the Scene as Foundry has it (snapshots and events), spritesheets,
+-- tokens walking, and the frame loop.
+
+local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map: model.Map, packed: atlas.Layout,
+                        pawns: integer, ring: integer, still: boolean, start_view: string): View
+  return View {
+    window = window, host = host, view = vp, map = map, layout = packed, pawns = pawns, ring = ring,
+    light = lighting.Lighting(), memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
+    memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_event = "", still = still,
+    start_view = start_view, scene = nil, snap = state.empty(), stale = true, nudge_x = 0, nudge_y = 0, actors = {},
+    sheet_cache = {}, texts = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
+    anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0, height = 0.0,
+    scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0,
+    last_y = 0.0, press_token = "", last_click_token = "", last_click_time = -10.0,
+    path = {}, path_ok = false, path_label = "", label_key = "",
+    plan_key = "", hover_x = -1, hover_y = -1, hover_token = "", hover_door = "", mode = renderer.MODE_FULL,
+    viewers = 0, owned_count = 0, controlled_count = 0, figures = {}, figure_ids = {}, time = 0.0, animating = false,
+    pointer_inside = true, report = new_report() }
+end
+
+-- What the page says between frames (see `watch` in bridge.d.ts).
+local function View:on_event(name: string, payload: string)
+  if name == "fog" then
+    if payload == "flush" then
+      -- The stage is going away: store what was explored now.
+      self:save_memory(true)
+    elseif strings.sub(payload, 1, 6) == "saved " then
+      const rev = math.tointeger(math.tonumber(strings.sub(payload, 7))) or -1
+      if rev > self.memory_saved then self.memory_saved = rev end
+    elseif strings.sub(payload, 1, 7) == "failed " then
+      -- Not stored: try again later.
+      self.memory_sent = self.memory_saved
+    else
+      self.fog_event = payload
+    end
+  elseif name == "pointer" then
+    self.pointer_inside = payload == "enter"
+  elseif name == "view" then
+    -- Back to the whole map.
+    self.fitted = false
+    self.pan_vx, self.pan_vy = 0.0, 0.0
+  elseif name == "nudge" then
+    const comma? = strings.find(payload, ",", 1, true)
+    if comma ~= nil then
+      self.nudge_x = math.tointeger(math.tonumber(strings.sub(payload, 1, comma - 1))) or 0
+      self.nudge_y = math.tointeger(math.tonumber(strings.sub(payload, comma + 1))) or 0
+    end
+  else
+    self.stale = true
+  end
+end
+
+-- Stores the explored record when it changed: at most every `SAVE_INTERVAL` seconds while things
+-- are still, or now (`now`).
+local function View:save_memory(now: boolean)
+  if not self.snap.fog or self.memory.revision == self.memory_saved or self.memory.revision == self.memory_sent then
+    return
+  end
+  const t = timer.monotonic_ns() / 1.0e9
+  if not now and (self.animating or t - self.memory_time < SAVE_INTERVAL) then
+    if not self.window:ui():is_closed() then self.window:ui():request_wakeup(0.5) end
+    return
+  end
+  self.memory_time = t
+  self.memory_sent = self.memory.revision
+  bridge.save_explored(self.memory:encode(), self.memory.revision)
+end
+
+-- The stored exploration arrived (it joins what was explored meanwhile), or was reset.
+local function View:take_fog_event()
+  const event = self.fog_event
+  self.fog_event = ""
+  if event == "reset" then
+    self.memory:clear()
+    self.memory_saved, self.memory_sent = self.memory.revision, self.memory.revision
+  elseif event == "load" then
+    const stored = bridge.explored()
+    self.memory:merge(stored)
+    -- What is stored now is the stored record: anything explored here before it arrived still
+    -- has to be stored (the union).
+    if self.memory:encode() == stored then
+      self.memory_saved, self.memory_sent = self.memory.revision, self.memory.revision
+    end
+  end
+  self.animating = true
+end
+
+local function View:token(id: string): state.Token?
+  const tokens = self.snap.tokens
+  for i = 1, #tokens do
+    if tokens[i].id == id then return tokens[i] end
+  end
+  return nil
+end
+
+-- Takes a new snapshot: door states, and where every token is going.
+local function View:refresh()
+  self.stale = false
+  const old_tool = self.snap.tool
+  const snap = state.parse(bridge.snapshot())
+  self.snap = snap
+  if snap.tool ~= old_tool then self:clear_path() end
+  const map = self.map
+  map:set_diagonals(snap.diagonals)
+  for i = 1, #map.doors do
+    const d = map.doors[i]
+    map:set_door(d.id, snap.doors[d.id] or d.initial)
+  end
+  const present: {string: boolean} = {}
+  for i = 1, #snap.tokens do
+    const t = snap.tokens[i]
+    present[t.id] = true
+    const gx, gy = self:token_ground(t)
+    const dx, dy = direction_of(t.rotation)
+    const a? = self.actors[t.id]
+    if a ~= nil then
+      if a.tx ~= gx or a.ty ~= gy then self:walk(a, t, gx, gy) end
+      if not a.moving then a.facing = pawn.facing_of(dx, dy) end
+    else
+      self.actors[t.id] = Actor { id = t.id, x = gx, y = gy, tx = gx, ty = gy, route = {}, route_at = 1, moving = false,
+                                  facing = pawn.facing_of(dx, dy), walked = 0.0 }
+    end
+    if t.sheet ~= "" and self.sheet_cache[t.sheet] == nil then self:load_sheet(t.sheet, t.name) end
+  end
+  for id, _ in iteration.pairs(self.actors) do
+    if present[id] ~= true then self.actors[id] = nil end
+  end
+  if self.press_token ~= "" and present[self.press_token] ~= true then
+    self.press_token = ""
+    if self.gesture == DRAGGING_TOKEN then self.gesture = IDLE end
+  end
+end
+
+-- Sends actor `a` (token `t`) walking to ground point (gx, gy): along the cells when a 1 x 1
+-- token has a way there, else straight. Only the drawing walks.
+local function View:walk(a: Actor, t: state.Token, gx: float, gy: float)
+  a.tx, a.ty = gx, gy
+  local route: {float} = {}
+  if t.width == 1.0 and t.height == 1.0 then
+    const sx, sy = model.cell_of(a.x, a.y)
+    const ex, ey = model.cell_of(gx, gy)
+    const found? = self.map:route(sx, sy, ex, ey)
+    if found ~= nil and #found <= 240 then route = found end
+  end
+  const n = #route
+  if n >= 2 then
+    route[n - 1], route[n] = gx, gy
+  else
+    route[1], route[2] = gx, gy
+  end
+  a.route = route
+  a.route_at = 1
+  a.moving = true
+end
+
+-- Decodes a fetched spritesheet: its layout, and an atlas of its frames.
+local function decode_sheet(bytes: string, limit: integer): (sheets.Sheet, atlas.Layout)
+  const s = sheets.Sheet(png.decode(bytes))
+  const anchors: {float} = {}
+  const frames = s:frames(anchors)
+  return s, atlas.pack(frames, anchors, limit)
+end
+
+-- Fetches and decodes spritesheet `url` (of token `name`) in its own Task; tokens show a pawn
+-- meanwhile, and for good when it cannot be used.
+local function View:load_sheet(url: string, name: string)
+  const entry = SheetEntry { sheet = nil, layout = nil, failed = false }
+  self.sheet_cache[url] = entry
+  const ui = self.window:ui()
+  local limit = 8192
+  const dev? = self.host:device()
+  if dev ~= nil then limit = math.min(limit, dev:limits().max_texture_size) end
+  async.run(function (): boolean
+    do
+      const s, l = decode_sheet(fetch(url), limit)
+      entry.layout = l
+      entry.sheet = s
+    catch
+      entry.failed = true
+      self:sheet_failed(name, error)
+    end
+    -- (The Scene may have been left meanwhile.)
+    if not ui:is_closed() then ui:request_redraw() end
+    return not entry.failed
+  end)
+end
+
+local function View:sheet_failed(name: string, e: value)
+  self:notify("warn", self:text("SheetFailed", json.encode({ ["token"] = name, ["reason"] = reason_of(e) }
+                                                           as {string: value})))
+end
+
+-- Walks the actors toward their targets. Returns whether any is still moving.
+local function View:animate(dt: float): boolean
+  local moving = false
+  for _, a in iteration.pairs(self.actors) do
+    if a.moving then
+      local budget = WALK_SPEED * dt
+      -- Far behind (a long route): catch up.
+      const left = (#a.route - a.route_at + 1) // 2
+      if left > 6 then budget = budget * (left / 6.0) end
+      while budget > 0.0 and a.route_at <= #a.route - 1 do
+        const wx, wy = a.route[a.route_at], a.route[a.route_at + 1]
+        const dx, dy = wx - a.x, wy - a.y
+        const d = math.sqrt(dx * dx + dy * dy)
+        if d > 1.0e-4 then a.facing = pawn.facing_of(dx, dy) end
+        if d <= budget then
+          a.x, a.y = wx, wy
+          budget = budget - d
+          a.route_at = a.route_at + 2
+        else
+          a.x, a.y = a.x + dx / d * budget, a.y + dy / d * budget
+          budget = 0.0
+        end
+      end
+      a.walked = a.walked + dt
+      if a.route_at > #a.route - 1 then
+        a.moving = false
+        a.x, a.y = a.tx, a.ty
+        a.walked = 0.0
+        const t? = self:token(a.id)
+        if t ~= nil then
+          const dx, dy = direction_of(t.rotation)
+          a.facing = pawn.facing_of(dx, dy)
+        end
+      else
+        moving = true
+      end
+    end
+  end
+  return moving
+end
+
+-- One frame.
+local function View:frame(ui: cui.Context, dt: float)
+  self.time = self.time + dt
+  if self.stale then self:refresh() end
+  if self.fog_event ~= "" then self:take_fog_event() end
+  if self.nudge_x ~= 0 or self.nudge_y ~= 0 then
+    self:nudge(self.nudge_x, self.nudge_y)
+    self.nudge_x, self.nudge_y = 0, 0
+  end
+  -- The canvas paints at the end of the frame (`cui_end_frame`), after the input, the camera and
+  -- the picture below are up to date: the overlay always matches the picture it is drawn over.
+  const wheel_id = ui:make_id(WHEEL_ID)
+  const r = draw.canvas { ui = ui, id = CANVAS_ID, width = cui.FILL, height = cui.FILL, focusable = true,
+    component_input = true,
+    paint = function (d: draw.DrawList, w: float, h: float)
+      d:wheel_region(wheel_id, 0.0, 0.0, w, h)
+      self.view:paint(d, 0.0, 0.0, w, h)
+      self:overlay(ui, d, w, h)
+    end }
+  if r.clicked then draw.request_component_focus(ui, ui:make_id(CANVAS_ID)) end
+  local wheel = 0.0
+  const taken? = draw.wheel_take(ui, wheel_id)
+  if taken ~= nil then wheel = taken.y end
+  self.scale = ui:dpi_scale()
+  if r.w ~= self.width or r.h ~= self.height then
+    self.width, self.height = r.w, r.h
+    self.animating = true
+  end
+  if r.w < 1.0 or r.h < 1.0 then
+    -- The first frame: the canvas has no size yet.
+    ui:request_redraw()
+    return
+  end
+  if not self.fitted then self:fit(r.w, r.h) end
+  self:input(ui, r, wheel, dt)
+  local animating = self:camera(dt)
+  if self:animate(dt) then animating = true end
+  if self:render_frame(r.w, r.h, dt) then animating = true end
+  -- Sheets still loading show up when they arrive (their Task asks for a redraw).
+  self.animating = animating
+  self:save_memory(false)
+  self:report_state()
+  if animating or self.stale then
+    ui:request_redraw()
+  elseif self.snap.flicker and not self.still and self.mode ~= renderer.MODE_BLANK and #self.map.lights > 0 then
+    -- Flames flicker at a relaxed rate while nothing else moves.
+    ui:request_wakeup(1.0 / 20.0)
+  end
+end
+
+local function run_loop(window: app.App, view: View)
+  local last = timer.monotonic_ns()
+  window:request_redraw()
+  while window:frame() do
+    const now = timer.monotonic_ns()
+    local dt = (now - last) / 1.0e9
+    last = now
+    if dt > 0.1 then dt = 1.0 / 60.0 end
+    layout.box { ui = window:ui(), id = "stage", dir = cui.STACK, width = cui.FILL, height = cui.FILL, body = function ()
+      view:frame(window:ui(), dt)
+    end }
+  end
+end

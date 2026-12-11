@@ -1,0 +1,116 @@
+--- Contributor of `main`: the projection between the Scene, the ground, the iso plane and the
+-- canvas, and the camera (zoom about the pointer, pan with inertia, bounds).
+
+-- The ground point of a token of the snapshot (the center of its footprint).
+local function View:token_ground(t: state.Token): (float, float)
+  const s = self.snap
+  return (t.x - s.origin_x) / s.grid_size + t.width * 0.5 - 0.5, (t.y - s.origin_y) / s.grid_size + t.height * 0.5 - 0.5
+end
+
+-- The Scene pixel under ground point (x, y).
+local function View:scene_point(x: float, y: float): (float, float)
+  const s = self.snap
+  return s.origin_x + (x + 0.5) * s.grid_size, s.origin_y + (y + 0.5) * s.grid_size
+end
+
+-- How far above the ground token `t` stands, in iso-plane pixels: its elevation in cells, at a
+-- cell's height per cell (as the map's raised layers).
+local function View:lift_of(t: state.Token): float
+  return t.elevation / self.snap.grid_distance * self.map.half_h * 2.0
+end
+
+-- The canvas point (points from its top-left corner) of iso-plane point (px, py).
+local function View:canvas_point(px: float, py: float): (float, float)
+  return self.width * 0.5 + (px - self.cam_x) * self.zoom, self.height * 0.5 + (py - self.cam_y) * self.zoom
+end
+
+-- The iso-plane point under canvas point (cx, cy).
+local function View:iso_point(cx: float, cy: float): (float, float)
+  return self.cam_x + (cx - self.width * 0.5) / self.zoom, self.cam_y + (cy - self.height * 0.5) / self.zoom
+end
+
+-- The ground point under canvas point (cx, cy): on the topmost floor drawn there.
+local function View:ground_at(cx: float, cy: float): (float, float)
+  const px, py = self:iso_point(cx, cy)
+  return self.map:pick_ground(px, py)
+end
+
+-- The smallest zoom: the whole map fits in the canvas with a margin.
+local function View:min_zoom(): float
+  const m = self.map
+  const span_x = (m.cols + m.rows) * m.half_w + 256.0
+  const span_y = (m.cols + m.rows) * m.half_h + 320.0
+  if self.width < 1.0 or self.height < 1.0 then return 0.1 end
+  return math.min(1.0, math.min(self.width / span_x, self.height / span_y))
+end
+
+-- Foundry's rotation (degrees, 0 facing +y, clockwise) of ground direction (dx, dy).
+local function rotation_of(dx: float, dy: float): float
+  const deg = math.atan(-dx, dy) * 180.0 / math.pi
+  if deg < 0.0 then return deg + 360.0 end
+  return deg
+end
+
+-- The unit ground vector a token rotated `rotation` degrees faces.
+local function direction_of(rotation: float): (float, float)
+  const a = rotation * math.pi / 180.0
+  return -math.sin(a), math.cos(a)
+end
+
+-- The whole map in view, or the `--view` start view (once).
+local function View:fit(w: float, h: float)
+  self.fitted = true
+  self.zoom = self:min_zoom()
+  self.zoom_target = self.zoom
+  self.cam_x, self.cam_y = self.map:iso((self.map.cols - 1) * 0.5, (self.map.rows - 1) * 0.5)
+  self.cam_y = self.cam_y - 40.0
+  const start = self.start_view
+  self.start_view = ""
+  const a? = strings.find(start, ",", 1, true)
+  local b: integer? = nil
+  if a ~= nil then b = strings.find(start, ",", a + 1, true) end
+  if a ~= nil and b ~= nil then
+    const x? = float_of(strings.sub(start, 1, a - 1))
+    const y? = float_of(strings.sub(start, a + 1, b - 1))
+    const z? = float_of(strings.sub(start, b + 1))
+    if x ~= nil and y ~= nil and z ~= nil then
+      self.cam_x, self.cam_y = x, y
+      self.zoom = clamp(z, self.zoom, MAX_ZOOM)
+      self.zoom_target = self.zoom
+    end
+  end
+  self.anchor_x, self.anchor_y, self.anchor_px, self.anchor_py = self.cam_x, self.cam_y, w * 0.5, h * 0.5
+end
+
+-- Moves the camera: zoom easing about its anchor, pan inertia, bounds. Returns whether it is
+-- still moving.
+local function View:camera(dt: float): boolean
+  local moving = false
+  const lo = self:min_zoom()
+  self.zoom_target = clamp(self.zoom_target, lo, MAX_ZOOM)
+  if math.abs(self.zoom_target - self.zoom) > self.zoom * 0.002 then
+    self.zoom = self.zoom + (self.zoom_target - self.zoom) * math.min(1.0, dt * 14.0)
+    self.cam_x = self.anchor_x - (self.anchor_px - self.width * 0.5) / self.zoom
+    self.cam_y = self.anchor_y - (self.anchor_py - self.height * 0.5) / self.zoom
+    moving = true
+  elseif self.zoom ~= self.zoom_target then
+    self.zoom = self.zoom_target
+    self.cam_x = self.anchor_x - (self.anchor_px - self.width * 0.5) / self.zoom
+    self.cam_y = self.anchor_y - (self.anchor_py - self.height * 0.5) / self.zoom
+  end
+  if self.gesture ~= PANNING and (math.abs(self.pan_vx) > 4.0 or math.abs(self.pan_vy) > 4.0) then
+    self.cam_x, self.cam_y = self.cam_x + self.pan_vx * dt, self.cam_y + self.pan_vy * dt
+    const decay = math.exp(-dt * 6.0)
+    self.pan_vx, self.pan_vy = self.pan_vx * decay, self.pan_vy * decay
+    moving = true
+  elseif self.gesture ~= PANNING then
+    self.pan_vx, self.pan_vy = 0.0, 0.0
+  end
+  -- The map's center stays within the map's own extent.
+  const m = self.map
+  const half_x = (m.cols + m.rows) * 0.5 * m.half_w
+  const mid_x, mid_y = m:iso((m.cols - 1) * 0.5, (m.rows - 1) * 0.5)
+  self.cam_x = clamp(self.cam_x, mid_x - half_x, mid_x + half_x)
+  self.cam_y = clamp(self.cam_y, mid_y - (m.cols + m.rows) * 0.5 * m.half_h, mid_y + (m.cols + m.rows) * 0.5 * m.half_h)
+  return moving
+end

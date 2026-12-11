@@ -14,11 +14,17 @@ declare function snapshot(): string;
  * `snapshot` returns, `event("nudge", "dx,dy")` when the user steps the controlled Tokens with
  * the keyboard, and `event("pointer", "enter" | "leave")` as the pointer enters and leaves the
  * map (the page's interface floats over it), `event("view", "fit")` to show the whole map
- * again, and `event("fog", "load" | "reset")` when the stored exploration arrives or is reset. There is one subscriber; it lives until the page disposes the program.
+ * again, and `event("fog", ...)` about the stored exploration: "load" (it arrived), "reset" (it
+ * was reset), "saved N" / "failed N" (Foundry stored, or failed to store, revision N sent with
+ * `saveExplored`), "flush" (the map goes away: store what is unsaved now). There is one
+ * subscriber; it lives until the page disposes the program.
  */
 declare function watch(/** @titan-async-callback */ event: (name: string, payload: string) => void): void;
 
-/** Controls Token `id` (`Token#control`); `additive` keeps the other controlled Tokens. */
+/**
+ * Controls Token `id` (`Token#control`). `additive` (Shift) keeps the other controlled Tokens,
+ * and releases Token `id` instead when it is controlled already.
+ */
 declare function controlToken(id: string, additive: boolean): void;
 
 /** Releases every controlled Token (`TokenLayer#releaseAll`). */
@@ -51,8 +57,14 @@ declare function measurePath(waypoints: string): number;
  */
 declare function explored(): string;
 
-/** Stores what the user's Tokens have explored of the viewed Scene (the user's FogExploration). */
-declare function saveExplored(record: string): void;
+/**
+ * Stores what the user's Tokens have explored of the viewed Scene (the user's FogExploration);
+ * `event("fog", "saved REVISION")` or `"failed REVISION"` answers.
+ */
+declare function saveExplored(record: string, revision: number): void;
+
+/** The localized text `ISOMAP.<key>`, with `{name}` placeholders filled from `data` (a JSON object). */
+declare function localize(key: string, data: string): string;
 
 /** Shows a Foundry notification; `level` is "info", "warn" or "error". */
 declare function notify(level: string, message: string): void;
