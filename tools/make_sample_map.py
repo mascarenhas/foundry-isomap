@@ -259,8 +259,9 @@ def build(text):
             if has["W"]:
                 edge_v[x + 1][y] = True
 
-            plain = {"S": has["S"] and "S" not in opening and is_stone(reg["back"]),
-                     "E": has["E"] and "E" not in opening and is_stone(reg["back"]),
+            # A closed back corner is always the stone corner piece (two back walls of any family
+            # would overlap there); front corners only where the front walls are stone.
+            plain = {"S": has["S"] and "S" not in opening, "E": has["E"] and "E" not in opening,
                      "N": has["N"] and is_stone(reg["front"]), "W": has["W"] and is_stone(reg["front"])}
             done = set()
             if plain["S"] and plain["E"]:

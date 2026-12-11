@@ -46,16 +46,32 @@ local function View:pawn_sprite(t: state.Token, facing: integer): integer
   return self.pawns + (pawn.disposition_index(t.disposition) - 1) * pawn.FACINGS + facing - 1
 end
 
+-- Whether `e` says the GPU context went away: lost now, or before CUI heard of it. The next
+-- device draws the picture again; nothing about the Scene or its assets is wrong.
+local function is_loss(e: value): boolean
+  if e ~= nil and e is gpu.Error then
+    const g: gpu.Error = e
+    return g.operation == "gpu.lost"
+  end
+  if e ~= nil and e is cui.Error then
+    const c: cui.Error = e
+    return c.operation == "gl.unavailable" or c.operation == "image.lost"
+  end
+  return false
+end
+
 -- The spritesheet texture of token `t` on renderer `sc`, or 0 (a pawn) while it loads, when it
--- failed, or when its upload fails (then once noticed).
+-- failed, or when its upload fails (then once noticed). A lost context is raised: the sheet is
+-- uploaded again to the next device.
 local function View:sheet_texture(sc: renderer.Renderer, t: state.Token): (integer, SheetEntry?)
   if t.sheet == "" then return 0, nil end
   const entry? = self.sheet_cache[t.sheet]
   if entry == nil or entry.failed then return 0, nil end
   const l? = entry.layout
   if entry.sheet == nil or l == nil then return 0, nil end
-  const texture = upload_sheet(sc, t.sheet, l)
+  const texture, e = upload_sheet(sc, t.sheet, l)
   if texture == 0 then
+    if is_loss(e) then raise e end
     entry.failed = true
     self:sheet_failed(t.name, self:text("SheetUpload"))
     return 0, nil
@@ -63,11 +79,11 @@ local function View:sheet_texture(sc: renderer.Renderer, t: state.Token): (integ
   return texture, entry
 end
 
--- `sc:sheet`, or 0 when the GPU refuses it (too big, out of memory).
-local function upload_sheet(sc: renderer.Renderer, key: string, l: atlas.Layout): integer
-  return sc:sheet(key, l)
+-- `sc:sheet`, or 0 and what it raised when the GPU refuses it (too big, out of memory, lost).
+local function upload_sheet(sc: renderer.Renderer, key: string, l: atlas.Layout): (integer, value)
+  return sc:sheet(key, l), nil
 catch
-  return 0
+  return 0, error
 end
 
 -- The figure of token `t` (actor `a`) on renderer `sc`.
@@ -124,7 +140,7 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
       mode = renderer.MODE_BLANK
     end
   end
-  if mode ~= self.mode or #viewers ~= self.viewers then self.animating = true end
+  if mode ~= self.mode or #viewers ~= self.viewers then self.needs_redraw = true end
   self.mode = mode
   self.viewers = #viewers
   const figures, ids = self.figures, self.figure_ids
@@ -173,35 +189,43 @@ local function View:draw_into(target: gpu.Target, dev: gpu.Device, dt: float)
             remembered)
 end
 
--- `draw_into`, returning what it raised (nil when it drew).
-local function try_draw(v: View, target: gpu.Target, dev: gpu.Device, dt: float): value
+-- Draws the picture on `dev` into the viewport's target, `pw` x `pw` pixels. Returns whether
+-- it drew (false: no target now), and what it raised.
+local function try_draw(v: View, dev: gpu.Device, pw: integer, ph: integer, dt: float): (boolean, value)
+  const target? = v.view:target_for(pw, ph)
+  if target == nil then return false, nil end
   v:draw_into(target, dev, dt)
-  return nil
+  return true, nil
 catch
-  return error
+  return false, error
 end
 
+-- How long to wait for the page to report a lost context once drawing found it lost.
+local const LOSS_RETRY: float = 0.1
+
 -- Draws the picture into the viewport's target, sized to the canvas in pixels (at most what the
--- device allows per side; the picture keeps the canvas's proportions in points). A lost device
--- is let go: the next frame draws with the host's new one. Returns whether to draw again.
+-- device allows per side; the picture keeps the canvas's proportions in points). When the
+-- context is lost, also halfway through, the GPU objects are let go and a later frame draws on
+-- the host's next device; the Scene, its assets and the explored ground stay. Returns whether
+-- to draw again.
 local function View:render_frame(w: float, h: float, dt: float): boolean
   const dev? = self.host:device()
   if dev == nil then return false end
   const side = dev:limits().max_texture_size
   const pw = math.min(side, math.max(1, math.tointeger(math.floor(w * self.scale + 0.5)) or 1))
   const ph = math.min(side, math.max(1, math.tointeger(math.floor(h * self.scale + 0.5)) or 1))
-  const target? = self.view:target_for(pw, ph)
-  if target == nil then return false end
-  const e = try_draw(self, target, dev, dt)
+  const drew, e = try_draw(self, dev, pw, ph, dt)
   if e ~= nil then
-    if dev:is_live() then raise e end
+    if not is_loss(e) and dev:is_live() then raise e end
     const sc? = self.scene
     if sc ~= nil then sc:close() end
     self.scene = nil
-    return true
+    const ui = self.window:ui()
+    if not ui:is_closed() then ui:request_wakeup(LOSS_RETRY) end
+    return false
   end
   const sc? = self.scene
-  return sc ~= nil and sc.stats.animating
+  return drew and sc ~= nil and sc.stats.animating
 end
 
 local const WHITE: cui.Color = cui.rgba(0xffffffff)

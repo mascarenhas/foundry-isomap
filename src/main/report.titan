@@ -13,9 +13,14 @@ local record Report
   height: float
   mode: integer
   viewers: integer
-  figures: integer
+  owned: integer
+  controlled: integer
+  -- The ids of the tokens shown.
+  const figure_ids: {string}
   hover_token: string
   hover_door: string
+  hover_x: integer
+  hover_y: integer
   path_points: integer
   path_label: string
   path_ok: boolean
@@ -24,39 +29,60 @@ local record Report
   memory_revision: integer
   memory_saved: integer
   animating: boolean
+  moving: boolean
   tool: string
   quads: integer
+  pieces: integer
   occluded: integer
   faded: integer
 end
 
 local function new_report(): Report
   return Report { last_view = "", last_stats = "", cam_x = 0.0, cam_y = 0.0, zoom = 0.0, width = 0.0, height = 0.0,
-                  mode = -1, viewers = -1, figures = -1, hover_token = "", hover_door = "", path_points = -1,
-                  path_label = "", path_ok = false, gesture = -1, map_revision = -1, memory_revision = -1,
-                  memory_saved = -1, animating = false, tool = "", quads = -1, occluded = -1, faded = -1 }
+                  mode = -1, viewers = -1, owned = -1, controlled = -1, figure_ids = {}, hover_token = "",
+                  hover_door = "", hover_x = -2, hover_y = -2, path_points = -1, path_label = "", path_ok = false,
+                  gesture = -1, map_revision = -1, memory_revision = -1, memory_saved = -1, animating = false,
+                  moving = false, tool = "", quads = -1, pieces = -1, occluded = -1, faded = -1 }
 end
 
--- Whether anything the page is told about changed since the last report (and remembers it).
-local function View:report_changed(sc: renderer.Renderer): boolean
+-- Whether the tokens shown are the ones last reported (and remembers them).
+local function Report:same_figures(ids: {string}): boolean
+  const last = self.figure_ids
+  local same = #last == #ids
+  for k = 1, #ids do
+    if last[k] ~= ids[k] then
+      same = false
+      last[k] = ids[k]
+    end
+  end
+  for k = #last, #ids + 1, -1 do last[k] = nil end
+  return same
+end
+
+-- Whether anything the page is told about changed since the last report (and remembers it);
+-- `moving` is whether a token is walking.
+local function View:report_changed(sc: renderer.Renderer, moving: boolean): boolean
   const r = self.report
   const st = sc.stats
-  if r.cam_x == self.cam_x and r.cam_y == self.cam_y and r.zoom == self.zoom and r.width == self.width
-     and r.height == self.height and r.mode == self.mode and r.viewers == self.viewers and r.figures == #self.figures
-     and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.path_points == #self.path
-     and r.path_label == self.path_label and r.path_ok == self.path_ok and r.gesture == self.gesture
-     and r.map_revision == self.map.revision and r.memory_revision == self.memory.revision
-     and r.memory_saved == self.memory_saved and r.animating == self.animating and r.tool == self.snap.tool
-     and r.quads == st.quads and r.occluded == st.occluded and r.faded == st.faded and not self.stale then
+  const same_figures = r:same_figures(self.figure_ids)
+  if same_figures and r.cam_x == self.cam_x and r.cam_y == self.cam_y and r.zoom == self.zoom
+     and r.width == self.width and r.height == self.height and r.mode == self.mode and r.viewers == self.viewers
+     and r.owned == self.owned_count and r.controlled == self.controlled_count
+     and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.hover_x == self.hover_x
+     and r.hover_y == self.hover_y and r.path_points == #self.path and r.path_label == self.path_label
+     and r.path_ok == self.path_ok and r.gesture == self.gesture and r.map_revision == self.map.revision
+     and r.memory_revision == self.memory.revision and r.memory_saved == self.memory_saved
+     and r.animating == self.animating and r.moving == moving and r.tool == self.snap.tool and r.quads == st.quads
+     and r.pieces == st.pieces and r.occluded == st.occluded and r.faded == st.faded then
     return false
   end
   r.cam_x, r.cam_y, r.zoom, r.width, r.height = self.cam_x, self.cam_y, self.zoom, self.width, self.height
-  r.mode, r.viewers, r.figures = self.mode, self.viewers, #self.figures
-  r.hover_token, r.hover_door, r.path_points, r.path_label = self.hover_token, self.hover_door, #self.path, self.path_label
-  r.path_ok, r.gesture, r.map_revision = self.path_ok, self.gesture, self.map.revision
-  r.memory_revision, r.memory_saved, r.animating, r.tool = self.memory.revision, self.memory_saved, self.animating,
-                                                          self.snap.tool
-  r.quads, r.occluded, r.faded = st.quads, st.occluded, st.faded
+  r.mode, r.viewers, r.owned, r.controlled = self.mode, self.viewers, self.owned_count, self.controlled_count
+  r.hover_token, r.hover_door, r.hover_x, r.hover_y = self.hover_token, self.hover_door, self.hover_x, self.hover_y
+  r.path_points, r.path_label, r.path_ok, r.gesture = #self.path, self.path_label, self.path_ok, self.gesture
+  r.map_revision, r.memory_revision, r.memory_saved = self.map.revision, self.memory.revision, self.memory_saved
+  r.animating, r.moving, r.tool = self.animating, moving, self.snap.tool
+  r.quads, r.pieces, r.occluded, r.faded = st.quads, st.pieces, st.occluded, st.faded
   return true
 end
 
@@ -69,7 +95,15 @@ end
 -- Tells the page what changed.
 local function View:report_state()
   const sc? = self.scene
-  if sc == nil or not self:report_changed(sc) then return end
+  if sc == nil then return end
+  local moving = false
+  for _, a in iteration.pairs(self.actors) do
+    if a.moving then
+      moving = true
+      break
+    end
+  end
+  if not self:report_changed(sc, moving) then return end
   const m = self.map
   const view = strings.format('{"camX":%.3f,"camY":%.3f,"zoom":%.5f,"width":%.1f,"height":%.1f,"halfW":%.2f,"halfH":%.2f}',
                               self.cam_x, self.cam_y, self.zoom, self.width, self.height, m.half_w, m.half_h)
@@ -91,13 +125,6 @@ local function View:report_state()
   end
   const doors: {string: value} = {}
   for i = 1, #m.doors do doors[m.doors[i].id] = m.doors[i].state end
-  local moving = false
-  for _, a in iteration.pairs(self.actors) do
-    if a.moving then
-      moving = true
-      break
-    end
-  end
   if self.memory_counted ~= self.memory.revision then
     self.memory_counted = self.memory.revision
     self.memory_count = self.memory:count()
@@ -107,7 +134,7 @@ local function View:report_state()
     ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,
     ["mode"] = mode_name(self.mode), ["viewers"] = self.viewers, ["owned"] = self.owned_count,
     ["controlled"] = self.controlled_count, ["shown"] = shown, ["doors"] = doors, ["faded"] = st.faded,
-    ["occluded"] = st.occluded, ["dropped"] = st.dropped, ["pieces"] = st.pieces, ["quads"] = st.quads,
+    ["occluded"] = st.occluded, ["pieces"] = st.pieces, ["quads"] = st.quads,
     ["tool"] = self.snap.tool, ["path"] = self.path_label, ["pathOk"] = self.path_ok,
     ["pathPoints"] = #self.path // 2, ["hoverToken"] = self.hover_token, ["hoverDoor"] = self.hover_door,
     ["hoverCell"] = self.hover_x >= 0, ["gesture"] = self.gesture, ["moving"] = moving,

@@ -59,7 +59,7 @@ local function View:measure()
   points:write("]")
   const waypoints = points:drain()
   const s = self.snap
-  const key = strings.format("%s|%g|%s|%s", waypoints, s.grid_distance, s.grid_units, s.diagonals and "d" or "n")
+  const key = strings.format("%s|%g|%s|%d", waypoints, s.grid_distance, s.grid_units, s.diagonal_rule)
   if key == self.label_key then return end
   self.label_key = key
   const length = bridge.measure_path(waypoints)
@@ -75,7 +75,11 @@ end
 local function View:plan(t: state.Token, sx: float, sy: float, ex: float, ey: float, straight: boolean)
   const key = strings.format("%g,%g,%g,%g,%d,%s,%g,%g", sx, sy, ex, ey, self.map.revision, straight and "s" or "r",
                              t.width, t.height)
-  if key == self.plan_key then return end
+  if key == self.plan_key then
+    -- The same path: its length still follows the grid's measures.
+    self:measure()
+    return
+  end
   self.plan_key = key
   const path: {float} = { sx, sy }
   local ok = false

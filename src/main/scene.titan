@@ -6,8 +6,8 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
   return View {
     window = window, host = host, view = vp, map = map, layout = packed, pawns = pawns, ring = ring,
     light = lighting.Lighting(), memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
-    memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_event = "", still = still,
-    start_view = start_view, scene = nil, snap = state.empty(), stale = true, nudge_x = 0, nudge_y = 0, actors = {},
+    memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_loaded = false, still = still,
+    start_view = start_view, scene = nil, snap = state.empty(), stale = true, needs_redraw = false, nudge_x = 0, nudge_y = 0, actors = {},
     sheet_cache = {}, texts = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
     anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0, height = 0.0,
     scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0,
@@ -30,8 +30,13 @@ local function View:on_event(name: string, payload: string)
     elseif strings.sub(payload, 1, 7) == "failed " then
       -- Not stored: try again later.
       self.memory_sent = self.memory_saved
-    else
-      self.fog_event = payload
+    elseif payload == "load" then
+      self:take_stored()
+    elseif payload == "reset" then
+      self.memory:clear()
+      self.memory_saved, self.memory_sent = self.memory.revision, self.memory.revision
+      self.fog_loaded = true
+      self.needs_redraw = true
     end
   elseif name == "pointer" then
     self.pointer_inside = payload == "enter"
@@ -53,7 +58,8 @@ end
 -- Stores the explored record when it changed: at most every `SAVE_INTERVAL` seconds while things
 -- are still, or now (`now`).
 local function View:save_memory(now: boolean)
-  if not self.snap.fog or self.memory.revision == self.memory_saved or self.memory.revision == self.memory_sent then
+  if not self.fog_loaded or not self.snap.fog or self.memory.revision == self.memory_saved
+     or self.memory.revision == self.memory_sent then
     return
   end
   const t = timer.monotonic_ns() / 1.0e9
@@ -66,23 +72,16 @@ local function View:save_memory(now: boolean)
   bridge.save_explored(self.memory:encode(), self.memory.revision)
 end
 
--- The stored exploration arrived (it joins what was explored meanwhile), or was reset.
-local function View:take_fog_event()
-  const event = self.fog_event
-  self.fog_event = ""
-  if event == "reset" then
-    self.memory:clear()
+-- The stored exploration arrived: it joins what was explored meanwhile, and saving may start.
+local function View:take_stored()
+  const stored = bridge.explored()
+  self.memory:merge(stored)
+  self.fog_loaded = true
+  -- Unless what was explored here before it arrived adds to it, it is stored already.
+  if self.memory:encode() == stored then
     self.memory_saved, self.memory_sent = self.memory.revision, self.memory.revision
-  elseif event == "load" then
-    const stored = bridge.explored()
-    self.memory:merge(stored)
-    -- What is stored now is the stored record: anything explored here before it arrived still
-    -- has to be stored (the union).
-    if self.memory:encode() == stored then
-      self.memory_saved, self.memory_sent = self.memory.revision, self.memory.revision
-    end
   end
-  self.animating = true
+  self.needs_redraw = true
 end
 
 local function View:token(id: string): state.Token?
@@ -235,7 +234,6 @@ end
 local function View:frame(ui: cui.Context, dt: float)
   self.time = self.time + dt
   if self.stale then self:refresh() end
-  if self.fog_event ~= "" then self:take_fog_event() end
   if self.nudge_x ~= 0 or self.nudge_y ~= 0 then
     self:nudge(self.nudge_x, self.nudge_y)
     self.nudge_x, self.nudge_y = 0, 0
@@ -257,7 +255,7 @@ local function View:frame(ui: cui.Context, dt: float)
   self.scale = ui:dpi_scale()
   if r.w ~= self.width or r.h ~= self.height then
     self.width, self.height = r.w, r.h
-    self.animating = true
+    self.needs_redraw = true
   end
   if r.w < 1.0 or r.h < 1.0 then
     -- The first frame: the canvas has no size yet.
@@ -273,7 +271,9 @@ local function View:frame(ui: cui.Context, dt: float)
   self.animating = animating
   self:save_memory(false)
   self:report_state()
-  if animating or self.stale then
+  const again = animating or self.stale or self.needs_redraw
+  self.needs_redraw = false
+  if again then
     ui:request_redraw()
   elseif self.snap.flicker and not self.still and self.mode ~= renderer.MODE_BLANK and #self.map.lights > 0 then
     -- Flames flicker at a relaxed rate while nothing else moves.

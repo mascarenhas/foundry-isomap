@@ -249,7 +249,6 @@ end
 -- the silhouettes then draw where the mask is 1.
 local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
   const batch = self.batch
-  self.mask_first, self.mask_last, self.sil_first, self.sil_last = 1, 0, 1, 0
   if f.mode == MODE_BLANK then return end
   const count = #figures
   const candidate = self.candidate

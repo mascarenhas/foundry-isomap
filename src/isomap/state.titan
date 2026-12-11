@@ -57,6 +57,8 @@ record Snapshot
   const grid_units: string
   --- The grid allows diagonal steps (`GRID_DIAGONALS` is not `ILLEGAL`).
   const diagonals: boolean
+  --- The grid's `GRID_DIAGONALS` rule (how it measures diagonal steps).
+  const diagonal_rule: integer
   --- Where the Scene rectangle starts in Scene pixels (the padding).
   const origin_x: float
   const origin_y: float
@@ -77,7 +79,8 @@ end
 --- An empty Scene, before the first snapshot.
 function empty(): Snapshot
   return Snapshot { scene = "", is_gm = false, token_vision = true, darkness = 0.0, global_light = false,
-                    grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, origin_x = 0.0,
+                    grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, diagonal_rule = 0,
+                    origin_x = 0.0,
                     origin_y = 0.0, tool = "select", unconstrained = false, fog = false, cutaway = true, flicker = true,
                     doors = {}, tokens = {} }
 end
@@ -119,6 +122,7 @@ function parse(source: string): Snapshot
                     token_vision = flag_or(doc["tokenVision"], true), darkness = number_or(doc["darkness"], 0.0),
                     global_light = flag_or(doc["globalLight"], false), grid_size = size, grid_distance = distance,
                     grid_units = text_or(grid["units"], ""), diagonals = flag_or(grid["diagonals"], true),
+                    diagonal_rule = jsonutil.whole_or(grid["diagonalRule"], 0),
                     origin_x = number_or(doc["originX"], 0.0), origin_y = number_or(doc["originY"], 0.0),
                     tool = text_or(doc["tool"], "select"), unconstrained = flag_or(doc["unconstrained"], false),
                     fog = flag_or(doc["fog"], false), cutaway = flag_or(doc["cutaway"], true),

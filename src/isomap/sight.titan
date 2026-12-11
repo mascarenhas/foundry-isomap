@@ -66,11 +66,17 @@ local function bin_of(a: float, bins: integer): integer
   return b
 end
 
--- The first bin of the angular extent [a1, a1 + width] (a1 in -pi .. pi), and how many more it
--- covers (wrapping past the last bin to the first).
+-- Angular margin of a segment's bins: rays that differ by less than `SAME_ANGLE`, or by float
+-- rounding, see the segments of both neighbouring bins.
+local const BIN_PAD: float = 1.0e-6
+
+-- The first bin of the angular extent [a1, a1 + width] (a1 in -pi .. pi) widened by `BIN_PAD`
+-- on both sides, and how many more it covers (wrapping past the last bin to the first).
 local function bin_span(a1: float, width: float, bins: integer): (integer, integer)
-  const b0 = bin_of(a1, bins)
-  local b1 = math.tointeger(math.floor((a1 + width + math.pi) / TWO_PI * bins)) or b0
+  local from = a1 - BIN_PAD
+  if from < -math.pi then from = from + TWO_PI end
+  const b0 = bin_of(from, bins)
+  local b1 = math.tointeger(math.floor((from + width + 2.0 * BIN_PAD + math.pi) / TWO_PI * bins)) or b0
   if b1 < b0 then b1 = b0 end
   return b0, math.min(b1 - b0, bins - 1)
 end

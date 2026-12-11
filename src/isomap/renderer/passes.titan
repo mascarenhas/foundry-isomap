@@ -268,6 +268,8 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   -- Visible iso rectangle (plus a margin), and the atlas level for the target's pixels.
   const hw, hh = f.width / (2.0 * f.zoom), f.height / (2.0 * f.zoom)
   self:emit(f, figures, f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0)
+  -- No mask or silhouettes unless the target has a stencil buffer to draw them with.
+  self.mask_first, self.mask_last, self.sil_first, self.sil_last = 1, 0, 1, 0
   if target.depth then self:emit_silhouettes(f, figures) end
   const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
   if not blank then
@@ -280,7 +282,6 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   self.view:write_floats(0, self.view_data)
   self:upload_sprites()
   st.quads = self.batch.quads
-  st.dropped = self.batch.dropped
   if not blank then
     self:draw_lightmap(f, light, sighted)
     if sighted then self:draw_seen(f, light, explored_tex, memory_revision) end

@@ -91,11 +91,25 @@ function nameVisible(document) {
   }
 }
 
+/** The statuses that blind a vision source (`Token#_getVisionBlindedStates`). */
+const BLINDING = ["BLIND", "BURROW"];
+
+/**
+ * Whether Token `document` is blinded: by a blinding status, or as its prepared vision source
+ * has it (blinded, suppressed or disabled; also by a system's or module's own rules).
+ */
+function blinded(document) {
+  if (BLINDING.some(key => CONFIG.specialStatusEffects[key] && document.hasStatusEffect(CONFIG.specialStatusEffects[key]))) {
+    return true;
+  }
+  const source = document.object?.vision;
+  return !!source && (source.isBlinded || source.suppressed || source.data?.disabled === true);
+}
+
 /** The sight a Token has: whether it sees at all, and Foundry's radius of it in grid cells. */
 function sightOf(document, distance) {
   const sight = document.sight;
-  const blind = document.hasStatusEffect(CONFIG.specialStatusEffects.BLIND);
-  const sees = sight.enabled && !blind && (sight.visionMode !== "blindness");
+  const sees = sight.enabled && (sight.visionMode !== "blindness") && !blinded(document);
   const range = sight.range;
   // `Token#getLightRadius`: 0 is 0; otherwise the range plus half the Token's smaller side.
   let radius = -1;
@@ -115,15 +129,35 @@ export class Bridge {
     this.onPublish = onPublish;
     this.listener = null;
     this.hooks = CHANGE_HOOKS.map(name => [name, Hooks.on(name, () => this.changed(name))]);
-    /** The user's FogExploration of the Scene (null: none yet) and the record stored in it. */
+    // Foundry prepares vision sources after the document hooks: blindness it decides there
+    // shows on its next sight refresh.
+    this.blindKey = "";
+    this.hooks.push(["sightRefresh", Hooks.on("sightRefresh", () => this.checkBlindness())]);
+    // Where the explored record belongs, fixed for this bridge (a flush writes there, also once
+    // the canvas shows another Level), and how many fog resets it has seen.
+    this.sceneId = scene.id;
+    this.levelId = scene._view ?? null;
+    this.userId = game.user.id;
+    this.generation = 0;
+    /**
+     * The user's FogExploration of the Scene (null: none yet); the record stored there when it
+     * was loaded ("" after a reset), which the renderer merges, unchanged by later saves; and
+     * whether it has been read. The renderer saves only after merging it.
+     */
     this.fog = null;
-    this.exploredRecord = "";
-    this.fogQueue = this.loadExplored();
+    this.loadedRecord = "";
+    this.fogLoaded = false;
+    this.fogUnreadable = false;
+    this.loadDelivery = null;
+    this.loading = this.loadExplored();
+    this.fogQueue = this.loading;
     this.onFogReset = ({ sceneId }) => {
-      if (sceneId !== this.scene.id) return;
+      if (sceneId !== this.sceneId) return;
+      // Saves asked for until now hold what is being forgotten.
+      this.generation++;
       this.fogQueue = this.fogQueue.then(() => {
         this.fog = null;
-        this.exploredRecord = "";
+        this.loadedRecord = "";
         this.send("fog", "reset");
       });
     };
@@ -135,6 +169,14 @@ export class Bridge {
     this.hooks = [];
     game.socket.off("resetFog", this.onFogReset);
     this.listener = null;
+  }
+
+  /** Tells the renderer when a Token's prepared vision turned blinded or back. */
+  checkBlindness() {
+    const key = this.scene.tokens.filter(blinded).map(d => d.id).join(",");
+    if (key === this.blindKey) return;
+    this.blindKey = key;
+    this.changed("sightRefresh");
   }
 
   /** Sends the renderer an event (see `watch` in bridge.d.ts); resolves once it handled it. */
@@ -152,8 +194,13 @@ export class Bridge {
     this.send("nudge", `${dx},${dy}`);
   }
 
-  /** Asks the renderer to store what is still unsaved, and waits until Foundry has it. */
+  /**
+   * Asks the renderer to store what is still unsaved, and waits until Foundry has it: after the
+   * stored record has been read and merged (before, the renderer has nothing it may store).
+   */
   async flush() {
+    await this.loading;
+    await this.deliverLoad();
     await this.send("fog", "flush");
     await this.fogQueue;
   }
@@ -173,49 +220,68 @@ export class Bridge {
   }
 
   /**
-   * The user's FogExploration of the Scene that holds the explored record: Foundry's own fog may
-   * have made a newer one beside it (its canvas computes vision too), so the one with the record
-   * wins over the newest.
+   * The user's FogExploration of the Scene and Level that holds the explored record: Foundry's
+   * own fog may have made a newer one beside it (its canvas computes vision too), so the one with
+   * the record wins over the newest.
    */
   async findFog() {
-    const newest = await foundry.documents.FogExploration.implementation.load({ scene: this.scene });
-    const level = this.scene._view ?? null;
-    const flagged = game.collections.get("FogExploration").filter(d => ((d.user?.id ?? d.user) === game.user.id)
-      && ((d.scene?.id ?? d.scene) === this.scene.id) && (d.level === level) && d.getFlag(MODULE_ID, EXPLORED_FLAG));
+    const cls = foundry.documents.FogExploration.implementation;
+    // Foundry's lookup is for the Level the Scene shows now: only while that is this bridge's.
+    const newest = ((this.scene._view ?? null) === this.levelId) ? await cls.load({ scene: this.scene }) : null;
+    const flagged = game.collections.get("FogExploration").filter(d => ((d.user?.id ?? d.user) === this.userId)
+      && ((d.scene?.id ?? d.scene) === this.sceneId) && (d.level === this.levelId) && d.getFlag(MODULE_ID, EXPLORED_FLAG));
     flagged.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
     return flagged[0] ?? newest;
   }
 
-  /** Loads the user's FogExploration of the Scene, where the explored record is kept. */
+  /**
+   * Reads the explored record stored in the user's FogExploration, then tells the renderer
+   * (also when there is none). If it cannot be read, nothing is ever written over it.
+   */
   async loadExplored() {
     try {
       this.fog = await this.findFog();
-      this.exploredRecord = this.fog?.getFlag(MODULE_ID, EXPLORED_FLAG) ?? "";
-      if (this.exploredRecord) this.send("fog", "load");
+      this.loadedRecord = this.fog?.getFlag(MODULE_ID, EXPLORED_FLAG) ?? "";
     } catch (error) {
+      this.fogUnreadable = true;
       console.error(`${MODULE_ID} |`, error);
     }
+    this.fogLoaded = true;
+    this.deliverLoad();
+  }
+
+  /** Tells the renderer, once, that the stored record is there to merge (when it listens). */
+  deliverLoad() {
+    if (!this.loadDelivery && this.fogLoaded && this.listener) this.loadDelivery = this.send("fog", "load");
+    return this.loadDelivery ?? Promise.resolve();
   }
 
   explored() {
-    return this.exploredRecord;
+    return this.loadedRecord;
   }
 
   /**
-   * Stores `record` (the renderer's revision `revision`) in the user's FogExploration of the
-   * Scene, creating it if there is none; tells the renderer whether Foundry stored it.
+   * Stores `record` (the renderer's revision `revision`, which holds the loaded record) in the
+   * user's FogExploration of the Scene and Level, creating it if there is none; tells the renderer
+   * whether Foundry stored it. A save asked for before a fog reset is dropped.
    */
   saveExplored(record, revision) {
+    if (this.fogUnreadable) return;
+    if (!this.fogLoaded) {
+      this.send("fog", `failed ${revision}`);
+      return;
+    }
+    const generation = this.generation;
     this.fogQueue = this.fogQueue.then(async () => {
+      if (generation !== this.generation) return;
       const cls = foundry.documents.FogExploration.implementation;
       if (!this.fog?.id) this.fog = await this.findFog();
       if (this.fog?.id) {
         await this.fog.update({ [`flags.${MODULE_ID}.${EXPLORED_FLAG}`]: record }, { loadFog: false });
       } else {
-        this.fog = await cls.create({ scene: this.scene.id, user: game.user.id, level: this.scene._view ?? null,
+        this.fog = await cls.create({ scene: this.sceneId, user: this.userId, level: this.levelId,
           explored: NO_IMAGE, flags: { [MODULE_ID]: { [EXPLORED_FLAG]: record } } });
       }
-      this.exploredRecord = record;
       this.send("fog", `saved ${revision}`);
     }).catch(error => {
       console.error(`${MODULE_ID} |`, error);
@@ -262,7 +328,7 @@ export class Bridge {
       darkness: scene.environment?.darknessLevel ?? 0,
       globalLight: globalLight(scene),
       grid: { size: scene.grid.size, distance, units: scene.grid.units ?? "",
-              diagonals: diagonals !== CONST.GRID_DIAGONALS.ILLEGAL },
+              diagonals: diagonals !== CONST.GRID_DIAGONALS.ILLEGAL, diagonalRule: diagonals },
       originX: dimensions.sceneX,
       originY: dimensions.sceneY,
       tool: tokenTools ? (controls.tool?.name ?? "select") : "select",
@@ -347,11 +413,9 @@ export class Bridge {
       snapshot: () => this.snapshot(),
       watch: listener => {
         this.listener = listener;
-        // The stored exploration may have arrived before the renderer listened. (Told once the
+        // The stored record may have been read before the renderer listened. (Told once the
         // renderer runs again: it is inside this call now.)
-        setTimeout(() => {
-          if (this.exploredRecord) this.send("fog", "load");
-        }, 0);
+        setTimeout(() => this.deliverLoad(), 0);
       },
       controlToken: (id, additive) => this.controlToken(id, additive),
       releaseTokens: () => this.releaseTokens(),

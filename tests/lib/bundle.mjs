@@ -72,10 +72,11 @@ export function diamond(color) {
 }
 
 /**
- * A map bundle: `cols` x `rows` floor cells, the ground tiles `floor` lists ({tile, x, y}) from
- * the images `tiles` (name -> PNG Buffer, anchored at their center), no walls, doors or lights.
+ * A map bundle: `cols` x `rows` floor cells, the ground tiles `floor` lists ({tile, x, y}) and
+ * the further `layers`, from the images `tiles` (name -> PNG Buffer, anchored at their center);
+ * no walls, doors or lights.
  */
-export function mapBundle({ name, cols, rows, tiles, floor }) {
+export function mapBundle({ name, cols, rows, tiles, floor, layers = [] }) {
   const files = {};
   const defs = {};
   for (const [tile, image] of Object.entries(tiles)) {
@@ -85,7 +86,7 @@ export function mapBundle({ name, cols, rows, tiles, floor }) {
   const map = {
     format: "foundry-isomap", version: 1, name, grid: { cols, rows }, projection: { tileWidth: 128, tileHeight: 64 },
     tiles: defs, cells: Array.from({ length: rows }, () => "#".repeat(cols)),
-    layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: floor }], walls: [], doors: [], lights: [],
+    layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: floor }, ...layers], walls: [], doors: [], lights: [],
   };
   return zip({ "map.json": JSON.stringify(map), ...files });
 }

@@ -121,8 +121,6 @@ record Stats
   faded: integer
   --- Figures with a silhouette because tiles hide some of them.
   occluded: integer
-  --- Sprites left out because the buffers were full.
-  dropped: integer
   --- Something is still fading: draw another frame.
   animating: boolean
 end
@@ -356,7 +354,7 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     mask_figure = mask_figure, mask_piece = mask_piece, silhouette = silhouette, seen = seen, light_fan = light_fan,
     sight_fan = sight_fan, glow = glow, view = view, view_data = VIEW:floats(), quad_indices = quad_indices,
     sprite_chunks = chunks, sprite_buffers = {},
-    batch = Batch { chunks = chunks, half_w = map.half_w, eyes = {}, quads = 0, dropped = 0, run_texture = {},
+    batch = Batch { chunks = chunks, half_w = map.half_w, eyes = {}, quads = 0, run_texture = {},
                     run_first = {}, run_ref = {}, runs = 0, sealed = 0 },
     light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
     light_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
@@ -373,7 +371,7 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     fig_span = span(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     fig_box = {}, place = {}, low = {}, high = {}, fig_item = {}, candidate = {}, item_kind = {}, item_ref = {},
     item_first = {}, item_count = {}, closed = false,
-    stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, dropped = 0, animating = false }, drawn = {} }
+    stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, animating = false }, drawn = {} }
   for i = 1, #map.pieces do
     const a, b, split = piece_spans(map.pieces[i], map.half_w)
     r.left_spans[i] = a

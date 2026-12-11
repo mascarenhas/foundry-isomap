@@ -156,7 +156,7 @@ export class Stage {
     const load = name => import(new URL(name, WASM).href);
     const [cui, panel, webgl, gpu, bridge, image] = await Promise.all([
       load("cui/cui.bindings.mjs"), load("cui/cui-panel.bindings.mjs"), load("cui/cui-webgl.bindings.mjs"),
-      load("gpu/gpu-webgl.bindings.mjs"), load("isomap/bridge.bindings.mjs"), load("isomap.mjs"),
+      load("gpu/webgl.bindings.mjs"), load("isomap/bridge.bindings.mjs"), load("isomap.mjs"),
     ]);
     const generated = [cui, panel, webgl, gpu, bridge]
       .map(m => m.createGenerated(roots, { allowAmbient: m.requestedGlobalAnchors }));

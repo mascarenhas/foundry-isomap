@@ -1,12 +1,11 @@
 --- Contributor of `isomap.renderer`: the sprite batch, and where upright pieces are lit.
 --
 -- The batch holds quads in drawing order, in chunks of `MAX_QUADS` (one vertex buffer each, as
--- many as a frame needs up to `MAX_CHUNKS`), split into runs that share a texture, a chunk and a
--- stencil reference. Sections (`new_section`) start runs that never merge with earlier ones:
+-- many as the frame needs), split into runs that share a texture, a chunk and a stencil
+-- reference. Sections (`new_section`) start runs that never merge with earlier ones:
 -- the picture, the stencil mask and the silhouettes are drawn as separate ranges of runs.
 
 local const MAX_QUADS: integer = 16384
-local const MAX_CHUNKS: integer = 16
 local const SPRITE_FLOATS: integer = 9
 local const QUAD_FLOATS: integer = 36
 
@@ -109,7 +108,6 @@ local record Batch
   -- The selected tokens' ground points (x, y pairs): where cutaway is measured from.
   local const eyes: {float}
   quads: integer
-  dropped: integer
   const run_texture: {integer}
   const run_first: {integer}
   const run_ref: {integer}
@@ -120,7 +118,6 @@ end
 
 local function Batch:reset()
   self.quads = 0
-  self.dropped = 0
   self.runs = 0
   self.sealed = 0
   const eyes = self.eyes
@@ -148,20 +145,15 @@ local function Batch:use(texture: integer, ref: integer)
   self.run_first[r + 1] = self.quads
 end
 
--- Room for one more quad: the chunk it goes in, and its first float; nil when the batch is full.
-local function Batch:slot(): (gpu.Floats?, integer)
-  if self.quads >= MAX_QUADS * MAX_CHUNKS then
-    self.dropped = self.dropped + 1
-    return nil, 0
-  end
+-- Room for one more quad: the chunk it goes in (made when it is the first quad there), and its
+-- first float.
+local function Batch:slot(): (gpu.Floats, integer)
   const c, i = chunk_of(self.quads)
-  local d? = self.chunks[c]
-  if d == nil then
-    const made = gpu.floats(MAX_QUADS * QUAD_FLOATS)
-    self.chunks[c] = made
-    d = made
-  end
-  return d, i
+  const d? = self.chunks[c]
+  if d ~= nil then return d, i end
+  const made = gpu.floats(MAX_QUADS * QUAD_FLOATS)
+  self.chunks[c] = made
+  return made, i
 end
 
 -- One axis-aligned quad of texture `texture`: iso rectangle (x0, y0)-(x1, y1), texture rectangle,
@@ -171,8 +163,7 @@ local function Batch:quad(texture: integer, x0: float, y0: float, x1: float, y1:
                           u1: float, v1: float, g1x: float, g1y: float, g2x: float, g2y: float, g3x: float,
                           g3y: float, g4x: float, g4y: float, a: float, e: float, c_left: float, c_right: float)
   self:use(texture, 0)
-  const d?, i = self:slot()
-  if d == nil then return end
+  const d, i = self:slot()
   d:set4(i, x0, y0, u0, v0)
   d:set4(i + 4, g1x, g1y, a, e)
   d:set(i + 8, c_left)
@@ -191,8 +182,7 @@ end
 -- Appends a copy of quad `q` (of texture `texture`) with stencil reference `ref`.
 local function Batch:copy(q: integer, texture: integer, ref: integer)
   self:use(texture, ref)
-  const d?, i = self:slot()
-  if d == nil then return end
+  const d, i = self:slot()
   const sc, si = chunk_of(q)
   const s = self.chunks[sc]
   for k = 0, QUAD_FLOATS - 1 do d:set(i + k, s:get(si + k)) end

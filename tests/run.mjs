@@ -11,7 +11,7 @@ import {
   cellPoint, click, controlled, drag, moveTo, notifications, settle, shot, stageState, summary, test, tokenData,
   viewScene, waitStage, waitStats, waitTokenCell,
 } from "./lib/harness.mjs";
-import { count, difference, luma, mean } from "./lib/png.mjs";
+import { count, decode as decodeShot, difference, luma, mean } from "./lib/png.mjs";
 import { diamond, mapBundle, publish } from "./lib/bundle.mjs";
 import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
@@ -145,7 +145,6 @@ try {
     assert.equal(state.map.name, "The Arcane Library");
     assert.deepEqual([state.map.cols, state.map.rows, state.map.tiles], [24, 24, 63]);
     assert.deepEqual(state.stats.doors, { hall: "open", library: "closed", passage: "closed", vault: "locked" });
-    assert.equal(state.stats.dropped, 0);
     const scene = await page.evaluate(() => ({
       src: canvas.scene.firstLevel.background.src, iso: game.modules.get("foundry-isomap").api.isIsometric(canvas.scene),
       bundle: game.modules.get("foundry-isomap").api.sceneBundle(canvas.scene),
@@ -626,8 +625,6 @@ try {
     const hero = await cellPoint(page, 5, 7, 40);
     const heroChange = difference(solid, cut, hero.x - 20, hero.y - 40, hero.x + 20, hero.y + 40);
     assert.ok(heroChange > 6, `the covered Token shows through (${heroChange.toFixed(1)})`);
-    // A wall that hides nothing the Hero sees stays solid: the library's far side.
-    assert.equal(state.stats.dropped, 0);
   });
 
   await run("10b. cutaway falls off with distance from the selected token", async () => {
@@ -1028,12 +1025,198 @@ try {
       const state = await stageState(page);
       assert.deepEqual([state.map.cols, state.map.rows], [200, 200]);
       assert.ok(state.stats.quads >= 40000, `every tile is drawn (${state.stats.quads} quads)`);
-      assert.equal(state.stats.dropped, 0);
       const image = await shot(page, "22-huge-map");
       // Both far corners of the diamond are drawn.
       const left = await colorAt(image, 0, 199, 0, 1);
       const right = await colorAt(image, 199, 0, 0, 1);
       assert.ok(luma(left) > 30 && luma(right) > 30, `the far corners show (${left.map(Math.round)} / ${right.map(Math.round)})`);
+    } finally {
+      await viewScene(page, ids.iso);
+      await page.evaluate(id => game.scenes.get(id).delete(), scene);
+      await waitStage(page, ids.iso);
+    }
+  });
+
+  /** The explored record stored in the Gamemaster's FogExploration of the isometric Scene ("" for none). */
+  const storedRecord = () => page.evaluate(({ sceneId, MODULE_ID }) => {
+    const docs = game.collections.get("FogExploration").filter(d => ((d.user?.id ?? d.user) === game.user.id)
+      && ((d.scene?.id ?? d.scene) === sceneId) && d.flags[MODULE_ID]?.explored);
+    docs.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
+    return docs[0]?.flags[MODULE_ID].explored ?? "";
+  }, { sceneId: ids.iso, MODULE_ID });
+
+  /** The explored cells of a record, as a set of texel indices. */
+  const explored = record => {
+    const parts = record.split(" ").slice(4).map(Number);
+    const cells = new Set();
+    let at = 0;
+    parts.forEach((run, k) => {
+      if (k % 2) for (let i = 0; i < run; i++) cells.add(at + i);
+      at += run;
+    });
+    return cells;
+  };
+
+  await run("23. a slow read of the stored exploration loses nothing explored meanwhile", async () => {
+    await reset({ fog: true });
+    await page.evaluate(() => canvas.fog.reset());
+    await waitStats(page, "s => s.explored === 0");
+    // The Hero explores the shrine, and it is stored.
+    await select_("Hero");
+    await waitStats(page, "s => s.explored > 0 && s.exploredSaved");
+    const shrine = explored(await storedRecord());
+    assert.equal(shrine.size, (await stageState(page)).stats.explored);
+
+    // Back on the map, Foundry is slow to give the module the stored record; the Hero is in the
+    // hall meanwhile, and explores it.
+    await viewScene(page, ids.plain);
+    await page.evaluate(({ iso, hero }) => game.scenes.get(iso).tokens.get(hero).update({ x: 400, y: 1600 },
+      { animate: false }), { iso: ids.iso, hero: T.Hero });
+    await page.evaluate(() => {
+      const cls = foundry.documents.FogExploration.implementation;
+      const load = cls.load;
+      const held = new Promise(resolve => { globalThis.isomapReleaseFog = resolve; });
+      // Only the module's read (Foundry's own canvas asks without a Scene).
+      cls.load = async function (query, ...rest) {
+        if (query?.scene) await held;
+        return load.call(this, query, ...rest);
+      };
+      globalThis.isomapRestoreFog = () => { cls.load = load; };
+    });
+    try {
+      await viewScene(page, ids.iso);
+      await waitStage(page, ids.iso);
+      await select_("Hero");
+      await waitStats(page, "s => s.explored > 0");
+      const hall = (await stageState(page)).stats.explored;
+      // Nothing is stored before the stored record is in: it would replace it.
+      await page.waitForTimeout(2600);
+      assert.equal((await stageState(page)).stats.exploredSaved, false);
+      assert.equal(explored(await storedRecord()).size, shrine.size, "the stored record is untouched");
+      await page.evaluate(() => globalThis.isomapReleaseFog());
+      await waitStats(page, `s => s.explored > ${Math.max(hall, shrine.size)} && s.exploredSaved`);
+    } finally {
+      await page.evaluate(() => { globalThis.isomapReleaseFog?.(); globalThis.isomapRestoreFog?.(); });
+    }
+    // Both rooms, in memory and in Foundry.
+    const union = (await stageState(page)).stats.explored;
+    const stored = explored(await storedRecord());
+    assert.equal(stored.size, union);
+    assert.ok([...shrine].every(c => stored.has(c)), "the shrine is still stored");
+    await page.evaluate(() => canvas.tokens.releaseAll());
+    await page.evaluate(() => canvas.fog.reset());
+    await waitStats(page, "s => s.explored === 0");
+  });
+
+  await run("24. a WebGL2 context lost while the renderer builds its pipelines comes back", async () => {
+    await reset();
+    await viewScene(page, ids.plain);
+    // The first shader the map's renderer makes loses the context; it is restored 50 ms later.
+    await page.evaluate(() => {
+      const create = WebGL2RenderingContext.prototype.createShader;
+      globalThis.isomapLoss = { armed: true, lost: false, restored: false };
+      WebGL2RenderingContext.prototype.createShader = function (...args) {
+        const loss = globalThis.isomapLoss;
+        const stage = game.modules.get("foundry-isomap").api.stage;
+        if (loss.armed && this.canvas.closest?.("#isomap-stage") && stage?.state.phase.state === "ready") {
+          loss.armed = false;
+          const extension = this.getExtension("WEBGL_lose_context");
+          this.canvas.addEventListener("webglcontextrestored", () => { loss.restored = true; }, { once: true });
+          extension.loseContext();
+          loss.lost = this.isContextLost();
+          setTimeout(() => extension.restoreContext(), 50);
+        }
+        return create.apply(this, args);
+      };
+      globalThis.isomapRestoreShader = () => { WebGL2RenderingContext.prototype.createShader = create; };
+    });
+    try {
+      await viewScene(page, ids.iso);
+      await page.waitForFunction(() => globalThis.isomapLoss.restored, null, { timeout: 20000 });
+      await waitStage(page, ids.iso);
+    } finally {
+      await page.evaluate(() => globalThis.isomapRestoreShader());
+    }
+    const state = await stageState(page);
+    assert.deepEqual(await page.evaluate(() => globalThis.isomapLoss), { armed: false, lost: true, restored: true });
+    assert.equal(state.phase.state, "ready");
+    await page.mouse.move(720, 860);
+    await settle(page);
+    const image = await page.screenshot().then(decodeShot);
+    const lit = count(image, 200, 150, 1300, 760, c => luma(c) > 40);
+    assert.ok(lit > 60000, `the map is drawn again (${lit} lit pixels)`);
+  });
+
+  await run("25. a burrowed token sees nothing, as Foundry blinds it", async () => {
+    await reset({ fog: true });
+    // Burrowed before the player comes (Foundry selects their only Token as it draws the Scene).
+    let effect = await page.evaluate(async id => (await game.actors.get(id).createEmbeddedDocuments("ActiveEffect",
+      [{ name: "Burrowed", img: "icons/svg/mole.svg", statuses: [CONFIG.specialStatusEffects.BURROW] }]))[0].id, ids.hero);
+    await page.evaluate(() => canvas.fog.reset());
+    let player = null;
+    try {
+      player = await join(browser, "Player One");
+      const p = player.page;
+      await waitStage(p, ids.iso);
+      await p.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), T.Hero);
+      await waitStats(p, "s => s.controlled === 1 && s.viewers === 0 && s.mode === 'blank'");
+      // What Foundry has: a blinded vision source. Nothing shows, nothing is explored.
+      assert.equal(await p.evaluate(id => canvas.scene.tokens.get(id).object.vision?.isBlinded ?? true, T.Hero), true);
+      await p.waitForTimeout(600);
+      assert.equal((await stageState(p)).stats.explored, 0);
+      // Out of the ground again: its sightlines.
+      await page.evaluate(([actor, id]) => game.actors.get(actor).deleteEmbeddedDocuments("ActiveEffect", [id]),
+        [ids.hero, effect]);
+      effect = null;
+      await waitStats(p, "s => s.viewers === 1 && s.mode === 'sight' && s.explored > 0");
+    } finally {
+      if (effect) await page.evaluate(([actor, id]) => game.actors.get(actor).deleteEmbeddedDocuments("ActiveEffect", [id]),
+        [ids.hero, effect]);
+      await player?.context.close();
+      await page.evaluate(() => canvas.fog.reset());
+    }
+  });
+
+  await run("26. a map that needs more than 16 vertex buffers draws all its pieces and its tokens", async () => {
+    // Two floor layers and three layers of corner pieces (two quads each) on 200 x 200 cells: 320,000 quads.
+    const ground = [], upright = [];
+    for (let y = 0; y < 200; y++) {
+      for (let x = 0; x < 200; x++) {
+        ground.push({ tile: "a", x, y });
+        upright.push({ tile: "c", x, y, kind: "corner-s" });
+      }
+    }
+    publish(dataPath, "isomap-tests/dense.zip", mapBundle({
+      name: "Dense", cols: 200, rows: 200, floor: ground,
+      tiles: { a: diamond([150, 120, 90, 255]), c: diamond([120, 110, 100, 30]) },
+      layers: [{ name: "rugs", kind: "ground", elevation: 0, tiles: ground },
+        ...[1, 2, 3].map(n => ({ name: `corners ${n}`, kind: "upright", elevation: 0, tiles: upright }))],
+    }));
+    const scene = await page.evaluate(async goblin => {
+      const s = await Scene.create({ name: "Dense", padding: 0, tokenVision: true, width: 20000, height: 20000,
+        grid: { type: CONST.GRID_TYPES.SQUARE, size: 100, distance: 5, units: "ft" },
+        environment: { darknessLevel: 0, globalLight: { enabled: true } },
+        levels: [{ name: "Ground", background: { src: "#isomap-tests/dense.zip" } }] });
+      // A big hostile Token at the far corner: drawn after every floor and nearly every piece.
+      const level = s.levels.contents[0].id;
+      const actor = game.actors.get(goblin);
+      await s.createEmbeddedDocuments("Token", [{ ...(await actor.getTokenDocument({ x: 18600, y: 18600 })).toObject(),
+        x: 18600, y: 18600, width: 12, height: 12, level, sight: { enabled: false } }]);
+      return s.id;
+    }, ids.goblin);
+    try {
+      await viewScene(page, scene);
+      await waitStage(page, scene);
+      await page.mouse.move(720, 860);
+      await settle(page);
+      const state = await stageState(page);
+      assert.ok(state.stats.quads >= 320000, `every quad is drawn (${state.stats.quads})`);
+      assert.equal(state.stats.shown.length, 1);
+      const image = await page.screenshot().then(decodeShot);
+      const at = await cellPoint(page, 192, 192, 40);
+      const red = count(image, at.x - 60, at.y - 80, at.x + 60, at.y + 40,
+        c => c[0] > 120 && c[0] > c[1] * 1.6 && c[0] > c[2] * 1.6);
+      assert.ok(red > 30, `the Token at the far corner is drawn (${red} pixels)`);
     } finally {
       await viewScene(page, ids.iso);
       await page.evaluate(id => game.scenes.get(id).delete(), scene);

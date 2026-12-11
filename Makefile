@@ -18,7 +18,7 @@ WASM           := module/wasm
 SOURCES        := $(shell find src -name '*.titan' -o -name '*.d.ts' -o -name '*.bindings.mjs')
 PROVIDERS      := $(CUI_PROVIDER)/cui.a $(GPU_PROVIDER)/gpu.a
 STAGED_BINDINGS := $(WASM)/cui/cui.bindings.mjs $(WASM)/cui/cui-panel.bindings.mjs $(WASM)/cui/cui-webgl.bindings.mjs \
-                   $(WASM)/gpu/gpu-webgl.bindings.mjs $(WASM)/isomap/bridge.bindings.mjs
+                   $(WASM)/gpu/webgl.bindings.mjs $(WASM)/isomap/bridge.bindings.mjs
 LINT           := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hints
 
 VERSION        := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' module/module.json)

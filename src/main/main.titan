@@ -98,14 +98,15 @@ local record View
   const ring: integer
   const light: lighting.Lighting
   -- What the user's tokens have explored; the revision Foundry has stored (acknowledged), the one
-  -- sent last and when; what the page said of the stored record.
+  -- sent last and when; whether the stored record has been merged in (nothing is saved before:
+  -- it would replace what is stored).
   const memory: explored.Explored
   memory_saved: integer
   memory_sent: integer
   memory_time: float
   memory_count: integer
   memory_counted: integer
-  fog_event: string
+  fog_loaded: boolean
   const still: boolean
   -- The `--view` argument ("" for none, and once it has been applied).
   start_view: string
@@ -113,6 +114,8 @@ local record View
   snap: state.Snapshot
   -- Set by the bridge between frames.
   stale: boolean
+  -- Something changed that the next frame shows (not an animation: the picture is settled).
+  needs_redraw: boolean
   nudge_x: integer
   nudge_y: integer
   const actors: {string: Actor}
