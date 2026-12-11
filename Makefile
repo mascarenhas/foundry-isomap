@@ -1,24 +1,36 @@
 # foundry-isomap: builds the WebAssembly renderer into the Foundry module (module/wasm/), the
 # sample assets, and runs the checks. Needs the Titan browser SDK on PATH and the titan-cui and
-# titan-gpu browser providers: CUI_PROVIDER and GPU_PROVIDER are the directories holding cui.a
-# and gpu.a, BINDINGS the directory holding their cui/ and gpu/ *.bindings.mjs.
+# titan-gpu browser providers. By default they are the ones installed in that SDK
+# (titan-cui-browser and titan-gpu-browser rocks); CUI_PROVIDER and GPU_PROVIDER name other
+# directories holding cui.a and gpu.a, and BINDINGS the directory holding their cui/ and gpu/
+# *.bindings.mjs.
 
-CUI_PROVIDER ?= $(FOUNDRY_ISOMAP_CUI_PROVIDER)
-GPU_PROVIDER ?= $(FOUNDRY_ISOMAP_GPU_PROVIDER)
-BINDINGS     ?= $(FOUNDRY_ISOMAP_BINDINGS)
 TITAN_ROOT_DIR := $(shell titanc --print-root 2>/dev/null)
-PROFILE      := $(shell cat "$(TITAN_ROOT_DIR)/lib/titan-browser/0.6/build-profile" 2>/dev/null)
-TITAN_ENV    := TITAN_BUILD_PROFILE=$(PROFILE) TITAN_PATH_0_6="$(CUI_PROVIDER);$(GPU_PROVIDER);;"
-WASM         := module/wasm
-SOURCES      := $(shell find src -name '*.titan' -o -name '*.d.ts')
-LINT         := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hints
+SDK_BROWSER    := $(TITAN_ROOT_DIR)/lib/titan-browser/0.6
+CUI_PROVIDER   ?= $(or $(FOUNDRY_ISOMAP_CUI_PROVIDER),$(SDK_BROWSER))
+GPU_PROVIDER   ?= $(or $(FOUNDRY_ISOMAP_GPU_PROVIDER),$(SDK_BROWSER))
+BINDINGS       ?= $(or $(FOUNDRY_ISOMAP_BINDINGS),$(SDK_BROWSER))
+PROFILE        := $(shell cat "$(SDK_BROWSER)/build-profile" 2>/dev/null)
+TITAN_ENV      := TITAN_BUILD_PROFILE=$(PROFILE) TITAN_PATH_0_6="$(CUI_PROVIDER);$(GPU_PROVIDER);;"
+# titanc writes the image here; module/wasm/ gets only what the module loads.
+OUT            := build/wasm
+WASM           := module/wasm
+SOURCES        := $(shell find src -name '*.titan' -o -name '*.d.ts' -o -name '*.bindings.mjs')
+PROVIDERS      := $(CUI_PROVIDER)/cui.a $(GPU_PROVIDER)/gpu.a
+STAGED_BINDINGS := $(WASM)/cui/cui.bindings.mjs $(WASM)/cui/cui-panel.bindings.mjs $(WASM)/cui/cui-webgl.bindings.mjs \
+                   $(WASM)/gpu/gpu-webgl.bindings.mjs $(WASM)/isomap/bridge.bindings.mjs
+LINT           := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hints
 
-VERSION      := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' module/module.json)
-RELEASE      := build/release
+VERSION        := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' module/module.json)
+RELEASE        := build/release
 
-.PHONY: all gen gen-check build lint check-js assets test install package clean
+.PHONY: all gen gen-check build lint check-js assets test install package clean check-sdk
 
 all: build
+
+check-sdk:
+	@test -n "$(TITAN_ROOT_DIR)" || { echo "titanc is not on PATH (source .wip-providers/env.sh, or install the Titan SDK)"; exit 1; }
+	@test -n "$(PROFILE)" || { echo "no browser build profile in $(SDK_BROWSER): install titan-browser"; exit 1; }
 
 # The bridge wrappers and its reflection grants, generated from src/isomap/bridge.d.ts.
 gen:
@@ -27,18 +39,39 @@ gen:
 gen-check:
 	cd src && titan-dts-gen -q -o . --check isomap/bridge.d.ts
 
-build: $(WASM)/isomap.mjs
+build: $(WASM)/isomap.mjs $(WASM)/isomap.wasm $(WASM)/isomap.wasm.trace $(STAGED_BINDINGS)
 
-$(WASM)/isomap.mjs: $(SOURCES)
-	@test -n "$(CUI_PROVIDER)" || { echo "source .wip-providers/env.sh first"; exit 1; }
-	mkdir -p $(WASM)/cui $(WASM)/gpu $(WASM)/isomap
-	$(TITAN_ENV) titanc -q --incremental -T browser --tree src -o build/obj --exe $(WASM)/isomap.mjs main
-	cp $(BINDINGS)/cui/cui.bindings.mjs $(BINDINGS)/cui/cui-panel.bindings.mjs \
-	   $(BINDINGS)/cui/cui-webgl.bindings.mjs $(WASM)/cui/
-	cp $(BINDINGS)/gpu/gpu-webgl.bindings.mjs $(WASM)/gpu/
-	cp src/isomap/bridge.bindings.mjs $(WASM)/isomap/
+$(OUT)/isomap.mjs: $(SOURCES) $(PROVIDERS) | check-sdk
+	$(TITAN_ENV) titanc -q --incremental -T browser --tree src -o build/obj --exe $(OUT)/isomap.mjs main
 
-lint:
+$(OUT)/isomap.wasm $(OUT)/isomap.wasm.trace: $(OUT)/isomap.mjs
+
+$(WASM)/isomap.mjs: $(OUT)/isomap.mjs
+	mkdir -p $(WASM)
+	cp $< $@
+
+# Without its sourceMappingURL section: the source map stays in build/ (no dangling URL).
+$(WASM)/isomap.wasm: $(OUT)/isomap.wasm
+	mkdir -p $(WASM)
+	python3 tools/strip_source_map.py $< $@
+
+$(WASM)/isomap.wasm.trace: $(OUT)/isomap.wasm.trace
+	mkdir -p $(WASM)
+	cp $< $@
+
+$(WASM)/cui/%.bindings.mjs: $(BINDINGS)/cui/%.bindings.mjs
+	mkdir -p $(WASM)/cui
+	cp $< $@
+
+$(WASM)/gpu/%.bindings.mjs: $(BINDINGS)/gpu/%.bindings.mjs
+	mkdir -p $(WASM)/gpu
+	cp $< $@
+
+$(WASM)/isomap/%.bindings.mjs: src/isomap/%.bindings.mjs
+	mkdir -p $(WASM)/isomap
+	cp $< $@
+
+lint: | check-sdk
 	$(TITAN_ENV) titanc $(LINT) -T browser --tree src main
 
 check-js:
@@ -63,10 +96,9 @@ package: build
 	rm -rf $(RELEASE)
 	mkdir -p $(RELEASE)/foundry-isomap
 	cp -r module/. $(RELEASE)/foundry-isomap/
-	rm -f $(RELEASE)/foundry-isomap/wasm/.titan-build.lock $(RELEASE)/foundry-isomap/wasm/*.map
 	cd $(RELEASE)/foundry-isomap && zip -q -r -9 ../foundry-isomap.zip .
 	cp module/module.json $(RELEASE)/module.json
 	@echo "packaged $(VERSION): $(RELEASE)/foundry-isomap.zip, $(RELEASE)/module.json"
 
 clean:
-	rm -rf build/obj $(WASM)
+	rm -rf build/obj $(OUT) $(WASM)
