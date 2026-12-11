@@ -11,9 +11,10 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     sheet_cache = {}, texts = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
     anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0, height = 0.0,
     scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0,
-    last_y = 0.0, press_token = "", last_click_token = "", last_click_time = -10.0,
-    path = {}, path_ok = false, path_label = "", label_key = "",
-    plan_key = "", hover_x = -1, hover_y = -1, hover_token = "", hover_door = "", mode = renderer.MODE_FULL,
+    last_y = 0.0, press_token = "", press_tally = "", last_click_token = "", last_click_time = -10.0,
+    path = {}, path_ok = false, path_distance = 0.0, path_label = "", label_key = "",
+    plan_key = "", hover_x = -1, hover_y = -1, hover_token = "", hover_door = "", hover_tally = "", tally_pills = {},
+    mode = renderer.MODE_FULL,
     viewers = 0, owned_count = 0, controlled_count = 0, figures = {}, figure_ids = {}, time = 0.0, animating = false,
     pointer_inside = true, report = new_report() }
 end
@@ -128,6 +129,7 @@ local function View:refresh()
     self.press_token = ""
     if self.gesture == DRAGGING_TOKEN then self.gesture = IDLE end
   end
+  if self.press_tally ~= "" and present[self.press_tally] ~= true then self.press_tally = "" end
 end
 
 -- Sends actor `a` (token `t`) walking to ground point (gx, gy): along the cells when a 1 x 1

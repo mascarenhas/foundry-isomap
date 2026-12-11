@@ -32,11 +32,16 @@ declare function releaseTokens(): void;
 
 /**
  * Moves Token `id` so that its top-left corner is at (`x`, `y`) Scene pixels, facing `rotation`
- * degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation. When `distance`
- * is non-empty (right-click movement), posts a chat message with the measured path length once
- * Foundry accepts the update.
+ * degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation. When `moved` > 0,
+ * adds `moved` (measured in the Scene's grid units) to the Token's movement tally flag.
  */
-declare function moveToken(id: string, x: number, y: number, rotation: number, distance: string): void;
+declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number): void;
+
+/**
+ * Clears the movement tally flag on Token `id`, or on the controlled Tokens (or all Tokens on the
+ * Scene for a Gamemaster when none are controlled) when `id` is "".
+ */
+declare function resetMovement(id: string): void;
 /** Opens the sheet of the Actor of Token `id`, if it has one. */
 declare function openActorSheet(id: string): void;
 

@@ -234,16 +234,24 @@ local const GOOD: cui.Color = cui.rgba(0x8fe3a2ff)
 local const BAD: cui.Color = cui.rgba(0xff6b5eff)
 local const HOVER: cui.Color = cui.rgba(0xffffff66)
 local const DOOR_COLOR: cui.Color = cui.rgba(0xffd27aff)
+local const TALLY_COLOR: cui.Color = cui.rgba(0x9bd4ffff)
+local const TALLY_HOVER: cui.Color = cui.rgba(0xe0f2ffff)
 local const PILL_PAD: float = 9.0
 
--- A label on a dark pill centered at (x, y), as wide as the text measures plus equal padding.
-local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text: string, color: cui.Color, size: float)
+-- A label on a dark pill centered at (x, y), returning its screen bounds (x0, y0, x1, y1).
+local function label_box(ui: cui.Context, d: draw.DrawList, x: float, y: float, text: string, color: cui.Color,
+                         size: float): (float, float, float, float)
   const m = theme.measure_text(ui, text, size)
   const w, h = m.width + 2.0 * PILL_PAD, m.height + 10.0
-  d:rect(x - w * 0.5, y - h * 0.5, w, h, INK, h * 0.5)
+  const x0, y0 = x - w * 0.5, y - h * 0.5
+  d:rect(x0, y0, w, h, INK, h * 0.5)
   d:text(x - m.width * 0.5, y - m.height * 0.5, text, color, size)
+  return x0, y0, x0 + w, y0 + h
 end
 
+local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text: string, color: cui.Color, size: float)
+  label_box(ui, d, x, y, text, color, size)
+end
 -- The outline of cell (x, y) on its floor.
 local function View:diamond(d: draw.DrawList, x: integer, y: integer, color: cui.Color, thickness: float)
   const m = self.map
@@ -277,9 +285,29 @@ end
 -- paints at the end of the frame, with the frame's camera and state.
 local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: float)
   const map = self.map
+  const pills = self.tally_pills
+  for i = #pills, 1, -1 do pills[i] = nil end
   if self.mode == renderer.MODE_BLANK then
     label(ui, d, w * 0.5, h * 0.5, self:blank_text(), WHITE, 15.0)
     return
+  end
+  const sc? = self.scene
+  if sc ~= nil then
+    const drawn = sc.drawn
+    for n = 1, #drawn do
+      const k = drawn[n]
+      const id = self.figure_ids[k]
+      const t? = self:token(id)
+      if t ~= nil and t.moved > 0.0 then
+        const fg = self.figures[k]
+        const px, py = map:iso(fg.x, fg.y)
+        const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
+        const text = format_distance(t.moved, self.snap.grid_units) .. " ×"
+        const col = (self.hover_tally == id) and TALLY_HOVER or TALLY_COLOR
+        const x0, y0, x1, y1 = label_box(ui, d, x, y - 14.0, text, col, 13.0)
+        pills[#pills + 1] = TallyPill { id = id, x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+      end
+    end
   end
   if #self.path >= 4 then
     const color = self.path_ok and GOOD or BAD
@@ -297,6 +325,7 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     return
   end
   if self.gesture ~= IDLE and self.gesture ~= PRESSED then return end
+  if self.hover_tally ~= "" then return end
   if self.hover_door ~= "" then
     const door? = self:door(self.hover_door)
     if door ~= nil then
@@ -305,14 +334,14 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     end
   elseif self.hover_token ~= "" then
     const t? = self:token(self.hover_token)
-    const sc? = self.scene
     if t ~= nil and t.name ~= "" and sc ~= nil then
       for k = 1, #self.figure_ids do
         if self.figure_ids[k] == t.id then
           const fg = self.figures[k]
           const px, py = map:iso(fg.x, fg.y)
           const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
-          label(ui, d, x, y - 14.0, t.name, WHITE, 13.0)
+          const dy = t.moved > 0.0 and 40.0 or 14.0
+          label(ui, d, x, y - dy, t.name, WHITE, 13.0)
         end
       end
     end

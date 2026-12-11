@@ -51,10 +51,10 @@ export function isIsometric(scene) {
 }
 
 /**
- * Leaves only the controls and tools that work on an isometric Scene, and adds one that shows the
- * whole map (`getSceneControlButtons`). `fitView` shows it.
+ * Leaves only the controls and tools that work on an isometric Scene, and adds tools for showing
+ * the whole map, resetting movement tallies, and (for GMs) resetting Fog of War.
  */
-export function filterControls(controls, fitView) {
+export function filterControls(controls, { fitView, resetMovement }) {
   if (!isIsometric(canvas.scene)) return;
   const resetFog = controls.lighting?.tools?.reset;
   for (const name of Object.keys(controls)) {
@@ -69,8 +69,12 @@ export function filterControls(controls, fitView) {
     name: "isomapFit", order: 100, title: "ISOMAP.FitView", icon: "fa-solid fa-magnifying-glass-minus", button: true,
     onChange: () => fitView(),
   };
+  tools.resetMovement = {
+    name: "resetMovement", order: 101, title: "ISOMAP.ResetMovement", icon: "fa-solid fa-shoe-prints", button: true,
+    onChange: () => resetMovement(),
+  };
   if (resetFog && game.user?.isGM) {
-    tools.resetFog = { ...resetFog, name: "resetFog", order: 101, visible: true };
+    tools.resetFog = { ...resetFog, name: "resetFog", order: 102, visible: true };
   }
 }
 

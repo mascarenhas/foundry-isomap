@@ -35,15 +35,38 @@ local function View:may_move(t: state.Token): boolean
   return t.owner or self.snap.is_gm
 end
 
+-- Formats a distance in the Scene's grid units.
+local function format_distance(length: float, units: string): string
+  local text = strings.format("%.1f", length)
+  if math.abs(length - math.floor(length + 0.5)) < 1.0e-3 then
+    text = strings.format("%.0f", math.floor(length + 0.5))
+  end
+  if units ~= "" then text = text .. " " .. units end
+  return text
+end
+
+-- Encodes ground waypoint pairs as Scene pixel JSON and asks Foundry for their length.
+local function View:measure_points(coords: {float}): float
+  const points = strings.writer()
+  points:write("[")
+  for i = 1, #coords, 2 do
+    const px, py = self:scene_point(coords[i], coords[i + 1])
+    if i > 1 then points:write(",") end
+    points:write(strings.format("%.2f,%.2f", px, py))
+  end
+  points:write("]")
+  return bridge.measure_path(points:drain())
+end
+
 -- Asks Foundry to move `t` so that its center is at ground point (gx, gy), facing where it comes
--- from.
-local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float, distance: string?)
+-- from, and adds `moved` (Scene grid units) to its movement tally when positive.
+local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float, moved: float)
   const s = self.snap
   const x = s.origin_x + (gx + 0.5 - t.width * 0.5) * s.grid_size
   const y = s.origin_y + (gy + 0.5 - t.height * 0.5) * s.grid_size
   local rotation = -1.0
   if not t.lock_rotation and (gx ~= from_x or gy ~= from_y) then rotation = rotation_of(gx - from_x, gy - from_y) end
-  bridge.move_token(t.id, x, y, rotation, distance or "")
+  bridge.move_token(t.id, x, y, rotation, moved)
 end
 
 -- The length of `self.path` in the Scene's grid units, as Foundry measures it (asked again only
@@ -63,10 +86,8 @@ local function View:measure()
   if key == self.label_key then return end
   self.label_key = key
   const length = bridge.measure_path(waypoints)
-  local text = strings.format("%.1f", length)
-  if length == math.floor(length) then text = strings.format("%.0f", length) end
-  if s.grid_units ~= "" then text = text .. " " .. s.grid_units end
-  self.path_label = text
+  self.path_distance = length
+  self.path_label = format_distance(length, s.grid_units)
 end
 
 -- The path token `t` (now at ground (sx, sy)) takes to stand at (ex, ey): `path` and `path_ok`.
@@ -114,6 +135,7 @@ end
 local function View:clear_path()
   self.path = {}
   self.path_ok = false
+  self.path_distance = 0.0
   self.path_label = ""
   self.plan_key = ""
   self.label_key = ""
@@ -143,6 +165,16 @@ local function View:token_at(cx: float, cy: float): string
   return ""
 end
 
+-- The token whose movement-tally pill covers canvas point (cx, cy), front to back; "" when none.
+local function View:tally_at(cx: float, cy: float): string
+  const pills = self.tally_pills
+  for i = #pills, 1, -1 do
+    const p = pills[i]
+    if cx >= p.x0 and cx <= p.x1 and cy >= p.y0 and cy <= p.y1 then return p.id end
+  end
+  return ""
+end
+
 -- A step of the controlled tokens by (dx, dy) cells; with none controlled, of the camera.
 local function View:nudge(dx: integer, dy: integer)
   const snap = self.snap
@@ -154,10 +186,11 @@ local function View:nudge(dx: integer, dy: integer)
       const a? = self.actors[t.id]
       if a ~= nil then
         if self:may_step(t, a.tx, a.ty, dx, dy) then
-          self:request_move(t, a.tx + dx, a.ty + dy, a.tx, a.ty)
+          const dist = self:measure_points({ a.tx, a.ty, a.tx + dx, a.ty + dy })
+          self:request_move(t, a.tx + dx, a.ty + dy, a.tx, a.ty, dist)
         elseif not t.lock_rotation then
           -- Blocked: turn to face the wall.
-          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0), "")
+          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0), 0.0)
         end
       end
     end
@@ -216,6 +249,11 @@ local function View:click(ui: cui.Context, cx: float, cy: float)
     self:clear_path()
     return
   end
+  if self.press_tally ~= "" then
+    self.last_click_token = ""
+    bridge.reset_movement(self.press_tally)
+    return
+  end
   const id = self.press_token
   const shift = ui:key_mods() & cui.MOD_SHIFT ~= 0
   if id ~= "" then
@@ -235,7 +273,7 @@ local function View:click(ui: cui.Context, cx: float, cy: float)
     self:click_door(self.hover_door)
     return
   end
-  bridge.release_tokens()
+  if snap.is_gm then bridge.release_tokens() end
 end
 
 -- A right click at canvas point (cx, cy): a token's configuration, a door's lock (GM), or the
@@ -272,7 +310,7 @@ local function View:right_click(cx: float, cy: float)
         const n = #self.path
         local fx, fy = a.tx, a.ty
         if n >= 4 then fx, fy = self.path[n - 3], self.path[n - 2] end
-        const dist = (ex ~= a.tx or ey ~= a.ty) and self.path_label or ""
+        const dist = (ex ~= a.tx or ey ~= a.ty) and self.path_distance or 0.0
         self:request_move(t, ex, ey, fx, fy, dist)
         moved = moved + 1
       else
@@ -297,8 +335,16 @@ end
 local function View:hover(mx: float, my: float, inside: boolean)
   self.hover_token = ""
   self.hover_door = ""
+  self.hover_tally = ""
   self.hover_x, self.hover_y = -1, -1
   if not inside or not self.pointer_inside then return end
+  if self.snap.tool ~= "ruler" then
+    const tally = self:tally_at(mx, my)
+    if tally ~= "" then
+      self.hover_tally = tally
+      return
+    end
+  end
   const gx, gy = self:ground_at(mx, my)
   const hx, hy = model.cell_of(gx, gy)
   if self:knows_cell(hx, hy) then self.hover_x, self.hover_y = hx, hy end
@@ -338,7 +384,7 @@ local function View:rotate(ui: cui.Context, wheel: float): boolean
       local r = t.rotation + (wheel > 0.0 and -step or step)
       r = math.floor(r / step + 0.5) * step
       r = r - math.floor(r / 360.0) * 360.0
-      bridge.move_token(t.id, t.x, t.y, r, "")
+      bridge.move_token(t.id, t.x, t.y, r, 0.0)
     end
   end
   return any
@@ -388,13 +434,15 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
   if r.clicked and not left and self.gesture == IDLE then
     -- Pressed and released within one frame.
     self.press_x, self.press_y = mx, my
-    self.press_token = snap.tool == "ruler" and "" or self:token_at(mx, my)
+    self.press_tally = snap.tool == "ruler" and "" or self:tally_at(mx, my)
+    self.press_token = (snap.tool == "ruler" or self.press_tally ~= "") and "" or self:token_at(mx, my)
     self:click(ui, mx, my)
   elseif left and self.gesture == IDLE and r.hovered then
     self.gesture = PRESSED
     self.button = 1
     self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
-    self.press_token = snap.tool == "ruler" and "" or self:token_at(mx, my)
+    self.press_tally = snap.tool == "ruler" and "" or self:tally_at(mx, my)
+    self.press_token = (snap.tool == "ruler" or self.press_tally ~= "") and "" or self:token_at(mx, my)
     self.pan_vx, self.pan_vy = 0.0, 0.0
     if snap.tool == "ruler" then self:clear_path() end
   elseif self.button == 1 and self.gesture ~= IDLE then
@@ -465,7 +513,9 @@ local function View:left_release(ui: cui.Context, mx: float, my: float)
     if t ~= nil and a ~= nil and self.path_ok and n >= 4 then
       local fx, fy = a.tx, a.ty
       if n >= 6 then fx, fy = self.path[n - 3], self.path[n - 2] end
-      self:request_move(t, self.path[n - 1], self.path[n], fx, fy)
+      const ex, ey = self.path[n - 1], self.path[n]
+      const dist = (ex ~= a.tx or ey ~= a.ty) and self.path_distance or 0.0
+      self:request_move(t, ex, ey, fx, fy, dist)
     end
     self:clear_path()
   end

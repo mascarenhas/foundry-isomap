@@ -39,6 +39,8 @@ record Token
   const sight_angle: float
   const vision_mode: string
   const attenuation: float
+  --- Accumulated movement distance in the Scene's grid units (0 when none or not visible to user).
+  const moved: float
 end
 
 --- The whole snapshot.
@@ -96,7 +98,8 @@ local function token_of(t: {string: value}): Token
     sheet = text_or(t["sheet"], ""), owner = flag_or(t["owner"], false), controlled = flag_or(t["controlled"], false),
     located = flag_or(t["located"], true), sees = flag_or(sight["sees"], false),
     sight_radius = number_or(sight["radius"], 0.0), sight_angle = number_or(sight["angle"], 360.0),
-    vision_mode = text_or(sight["visionMode"], "basic"), attenuation = number_or(sight["attenuation"], 0.1) }
+    vision_mode = text_or(sight["visionMode"], "basic"), attenuation = number_or(sight["attenuation"], 0.1),
+    moved = number_or(t["moved"], 0.0) }
 end
 
 --- Parses a snapshot. Raises `isomap.state: ...` when it is not JSON.

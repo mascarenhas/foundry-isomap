@@ -100,39 +100,47 @@ function release_tokens()
 end
 
 --- Moves Token `id` so that its top-left corner is at (`x`, `y`) Scene pixels, facing `rotation`
--- degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation. When `distance`
--- is non-empty (right-click movement), posts a chat message with the measured path length once
--- Foundry accepts the update.
--- Corresponds to `declare function moveToken(id: string, x: number, y: number, rotation: number, distance: string): void` from `isomap/bridge.d.ts:39`, and calls custom binding `moveToken`.
--- @dts_origin bridge.d.ts:39:18:27
-function move_token(id: string, x: float, y: float, rotation: float, distance: string)
+-- degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation. When `moved` > 0,
+-- adds `moved` (measured in the Scene's grid units) to the Token's movement tally flag.
+-- Corresponds to `declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number): void` from `isomap/bridge.d.ts:38`, and calls custom binding `moveToken`.
+-- @dts_origin bridge.d.ts:38:18:27
+function move_token(id: string, x: float, y: float, rotation: float, moved: float)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   const __dts_a2 = browser.BrowserValue.is_float(x)
   const __dts_a3 = browser.BrowserValue.is_float(y)
   const __dts_a4 = browser.BrowserValue.is_float(rotation)
-  const __dts_a5 = browser.BrowserValue.is_string(distance)
+  const __dts_a5 = browser.BrowserValue.is_float(moved)
   __dts_discard(__dts_cached_binding("moveToken"):call(__dts_a1, __dts_a2, __dts_a3, __dts_a4, __dts_a5))
 end
 
+--- Clears the movement tally flag on Token `id`, or on the controlled Tokens (or all Tokens on the
+-- Scene for a Gamemaster when none are controlled) when `id` is "".
+-- Corresponds to `declare function resetMovement(id: string): void` from `isomap/bridge.d.ts:44`, and calls custom binding `resetMovement`.
+-- @dts_origin bridge.d.ts:44:18:31
+function reset_movement(id: string)
+  const __dts_a1 = browser.BrowserValue.is_string(id)
+  __dts_discard(__dts_cached_binding("resetMovement"):call(__dts_a1))
+end
+
 --- Opens the sheet of the Actor of Token `id`, if it has one.
--- Corresponds to `declare function openActorSheet(id: string): void` from `isomap/bridge.d.ts:41`, and calls custom binding `openActorSheet`.
--- @dts_origin bridge.d.ts:41:18:32
+-- Corresponds to `declare function openActorSheet(id: string): void` from `isomap/bridge.d.ts:46`, and calls custom binding `openActorSheet`.
+-- @dts_origin bridge.d.ts:46:18:32
 function open_actor_sheet(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("openActorSheet"):call(__dts_a1))
 end
 
 --- Opens the Token configuration sheet of Token `id`.
--- Corresponds to `declare function openTokenSheet(id: string): void` from `isomap/bridge.d.ts:44`, and calls custom binding `openTokenSheet`.
--- @dts_origin bridge.d.ts:44:18:32
+-- Corresponds to `declare function openTokenSheet(id: string): void` from `isomap/bridge.d.ts:49`, and calls custom binding `openTokenSheet`.
+-- @dts_origin bridge.d.ts:49:18:32
 function open_token_sheet(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("openTokenSheet"):call(__dts_a1))
 end
 
 --- Asks for door `id` of the map to become `state` ("open", "closed" or "locked").
--- Corresponds to `declare function setDoor(id: string, state: string): void` from `isomap/bridge.d.ts:47`, and calls custom binding `setDoor`.
--- @dts_origin bridge.d.ts:47:18:25
+-- Corresponds to `declare function setDoor(id: string, state: string): void` from `isomap/bridge.d.ts:52`, and calls custom binding `setDoor`.
+-- @dts_origin bridge.d.ts:52:18:25
 function set_door(id: string, state: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   const __dts_a2 = browser.BrowserValue.is_string(state)
@@ -141,8 +149,8 @@ end
 
 --- The length, in the Scene's grid units, of the path through `waypoints`: a JSON array
 -- [x0, y0, x1, y1, ...] of Scene pixel coordinates (`BaseGrid#measurePath`).
--- Corresponds to `declare function measurePath(waypoints: string): number` from `isomap/bridge.d.ts:53`, and calls custom binding `measurePath`.
--- @dts_origin bridge.d.ts:53:18:29
+-- Corresponds to `declare function measurePath(waypoints: string): number` from `isomap/bridge.d.ts:58`, and calls custom binding `measurePath`.
+-- @dts_origin bridge.d.ts:58:18:29
 function measure_path(waypoints: string): float
   const __dts_a1 = browser.BrowserValue.is_string(waypoints)
   return __dts_expect_float(__dts_cached_binding("measurePath"):call(__dts_a1))
@@ -150,16 +158,16 @@ end
 
 --- What the user's Tokens have explored of the viewed Scene, as the renderer last stored it with
 -- `saveExplored` ("" when nothing is stored, or not loaded yet: `event("fog", "load")` follows).
--- Corresponds to `declare function explored(): string` from `isomap/bridge.d.ts:59`, and calls custom binding `explored`.
--- @dts_origin bridge.d.ts:59:18:26
+-- Corresponds to `declare function explored(): string` from `isomap/bridge.d.ts:64`, and calls custom binding `explored`.
+-- @dts_origin bridge.d.ts:64:18:26
 function explored(): string
   return __dts_expect_string(__dts_cached_binding("explored"):call())
 end
 
 --- Stores what the user's Tokens have explored of the viewed Scene (the user's FogExploration);
 -- `event("fog", "saved REVISION")` or `"failed REVISION"` answers.
--- Corresponds to `declare function saveExplored(record: string, revision: number): void` from `isomap/bridge.d.ts:65`, and calls custom binding `saveExplored`.
--- @dts_origin bridge.d.ts:65:18:30
+-- Corresponds to `declare function saveExplored(record: string, revision: number): void` from `isomap/bridge.d.ts:70`, and calls custom binding `saveExplored`.
+-- @dts_origin bridge.d.ts:70:18:30
 function save_explored(record_: string, revision: float)
   const __dts_a1 = browser.BrowserValue.is_string(record_)
   const __dts_a2 = browser.BrowserValue.is_float(revision)
@@ -167,8 +175,8 @@ function save_explored(record_: string, revision: float)
 end
 
 --- The localized text `ISOMAP.<key>`, with `{name}` placeholders filled from `data` (a JSON object).
--- Corresponds to `declare function localize(key: string, data: string): string` from `isomap/bridge.d.ts:68`, and calls custom binding `localize`.
--- @dts_origin bridge.d.ts:68:18:26
+-- Corresponds to `declare function localize(key: string, data: string): string` from `isomap/bridge.d.ts:73`, and calls custom binding `localize`.
+-- @dts_origin bridge.d.ts:73:18:26
 function localize(key: string, data: string): string
   const __dts_a1 = browser.BrowserValue.is_string(key)
   const __dts_a2 = browser.BrowserValue.is_string(data)
@@ -176,8 +184,8 @@ function localize(key: string, data: string): string
 end
 
 --- Shows a Foundry notification; `level` is "info", "warn" or "error".
--- Corresponds to `declare function notify(level: string, message: string): void` from `isomap/bridge.d.ts:71`, and calls custom binding `notify`.
--- @dts_origin bridge.d.ts:71:18:24
+-- Corresponds to `declare function notify(level: string, message: string): void` from `isomap/bridge.d.ts:76`, and calls custom binding `notify`.
+-- @dts_origin bridge.d.ts:76:18:24
 function notify(level: string, message: string)
   const __dts_a1 = browser.BrowserValue.is_string(level)
   const __dts_a2 = browser.BrowserValue.is_string(message)
@@ -187,8 +195,8 @@ end
 --- Publishes renderer state to the page as JSON under `topic`: "phase" (loading progress and
 -- failures), "map" (the bundle's name and size) and "view" (the projection, for mapping page
 -- coordinates to Scene coordinates).
--- Corresponds to `declare function publish(topic: string, payload: string): void` from `isomap/bridge.d.ts:78`, and calls custom binding `publish`.
--- @dts_origin bridge.d.ts:78:18:25
+-- Corresponds to `declare function publish(topic: string, payload: string): void` from `isomap/bridge.d.ts:83`, and calls custom binding `publish`.
+-- @dts_origin bridge.d.ts:83:18:25
 function publish(topic: string, payload: string)
   const __dts_a1 = browser.BrowserValue.is_string(topic)
   const __dts_a2 = browser.BrowserValue.is_string(payload)

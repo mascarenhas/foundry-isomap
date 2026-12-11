@@ -87,6 +87,15 @@ local record SheetEntry
   failed: boolean
 end
 
+-- Screen bounds of a drawn movement-tally pill (in canvas points), for click-to-reset hit testing.
+local record TallyPill
+  const id: string
+  const x0: float
+  const y0: float
+  const x1: float
+  const y1: float
+end
+
 local record View
   const window: app.App
   const host: gcui.Host
@@ -148,11 +157,13 @@ local record View
   last_x: float
   last_y: float
   press_token: string
+  press_tally: string
   last_click_token: string
   last_click_time: float
   -- The path of the gesture: ground points (x, y pairs), whether it can be walked, its length.
   path: {float}
   path_ok: boolean
+  path_distance: float
   path_label: string
   label_key: string
   plan_key: string
@@ -161,6 +172,9 @@ local record View
   hover_y: integer
   hover_token: string
   hover_door: string
+  hover_tally: string
+  -- Drawn movement-tally pills from the last overlay paint (back to front).
+  const tally_pills: {TallyPill}
   -- What the last frame showed: the figures (with the ids of their tokens), and the counts that
   -- decide what a blank picture says.
   mode: integer

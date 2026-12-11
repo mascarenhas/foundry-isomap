@@ -246,7 +246,7 @@ export class Stage {
     let cursor = "";
     if (stats.gesture === GESTURE_PANNING || stats.gesture === GESTURE_DRAGGING) cursor = "grabbing";
     else if (stats.tool === "ruler" || stats.gesture === GESTURE_MEASURING) cursor = "crosshair";
-    else if (stats.hoverToken || stats.hoverDoor) cursor = "pointer";
+    else if (stats.hoverToken || stats.hoverDoor || stats.hoverTally) cursor = "pointer";
     canvasElement.dataset.cursor = cursor;
   }
 

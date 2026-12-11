@@ -10,6 +10,7 @@ const EXPLORED_FLAG = "explored";
 /** A FogExploration needs an image; Foundry's own fog replaces this empty one when it saves. */
 const NO_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
 const DOORS_FLAG = "doors";
+const MOVED_FLAG = "moved";
 const SOCKET = `module.${MODULE_ID}`;
 
 /** Document hooks after which the snapshot differs. */
@@ -128,12 +129,26 @@ export class Bridge {
     this.scene = scene;
     this.onPublish = onPublish;
     this.listener = null;
+    this.disposed = false;
+    this.selecting = false;
+    this.lastOwnedTokenId = null;
     this.hooks = CHANGE_HOOKS.map(name => [name, Hooks.on(name, () => this.changed(name))]);
     // Foundry prepares vision sources after the document hooks: blindness it decides there
     // shows on its next sight refresh.
     this.blindKey = "";
     this.hooks.push(["sightRefresh", Hooks.on("sightRefresh", () => this.checkBlindness())]);
-    // Where the explored record belongs, fixed for this bridge (a flush writes there, also once
+    // Clear movement tallies automatically on Combat turn/round change or combat end (active GM).
+    this.hooks.push(["updateCombat", Hooks.on("updateCombat", (combat, changed) => {
+      if (game.users.activeGM !== game.user || !combat.started) return;
+      if (!("turn" in changed) && !("round" in changed)) return;
+      if (combat.scene && combat.scene.id !== this.sceneId) return;
+      this.clearSceneMovement();
+    })]);
+    this.hooks.push(["deleteCombat", Hooks.on("deleteCombat", combat => {
+      if (game.users.activeGM !== game.user) return;
+      if (combat.scene && combat.scene.id !== this.sceneId) return;
+      this.clearSceneMovement();
+    })]);
     // the canvas shows another Level), and how many fog resets it has seen.
     this.sceneId = scene.id;
     this.levelId = scene._view ?? null;
@@ -162,9 +177,11 @@ export class Bridge {
       });
     };
     game.socket.on("resetFog", this.onFogReset);
+    queueMicrotask(() => this.ensurePlayerSelection());
   }
 
   dispose() {
+    this.disposed = true;
     for (const [name, id] of this.hooks) Hooks.off(name, id);
     this.hooks = [];
     game.socket.off("resetFog", this.onFogReset);
@@ -186,7 +203,49 @@ export class Bridge {
 
   /** Tells the renderer the snapshot changed. */
   changed(reason) {
+    if (reason === "controlToken" || reason === "createToken" || reason === "deleteToken") {
+      queueMicrotask(() => this.ensurePlayerSelection());
+    }
     this.send("change", reason);
+  }
+
+  /** Picks the best owned Token on the viewed Level for a non-GM player to keep selected. */
+  preferredOwnedToken() {
+    const level = this.level;
+    const owned = [];
+    for (const document of this.scene.tokens) {
+      if (level && !document.includedInLevel(level)) continue;
+      if (document.isOwner && document.object) owned.push(document);
+    }
+    if (!owned.length) return null;
+    if (this.lastOwnedTokenId) {
+      const prev = owned.find(d => d.id === this.lastOwnedTokenId);
+      if (prev) return prev;
+    }
+    const charId = game.user.character?.id ?? null;
+    const canSee = d => d.sight.enabled && (d.sight.visionMode !== "blindness") && !blinded(d);
+    return owned.find(d => charId && d.actorId === charId && canSee(d))
+      ?? owned.find(canSee)
+      ?? owned.find(d => charId && d.actorId === charId)
+      ?? owned[0];
+  }
+
+  /** Keeps at least one owned Token controlled for non-GM players so the map never blanks out. */
+  ensurePlayerSelection() {
+    if (this.disposed || game.user.isGM || this.selecting || canvas.scene?.id !== this.sceneId) return;
+    const controlled = canvas.tokens.controlled;
+    if (controlled.length > 0) {
+      this.lastOwnedTokenId = controlled[0].id;
+      return;
+    }
+    const token = this.preferredOwnedToken();
+    if (!token?.object) return;
+    this.selecting = true;
+    try {
+      token.object.control({ releaseOthers: true });
+    } finally {
+      this.selecting = false;
+    }
   }
 
   /** A keyboard step of the controlled Tokens, in grid cells. */
@@ -318,6 +377,7 @@ export class Bridge {
         controlled: document.object?.controlled === true,
         located: !level || document.locatedInLevel(level),
         sight: sightOf(document, distance),
+        moved: (document.isOwner || game.user.isGM) ? Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0) : 0,
       });
     }
     const diagonals = canvas.grid?.diagonals ?? game.settings.get("core", "gridDiagonals");
@@ -346,15 +406,20 @@ export class Bridge {
     const token = this.token(id)?.object;
     if (!token) return;
     if (!canvas.tokens.active) canvas.tokens.activate();
-    if (additive && token.controlled) token.release();
-    else token.control({ releaseOthers: !additive });
+    if (additive && token.controlled) {
+      if (!game.user.isGM && canvas.tokens.controlled.length <= 1) return;
+      token.release();
+    } else {
+      token.control({ releaseOthers: !additive });
+    }
   }
 
   releaseTokens() {
+    if (!game.user.isGM) return;
     canvas.tokens.releaseAll();
   }
 
-  moveToken(id, x, y, rotation, distance = "") {
+  moveToken(id, x, y, rotation, moved = 0) {
     const document = this.token(id);
     if (!document?.canUserModify(game.user, "update")) return;
     if (game.paused && !game.user.isGM) {
@@ -369,19 +434,47 @@ export class Bridge {
       if (snapped.y !== document.y) update.y = snapped.y;
     }
     if (rotation >= 0 && rotation !== document.rotation) update.rotation = rotation;
-    if (!Object.keys(update).length) return;
-    const announce = (update.x !== undefined || update.y !== undefined) && distance;
-    Promise.resolve(document.update(update)).then(updated => {
-      if (!announce || !updated) return;
-      const name = foundry.utils.escapeHTML(document.actor?.name ?? document.name ?? "");
-      const content = game.i18n.format("ISOMAP.Moved", { name, distance: foundry.utils.escapeHTML(distance) });
-      const data = {
-        speaker: ChatMessage.getSpeaker({ token: document, actor: document.actor }),
-        content,
-      };
-      if (document.hidden) data.whisper = ChatMessage.getWhisperRecipients("GM");
-      return ChatMessage.create(data);
-    }).catch(error => console.error(`${MODULE_ID} |`, error));
+    if ((update.x !== undefined || update.y !== undefined) && moved > 0) {
+      const prev = Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0);
+      update[`flags.${MODULE_ID}.${MOVED_FLAG}`] = Math.round((prev + moved) * 100) / 100;
+    }
+    if (Object.keys(update).length) document.update(update);
+  }
+
+  /** Clears the movement tally on Token `id`, controlled Tokens, or all Tokens (GM fallback). */
+  resetMovement(id = "") {
+    const hasMoved = d => Math.max(0, Number(d.getFlag(MODULE_ID, MOVED_FLAG)) || 0) > 0;
+    let targets = [];
+    if (id) {
+      const document = this.token(id);
+      if (document?.canUserModify(game.user, "update") && hasMoved(document)) targets = [document];
+    } else {
+      for (const document of this.scene.tokens) {
+        if (document.object?.controlled && document.canUserModify(game.user, "update") && hasMoved(document)) {
+          targets.push(document);
+        }
+      }
+      if (!targets.length && game.user.isGM) {
+        for (const document of this.scene.tokens) {
+          if (hasMoved(document)) targets.push(document);
+        }
+      }
+    }
+    if (!targets.length) return;
+    Promise.all(targets.map(d => d.unsetFlag(MODULE_ID, MOVED_FLAG)))
+      .catch(error => console.error(`${MODULE_ID} |`, error));
+  }
+
+  /** Clears every Token's movement tally on the Scene (active GM, e.g. on combat turn change). */
+  clearSceneMovement() {
+    const updates = [];
+    for (const document of this.scene.tokens) {
+      if (Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0) > 0) {
+        updates.push({ _id: document.id, [`flags.${MODULE_ID}.${MOVED_FLAG}`]: new foundry.data.operators.ForcedDeletion() });
+      }
+    }
+    if (!updates.length) return;
+    this.scene.updateEmbeddedDocuments("Token", updates).catch(error => console.error(`${MODULE_ID} |`, error));
   }
 
   openActorSheet(id) {
@@ -431,7 +524,8 @@ export class Bridge {
       },
       controlToken: (id, additive) => this.controlToken(id, additive),
       releaseTokens: () => this.releaseTokens(),
-      moveToken: (id, x, y, rotation, distance) => this.moveToken(id, x, y, rotation, distance),
+      moveToken: (id, x, y, rotation, moved) => this.moveToken(id, x, y, rotation, moved),
+      resetMovement: id => this.resetMovement(id),
       openActorSheet: id => this.openActorSheet(id),
       openTokenSheet: id => this.openTokenSheet(id),
       setDoor: (id, state) => this.setDoor(id, state),

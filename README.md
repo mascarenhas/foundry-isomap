@@ -101,12 +101,13 @@ panning or dragging a token, and `crosshair` while using the Ruler.
 | Input | Action |
 |---|---|
 | Left-click a token | Select it (draws a gold ring beneath every selected token) |
-| `Shift` + left-click a token | Add the token to the selection, or remove it if already selected (never opens the Actor sheet) |
-| Left-click the floor | Release the current selection |
+| `Shift` + left-click a token | Add the token to the selection, or remove it if already selected (non-GM players keep at least one owned token selected; never opens the Actor sheet) |
+| Left-click the floor | Gamemaster releases the current selection (non-GM players keep their selected token so the map never blanks out) |
+| Left-click a movement tally pill (`15 ft ×`) | Reset that token's accumulated movement tally |
 | Double-click a token | Open its Actor sheet (requires at least *Limited* Actor permission) |
 | Right-click a token | Open its Token configuration (owners and Gamemaster) |
-| Left-drag a token | Preview its routed path and distance; release to walk there |
-| Right-click the floor | Move every selected token there and post the measured distance to chat (`<actor> moved <X> <unit>`); notifies once if any selected token cannot reach it |
+| Left-drag a token | Preview its routed path and distance; release to walk there and add to its movement tally |
+| Right-click the floor | Move every selected token there and add to each token's movement tally; notifies once if any selected token cannot reach it |
 | Left-click a door | Open or close an unlocked door; Gamemaster unlocks a locked door (blocked for players while paused) |
 | Right-click a door | Gamemaster locks or unlocks the door (players receive a notice) |
 | Left-drag empty floor | Pan the camera |
@@ -134,6 +135,7 @@ Scenes, these keys fall through to Foundry's own bindings.
 | Step left | `Numpad1` | `-x, +y` (screen left) |
 | Step down | `Numpad3` | `+x, +y` (screen down) |
 | Show the whole map | `0` (`Digit0`), `Home` | Fits the entire map in the viewport |
+| Reset movement tally | `M` (`KeyM`) | Clears the movement tally on controlled tokens (or all tokens for GM when none are selected) |
 
 ### Client settings and toolbar
 
@@ -145,12 +147,15 @@ Scenes, these keys fall through to Foundry's own bindings.
 - **Scene controls:** On an isometric Scene, only the **Tokens** control group is shown (walls,
   lighting, regions, templates, tiles, drawings, sounds, and notes controls are hidden). Inside
   **Tokens**, only **Select**, **Measure Distance** (Ruler), **Unconstrained Movement** (GM),
-  **Show the whole isometric map**, and **Reset Fog of War** (GM) remain; the **Target** tool is
-  removed. Creating `Wall`, `AmbientLight`, or `Region` documents on an isometric Scene (including
-  from macros or other modules) is refused because the map bundle defines them.
-- **Blank-map prompts:** When a player has no active sightlines on a Token Vision Scene, the
-  stage displays one of three prompts explaining why: *"Select one of your tokens to see the
-  map."*, *"You have no token in this Scene."*, or *"The selected token cannot see."*
+  **Show the whole isometric map**, **Reset movement tally**, and **Reset Fog of War** (GM) remain;
+  the **Target** tool is removed. Movement tallies also clear automatically when a Foundry Combat
+  advances turn or round, or ends. Creating `Wall`, `AmbientLight`, or `Region` documents on an
+  isometric Scene (including from macros or other modules) is refused because the map bundle defines
+  them.
+- **Player selection & blank-map prompts:** On a Token Vision Scene, non-GM players automatically
+  select an owned token on load and keep at least one owned token selected when clicking empty floor.
+  When a player has no active sightlines (owns no token in the Scene, or their selected token cannot
+  see), the stage displays a centered prompt explaining why.
 
 ## Troubleshooting
 

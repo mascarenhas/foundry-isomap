@@ -55,6 +55,17 @@ Hooks.once("init", () => {
     },
     precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
   });
+  game.keybindings.register(MODULE_ID, "resetMovement", {
+    name: "ISOMAP.Keys.resetMovement",
+    editable: [{ key: "KeyM" }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge) return false;
+      stage.bridge.resetMovement("");
+      return true;
+    },
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
   registerCreationGuards();
   game.modules.get(MODULE_ID).api = {
     /** The mounted stage (its `state` is the renderer's last report), or null. */
@@ -79,7 +90,10 @@ Hooks.on("canvasReady", () => {
 });
 Hooks.on("canvasTearDown", () => showScene(null, null));
 
-Hooks.on("getSceneControlButtons", controls => filterControls(controls, () => currentStage()?.fitView()));
+Hooks.on("getSceneControlButtons", controls => filterControls(controls, {
+  fitView: () => currentStage()?.fitView(),
+  resetMovement: () => currentStage()?.bridge?.resetMovement(""),
+}));
 
 for (const name of ["renderSceneConfig", "renderLevelConfig"]) Hooks.on(name, enhanceBackgroundField);
 for (const name of ["renderTokenConfig", "renderPrototypeTokenConfig"]) Hooks.on(name, addSpritesheetField);

@@ -159,7 +159,8 @@ Right-clicking a token opens its Token configuration sheet.
 ![Token configuration sheet opened by right-clicking the Goblin token](07-right-click-token-sheet.png)
 
 With multiple tokens selected via `Shift`-click, one right-click on the floor walks every
-selected token there while keeping both selected.
+selected token there while keeping both selected and showing each token's floating movement tally
+pill (`15 ft ×` / `30 ft ×`) above it.
 
 ![Hero and Goblin both moved together by a single right-click](16-right-click-moves-both.png)
 
@@ -189,18 +190,15 @@ of unseen rooms.
 
 ![Gamemaster view with Hero selected dimming unseen rooms](09-gm-hero-selected.png)
 
-Player with nothing selected: the map is hidden, leaving only the centered prompt and the
-player's own token so they can click it.
-
-![Player blank-map prompt with only their own Hero token shown](09-player-nothing-selected.png)
-
-Player with their Hero selected: unseen areas are pure black with zero map outline leakage.
+Player on an isometric Scene: their owned Hero is automatically selected on load and sees only
+through its own sightlines, with unseen areas pure black and zero map outline leakage.
 
 ![Player view through the selected Hero with unseen rooms pure black](09-player-hero-selected.png)
 
-Releasing the token returns the player to the blank-map prompt.
+Clicking empty floor, Shift-clicking their only token, or an external release keeps the player's
+owned token selected so the map never blanks out.
 
-![Player view after releasing Hero returning to the blank-map prompt](09-player-released.png)
+![Player view staying visible with Hero kept selected after release](09-player-released.png)
 
 ## 10. Wall cutaway, selection rings, and occlusion silhouettes
 

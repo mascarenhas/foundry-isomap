@@ -53,10 +53,13 @@ try {
       const cell = (x, y) => ({ x: x * 100, y: y * 100 });
       await scene.updateEmbeddedDocuments("Token", [
         { _id: ids.tokens.Hero, ...cell(5, 5), rotation: 0, hidden: false, "sight.enabled": true, "sight.range": 30,
-          "sight.angle": 360, "sight.visionMode": "basic", [`flags.${MODULE_ID}.spritesheet`]: ids.sheet },
+          "sight.angle": 360, "sight.visionMode": "basic", [`flags.${MODULE_ID}.spritesheet`]: ids.sheet,
+          [`flags.${MODULE_ID}.moved`]: new foundry.data.operators.ForcedDeletion() },
         { _id: ids.tokens.Goblin, ...cell(3, 6), rotation: 270, hidden: false, "sight.enabled": true,
-          "sight.range": 15, "sight.angle": 120, [`flags.${MODULE_ID}.spritesheet`]: "" },
-        { _id: ids.tokens.Scout, ...cell(14, 4), rotation: 0, hidden: false, [`flags.${MODULE_ID}.spritesheet`]: "" },
+          "sight.range": 15, "sight.angle": 120, [`flags.${MODULE_ID}.spritesheet`]: "",
+          [`flags.${MODULE_ID}.moved`]: new foundry.data.operators.ForcedDeletion() },
+        { _id: ids.tokens.Scout, ...cell(14, 4), rotation: 0, hidden: false, [`flags.${MODULE_ID}.spritesheet`]: "",
+          [`flags.${MODULE_ID}.moved`]: new foundry.data.operators.ForcedDeletion() },
       ], { animate: false });
       ui.notifications.clear();
     }, { ids: { ...ids, sheet: SPRITESHEET }, darkness, globalLight, fog, MODULE_ID });
@@ -539,45 +542,25 @@ try {
     assert.ok(luma(await colorAt(sight, 6, 6)) > 60, "what it sees is shown");
   });
 
-  await run("9b. a player sees nothing until they select a token they own", async () => {
+  await run("9b. a player keeps an owned token selected and sees only its sightlines", async () => {
     await reset();
     const player = await join(browser, "Player One");
     const p = player.page;
     try {
       await waitStage(p, ids.iso);
-      // Foundry itself selects a player's only Token when it draws the Scene; with nothing
-      // selected the player sees no map.
-      await p.evaluate(() => canvas.tokens.releaseAll());
-      await waitStats(p, "s => s.mode === 'blank'");
+      await waitStats(p, "s => s.controlled === 1 && s.mode === 'sight'");
       await p.evaluate(async () => {
         for (const app of foundry.applications.instances.values()) if (app.hasFrame) await app.close({ animate: false });
       });
+      await p.mouse.move(720, 860);
       await settle(p);
       let state = await stageState(p);
-      assert.equal(state.stats.mode, "blank");
-      assert.deepEqual(state.stats.shown, [T.Hero], "only their own Token, to select it");
-      await p.mouse.move(720, 860);
-      const blank = await shot(p, "09-player-nothing-selected");
-      const lit = count(blank, 180, 200, 1300, 760, c => luma(c) > 40);
-      assert.ok(lit < 3000, `the map is hidden (${lit} lit pixels)`);
       assert.ok(await p.evaluate(() => !game.user.isGM));
-
-      // The Goblin is not theirs: it is not even there to click, and Foundry refuses control of it.
-      const control = await p.evaluate(id => canvas.scene.tokens.get(id).object.control(), T.Goblin);
-      assert.equal(control, false);
-      assert.equal((await stageState(p)).stats.mode, "blank");
-
-      // Their own Token: the map appears through its sightlines.
-      const hero = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(5, 5, 16));
-      await click(p, hero);
-      await p.waitForFunction(() => canvas.tokens.controlled.length === 1);
-      await waitStats(p, "s => s.mode === 'sight'");
-      await p.mouse.move(720, 860);
-      await settle(p);
-      state = await stageState(p);
-      const seeing = await shot(p, "09-player-hero-selected");
+      assert.equal(state.stats.mode, "sight");
+      assert.deepEqual(await p.evaluate(() => canvas.tokens.controlled.map(t => t.document.name)), ["Hero"]);
       assert.ok(state.stats.shown.includes(T.Hero) && state.stats.shown.includes(T.Goblin));
       assert.ok(!state.stats.shown.includes(T.Scout), "the Scout is out of sight");
+      const seeing = await shot(p, "09-player-hero-selected");
       const room = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(6, 6));
       const library = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(16, 10));
       assert.ok(luma(mean(seeing, room.x, room.y)) > 60, "their Token's room is shown");
@@ -588,6 +571,32 @@ try {
       assert.equal(traces, 0, `${traces} pixels of the unseen rooms show to a player`);
       assert.deepEqual(mean(seeing, library.x, library.y), [0, 0, 0]);
 
+      // Clicking empty floor or Shift-clicking their only token does not deselect it (map stays visible).
+      const floor = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(6, 3));
+      await click(p, floor);
+      await settle(p);
+      assert.deepEqual(await p.evaluate(() => canvas.tokens.controlled.map(t => t.document.name)), ["Hero"]);
+      assert.equal((await stageState(p)).stats.mode, "sight");
+      const hero = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(5, 5, 16));
+      await p.keyboard.down("Shift");
+      await click(p, hero);
+      await p.keyboard.up("Shift");
+      await settle(p);
+      assert.deepEqual(await p.evaluate(() => canvas.tokens.controlled.map(t => t.document.name)), ["Hero"]);
+      assert.equal((await stageState(p)).stats.mode, "sight");
+
+      // Even an external releaseAll re-selects their owned token immediately.
+      await p.evaluate(() => canvas.tokens.releaseAll());
+      await p.waitForFunction(() => canvas.tokens.controlled.length === 1);
+      await waitStats(p, "s => s.mode === 'sight'");
+      await settle(p);
+      await shot(p, "09-player-released");
+
+      // The Goblin is not theirs: Foundry refuses control of it and Hero stays selected.
+      const control = await p.evaluate(id => canvas.scene.tokens.get(id).object.control(), T.Goblin);
+      assert.equal(control, false);
+      assert.equal((await stageState(p)).stats.mode, "sight");
+
       // A player may open an unlocked door (the GM's client stores it) but not a locked one.
       await p.evaluate(id => canvas.scene.tokens.get(id).update({ x: 900, y: 1000 }, { animate: false }), T.Hero);
       await settle(p);
@@ -595,12 +604,6 @@ try {
       await click(p, door);
       await p.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
       await waitStats(p, "s => s.doors.library === 'open'");
-
-      // Releasing hides the map again.
-      await p.evaluate(() => canvas.tokens.releaseAll());
-      await waitStats(p, "s => s.mode === 'blank'");
-      await settle(p);
-      await shot(p, "09-player-released");
     } finally {
       await player.context.close();
     }
@@ -851,13 +854,39 @@ try {
     await click(page, await cellPoint(page, 6, 3), { button: "right" });
     await waitTokenCell(page, T.Hero, 6, 3);
     await waitTokenCell(page, T.Goblin, 6, 3);
-    await page.waitForFunction(n => game.messages.size >= n + 2, chatBefore, { timeout: 10000 });
-    const chats = await page.evaluate(n => game.messages.contents.slice(n).map(m => m.content), chatBefore);
-    assert.ok(chats.some(c => /^Hero moved \d+(?:\.\d+)? ft$/.test(c)), `missing Hero move chat: ${chats.join(" | ")}`);
-    assert.ok(chats.some(c => /^Goblin moved \d+(?:\.\d+)? ft$/.test(c)), `missing Goblin move chat: ${chats.join(" | ")}`);
+    await page.waitForFunction(({ h, g }) =>
+      (canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0) > 0
+      && (canvas.scene.tokens.get(g)?.flags["foundry-isomap"]?.moved ?? 0) > 0, { h: T.Hero, g: T.Goblin });
     await settle(page);
+    // No chat spam; both tokens carry their floating movement tallies.
+    assert.equal(await page.evaluate(() => game.messages.size), chatBefore, "right-click move posts no chat message");
+    const movedAfterRight = await page.evaluate(({ h, g }) => [
+      canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0,
+      canvas.scene.tokens.get(g)?.flags["foundry-isomap"]?.moved ?? 0,
+    ], { h: T.Hero, g: T.Goblin });
+    assert.ok(movedAfterRight[0] > 0 && movedAfterRight[1] > 0, `expected tallies: ${movedAfterRight}`);
     await shot(page, "16-right-click-moves-both");
     assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
+
+    // Separate Hero and Goblin so we can test pill click reset on Hero and toolbar reset on Goblin.
+    await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), T.Hero);
+    await waitStats(page, "s => s.controlled === 1");
+    await page.keyboard.press("ArrowRight", { delay: 40 });
+    await waitTokenCell(page, T.Hero, 7, 3);
+    await page.waitForFunction(({ h, prev }) =>
+      (canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0) > prev, { h: T.Hero, prev: movedAfterRight[0] });
+    await settle(page);
+    // Click directly on Hero's floating tally pill to reset Hero while keeping Goblin's tally.
+    const top = await cellPoint(page, 7, 3, 72);
+    const pill = { x: top.x, y: top.y - 14 };
+    await page.mouse.move(pill.x, pill.y);
+    await waitStats(page, `s => s.hoverTally === '${T.Hero}'`);
+    await click(page, pill);
+    await page.waitForFunction(h => (canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0) === 0, T.Hero);
+    assert.equal(await page.evaluate(g => canvas.scene.tokens.get(g)?.flags["foundry-isomap"]?.moved ?? 0, T.Goblin), movedAfterRight[1]);
+    // Toolbar Reset Movement clears remaining tallies when GM has none with a tally selected.
+    await page.click('#scene-controls button.tool[data-tool="resetMovement"]');
+    await page.waitForFunction(g => (canvas.scene.tokens.get(g)?.flags["foundry-isomap"]?.moved ?? 0) === 0, T.Goblin);
   });
 
   await run("17. selected tokens stand on a ring; a wall that is not cut away shows them as a silhouette", async () => {
@@ -911,7 +940,7 @@ try {
     await waitStats(page, "s => s.tool === 'select' && s.path === ''");
     // The tools that work, and the one that shows the whole map; no Target tool.
     const tools = await page.evaluate(() => Object.keys(ui.controls.controls.tokens.tools));
-    assert.ok(!tools.includes("target") && tools.includes("isomapFit") && tools.includes("resetFog"), tools.join(", "));
+    assert.ok(!tools.includes("target") && tools.includes("isomapFit") && tools.includes("resetMovement") && tools.includes("resetFog"), tools.join(", "));
     await zoomAt(5, 5, 6);
     const zoomed = (await stageState(page)).view.zoom;
     await page.click('#scene-controls button.tool[data-tool="isomapFit"]');
