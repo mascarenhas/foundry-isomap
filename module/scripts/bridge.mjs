@@ -354,7 +354,7 @@ export class Bridge {
     canvas.tokens.releaseAll();
   }
 
-  moveToken(id, x, y, rotation) {
+  moveToken(id, x, y, rotation, distance = "") {
     const document = this.token(id);
     if (!document?.canUserModify(game.user, "update")) return;
     if (game.paused && !game.user.isGM) {
@@ -369,7 +369,19 @@ export class Bridge {
       if (snapped.y !== document.y) update.y = snapped.y;
     }
     if (rotation >= 0 && rotation !== document.rotation) update.rotation = rotation;
-    if (Object.keys(update).length) document.update(update);
+    if (!Object.keys(update).length) return;
+    const announce = (update.x !== undefined || update.y !== undefined) && distance;
+    Promise.resolve(document.update(update)).then(updated => {
+      if (!announce || !updated) return;
+      const name = foundry.utils.escapeHTML(document.actor?.name ?? document.name ?? "");
+      const content = game.i18n.format("ISOMAP.Moved", { name, distance: foundry.utils.escapeHTML(distance) });
+      const data = {
+        speaker: ChatMessage.getSpeaker({ token: document, actor: document.actor }),
+        content,
+      };
+      if (document.hidden) data.whisper = ChatMessage.getWhisperRecipients("GM");
+      return ChatMessage.create(data);
+    }).catch(error => console.error(`${MODULE_ID} |`, error));
   }
 
   openActorSheet(id) {
@@ -419,7 +431,7 @@ export class Bridge {
       },
       controlToken: (id, additive) => this.controlToken(id, additive),
       releaseTokens: () => this.releaseTokens(),
-      moveToken: (id, x, y, rotation) => this.moveToken(id, x, y, rotation),
+      moveToken: (id, x, y, rotation, distance) => this.moveToken(id, x, y, rotation, distance),
       openActorSheet: id => this.openActorSheet(id),
       openTokenSheet: id => this.openTokenSheet(id),
       setDoor: (id, state) => this.setDoor(id, state),

@@ -32,10 +32,11 @@ declare function releaseTokens(): void;
 
 /**
  * Moves Token `id` so that its top-left corner is at (`x`, `y`) Scene pixels, facing `rotation`
- * degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation.
+ * degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation. When `distance`
+ * is non-empty (right-click movement), posts a chat message with the measured path length once
+ * Foundry accepts the update.
  */
-declare function moveToken(id: string, x: number, y: number, rotation: number): void;
-
+declare function moveToken(id: string, x: number, y: number, rotation: number, distance: string): void;
 /** Opens the sheet of the Actor of Token `id`, if it has one. */
 declare function openActorSheet(id: string): void;
 

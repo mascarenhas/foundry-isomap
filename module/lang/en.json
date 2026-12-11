@@ -40,6 +40,7 @@
     "NeedsChrome": "Isometric Maps cannot show the Scene “{scene}” in this browser: it requires WebAssembly JavaScript Promise Integration (JSPI), which current Chrome and Chromium-based browsers (such as Edge) provide.",
     "SquareGrid": "Isometric Maps draws “{scene}” on a square grid; because this Scene's grid is not square, measured distances follow Foundry's grid rather than the map cells.",
     "FitView": "Show the whole isometric map",
+    "Moved": "{name} moved {distance}",
     "SheetFailed": "Isometric Maps: the spritesheet of token “{token}” could not be used ({reason}); showing a placeholder.",
     "SheetUpload": "the GPU refused the image",
     "DoorLocked": "The door is locked.",

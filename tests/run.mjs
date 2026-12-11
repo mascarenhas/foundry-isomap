@@ -795,8 +795,10 @@ try {
     const again = luma(await colorAt(reloaded, 4, 3));
     assert.ok(Math.abs(again - remembered) < 4, `the same after a reload (${again.toFixed(1)} against ${remembered.toFixed(1)})`);
 
-    // Foundry's "Reset Fog" forgets it.
-    await page.evaluate(() => canvas.fog.reset());
+    // Foundry's "Reset Fog" toolbar button forgets it after confirmation.
+    await page.click('#scene-controls button.tool[data-tool="resetFog"]');
+    await page.waitForSelector('dialog.application button[data-action="yes"]', { timeout: 5000 });
+    await page.click('dialog.application button[data-action="yes"]');
     await waitStats(page, `s => s.explored < ${explored}`);
     await settle(page);
     const forgotten = await shot(page, "14-explored-reset");
@@ -845,9 +847,14 @@ try {
     // Both selected: one right click sends both.
     await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: false }), T.Goblin);
     await waitStats(page, "s => s.controlled === 2");
+    const chatBefore = await page.evaluate(() => game.messages.size);
     await click(page, await cellPoint(page, 6, 3), { button: "right" });
     await waitTokenCell(page, T.Hero, 6, 3);
     await waitTokenCell(page, T.Goblin, 6, 3);
+    await page.waitForFunction(n => game.messages.size >= n + 2, chatBefore, { timeout: 10000 });
+    const chats = await page.evaluate(n => game.messages.contents.slice(n).map(m => m.content), chatBefore);
+    assert.ok(chats.some(c => /^Hero moved \d+(?:\.\d+)? ft$/.test(c)), `missing Hero move chat: ${chats.join(" | ")}`);
+    assert.ok(chats.some(c => /^Goblin moved \d+(?:\.\d+)? ft$/.test(c)), `missing Goblin move chat: ${chats.join(" | ")}`);
     await settle(page);
     await shot(page, "16-right-click-moves-both");
     assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
@@ -904,7 +911,7 @@ try {
     await waitStats(page, "s => s.tool === 'select' && s.path === ''");
     // The tools that work, and the one that shows the whole map; no Target tool.
     const tools = await page.evaluate(() => Object.keys(ui.controls.controls.tokens.tools));
-    assert.ok(!tools.includes("target") && tools.includes("isomapFit"), tools.join(", "));
+    assert.ok(!tools.includes("target") && tools.includes("isomapFit") && tools.includes("resetFog"), tools.join(", "));
     await zoomAt(5, 5, 6);
     const zoomed = (await stageState(page)).view.zoom;
     await page.click('#scene-controls button.tool[data-tool="isomapFit"]');

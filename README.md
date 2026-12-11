@@ -106,7 +106,7 @@ panning or dragging a token, and `crosshair` while using the Ruler.
 | Double-click a token | Open its Actor sheet (requires at least *Limited* Actor permission) |
 | Right-click a token | Open its Token configuration (owners and Gamemaster) |
 | Left-drag a token | Preview its routed path and distance; release to walk there |
-| Right-click the floor | Move every selected token there (notifies once if any selected token cannot reach it) |
+| Right-click the floor | Move every selected token there and post the measured distance to chat (`<actor> moved <X> <unit>`); notifies once if any selected token cannot reach it |
 | Left-click a door | Open or close an unlocked door; Gamemaster unlocks a locked door (blocked for players while paused) |
 | Right-click a door | Gamemaster locks or unlocks the door (players receive a notice) |
 | Left-drag empty floor | Pan the camera |
@@ -145,9 +145,9 @@ Scenes, these keys fall through to Foundry's own bindings.
 - **Scene controls:** On an isometric Scene, only the **Tokens** control group is shown (walls,
   lighting, regions, templates, tiles, drawings, sounds, and notes controls are hidden). Inside
   **Tokens**, only **Select**, **Measure Distance** (Ruler), **Unconstrained Movement** (GM),
-  and **Show the whole isometric map** remain; the **Target** tool is removed. Creating `Wall`,
-  `AmbientLight`, or `Region` documents on an isometric Scene (including from macros or other
-  modules) is refused because the map bundle defines them.
+  **Show the whole isometric map**, and **Reset Fog of War** (GM) remain; the **Target** tool is
+  removed. Creating `Wall`, `AmbientLight`, or `Region` documents on an isometric Scene (including
+  from macros or other modules) is refused because the map bundle defines them.
 - **Blank-map prompts:** When a player has no active sightlines on a Token Vision Scene, the
   stage displays one of three prompts explaining why: *"Select one of your tokens to see the
   map."*, *"You have no token in this Scene."*, or *"The selected token cannot see."*

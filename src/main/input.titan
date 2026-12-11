@@ -37,13 +37,13 @@ end
 
 -- Asks Foundry to move `t` so that its center is at ground point (gx, gy), facing where it comes
 -- from.
-local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float)
+local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float, distance: string?)
   const s = self.snap
   const x = s.origin_x + (gx + 0.5 - t.width * 0.5) * s.grid_size
   const y = s.origin_y + (gy + 0.5 - t.height * 0.5) * s.grid_size
   local rotation = -1.0
   if not t.lock_rotation and (gx ~= from_x or gy ~= from_y) then rotation = rotation_of(gx - from_x, gy - from_y) end
-  bridge.move_token(t.id, x, y, rotation)
+  bridge.move_token(t.id, x, y, rotation, distance or "")
 end
 
 -- The length of `self.path` in the Scene's grid units, as Foundry measures it (asked again only
@@ -157,7 +157,7 @@ local function View:nudge(dx: integer, dy: integer)
           self:request_move(t, a.tx + dx, a.ty + dy, a.tx, a.ty)
         elseif not t.lock_rotation then
           -- Blocked: turn to face the wall.
-          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0))
+          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0), "")
         end
       end
     end
@@ -272,7 +272,8 @@ local function View:right_click(cx: float, cy: float)
         const n = #self.path
         local fx, fy = a.tx, a.ty
         if n >= 4 then fx, fy = self.path[n - 3], self.path[n - 2] end
-        self:request_move(t, ex, ey, fx, fy)
+        const dist = (ex ~= a.tx or ey ~= a.ty) and self.path_label or ""
+        self:request_move(t, ex, ey, fx, fy, dist)
         moved = moved + 1
       else
         blocked = blocked + 1
@@ -337,7 +338,7 @@ local function View:rotate(ui: cui.Context, wheel: float): boolean
       local r = t.rotation + (wheel > 0.0 and -step or step)
       r = math.floor(r / step + 0.5) * step
       r = r - math.floor(r / 360.0) * 360.0
-      bridge.move_token(t.id, t.x, t.y, r)
+      bridge.move_token(t.id, t.x, t.y, r, "")
     end
   end
   return any

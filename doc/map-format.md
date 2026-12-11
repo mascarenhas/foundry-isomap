@@ -244,7 +244,7 @@ tiles). Its frame layout is stored as UTF-8 JSON inside a PNG `tEXt` chunk with 
 {
   "frame": [62, 79],
   "anchor": [31.0, 72.0],
-  "facings": ["nw", "w", "sw", "s", "se", "e", "ne", "n"],
+  "facings": ["ne", "e", "se", "s", "sw", "w", "nw", "n"],
   "animations": {
     "idle": { "start": 0, "count": 1, "fps": 6 },
     "run": { "start": 1, "count": 10, "fps": 14 }

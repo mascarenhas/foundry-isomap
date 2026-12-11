@@ -21,8 +21,8 @@ from PIL.PngImagePlugin import PngInfo
 
 SCALE = 0.5
 FEET_X, FEET_Y = 128, 452  # the soles in Kenney's 256 x 512 canvas
-# Male_<n>_*: the direction each of the eight renders faces on screen.
-FACINGS = ["nw", "w", "sw", "s", "se", "e", "ne", "n"]
+# Male_<n>_*: the direction each of the eight renders faces on screen (clockwise from up-right).
+FACINGS = ["ne", "e", "se", "s", "sw", "w", "nw", "n"]
 FRAMES = ["Idle0"] + [f"Run{i}" for i in range(10)]
 
 

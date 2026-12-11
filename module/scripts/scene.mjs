@@ -56,6 +56,7 @@ export function isIsometric(scene) {
  */
 export function filterControls(controls, fitView) {
   if (!isIsometric(canvas.scene)) return;
+  const resetFog = controls.lighting?.tools?.reset;
   for (const name of Object.keys(controls)) {
     if (!KEPT_CONTROLS.has(name)) delete controls[name];
   }
@@ -68,6 +69,9 @@ export function filterControls(controls, fitView) {
     name: "isomapFit", order: 100, title: "ISOMAP.FitView", icon: "fa-solid fa-magnifying-glass-minus", button: true,
     onChange: () => fitView(),
   };
+  if (resetFog && game.user?.isGM) {
+    tools.resetFog = { ...resetFog, name: "resetFog", order: 101, visible: true };
+  }
 }
 
 /** Refuses the documents the bundle defines (`preCreate<Document>` hooks). */
