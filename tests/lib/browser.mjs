@@ -37,8 +37,13 @@ export async function join(browser, user, { viewport = { width: 1440, height: 90
   const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
   const page = await context.newPage();
   const log = [];
-  page.on("console", m => log.push(`[${m.type()}] ${m.text()}`));
-  page.on("pageerror", e => log.push(`[pageerror] ${e.stack ?? e}`));
+  // ISOMAP_TEST_LOG=1 echoes the page's errors and the module's messages.
+  const echo = line => {
+    log.push(line);
+    if (process.env.ISOMAP_TEST_LOG && /foundry-isomap|error/i.test(line)) console.log(`     ${user}: ${line}`);
+  };
+  page.on("console", m => echo(`[${m.type()}] ${m.text()}`));
+  page.on("pageerror", e => echo(`[pageerror] ${e.stack ?? e}`));
   if (init) await page.addInitScript(init);
   // A user who just left stays unavailable on the join page for a moment.
   for (let attempt = 0; ; attempt++) {

@@ -9,9 +9,11 @@ import assert from "node:assert/strict";
 import { join, launch, withoutWebGL2 } from "./lib/browser.mjs";
 import {
   cellPoint, click, controlled, drag, moveTo, notifications, settle, shot, stageState, summary, test, tokenData,
-  waitStage, waitStats, waitTokenCell,
+  viewScene, waitStage, waitStats, waitTokenCell,
 } from "./lib/harness.mjs";
 import { count, difference, luma, mean } from "./lib/png.mjs";
+import { diamond, mapBundle, publish } from "./lib/bundle.mjs";
+import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
 import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/world.mjs";
 
@@ -45,7 +47,7 @@ try {
       await ui.controls.activate({ control: "tokens", tool: "select" });
       await scene.update({
         "environment.darknessLevel": darkness, "environment.globalLight.enabled": globalLight, tokenVision: true,
-        "grid.distance": 5, "grid.units": "ft", [`flags.${MODULE_ID}.-=doors`]: null,
+        "grid.distance": 5, "grid.units": "ft", [`flags.${MODULE_ID}.doors`]: new foundry.data.operators.ForcedDeletion(),
         "fog.mode": fog ? CONST.FOG_EXPLORATION_MODES.INDIVIDUAL : CONST.FOG_EXPLORATION_MODES.DISABLED,
       });
       const cell = (x, y) => ({ x: x * 100, y: y * 100 });
@@ -93,7 +95,7 @@ try {
     return mean(image, p.x, p.y, radius);
   }
 
-  await page.evaluate(id => game.scenes.get(id).view(), ids.iso);
+  await viewScene(page, ids.iso);
   await waitStage(page, ids.iso);
 
   await run("1. mounts the WebGL2 renderer on an isometric Scene and tears it down on a normal one", async () => {
@@ -113,7 +115,7 @@ try {
     assert.ok(lit > 60000, `the map covers the stage (${lit} lit pixels)`);
 
     // A normal Scene: the stage goes away and Foundry's own canvas is back.
-    await page.evaluate(id => game.scenes.get(id).view(), ids.plain);
+    await viewScene(page, ids.plain);
     await page.waitForFunction(id => canvas.ready && canvas.scene?.id === id
       && !document.getElementById("isomap-stage"), ids.plain, { timeout: 30000 });
     const plain = await page.evaluate(() => ({
@@ -132,7 +134,7 @@ try {
     await shot(page, "01-normal-scene");
 
     // And back: a fresh renderer, where the user left the map.
-    await page.evaluate(id => game.scenes.get(id).view(), ids.iso);
+    await viewScene(page, ids.iso);
     await waitStage(page, ids.iso);
     assert.equal((await stageState(page)).phase.state, "ready");
   });
@@ -163,8 +165,16 @@ try {
     await page.evaluate(id => game.scenes.get(id).view(), broken);
     await page.waitForFunction(() => game.modules.get("foundry-isomap").api.stage?.state.phase.state === "failed",
       null, { timeout: 30000 });
-    const message = await page.evaluate(() => document.querySelector("#isomap-stage .isomap-message").textContent);
-    assert.match(message, /could not be shown.*404/);
+    // On one card, whose text can be selected and copied; no notification repeats it.
+    const card = await page.evaluate(() => {
+      const box = document.querySelector("#isomap-stage .isomap-message");
+      const style = getComputedStyle(box);
+      return { text: box.textContent, error: box.classList.contains("error"), select: style.userSelect,
+        pointer: style.pointerEvents };
+    });
+    assert.match(card.text, /could not be shown.*404/);
+    assert.deepEqual([card.error, card.select, card.pointer], [true, "text", "auto"]);
+    assert.ok(!(await notifications(page)).some(n => /could not be shown/.test(n)), "no notification repeats the card");
     await shot(page, "02-missing-bundle");
     await page.evaluate(async ([iso, broken]) => {
       await game.scenes.get(iso).view();
@@ -797,6 +807,240 @@ try {
     assert.ok(gone < remembered * 0.5, `forgotten after a fog reset (${gone.toFixed(1)} against ${remembered.toFixed(1)})`);
   });
 
+
+  await run("15. a right-button drag pans without touching the selection, even from a token", async () => {
+    await reset({ select: "Hero" });
+    await zoomAt(5, 5, 4);
+    const before = (await stageState(page)).view;
+    // From the selected Token itself, past the click slop.
+    const from = await cellPoint(page, 5, 5, 16);
+    await drag(page, from, { x: from.x + 160, y: from.y + 60 }, { button: "right", hold: async () => {
+      await waitStats(page, "s => s.gesture === 2");
+    } });
+    await settle(page);
+    const after = (await stageState(page)).view;
+    assert.ok(Math.hypot(after.camX - before.camX, after.camY - before.camY) > 100, "the map moved");
+    assert.deepEqual(await controlled(page), ["Hero"], "the Token stays selected");
+    assert.equal(await page.evaluate(() => !!document.querySelector(".token-config")), false, "no sheet opened");
+    assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [500, 500]);
+    // From the empty floor too; and the middle button pans the same way.
+    const floor = await cellPoint(page, 7, 3);
+    await drag(page, floor, { x: floor.x - 120, y: floor.y - 40 }, { button: "middle" });
+    await settle(page);
+    assert.ok((await stageState(page)).view.camX > after.camX + 60);
+    assert.deepEqual(await controlled(page), ["Hero"]);
+    await shot(page, "15-right-drag-pan-keeps-selection");
+  });
+
+  await run("16. Shift-click toggles a token in the selection; a right click moves every selected token", async () => {
+    await reset({ select: "Hero" });
+    await page.keyboard.down("Shift");
+    await click(page, await cellPoint(page, 3, 6, 16));
+    await page.waitForFunction(() => canvas.tokens.controlled.length === 2);
+    assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
+    // Shift-click on a selected Token releases it (and two Shift-clicks open no sheet).
+    await page.waitForTimeout(500);
+    await click(page, await cellPoint(page, 3, 6, 16));
+    await page.keyboard.up("Shift");
+    await page.waitForFunction(() => canvas.tokens.controlled.length === 1);
+    assert.deepEqual(await controlled(page), ["Hero"]);
+    assert.equal(await page.evaluate(() => !!document.querySelector(".isomap-test-actor")), false);
+    // Both selected: one right click sends both.
+    await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: false }), T.Goblin);
+    await waitStats(page, "s => s.controlled === 2");
+    await click(page, await cellPoint(page, 6, 3), { button: "right" });
+    await waitTokenCell(page, T.Hero, 6, 3);
+    await waitTokenCell(page, T.Goblin, 6, 3);
+    await settle(page);
+    await shot(page, "16-right-click-moves-both");
+    assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
+  });
+
+  await run("17. selected tokens stand on a ring; a wall that is not cut away shows them as a silhouette", async () => {
+    await reset();
+    await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 400, y: 700 }, { animate: false }), T.Goblin);
+    await settle(page);
+    await zoomAt(4, 7, 6);
+    const ring = async image => {
+      const p = await cellPoint(page, 4, 7);
+      return count(image, p.x - 70, p.y - 30, p.x + 70, p.y + 30, c => c[0] > 180 && c[1] > 140 && c[2] < c[1] * 0.75);
+    };
+    const plain = await shot(page, "17-goblin-not-selected");
+    await select_("Goblin");
+    const selected = await shot(page, "17-goblin-selected-ring");
+    assert.ok(await ring(selected) > (await ring(plain)) + 30, "a ring under the selected Token");
+    // Cutaway off: the wall in front stays solid, and the selected Goblin behind it is outlined.
+    await page.evaluate(() => game.settings.set("foundry-isomap", "cutaway", false));
+    await waitStats(page, "s => s.faded === 0");
+    await settle(page);
+    const state = await stageState(page);
+    assert.ok(state.stats.occluded >= 1, `the selected Token behind the wall is marked (${state.stats.occluded})`);
+    const image = await shot(page, "17-selected-silhouette-cutaway-off");
+    const at = await cellPoint(page, 4, 7, 40);
+    const red = count(image, at.x - 40, at.y - 70, at.x + 40, at.y + 50, c => c[0] > 120 && c[0] > c[1] * 1.6 && c[0] > c[2] * 1.6);
+    assert.ok(red > 40, `a silhouette in the Token's disposition color (${red} pixels)`);
+    // Only where the wall hides it: none of the silhouette's color above the wall's top.
+    const above = count(image, at.x - 40, at.y - 160, at.x + 40, at.y - 90, c => c[0] > 120 && c[0] > c[1] * 1.6 && c[0] > c[2] * 1.6);
+    assert.equal(above, 0, "no silhouette outside the wall");
+    await page.evaluate(() => game.settings.set("foundry-isomap", "cutaway", true));
+  });
+
+  await run("18. the Ruler measures in grid units, a right click clears it, switching tools clears it", async () => {
+    await reset({ select: "Hero" });
+    await page.evaluate(() => ui.controls.activate({ control: "tokens", tool: "ruler" }));
+    await waitStats(page, "s => s.tool === 'ruler'");
+    // Measuring from a Token measures; it does not move or select the Token. The measurement stays.
+    await drag(page, await cellPoint(page, 5, 5), await cellPoint(page, 5, 8));
+    await waitStats(page, "s => s.path === '15 ft'");
+    await page.waitForTimeout(300);
+    assert.equal((await stageState(page)).stats.path, "15 ft");
+    await shot(page, "18-ruler-from-token");
+    // A right click clears it (and opens no sheet).
+    await click(page, await cellPoint(page, 5, 5, 16), { button: "right" });
+    await waitStats(page, "s => s.path === '' && s.pathPoints === 0");
+    assert.equal(await page.evaluate(() => !!document.querySelector(".token-config")), false);
+    assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [500, 500]);
+    // A measurement left on the map goes away with the tool.
+    await drag(page, await cellPoint(page, 4, 6), await cellPoint(page, 7, 6));
+    await waitStats(page, "s => s.path === '15 ft'");
+    await page.evaluate(() => ui.controls.activate({ control: "tokens", tool: "select" }));
+    await waitStats(page, "s => s.tool === 'select' && s.path === ''");
+    // The tools that work, and the one that shows the whole map; no Target tool.
+    const tools = await page.evaluate(() => Object.keys(ui.controls.controls.tokens.tools));
+    assert.ok(!tools.includes("target") && tools.includes("isomapFit"), tools.join(", "));
+    await zoomAt(5, 5, 6);
+    const zoomed = (await stageState(page)).view.zoom;
+    await page.click('#scene-controls button.tool[data-tool="isomapFit"]');
+    await waitStats(page, `(s, v) => v.zoom < ${zoomed} * 0.5`);
+  });
+
+  await run("19. players cannot open doors or move tokens while the game is paused", async () => {
+    await reset();
+    const player = await join(browser, "Player One");
+    const p = player.page;
+    try {
+      await waitStage(p, ids.iso);
+      await p.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), T.Hero);
+      await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 900, y: 1000 }, { animate: false }), T.Hero);
+      await waitStats(p, "s => s.mode === 'sight'");
+      await settle(p);
+      await page.evaluate(() => game.togglePause(true, { broadcast: true }));
+      await p.waitForFunction(() => game.paused);
+      await p.evaluate(() => ui.notifications.clear());
+      await click(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
+      await p.waitForFunction(() => [...document.querySelectorAll("#notifications .notification")]
+        .some(n => /paused/i.test(n.textContent)));
+      // A request sent anyway (from an older client, say) is refused by the Gamemaster's client.
+      await p.evaluate(sceneId => game.socket.emit("module.foundry-isomap",
+        { action: "door", scene: sceneId, id: "library", state: "open", user: game.user.id }), ids.iso);
+      await p.keyboard.press("ArrowRight", { delay: 40 });
+      await p.waitForTimeout(800);
+      assert.equal(await page.evaluate(() => canvas.scene.flags["foundry-isomap"]?.doors?.library ?? "closed"), "closed");
+      assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [900, 1000]);
+      await shot(p, "19-paused-door-refused");
+      // Running again, the same click opens it.
+      await page.evaluate(() => game.togglePause(false, { broadcast: true }));
+      await p.waitForFunction(() => !game.paused);
+      await click(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
+      await page.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
+    } finally {
+      await player.context.close();
+      await page.evaluate(() => game.paused && game.togglePause(false, { broadcast: true }));
+    }
+  });
+
+  await run("20. numpad diagonals step along the map's axes; the movement keys can be rebound", async () => {
+    await reset({ select: "Hero" });
+    await page.keyboard.press("Numpad3", { delay: 40 });
+    await waitTokenCell(page, T.Hero, 6, 6);
+    await settle(page);
+    await page.keyboard.press("Numpad7", { delay: 40 });
+    await waitTokenCell(page, T.Hero, 5, 5);
+    const bindings = await page.evaluate(() => ["moveUp", "moveUpLeft", "moveDownRight", "fitView"].map(name => {
+      const action = game.keybindings.actions.get(`foundry-isomap.${name}`);
+      return [name, action.editable.map(b => b.key).join(","), action.uneditable.length];
+    }));
+    assert.deepEqual(bindings, [["moveUp", "ArrowUp,KeyW,Numpad8", 0], ["moveUpLeft", "Numpad7", 0],
+      ["moveDownRight", "Numpad3", 0], ["fitView", "Digit0,Home", 0]]);
+    // Through a diagonal gap between two walls' ends there is no step: (10, 9) -> (11, 10) crosses
+    // the library's wall beside its door.
+    await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 1000, y: 900 }, { animate: false }), T.Hero);
+    await settle(page);
+    await page.keyboard.press("Numpad3", { delay: 40 });
+    await page.waitForTimeout(600);
+    assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [1000, 900]);
+  });
+
+  await run("21. sprites are lit in linear light, and partial coverage counts once", async () => {
+    // A bundle of two tiles: red at half coverage, and opaque sRGB gray 128.
+    publish(dataPath, "isomap-tests/linear.zip", mapBundle({
+      name: "Linear light", cols: 3, rows: 1,
+      tiles: { red: diamond([255, 0, 0, 128]), gray: diamond([128, 128, 128, 255]) },
+      floor: [{ tile: "red", x: 0, y: 0 }, { tile: "gray", x: 2, y: 0 }],
+    }));
+    const scene = await page.evaluate(async () => (await Scene.create({ name: "Linear", padding: 0, tokenVision: true,
+      grid: { type: CONST.GRID_TYPES.SQUARE, size: 100, distance: 5, units: "ft" },
+      environment: { darknessLevel: 0, globalLight: { enabled: true } },
+      levels: [{ name: "Ground", background: { src: "#isomap-tests/linear.zip" } }] })).id);
+    try {
+      await viewScene(page, scene);
+      await waitStage(page, scene);
+      await page.mouse.move(720, 860);
+      await settle(page);
+      // Global light (1.0): the half-covered red over the black ground is 128, not 64.
+      let image = await shot(page, "21-linear-light-white");
+      const red = await colorAt(image, 0, 0, 0, 2);
+      assert.ok(Math.abs(red[0] - 128) <= 2 && red[1] < 3, `half-covered red under white light (${red.map(Math.round)})`);
+      // Light 0.5 (linear): darkness d with 1 - 0.9 d = 0.5^(1/2.2) leaves the red channel 0.5. Gray
+      // 128 (linear 0.216) lit by 0.5 is linear 0.108: 92 or 93 encoded (not 64).
+      const darkness = (1 - Math.pow(0.5, 1 / 2.2)) / 0.9;
+      await page.evaluate(d => canvas.scene.update({ "environment.globalLight.enabled": false,
+        "environment.darknessLevel": d }), darkness);
+      await waitStats(page, "s => s.settled");
+      await page.waitForTimeout(300);
+      await settle(page);
+      image = await shot(page, "21-linear-light-half");
+      const gray = await colorAt(image, 2, 0, 0, 2);
+      assert.ok(gray[0] >= 91 && gray[0] <= 94, `gray 128 under linear light 0.5 (${gray.map(Math.round)})`);
+    } finally {
+      await viewScene(page, ids.iso);
+      await page.evaluate(id => game.scenes.get(id).delete(), scene);
+      await waitStage(page, ids.iso);
+    }
+  });
+
+  await run("22. a 200 x 200 map draws every one of its 40,000 floor tiles", async () => {
+    const floor = [];
+    for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) floor.push({ tile: (x + y) % 2 ? "a" : "b", x, y });
+    publish(dataPath, "isomap-tests/huge.zip", mapBundle({
+      name: "Huge", cols: 200, rows: 200, floor,
+      tiles: { a: diamond([150, 120, 90, 255]), b: diamond([110, 100, 95, 255]) },
+    }));
+    const scene = await page.evaluate(async () => (await Scene.create({ name: "Huge", padding: 0, tokenVision: true,
+      width: 20000, height: 20000, grid: { type: CONST.GRID_TYPES.SQUARE, size: 100, distance: 5, units: "ft" },
+      environment: { darknessLevel: 0, globalLight: { enabled: true } },
+      levels: [{ name: "Ground", background: { src: "#isomap-tests/huge.zip" } }] })).id);
+    try {
+      await viewScene(page, scene);
+      await waitStage(page, scene);
+      await page.mouse.move(720, 860);
+      await settle(page);
+      const state = await stageState(page);
+      assert.deepEqual([state.map.cols, state.map.rows], [200, 200]);
+      assert.ok(state.stats.quads >= 40000, `every tile is drawn (${state.stats.quads} quads)`);
+      assert.equal(state.stats.dropped, 0);
+      const image = await shot(page, "22-huge-map");
+      // Both far corners of the diamond are drawn.
+      const left = await colorAt(image, 0, 199, 0, 1);
+      const right = await colorAt(image, 199, 0, 0, 1);
+      assert.ok(luma(left) > 30 && luma(right) > 30, `the far corners show (${left.map(Math.round)} / ${right.map(Math.round)})`);
+    } finally {
+      await viewScene(page, ids.iso);
+      await page.evaluate(id => game.scenes.get(id).delete(), scene);
+      await waitStage(page, ids.iso);
+    }
+  });
+
   await reset();
   await gm.context.close();
 
@@ -823,9 +1067,10 @@ try {
       await waitStage(np, ids.iso);
       await np.evaluate(withoutWebGL2);
       await np.evaluate(() => canvas.draw());
-      await np.waitForFunction(() => [...document.querySelectorAll("#notifications .notification")]
-        .some(n => /Isometric Maps cannot show/.test(n.textContent)), null, { timeout: 30000 });
-      const error = (await notifications(np)).find(n => /Isometric Maps cannot show/.test(n));
+      await np.waitForFunction(() => /Isometric Maps cannot show/.test(
+        document.querySelector("#isomap-stage .isomap-message.error")?.textContent ?? ""), null, { timeout: 30000 });
+      const error = await np.evaluate(() => document.querySelector("#isomap-stage .isomap-message").textContent);
+      assert.ok(!(await notifications(np)).some(n => /Isometric Maps cannot show/.test(n)), "said once, on the card");
       assert.match(error, /Arcane Library/);
       assert.match(error, /chrome:\/\/settings\/system/);
       assert.match(error, /Relaunch/);

@@ -7,6 +7,15 @@ export const SPRITESHEET = "modules/foundry-isomap/tokens/kenney-adventurer.png"
 /** Enables the module in the world; returns whether the page must reload for it to load. */
 export async function enableModule(page) {
   return page.evaluate(async id => {
+    // A fresh world greets its Gamemaster with a tour (and a Scene of its own): marked as done.
+    const welcome = game.tours.get("core.welcome");
+    if (welcome && welcome.status !== foundry.nue.Tour.STATUS.COMPLETED) {
+      const progress = foundry.utils.deepClone(game.settings.get("core", "tourProgress") ?? {});
+      progress.core = { ...progress.core, welcome: welcome.steps.length };
+      await game.settings.set("core", "tourProgress", progress);
+      foundry.nue.Tour.activeTour?.exit();
+      if (game.modules.get(id)?.active) return true;
+    }
     if (game.modules.get(id)?.active) return false;
     const configuration = { ...game.settings.get("core", "moduleConfiguration"), [id]: true };
     await game.settings.set("core", "moduleConfiguration", configuration);
@@ -21,6 +30,7 @@ export async function enableModule(page) {
 export async function buildWorld(page) {
   return page.evaluate(async ({ MODULE_ID, BUNDLE, SPRITESHEET }) => {
     if (game.paused) await game.togglePause(false, { broadcast: true });
+    foundry.nue.Tour.activeTour?.exit();
     await Scene.deleteDocuments(game.scenes.map(s => s.id));
     await Actor.deleteDocuments(game.actors.map(a => a.id));
     await User.deleteDocuments(game.users.filter(u => !u.isGM).map(u => u.id));
@@ -49,7 +59,9 @@ export async function buildWorld(page) {
       backgroundColor: "#335533",
     });
     await iso.activate();
-    const cell = (x, y) => ({ x: x * 100, y: y * 100 });
+    // On the Scene's own Level (not whatever Level the canvas showed when they were made).
+    const level = iso.levels.contents[0].id;
+    const cell = (x, y) => ({ x: x * 100, y: y * 100, level });
     const tokens = await iso.createEmbeddedDocuments("Token", [
       { ...(await hero.getTokenDocument(cell(5, 5))).toObject(), ...cell(5, 5) },
       { ...(await goblin.getTokenDocument(cell(3, 6))).toObject(), ...cell(3, 6),

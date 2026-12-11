@@ -34,6 +34,25 @@ export function stageState(page) {
   return page.evaluate(`${API}.stage?.state ?? null`);
 }
 
+/**
+ * Views Scene `sceneId`. Foundry refuses to switch while the current view still loads, so this
+ * asks again until the canvas shows it.
+ */
+export async function viewScene(page, sceneId) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await page.waitForFunction(() => !canvas.loading, null, { timeout: 60000 });
+    await page.evaluate(id => game.scenes.get(id).view(), sceneId);
+    try {
+      await page.waitForFunction(id => canvas.ready && !canvas.loading && canvas.scene?.id === id, sceneId,
+        { timeout: 20000 });
+      return;
+    } catch {
+      // Not yet: ask again.
+    }
+  }
+  throw new Error(`Scene ${sceneId} could not be viewed`);
+}
+
 /** Waits until the stage of Scene `sceneId` is drawing. */
 export async function waitStage(page, sceneId) {
   await page.waitForFunction(id => {
@@ -45,9 +64,14 @@ export async function waitStage(page, sceneId) {
 }
 
 /** Waits until `predicate(stats, view)` (a function source evaluated in the page) holds. */
-export function waitStats(page, predicate, timeout = 10000) {
-  return page.waitForFunction(`(() => { const s = ${API}.stage?.state; return !!s?.stats && (${predicate})(s.stats, s.view); })()`,
-    null, { timeout });
+export async function waitStats(page, predicate, timeout = 10000) {
+  try {
+    await page.waitForFunction(`(() => { const s = ${API}.stage?.state; return !!s?.stats && (${predicate})(s.stats, s.view); })()`,
+      null, { timeout });
+  } catch (error) {
+    const stats = await page.evaluate(`JSON.stringify(${API}.stage?.state?.stats ?? null)`).catch(() => "?");
+    throw new Error(`waiting for ${predicate}: ${error.message.split("\n")[0]}\n     stats: ${stats}`);
+  }
 }
 
 /** Waits until nothing animates (fades, walking tokens, the camera) and a frame has been shown. */
