@@ -1,230 +1,297 @@
-# Gallery
+# Visual Gallery
 
-Screenshots taken by the end-to-end tests (`node tests/run.mjs`): the module running in Foundry VTT
-V14 in headless Chromium, drawing the sample map `maps/arcane-library.zip` with the sample
-spritesheet `tokens/kenney-adventurer.png`. Each run rewrites them. The art is Kenney's
-(www.kenney.nl), CC0 1.0.
+All 60 screenshots captured by the end-to-end suite (`node tests/run.mjs`) against Foundry VTT
+V14 in headless Chrome with hardware WebGL2, rendering `modules/foundry-isomap/maps/arcane-library.zip`
+and `modules/foundry-isomap/tokens/kenney-adventurer.png`. Each test run refreshes every image.
+Sample art is from [Kenney](https://www.kenney.nl) (CC0 1.0).
 
-## 1. WebGL2 renderer, mounted and torn down
+## 1. WebGL2 renderer lifecycle and acceleration notices
 
-**The sample map on an isometric Scene, as the Gamemaster sees it with nothing selected.**
+The Arcane Library map on an isometric Scene, as the Gamemaster sees it with nothing selected.
 
-![The sample map on an isometric Scene, as the Gamemaster sees it with nothing selected.](01-gm-full-map.png)
+![Gamemaster view of the full Arcane Library map](01-gm-full-map.png)
 
-**Back on a normal Scene: the renderer is gone and Foundry's canvas shows.**
+Switching to a normal Scene unmounts the WebAssembly renderer and restores Foundry's canvas.
 
-![Back on a normal Scene: the renderer is gone and Foundry's canvas shows.](01-normal-scene.png)
+![Normal non-isometric Foundry Scene with the renderer unmounted](01-normal-scene.png)
 
-**Graphics acceleration off: the map is drawn on the CPU, with a warning that says how to turn acceleration on in Chrome.**
+With graphics acceleration disabled, Chrome falls back to SwiftShader CPU rendering and displays
+a one-per-page warning explaining how to turn acceleration on.
 
-![Graphics acceleration off: the map is drawn on the CPU, with a warning that says how to turn acceleration on in Chrome.](01-software-webgl-warning.png)
+![Software WebGL warning banner over the rendered isometric map](01-software-webgl-warning.png)
 
-**No WebGL2: the Scene is not drawn, and the notice says why and how to fix it.**
+Without WebGL2, the map does not mount and a single selectable error card explains how to enable
+graphics acceleration in Chrome.
 
-![No WebGL2: the Scene is not drawn, and the notice says why and how to fix it.](01-no-webgl2-notice.png)
+![Single selectable error card shown when WebGL2 is unavailable](01-no-webgl2-notice.png)
 
-## 2. Map bundles
+## 2. Map bundles and Scene setup
 
-**A Scene whose background is `#modules/foundry-isomap/maps/arcane-library.zip`.**
+A Scene whose background points to `#modules/foundry-isomap/maps/arcane-library.zip`.
 
-![A Scene whose background is `#modules/foundry-isomap/maps/arcane-library.zip`.](02-bundle-map.png)
+![Isometric Scene rendered from the Arcane Library zip bundle](02-bundle-map.png)
 
-**A bundle that cannot be loaded: a notice instead of a map.**
+When a bundle cannot be fetched, a single selectable error card replaces the map with the load
+error.
 
-![A bundle that cannot be loaded: a notice instead of a map.](02-missing-bundle.png)
+![Single selectable error card for a missing map bundle](02-missing-bundle.png)
 
-**The Scene configuration accepts a `.zip` as the background.**
+Scene configuration accepts a `.zip` bundle via the cube browse button or direct typing and
+automatically prefixes `#`.
 
-![The Scene configuration accepts a `.zip` as the background.](13-scene-config-bundle.png)
+![Scene configuration background field showing the # virtual zip path and cube browse button](13-scene-config-bundle.png)
 
-**A new Scene sized to its map; an actor dropped on it lands on a cell.**
+A newly configured Scene automatically resizes to the map's grid dimensions, and Actors dropped
+from the sidebar snap to the cell under the pointer.
 
-![A new Scene sized to its map; an actor dropped on it lands on a cell.](13-dropped-actor.png)
+![New Scene sized to 24 by 24 cells with a dropped Goblin token](13-dropped-actor.png)
 
-## 3. Token spritesheets and placeholders
+## 3. Token spritesheets and placeholder pawns
 
-**The Hero and the Scout with the sample spritesheet; the Goblin, without one, as a pawn in its disposition color.**
+The Hero rendered with the sample spritesheet beside the Goblin rendered as a hostile red
+placeholder pawn (neither the Goblin nor the Scout has a spritesheet yet).
 
-![The Hero and the Scout with the sample spritesheet; the Goblin, without one, as a pawn in its disposition color.](03-placeholder-and-sprite.png)
+![Hero spritesheet beside the hostile red Goblin placeholder pawn](03-placeholder-and-sprite.png)
 
-**The pawn shows the token's facing.**
+Turning the placeholder token updates its directional visor and base arrow.
 
-![The pawn shows the token's facing.](03-placeholder-turned.png)
+![Goblin placeholder pawn rotated to face a new direction](03-placeholder-turned.png)
 
-**The *Isometric Spritesheet* field in the Token configuration.**
+The **Isometric Spritesheet** picker inside a Token's **Appearance** tab.
 
-![The *Isometric Spritesheet* field in the Token configuration.](03-token-config-field.png)
+![Isometric Spritesheet field in the Token configuration Appearance tab](03-token-config-field.png)
 
-**The same field on a Prototype Token.**
+The same **Isometric Spritesheet** picker on an Actor's Prototype Token configuration.
 
-![The same field on a Prototype Token.](03-prototype-token-field.png)
+![Isometric Spritesheet field in the Prototype Token configuration Appearance tab](03-prototype-token-field.png)
 
-**The Goblin after it was given the spritesheet.**
+The Goblin updated live after assigning the sample PNG spritesheet.
 
-![The Goblin after it was given the spritesheet.](03-goblin-with-spritesheet.png)
+![Goblin rendered using the assigned isometric PNG spritesheet](03-goblin-with-spritesheet.png)
 
-## 4. Foundry's own data: sight, grid, global illumination
+## 4. Token sight, grid units, and global illumination
 
-**Sight from `TokenDocument.sight`: 30 ft in the dark, all around.**
+Goblin sight from `TokenDocument.sight`: 30 ft all-around vision in darkness.
 
-![Sight from `TokenDocument.sight`: 30 ft in the dark, all around.](04-goblin-circle-30ft.png)
+![Goblin with 30 ft 360-degree vision in darkness](04-goblin-circle-30ft.png)
 
-**15 ft in the dark and a 120° angle.**
+Narrowed to a 15 ft, 120° vision cone.
 
-![15 ft in the dark and a 120° angle.](04-goblin-cone-15ft.png)
+![Goblin with a 15 ft 120-degree vision cone](04-goblin-cone-15ft.png)
 
-**The same cone after the token turned.**
+Rotating the token turns its vision cone.
 
-![The same cone after the token turned.](04-goblin-cone-turned.png)
+![Goblin vision cone rotated to face the opposite direction](04-goblin-cone-turned.png)
 
-**`scene.grid` at 5 ft a cell: 15 ft of sight in the dark reaches three cells.**
+With `scene.grid.distance` at 5 ft per cell, 15 ft of sight spans three cells.
 
-![`scene.grid` at 5 ft a cell: 15 ft of sight in the dark reaches three cells.](04-grid-5ft.png)
+![15 ft vision covering three cells on a 5 ft grid](04-grid-5ft.png)
 
-**At 10 ft a cell the same 15 ft reach one and a half.**
+At 10 ft per cell, the same 15 ft of sight spans one and a half cells.
 
-![At 10 ft a cell the same 15 ft reach one and a half.](04-grid-10ft.png)
+![15 ft vision covering one and a half cells on a 10 ft grid](04-grid-10ft.png)
 
-**Global illumination off: only the map's lights.**
+Global illumination disabled: unlit corridors stay dark outside map light radii.
 
-![Global illumination off: only the map's lights.](04-global-light-off.png)
+![Scene with global illumination off showing dark unlit corridors](04-global-light-off.png)
 
-**Global illumination on: the whole map is lit.**
+Global illumination enabled: the entire map is evenly lit for the Gamemaster.
 
-![Global illumination on: the whole map is lit.](04-global-light-on.png)
+![Scene with global illumination on lighting the whole map](04-global-light-on.png)
 
-**Global illumination on with a token selected: its sightlines still apply.**
+With global illumination on and the Hero selected, sightlines still restrict visibility to what
+the Hero can see.
 
-![Global illumination on with a token selected: its sightlines still apply.](04-global-light-hero-selected.png)
+![Global illumination on with Hero selected showing only Hero sightlines](04-global-light-hero-selected.png)
 
-## 5. Tools
+## 5. Scene controls and Ruler measurement
 
-**Wall, light and region tools are gone; the ruler measures along the map in grid units.**
+Only the Tokens control group stays active; dragging with the Ruler measures distance in the
+Scene's grid units (`15 ft`).
 
-![Wall, light and region tools are gone; the ruler measures along the map in grid units.](05-measure-15ft.png)
+![Ruler measuring 15 ft across three cells with only the Tokens toolbar active](05-measure-15ft.png)
 
-## 6. Moving tokens
+Measuring from a token with the Ruler does not select or move it; right-click or switching tools
+clears the measurement.
 
-**Right-click where the token should go: the path goes around walls.**
+![Ruler drag starting from a token without moving or selecting it](18-ruler-from-token.png)
 
-![Right-click where the token should go: the path goes around walls.](06-click-to-move.png)
+## 6. Token movement, doors, and pause enforcement
 
-**Dragging a token shows its path and the distance.**
+Left-dragging a token previews the routed path around obstacles and its distance in grid units.
 
-![Dragging a token shows its path and the distance.](06-drag-path.png)
+![Token drag showing a green routed path and measured distance](06-drag-path.png)
 
-**A closed door is in the way.**
+Right-clicking open floor walks the selected token around pillars and walls.
 
-![A closed door is in the way.](06-blocked-by-closed-door.png)
+![Hero walked around a pillar via right-click movement](06-click-to-move.png)
 
-**Opened, it is not.**
+Dragging across a closed door marks the path red and displays `blocked`.
 
-![Opened, it is not.](06-through-open-door.png)
+![Red blocked path preview stopped by the closed library door](06-blocked-by-closed-door.png)
 
-**Arrow keys step the token along the map's axes.**
+After clicking the door open, the token routes cleanly through the doorway.
 
-![Arrow keys step the token along the map's axes.](06-arrow-keys.png)
+![Hero routed into the library after opening the door](06-through-open-door.png)
 
-## 7. Selection and sheets
+Arrow keys, `WASD`, and numpad keys step the selected token along the isometric axes and turn it
+against blocking walls.
 
-**A click selects the token, in Foundry's own selection.**
+![Hero stepped along the isometric axes and facing a wall](06-arrow-keys.png)
 
-![A click selects the token, in Foundry's own selection.](07-hero-selected.png)
+While the game is paused, players cannot open doors or move tokens; both the UI click and direct
+socket attempts are refused.
 
-**Double-click: the actor sheet.**
+![Paused warning shown when a player attempts to open a door while paused](19-paused-door-refused.png)
 
-![Double-click: the actor sheet.](07-double-click-actor-sheet.png)
+## 7. Selection, multi-selection, and sheets
 
-**Right-click: the token configuration.**
+Left-clicking a token selects it in Foundry's selection and draws a gold ring beneath it.
 
-![Right-click: the token configuration.](07-right-click-token-sheet.png)
+![Hero selected with Foundry token control active](07-hero-selected.png)
 
-## 8. Camera
+Double-clicking a token opens its Actor sheet above the isometric stage.
 
-**The wheel zooms toward the pointer.**
+![Actor sheet opened by double-clicking the Hero token](07-double-click-actor-sheet.png)
 
-![The wheel zooms toward the pointer.](08-zoomed-at-cursor.png)
+Right-clicking a token opens its Token configuration sheet.
 
-**Dragging the floor pans.**
+![Token configuration sheet opened by right-clicking the Goblin token](07-right-click-token-sheet.png)
 
-![Dragging the floor pans.](08-panned.png)
+With multiple tokens selected via `Shift`-click, one right-click on the floor walks every
+selected token there while keeping both selected.
 
-## 9. Gamemaster and players
+![Hero and Goblin both moved together by a single right-click](16-right-click-moves-both.png)
 
-**Gamemaster, nothing selected: the whole map, no sightlines.**
+## 8. Camera zoom and panning
 
-![Gamemaster, nothing selected: the whole map, no sightlines.](09-gm-nothing-selected.png)
+Scrolling the mouse wheel zooms smoothly toward the cell under the cursor.
 
-**Gamemaster, the Hero selected: what the Hero sees, and faintly the rest.**
+![Map zoomed in toward the cell under the cursor](08-zoomed-at-cursor.png)
 
-![Gamemaster, the Hero selected: what the Hero sees, and faintly the rest.](09-gm-hero-selected.png)
+Dragging empty floor pans the map smoothly across the viewport.
 
-**A player with nothing selected: nothing of the map, only their own token, to select it.**
+![Map panned by dragging the floor](08-panned.png)
 
-![A player with nothing selected: nothing of the map, only their own token, to select it.](09-player-nothing-selected.png)
+Right-dragging or middle-dragging pans from anywhere—even starting on a selected token—without
+changing the selection or opening a sheet.
 
-**The player selects their Hero and sees through its eyes. What it does not see is black.**
+![Map panned via right-drag from the selected Hero while keeping Hero selected](15-right-drag-pan-keeps-selection.png)
 
-![The player selects their Hero and sees through its eyes. What it does not see is black.](09-player-hero-selected.png)
+## 9. Gamemaster and player perspectives
 
-**Released again.**
+Gamemaster with nothing selected: the entire map and all tokens are visible.
 
-![Released again.](09-player-released.png)
+![Gamemaster view with no token selected showing all rooms and tokens](09-gm-nothing-selected.png)
 
-## Wall cutaway and hidden tokens
+Gamemaster with the Hero selected: full brightness inside Hero's sightlines and a faint preview
+of unseen rooms.
 
-**Nothing selected: walls are solid.**
+![Gamemaster view with Hero selected dimming unseen rooms](09-gm-hero-selected.png)
 
-![Nothing selected: walls are solid.](10-wall-solid.png)
+Player with nothing selected: the map is hidden, leaving only the centered prompt and the
+player's own token so they can click it.
 
-**A token selected: walls in front of what it sees turn translucent.**
+![Player blank-map prompt with only their own Hero token shown](09-player-nothing-selected.png)
 
-![A token selected: walls in front of what it sees turn translucent.](10-wall-cut-away.png)
+Player with their Hero selected: unseen areas are pure black with zero map outline leakage.
 
-**The cutaway fades with distance: the pillars next to the token are cut away, the far wall is not.**
+![Player view through the selected Hero with unseen rooms pure black](09-player-hero-selected.png)
 
-![The cutaway fades with distance: the pillars next to the token are cut away, the far wall is not.](10-cutaway-falloff.png)
+Releasing the token returns the player to the blank-map prompt.
 
-**The same view with the *Wall cutaway* setting off.**
+![Player view after releasing Hero returning to the blank-map prompt](09-player-released.png)
 
-![The same view with the *Wall cutaway* setting off.](10-cutaway-off.png)
+## 10. Wall cutaway, selection rings, and occlusion silhouettes
 
-**A token hidden behind a wall shows as a silhouette in its disposition color.**
+With nothing selected, foreground walls remain solid.
 
-![A token hidden behind a wall shows as a silhouette in its disposition color.](11-occluded-token-gm.png)
+![Solid foreground walls with no token selected](10-wall-solid.png)
 
-**The same from a selected token that sees it.**
+Selecting a token behind a wall fades the foreground wall so the token and lit floor show
+through.
 
-![The same from a selected token that sees it.](11-occluded-token-from-hero.png)
+![Foreground wall faded via cutaway when the Hero behind it is selected](10-wall-cut-away.png)
 
-## Soft shadows
+Cutaway tapers smoothly with distance: pillars beside the Hero fade while walls six cells away
+stay solid.
 
-**A pillar under global illumination, for reference.**
+![Distance-based cutaway fading near pillars while keeping far walls solid](10-cutaway-falloff.png)
 
-![A pillar under global illumination, for reference.](12-soft-shadow-albedo.png)
+The same scene with the client **Wall cutaway** setting switched off.
 
-**The pillar's shadow from a candle: sharp at its foot, softer farther away.**
+![Same scene with the Wall cutaway client setting disabled](10-cutaway-off.png)
 
-![The pillar's shadow from a candle: sharp at its foot, softer farther away.](12-soft-shadow.png)
+Unselected Goblin standing in the open without a selection ring.
 
-**Sightlines have the same soft edge.**
+![Unselected Goblin without a selection ring](17-goblin-not-selected.png)
 
-![Sightlines have the same soft edge.](12-soft-sightline.png)
+Selecting the Goblin draws a gold selection ring beneath it.
 
-## Explored ground
+![Selected Goblin standing on a gold selection ring](17-goblin-selected-ring.png)
 
-**With fog exploration on, the Hero looks around the shrine.**
+With **Wall cutaway** disabled, the selected Goblin behind a solid wall still displays a
+pixel-exact stencil silhouette confined strictly to the wall pixels that hide it.
 
-![With fog exploration on, the Hero looks around the shrine.](14-exploring.png)
+![Selected Goblin behind a solid wall rendered with a pixel-exact red silhouette](17-selected-silhouette-cutaway-off.png)
 
-**Later, in the hall: the shrine and the passage stay dimly visible. The Goblin in the shrine does not.**
+Gamemaster view with nothing selected: an unselected Goblin hidden behind a wall shows as a
+hostile red silhouette.
 
-![Later, in the hall: the shrine and the passage stay dimly visible. The Goblin in the shrine does not.](14-explored-remembered.png)
+![Occluded Goblin behind a wall shown as a red silhouette in Gamemaster view](11-occluded-token-gm.png)
 
-**The same after reloading the page: it is stored in the user's FogExploration.**
+The same occluded Goblin seen from the selected Hero's perspective.
 
-![The same after reloading the page: it is stored in the user's FogExploration.](14-explored-after-reload.png)
+![Occluded Goblin silhouette visible while looking through the selected Hero](11-occluded-token-from-hero.png)
 
-**After *Reset Fog*: forgotten.**
+## 11. Linear lighting and soft shadows
 
-![After *Reset Fog*: forgotten.](14-explored-reset.png)
+Reference view of a stone pillar under uniform global illumination.
+
+![Pillar under global illumination for shadow reference](12-soft-shadow-albedo.png)
+
+The same pillar lit by a candle: sharp umbra near the base widening into a soft penumbra farther
+out.
+
+![Soft-edged shadow cast by a pillar from a candle light](12-soft-shadow.png)
+
+Token sightlines cast matching soft-edged visibility shadows around pillars.
+
+![Soft-edged sightline shadow cast behind a pillar](12-soft-sightline.png)
+
+Linear-light verification tile under full white global light: 50%-alpha red blends to exact
+sRGB `128` without alpha-squaring darkening.
+
+![Half-coverage red and sRGB gray test tiles under full white light](21-linear-light-white.png)
+
+The same test tiles under `0.5` linear ambient light: sRGB `128` gray renders at `92–93`
+(linear `0.108`) rather than naive display-space `64`.
+
+![Test tiles under 0.5 linear ambient light verifying sRGB linear lighting](21-linear-light-half.png)
+
+## 12. Explored ground (fog exploration)
+
+With *Fog Exploration* enabled, the Hero explores the shrine while seeing the Goblin inside it.
+
+![Hero exploring the shrine with Fog Exploration enabled](14-exploring.png)
+
+After moving to the hall, the previously seen shrine stays dimly visible while the Goblin in the
+shrine is hidden.
+
+![Previously explored shrine remembered dimly while the Goblin is hidden](14-explored-remembered.png)
+
+After reloading the page, the explored region persists from the user's `FogExploration`
+document.
+
+![Remembered shrine exploration restored after a full page reload](14-explored-after-reload.png)
+
+Running Foundry's *Reset Fog* clears the stored exploration.
+
+![Shrine forgotten after running Reset Fog](14-explored-reset.png)
+
+## 13. Maximum map scale (`200 × 200`)
+
+A full `200 × 200` map (`40,000` floor tiles) rendered end-to-end with chunked multi-submit
+batching and zero dropped quads.
+
+![Full 200 by 200 isometric map showing all 40,000 floor tiles with zero dropped quads](22-huge-map.png)

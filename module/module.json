@@ -1,7 +1,7 @@
 {
   "id": "foundry-isomap",
   "title": "Isometric Maps",
-  "description": "Renders a Scene whose background is an isometric map bundle (.zip) with dynamic lighting, token sightlines, wall cutaway and measurement, drawn with WebGL2 by an embedded titan-gpu + titan-cui WebAssembly program. Chrome with 3D acceleration required.",
+  "description": "Draws Foundry VTT Scenes from isometric map bundles (.zip) with dynamic linear lighting, soft shadows, token sightlines, wall cutaway, and grid measurement in WebGL2. Requires Chrome or a Chromium-based browser with 3D acceleration.",
   "version": "0.1.0",
   "compatibility": { "minimum": "14", "verified": "14" },
   "authors": [{ "name": "Fabio Mascarenhas", "url": "https://github.com/mascarenhas" }],

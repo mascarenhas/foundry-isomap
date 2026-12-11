@@ -8,12 +8,12 @@
     "Blocked": "{type} documents cannot be created in “{scene}”: its isometric map bundle defines them.",
     "Fitted": "“{scene}” now measures {cols} × {rows} grid spaces, like its isometric map.",
     "DoorDenied": "No Gamemaster is connected to change that door.",
-    "BackgroundHint": "Isometric Maps: a map bundle (.zip) here draws the Scene isometrically. Its walls, doors and lights come from the bundle.",
+    "BackgroundHint": "Isometric Maps: pick a map bundle (.zip) with the cube button (stored with a # prefix) to draw this Scene isometrically. Its walls, doors, and lights come from the bundle.",
     "BrowseBundles": "Browse for an isometric map bundle (.zip)",
     "NotABundle": "An isometric map bundle is a .zip file.",
     "Spritesheet": {
       "Label": "Isometric Spritesheet",
-      "Hint": "A PNG that draws this token on isometric maps: a grid of frames, one row per facing, or a single frame. Without one, the token is a pawn in its disposition's color.",
+      "Hint": "An 8-bit PNG that draws this token on isometric maps: either a grid of frames (one row per facing) or a single frame. Without one, the token appears as a pawn in its disposition's color.",
       "NotPng": "An isometric spritesheet is a PNG image."
     },
     "Settings": {
@@ -37,14 +37,14 @@
       "moveDownRight": "Isometric map: step down",
       "fitView": "Isometric map: show the whole map"
     },
-    "NeedsChrome": "Isometric Maps cannot show the Scene “{scene}” in this browser: it needs WebAssembly JavaScript Promise Integration, which current Chrome and Edge provide.",
-    "SquareGrid": "Isometric Maps draws “{scene}” on square cells; its grid is not square, so measured distances follow Foundry's grid, not the map.",
+    "NeedsChrome": "Isometric Maps cannot show the Scene “{scene}” in this browser: it requires WebAssembly JavaScript Promise Integration (JSPI), which current Chrome and Chromium-based browsers (such as Edge) provide.",
+    "SquareGrid": "Isometric Maps draws “{scene}” on a square grid; because this Scene's grid is not square, measured distances follow Foundry's grid rather than the map cells.",
     "FitView": "Show the whole isometric map",
     "SheetFailed": "Isometric Maps: the spritesheet of token “{token}” could not be used ({reason}); showing a placeholder.",
     "SheetUpload": "the GPU refused the image",
     "DoorLocked": "The door is locked.",
     "DoorGmOnly": "Only a Gamemaster can lock or unlock doors.",
-    "NoPath": "Some selected tokens have no way there.",
+    "NoPath": "No clear path: one or more selected tokens have no way there.",
     "BlankSelect": "Select one of your tokens to see the map.",
     "BlankNoToken": "You have no token in this Scene.",
     "BlankCannotSee": "The selected token cannot see.",
@@ -54,6 +54,6 @@
       "locked": "Door: locked"
     },
     "PathBlocked": "blocked",
-    "EnableAcceleration": "To turn it on in Chrome: open chrome://settings/system, switch on “Use graphics acceleration when available”, and press Relaunch. Afterwards chrome://gpu lists WebGL2 as “Hardware accelerated”."
+    "EnableAcceleration": "To turn it on in Chrome: open chrome://settings/system, switch on “Use graphics acceleration when available”, and press Relaunch. Then check chrome://gpu to confirm WebGL2 is listed as “Hardware accelerated”."
   }
 }
