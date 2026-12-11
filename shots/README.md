@@ -291,7 +291,7 @@ Running Foundry's *Reset Fog* clears the stored exploration.
 
 ## 13. Maximum map scale (`200 × 200`)
 
-A full `200 × 200` map (`40,000` floor tiles) rendered end-to-end with chunked multi-submit
-batching and zero dropped quads.
+A full `200 × 200` map (`40,000` floor tiles) rendered end-to-end with dynamically grown vertex-buffer
+batching and every tile visible.
 
-![Full 200 by 200 isometric map showing all 40,000 floor tiles with zero dropped quads](22-huge-map.png)
+![Full 200 by 200 isometric map showing all 40,000 floor tiles](22-huge-map.png)
