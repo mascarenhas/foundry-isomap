@@ -28,7 +28,7 @@ as the single source of truth for tokens, vision, grid units, illumination, door
   opaque tiles show through as pixel-exact stencil silhouettes in their disposition color.
 - **Token spritesheets and pawns:** Attach an 8-bit PNG spritesheet (multi-row facing grid or
   single frame) on any Token or Prototype Token, or fall back to a directional pawn in the
-  token's disposition color.
+  token's disposition color ([format reference](doc/spritesheet-format.md)).
 
 **Foundry VTT integration**
 - **Foundry stays the source of truth:** Sightlines read `TokenDocument.sight` (enabled, range,
