@@ -1,21 +1,42 @@
 --- Token spritesheets: one PNG holding a grid of equally sized frames, one row per facing, with
 -- its layout as JSON in a `tEXt` chunk named `isomap`:
 --
---   {"frame": [w, h], "anchor": [x, y], "facings": ["nw", "w", "sw", "s", "se", "e", "ne", "n"],
---    "animations": {"idle": {"start": 0, "count": 1, "fps": 6}, "run": {"start": 1, "count": 10, "fps": 14}}}
+--   {"frame": [w, h], "anchor": [x, y], "tile_size": 128,
+--    "facings": ["nw", "w", "sw", "s", "se", "e", "ne", "n"],
+--    "animations": {
+--      "idle": {"start": 0, "count": 1, "fps": 6},
+--      "run": {"start": 1, "count": 10, "fps": 14},
+--      "fly": {"start": 11, "count": 4, "fps": 10},
+--      "jump": {"start": 15, "count": 6, "fps": 12, "loop": false},
+--      "teleport": {"start": 21, "count": 6, "fps": 16, "loop": false},
+--      "stunned": {"start": 27, "count": 2, "fps": 4},
+--      "prone": {"start": 29, "count": 1, "fps": 1},
+--      "unconscious": {"start": 30, "count": 1, "fps": 1}
+--    }}
 --
--- `anchor` is the frame pixel on the token's ground point. An image without the chunk (or with
--- one it cannot use) is one frame, standing on its bottom center.
---
--- Each frame is packed into the atlas on its own, with a transparent gutter around it, so that
--- filtering and the reduced levels never mix two frames.
+-- `anchor` is the frame pixel on the token's ground point. `tile_size` (or `tileSize`) is the
+-- isometric tile width in pixels the spritesheet assumes; when present and valid, `Sheet:pack`
+-- preflights and resamples the frames to match the active map's tile size. An image without the
+-- chunk (or with invalid core fields) falls back to a single frame standing on its bottom center.
+-- Malformed optional animation entries are skipped without breaking `idle`/`run`.
 -- @module isomap.sheet
+local iteration = import "iteration"
 local math = import "math"
 local strings = import "string"
+local atlas = import "isomap.atlas"
 local jsonutil = import "isomap.jsonutil"
 local png = import "isomap.png"
+local resample = import "isomap.resample"
 
 local const NAMES: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+
+--- One animation range within each facing row.
+record Anim
+  const start: integer
+  const count: integer
+  const fps: float
+  const loop: boolean
+end
 
 record Sheet
   const image: png.Image
@@ -26,14 +47,22 @@ record Sheet
   --- Frames per row of the grid.
   const columns: integer
   const lines: integer
+  --- Expected map tile width in pixels from `tile_size` / `tileSize`, or `0.0` when omitted.
+  const tile_size: float
+  --- Residual draw scale factor set by `pack` (`1.0` when un-clamped or legacy).
+  effective_scale: float
+  --- Whether `pack` validly applied `tile_size` (including when ratio == 1.0).
+  rescaled: boolean
+  --- Whether `pack` had to clamp or ignore `tile_size` due to preflight limits.
+  clamped: boolean
   -- The row of each facing (1 .. 8).
   local const rows: {integer}
-  local const idle_start: integer
-  local const idle_count: integer
-  local const idle_fps: float
-  local const run_start: integer
-  local const run_count: integer
-  local const run_fps: float
+  -- Named animations; always contains `"idle"` and `"run"`.
+  local const anims: {string: Anim}
+end
+
+local function is_finite(x: float): boolean
+  return x == x and (x - x) == 0.0
 end
 
 -- The layout chunk as a JSON object, or nil when it is not one.
@@ -46,9 +75,14 @@ catch
 end
 
 local function single(image: png.Image): Sheet
-  return { image = image, frame_w = image.width, frame_h = image.height, anchor_x = image.width * 0.5,
-           anchor_y = image.height * 1.0, columns = 1, lines = 1, rows = { 0, 0, 0, 0, 0, 0, 0, 0 }, idle_start = 0,
-           idle_count = 1, idle_fps = 1.0, run_start = 0, run_count = 1, run_fps = 1.0 }
+  const idle = Anim { start = 0, count = 1, fps = 1.0, loop = true }
+  const anims: {string: Anim} = { ["idle"] = idle, ["run"] = idle }
+  return {
+    image = image, frame_w = image.width, frame_h = image.height,
+    anchor_x = image.width * 0.5, anchor_y = image.height * 1.0,
+    columns = 1, lines = 1, tile_size = 0.0, effective_scale = 1.0, rescaled = false, clamped = false,
+    rows = { 0, 0, 0, 0, 0, 0, 0, 0 }, anims = anims,
+  }
 end
 
 -- The row of each facing: the facings the sheet names, the others borrow the nearest one it has.
@@ -78,6 +112,58 @@ local function rows_of(facings: {value}, lines: integer): {integer}
   return rows
 end
 
+local function default_fps_for(name: string): float
+  if name == "run" or name == "fly" or name == "jump" or name == "teleport"
+     or name == "swim" or name == "burrow" or name == "crawl" or name == "climb" then
+    return 12.0
+  end
+  return 6.0
+end
+
+local function default_loop_for(name: string): boolean
+  return name ~= "teleport" and name ~= "jump"
+end
+
+-- Parses one animation entry against `columns`; returns nil if malformed or out of range.
+-- Core (`idle`/`run`) preserves v0.1.0 defaults when `start` (0) or `count` (1) is omitted;
+-- optional entries require explicit `start` and `count`. Bounds checks avoid `start + count`
+-- integer overflow.
+local function parse_anim(raw: value, columns: integer, default_fps: float, default_loop: boolean,
+                          core: boolean): Anim?
+  if raw == nil or not (raw is {string: value}) then return nil end
+  const obj = raw as {string: value}
+  local start = 0
+  if obj["start"] ~= nil then
+    start = jsonutil.whole_or(obj["start"], -1)
+  elseif not core then
+    start = -1
+  end
+  local count = 1
+  if obj["count"] ~= nil then
+    count = jsonutil.whole_or(obj["count"], 0)
+  elseif not core then
+    count = 0
+  end
+  local fps = default_fps
+  if obj["fps"] ~= nil then
+    fps = jsonutil.number_or(obj["fps"], -1.0)
+  end
+  const loop = jsonutil.flag_or(obj["loop"], default_loop)
+  if start < 0 or count < 1 or start >= columns or count > columns - start or not is_finite(fps) or fps <= 0.0 then
+    return nil
+  end
+  return Anim { start = start, count = count, fps = fps, loop = loop }
+end
+
+local function parse_tile_size(doc: {string: value}): float
+  local raw: value = doc["tile_size"]
+  if raw == nil then raw = doc["tileSize"] end
+  if raw == nil then return 0.0 end
+  const ts = jsonutil.number_or(raw, 0.0)
+  if not is_finite(ts) or ts <= 0.0 or ts >= 1.0e9 then return 0.0 end
+  return ts
+end
+
 --- Reads the layout of `image`. Never raises: a chunk it cannot use makes a single frame.
 function Sheet.new(image: png.Image): Sheet
   const meta? = image.text["isomap"]
@@ -89,57 +175,207 @@ function Sheet.new(image: png.Image): Sheet
   if #frame ~= 2 or fw < 1 or fh < 1 or fw > image.width or fh > image.height then return single(image) end
   const columns, lines = image.width // fw, image.height // fh
   const anchor = jsonutil.list_or_empty(doc["anchor"])
-  const ax, ay = jsonutil.number_or(anchor[1], fw * 0.5), jsonutil.number_or(anchor[2], fh * 1.0)
+  local ax, ay = jsonutil.number_or(anchor[1], fw * 0.5), jsonutil.number_or(anchor[2], fh * 1.0)
+  if not is_finite(ax) then ax = fw * 0.5 end
+  if not is_finite(ay) then ay = fh * 1.0 end
   const rows = rows_of(jsonutil.list_or_empty(doc["facings"]), lines)
   const animations = jsonutil.object_or_empty(doc["animations"])
-  const idle = jsonutil.object_or_empty(animations["idle"])
-  const idle_start, idle_count = jsonutil.whole_or(idle["start"], 0), jsonutil.whole_or(idle["count"], 1)
-  const idle_fps = jsonutil.number_or(idle["fps"], 6.0)
-  local run_start, run_count, run_fps = idle_start, idle_count, idle_fps
+
+  -- Core `idle` and `run` animations (malformed explicit core definitions fall back to single;
+  -- omitted `start`/`count` preserve v0.1.0 defaults of 0/1).
+  local idle = Anim { start = 0, count = 1, fps = 6.0, loop = true }
+  if animations["idle"] ~= nil then
+    const parsed? = parse_anim(animations["idle"], columns, 6.0, true, true)
+    if parsed == nil then return single(image) end
+    idle = parsed
+  end
+  local run = idle
   if animations["run"] ~= nil then
-    const run = jsonutil.object_or_empty(animations["run"])
-    run_start, run_count = jsonutil.whole_or(run["start"], 0), jsonutil.whole_or(run["count"], 1)
-    run_fps = jsonutil.number_or(run["fps"], 12.0)
+    const parsed? = parse_anim(animations["run"], columns, 12.0, true, true)
+    if parsed == nil then return single(image) end
+    run = parsed
   end
-  if idle_count < 1 or run_count < 1 or idle_start < 0 or run_start < 0 or idle_start + idle_count > columns
-     or run_start + run_count > columns or idle_fps <= 0.0 or run_fps <= 0.0 then
-    return single(image)
+
+  const anims: {string: Anim} = { ["idle"] = idle, ["run"] = run }
+  -- Optional animations (`fly`, `jump`, `teleport`, `stunned`, `prone`, `unconscious`, etc.).
+  -- Malformed optional entries are skipped without breaking `idle` or `run`.
+  for name, raw in iteration.pairs(animations) do
+    if name ~= "idle" and name ~= "run" then
+      const parsed? = parse_anim(raw, columns, default_fps_for(name), default_loop_for(name), false)
+      if parsed ~= nil then anims[name] = parsed end
+    end
   end
-  return { image = image, frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay, columns = columns, lines = lines,
-           rows = rows, idle_start = idle_start, idle_count = idle_count, idle_fps = idle_fps, run_start = run_start,
-           run_count = run_count, run_fps = run_fps }
+
+  const tile_size = parse_tile_size(doc)
+  return {
+    image = image, frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay,
+    columns = columns, lines = lines, tile_size = tile_size,
+    effective_scale = 1.0, rescaled = false, clamped = false,
+    rows = rows, anims = anims,
+  }
 end
 
---- Every frame of the grid as its own image, row by row (frame (column, row) is number
--- `row * columns + column + 1`), each with the sheet's anchor (x, y pairs in `anchors`).
-function Sheet:frames(anchors: {float}): {png.Image}
-  const out: {png.Image} = {}
+-- Extracts frame `(col, row)` (0-based) as a standalone `png.Image`.
+local function Sheet:slice_frame(col: integer, row: integer): png.Image
   const im = self.image
   const fw, fh = self.frame_w, self.frame_h
+  if col == 0 and row == 0 and im.width == fw and im.height == fh then
+    return png.Image { width = fw, height = fh, pixels = im.pixels, text = {} }
+  end
+  const w = strings.writer()
+  for y = 0, fh - 1 do
+    const start = ((row * fh + y) * im.width + col * fw) * 4
+    w:write(strings.sub(im.pixels, start + 1, start + fw * 4))
+  end
+  return png.Image { width = fw, height = fh, pixels = w:drain(), text = {} }
+end
+
+--- Every frame of the grid as its own image, row by row (frame `(column, row)` is number
+-- `row * columns + column + 1`), each with the sheet's anchor (`x`, `y` pairs in `anchors`).
+function Sheet:frames(anchors: {float}): {png.Image}
+  const total = self.columns * self.lines
+  if total > resample.MAX_FRAMES then
+    raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. resample.MAX_FRAMES
+  end
+  const out: {png.Image} = {}
   for row = 0, self.lines - 1 do
     for col = 0, self.columns - 1 do
-      local pixels = im.pixels
-      if self.columns > 1 or self.lines > 1 then
-        const w = strings.writer()
-        for y = 0, fh - 1 do
-          const start = ((row * fh + y) * im.width + col * fw) * 4
-          w:write(strings.sub(im.pixels, start + 1, start + fw * 4))
-        end
-        pixels = w:drain()
-      end
       const n = #out + 1
-      out[n] = png.Image { width = fw, height = fh, pixels = pixels, text = {} }
+      out[n] = self:slice_frame(col, row)
       anchors[2 * n - 1], anchors[2 * n] = self.anchor_x, self.anchor_y
     end
   end
   return out
 end
 
---- The frame number (see `frames`) of `facing` (1 .. 8): of the run animation at `time` seconds
--- while `moving`, else of the idle animation.
+--- Preflights, then slices/resamples (streaming one frame at a time when rescaling) and packs all
+-- frames into an `atlas.Layout` fitting within `limit`. Rejects demonstrably un-packable layouts
+-- (including frame counts above `resample.MAX_FRAMES`) before slicing any frames, while preserving
+-- legitimate downscales whose target fits even if unscaled source dimensions do not.
+function Sheet:pack(target_tile_w: float, limit: integer): atlas.Layout
+  const total = self.columns * self.lines
+  self.effective_scale = 1.0
+  self.rescaled = false
+  self.clamped = false
+  if total < 1 or total > resample.MAX_FRAMES then
+    raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. resample.MAX_FRAMES
+  end
+  if self.tile_size > 0.0 then
+    const nw, nh, eff_scale, ok = resample.plan_scale(self.frame_w, self.frame_h, total, self.tile_size,
+                                                      target_tile_w, limit)
+    if ok then
+      self.effective_scale = eff_scale
+      self.rescaled = true
+      if math.abs(eff_scale - 1.0) > 1.0e-4 then self.clamped = true end
+      if nw ~= self.frame_w or nh ~= self.frame_h then
+        const plan = resample.Plan(self.frame_w, self.frame_h, nw, nh)
+        const frames: {png.Image} = {}
+        const anchors: {float} = {}
+        const ax = self.anchor_x * (nw / (self.frame_w * 1.0))
+        const ay = self.anchor_y * (nh / (self.frame_h * 1.0))
+        for row = 0, self.lines - 1 do
+          for col = 0, self.columns - 1 do
+            const n = #frames + 1
+            frames[n] = plan:resize(self:slice_frame(col, row))
+            anchors[2 * n - 1], anchors[2 * n] = ax, ay
+          end
+        end
+        return atlas.pack(frames, anchors, limit)
+      end
+      const anchors: {float} = {}
+      const frames = self:frames(anchors)
+      return atlas.pack(frames, anchors, limit)
+    end
+    self.clamped = true
+  end
+  if not resample.fits_pack(self.frame_w, self.frame_h, total, limit) then
+    raise "isomap.sheet: " .. total .. " frames of " .. self.frame_w .. " x " .. self.frame_h
+          .. " do not fit in a " .. limit .. " x " .. limit .. " atlas"
+  end
+  const anchors: {float} = {}
+  const frames = self:frames(anchors)
+  return atlas.pack(frames, anchors, limit)
+end
+
+--- Draw-time scale multiplier per grid space (multiply by `max(token.width, token.height)`).
+-- Returns `effective_scale` when `tile_size` was applied by `pack`, else legacy `map_half_w / 64`.
+function Sheet:draw_scale(map_half_w: float): float
+  if self.rescaled then return self.effective_scale end
+  return map_half_w / 64.0
+end
+
+--- Whether the sheet defines a valid animation named `name`.
+function Sheet:has(name: string): boolean
+  return self.anims[name] ~= nil
+end
+
+--- The `Anim` descriptor for `name`, or nil if not defined.
+function Sheet:anim(name: string): Anim?
+  return self.anims[name]
+end
+
+--- Duration in seconds of one cycle of `name` (`count / fps`), or `0.0` if absent.
+function Sheet:duration(name: string): float
+  const a? = self.anims[name]
+  if a == nil then return 0.0 end
+  return a.count / a.fps
+end
+
+--- Frame rate of `name`, or `0.0` if absent.
+function Sheet:fps_of(name: string): float
+  const a? = self.anims[name]
+  if a == nil then return 0.0 end
+  return a.fps
+end
+
+--- Frame count of `name`, or `0` if absent.
+function Sheet:count_of(name: string): integer
+  const a? = self.anims[name]
+  if a == nil then return 0 end
+  return a.count
+end
+
+--- Whether animation `name` loops (`true` when absent).
+function Sheet:loops(name: string): boolean
+  const a? = self.anims[name]
+  if a == nil then return true end
+  return a.loop
+end
+
+--- The 1-based frame number (see `frames`) of animation `name` (falling back to `"idle"`),
+-- facing `facing` (`1 .. 8`), at `time` seconds. Non-looping animations clamp to their final
+-- frame; `reverse = true` plays from `count - 1` down to `0`.
+function Sheet:frame_of(name: string, facing: integer, time: float, reverse: boolean?): integer
+  local f = facing
+  if f < 1 or f > 8 then f = 4 end
+  local a? = self.anims[name]
+  if a == nil then a = self.anims["idle"] end
+  const anim = a or Anim { start = 0, count = 1, fps = 1.0, loop = true }
+  local t = 0.0
+  if is_finite(time) and time > 0.0 then
+    t = time
+  elseif time == time and time > 0.0 and not anim.loop then
+    -- +inf on a non-looping animation clamps cleanly to the end frame.
+    t = anim.count / anim.fps
+  end
+  local step = 0
+  if anim.loop then
+    step = (math.tointeger(math.floor(t * anim.fps)) or 0) % anim.count
+  else
+    const raw = t * anim.fps
+    if raw >= anim.count then
+      step = anim.count - 1
+    else
+      step = math.tointeger(math.floor(raw)) or 0
+      if step < 0 then step = 0 elseif step >= anim.count then step = anim.count - 1 end
+    end
+  end
+  if reverse == true then step = anim.count - 1 - step end
+  const col = anim.start + step
+  return self.rows[f] * self.columns + col + 1
+end
+
+--- Backward-compatible frame lookup: plays `"run"` while `moving`, else `"idle"`.
 function Sheet:frame(facing: integer, moving: boolean, time: float): integer
-  const row = self.rows[facing]
-  local col = self.idle_start + (math.tointeger(math.floor(time * self.idle_fps)) or 0) % self.idle_count
-  if moving then col = self.run_start + (math.tointeger(math.floor(time * self.run_fps)) or 0) % self.run_count end
-  return row * self.columns + col + 1
+  return self:frame_of(moving and "run" or "idle", facing, time, false)
 end

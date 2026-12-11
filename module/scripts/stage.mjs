@@ -1,6 +1,7 @@
 // The isometric stage: a canvas over Foundry's own, where the WebAssembly renderer draws the
 // viewed Scene. Mounted when an isometric Scene is drawn, torn down when the canvas is.
 import { Bridge } from "./bridge.mjs";
+import { IsomapHud } from "./hud.mjs";
 import { MODULE_ID } from "./scene.mjs";
 
 const WASM = new URL("../wasm/", import.meta.url);
@@ -77,10 +78,22 @@ export class Stage {
     this.element = null;
     this.instance = null;
     this.bridge = null;
+    this.hud = null;
     this.running = null;
+    /** Live Ctrl/Meta (1) | Shift (2) bitmask mirrored to Wasm even when canvas lacks focus. */
+    this.mods = 0;
+    /** Whether the left mouse button is currently held down on the stage. */
+    this.leftDown = false;
     /** The renderer's last word on each topic: phase, map, view, stats. */
     this.state = { phase: { state: "mounting" } };
     this.listeners = new AbortController();
+  }
+
+  /** Publishes modifier state changes (bit 0: Ctrl/Meta, bit 1: Shift) to the renderer. */
+  syncMods(mask) {
+    if (mask === this.mods) return;
+    this.mods = mask;
+    this.bridge?.send("mods", String(mask));
   }
 
   /**
@@ -136,9 +149,33 @@ export class Stage {
     element.addEventListener("pointerleave", () => this.bridge?.send("pointer", "leave"), { signal });
     element.addEventListener("pointerenter", () => this.bridge?.send("pointer", "enter"), { signal });
     element.addEventListener("dragover", event => event.preventDefault(), { signal });
-    // A key released while the page had no focus never says so: forget held keys.
-    window.addEventListener("blur", releaseKeys, { signal });
-    document.addEventListener("visibilitychange", releaseKeys, { signal });
+    // Mirror live Ctrl/Meta and Shift modifiers even when the CUI canvas is not focused.
+    const modsOf = event => ((event.ctrlKey || event.metaKey) ? 1 : 0) | (event.shiftKey ? 2 : 0);
+    const onMods = event => this.syncMods(modsOf(event));
+    const onPointerDown = event => {
+      if (event.button === 0) this.leftDown = true;
+      onMods(event);
+    };
+    const onPointerUp = event => {
+      if (event.button !== 0) return;
+      this.leftDown = false;
+      this.bridge?.send("mods", `up:${modsOf(event)}`);
+    };
+    const resetInput = () => {
+      releaseKeys();
+      this.leftDown = false;
+      this.syncMods(0);
+    };
+    window.addEventListener("keydown", onMods, { signal, capture: true });
+    window.addEventListener("keyup", onMods, { signal, capture: true });
+    window.addEventListener("pointerup", onPointerUp, { signal, capture: true });
+    window.addEventListener("pointercancel", () => { this.leftDown = false; }, { signal, capture: true });
+    element.addEventListener("pointerdown", onPointerDown, { signal, capture: true });
+    element.addEventListener("pointermove", onMods, { signal, capture: true });
+    element.addEventListener("wheel", onMods, { signal, capture: true });
+    // A key released while the page had no focus never says so: forget held keys and modifiers.
+    window.addEventListener("blur", resetInput, { signal });
+    document.addEventListener("visibilitychange", resetInput, { signal });
     element.addEventListener("drop", event => this.onDrop(event), { signal });
 
     try {
@@ -160,7 +197,11 @@ export class Stage {
     ]);
     const generated = [cui, panel, webgl, gpu, bridge]
       .map(m => m.createGenerated(roots, { allowAmbient: m.requestedGlobalAnchors }));
-    this.bridge = new Bridge(this.scene, (topic, payload) => this.onPublish(topic, payload));
+    this.hud = new IsomapHud(this, cfg => this.bridge?.templateConfig(cfg));
+    this.bridge = new Bridge(this.scene, (topic, payload) => this.onPublish(topic, payload), {
+      openTokenHud: id => this.hud?.toggle(id),
+      onHudRefresh: () => this.hud?.refresh(),
+    });
     const composed = cui.composeBindings(generated, this.bridge.bindings());
     const log = prefix => chunk => {
       const text = (typeof chunk === "string" ? chunk : decoder.decode(chunk)).replace(/\n$/, "");
@@ -192,6 +233,8 @@ export class Stage {
   async unmount() {
     this.listeners.abort();
     releaseKeys();
+    this.mods = 0;
+    this.leftDown = false;
     if (this.state.view) lastViews.set(this.scene.id, this.state.view);
     // What the user's Tokens explored since the last store is stored before the renderer goes.
     try {
@@ -201,6 +244,8 @@ export class Stage {
     }
     const instance = this.instance;
     this.instance = null;
+    this.hud?.dispose();
+    this.hud = null;
     this.bridge?.dispose();
     try {
       await instance?.dispose();
@@ -217,9 +262,17 @@ export class Stage {
     this.state[topic] = payload;
     if (topic === "stats") {
       this.updateCursor(payload);
+      this.hud?.setTool(payload.tool);
+    } else if (topic === "view") {
+      this.hud?.position();
     } else if (topic === "phase") {
-      if (payload.state === "ready") this.message(null);
-      else if (payload.state === "failed") this.state.phase.message = String(payload.message ?? "").replace(/^isomap: /, "");
+      if (payload.state === "ready") {
+        this.message(null);
+        if (this.hud) this.bridge?.templateConfig(this.hud.templateConfig);
+        if (this.mods) this.bridge?.send("mods", String(this.mods));
+      } else if (payload.state === "failed") {
+        this.state.phase.message = String(payload.message ?? "").replace(/^isomap: /, "");
+      }
     } else if (topic === "map") {
       this.fitScene(payload);
     }
@@ -244,15 +297,57 @@ export class Stage {
     const canvasElement = this.element?.querySelector("canvas");
     if (!canvasElement) return;
     let cursor = "";
+    const isTemplateTool = stats.tool === "templateCircle"
+      || stats.tool === "templateCone"
+      || stats.tool === "templateLine";
     if (stats.gesture === GESTURE_PANNING || stats.gesture === GESTURE_DRAGGING) cursor = "grabbing";
-    else if (stats.tool === "ruler" || stats.gesture === GESTURE_MEASURING) cursor = "crosshair";
-    else if (stats.hoverToken || stats.hoverDoor || stats.hoverTally) cursor = "pointer";
+    else if (stats.tool === "ruler" || isTemplateTool || stats.gesture === GESTURE_MEASURING || stats.gesture === GESTURE_TEMPLATE) cursor = "crosshair";
+    else if (stats.hoverToken || stats.hoverDoor || stats.hoverTally || stats.hoverTemplate) cursor = "pointer";
     canvasElement.dataset.cursor = cursor;
   }
 
   /** Shows the whole map again. */
   fitView() {
     this.bridge?.send("view", "fit");
+  }
+
+  /** Active tool in Foundry's token controls ("select" when another layer is active). */
+  activeTool() {
+    const controls = ui.controls;
+    return controls?.control?.name === "tokens" ? (controls.tool?.name ?? "select") : "select";
+  }
+
+  /**
+   * Handles Escape on an isometric Scene: closes Token HUD or cancels an active drag,
+   * measurement, template tool, or cut buffer without letting Foundry's `core.dismiss` open the
+   * Main Menu or release tokens. Returns false when Foundry's native modals/dismiss should run.
+   */
+  dismiss() {
+    if (!this.bridge) return false;
+    if (ui.menu?.rendered || ui.context?.element || foundry.nue?.Tour?.tourInProgress) return false;
+    if (this.hud?.tokenId) {
+      this.hud.close();
+      return true;
+    }
+    const hasOpenWindow = Object.keys(ui.windows ?? {}).length > 0
+      || [...foundry.applications.instances.values()].some(app =>
+        app.rendered && app.hasFrame && !(app instanceof foundry.applications.apps.av.CameraPopout));
+    if (hasOpenWindow) return false;
+    const stats = this.state.stats;
+    const tool = this.activeTool();
+    const isTemplateTool = tool === "templateCircle" || tool === "templateCone" || tool === "templateLine";
+    const inGesture = Boolean(stats) && (
+      stats.gesture === GESTURE_DRAGGING
+      || stats.gesture === GESTURE_MEASURING
+      || stats.gesture === GESTURE_TEMPLATE
+      || (this.leftDown && (stats.gesture === GESTURE_PRESSED || isTemplateTool || tool === "ruler"))
+    );
+    const hasPath = (stats?.pathPoints ?? 0) > 0;
+    const hasCut = (stats?.cutCount ?? 0) > 0;
+    if (!inGesture && !hasPath && !hasCut && !isTemplateTool) return false;
+    this.bridge.cancel("escape");
+    if (isTemplateTool) ui.controls.activate({ control: "tokens", tool: "select" });
+    return true;
   }
 
   /** The cell coordinates (fractional; cell centers are integers) under client point (x, y). */
@@ -297,9 +392,11 @@ export class Stage {
 }
 
 // The renderer's gestures (src/main/main.titan).
+const GESTURE_PRESSED = 1;
 const GESTURE_PANNING = 2;
 const GESTURE_DRAGGING = 3;
 const GESTURE_MEASURING = 4;
+const GESTURE_TEMPLATE = 5;
 
 // Keyboard steps: the keys Foundry moves Tokens and pans with step along the map's axes.
 const held = new Set();
@@ -365,7 +462,14 @@ export function onMoveKey(direction, context) {
   if (context.repeat && held.has(direction)) return true;
   held.add(direction);
   tapped.add(direction);
-  // Wait a moment for a second key (a diagonal).
-  if (stepTimer === null) stepTimer = setTimeout(step, Math.max(50, 125 - (Date.now() - lastStep)));
+  // A diagonal chord (two orthogonal keys or a numpad diagonal) fires promptly; a single cardinal
+  // press waits 100 ms so a staggered second key forms a clean diagonal step.
+  const [dx, dy] = stepOf(new Set([...held, ...tapped]));
+  if (dx !== 0 && dy !== 0) {
+    clearTimeout(stepTimer);
+    stepTimer = setTimeout(step, Math.max(0, 60 - (Date.now() - lastStep)));
+  } else if (stepTimer === null) {
+    stepTimer = setTimeout(step, Math.max(100, 125 - (Date.now() - lastStep)));
+  }
   return true;
 }

@@ -1,5 +1,6 @@
 --- Contributor of `main`: what a frame shows (whose sightlines apply, which tokens show and how),
--- the picture, and what CUI draws over it.
+-- the picture, and what CUI draws over it (spell templates with pixel-exact MODE_SIGHT clipping,
+-- status-effect icons, movement tallies, drag/ruler paths, hover hints).
 
 -- A display-space level (0 .. 1) as linear light.
 local function linear(v: float): float
@@ -60,6 +61,13 @@ local function is_loss(e: value): boolean
   return false
 end
 
+-- `sc:sheet`, or 0 and what it raised when the GPU refuses it (too big, out of memory, lost).
+local function upload_sheet(sc: renderer.Renderer, key: string, l: atlas.Layout): (integer, value)
+  return sc:sheet(key, l), nil
+catch
+  return 0, error
+end
+
 -- The spritesheet texture of token `t` on renderer `sc`, or 0 (a pawn) while it loads, when it
 -- failed, or when its upload fails (then once noticed). A lost context is raised: the sheet is
 -- uploaded again to the next device.
@@ -79,39 +87,177 @@ local function View:sheet_texture(sc: renderer.Renderer, t: state.Token): (integ
   return texture, entry
 end
 
--- `sc:sheet`, or 0 and what it raised when the GPU refuses it (too big, out of memory, lost).
-local function upload_sheet(sc: renderer.Renderer, key: string, l: atlas.Layout): (integer, value)
-  return sc:sheet(key, l), nil
-catch
-  return 0, error
+-- Lazily generates and uploads the bloodsplat atlas for `tier` (`1 .. 3`) on renderer `sc`.
+local function View:blood_texture(sc: renderer.Renderer, tier: integer): (integer, atlas.Layout?)
+  local layout: atlas.Layout
+  const cached? = self.blood_layouts[tier]
+  if cached ~= nil then
+    layout = cached
+  else
+    local limit = 8192
+    const dev? = self.host:device()
+    if dev ~= nil then limit = math.min(limit, dev:limits().max_texture_size) end
+    layout = bloodsplat.layout(tier, limit)
+    self.blood_layouts[tier] = layout
+  end
+  const texture, e = upload_sheet(sc, bloodsplat.texture_key(tier), layout)
+  if texture == 0 then
+    if is_loss(e) then raise e end
+    return 0, nil
+  end
+  return texture, layout
+end
+
+local function has_status(t: state.Token, id: string): boolean
+  const statuses = t.statuses
+  for i = 1, #statuses do
+    if statuses[i] == id then return true end
+  end
+  return false
+end
+
+-- Selects the idle animation name for a non-dead, non-moving, non-teleporting token:
+-- unconscious > prone > stun/stunned (preserving exact custom keys) > any matching active status >
+-- flying idle > idle.
+local function sheet_idle_anim(s: sheets.Sheet, t: state.Token): string
+  if has_status(t, "unconscious") and s:has("unconscious") then return "unconscious" end
+  if has_status(t, "prone") and s:has("prone") then return "prone" end
+  if has_status(t, "stun") then
+    if s:has("stun") then return "stun" end
+    if s:has("stunned") then return "stunned" end
+  end
+  if has_status(t, "stunned") then
+    if s:has("stunned") then return "stunned" end
+    if s:has("stun") then return "stun" end
+  end
+  const statuses = t.statuses
+  for i = 1, #statuses do
+    if s:has(statuses[i]) then return statuses[i] end
+  end
+  if t.movement_action == "fly" then
+    if s:has("fly_idle") then return "fly_idle" end
+    if s:has("fly") then return "fly" end
+  end
+  return "idle"
+end
+
+-- Schedules a redraw wakeup at the next frame boundary for ambient looping or non-looping
+-- idle/condition/fly animations without setting `self.animating = true` (keeps `settle()` fast).
+local function View:note_ambient_anim(s: sheets.Sheet, name: string, elapsed: float)
+  if self.still then return end
+  const count = s:count_of(name)
+  if count <= 1 then return end
+  const fps = s:fps_of(name)
+  if fps <= 0.0 then return end
+  if not s:loops(name) then
+    const last_frame_time = (count - 1) / fps
+    if elapsed >= last_frame_time then return end
+  end
+  const frame_dur = 1.0 / fps
+  const next_idx = math.floor(elapsed * fps) + 1.0
+  const rem = next_idx * frame_dur - elapsed
+  const interval = clamp(rem + 0.002, 1.0 / 60.0, 0.5)
+  if self.ambient_wakeup <= 0.0 or interval < self.ambient_wakeup then
+    self.ambient_wakeup = interval
+  end
 end
 
 -- The figure of token `t` (actor `a`) on renderer `sc`.
 local function View:figure_of(sc: renderer.Renderer, t: state.Token, a: Actor): renderer.Figure
   const map = self.map
-  const scale = math.max(t.width, t.height) * map.half_w / 64.0
   const cr, cg, cb = pawn.color(pawn.disposition_index(t.disposition))
+  local base_alpha = t.hidden and 0.5 or 1.0
+  if self:is_cut(t.id) then base_alpha = base_alpha * 0.65 end
+
+  -- 1. Dead condition -> integrated animated ground bloodsplat.
+  if t.dead then
+    a.idle_anim = ""
+    const tier = bloodsplat.tier_of(t.width, t.height)
+    const btex, bl? = self:blood_texture(sc, tier)
+    if btex ~= 0 and bl ~= nil then
+      const variant = bloodsplat.variant_of(t.id)
+      const bsprite = bloodsplat.frame_of(variant, a.dead_t, a.dead_settled)
+      const bsp = bl.sprites[bsprite]
+      const bscale = bloodsplat.draw_scale(tier, t.width, t.height, map.half_w)
+      return renderer.Figure {
+        x = a.x, y = a.y, lift = self:lift_of(t), texture = btex, sprite = bsprite,
+        u0 = bsp.u0, v0 = bsp.v0, u1 = bsp.u1, v1 = bsp.v1,
+        w = bsp.w * bscale, h = bsp.h * bscale, ox = bsp.ox * bscale, oy = bsp.oy * bscale,
+        alpha = base_alpha, unlit = self.mode == renderer.MODE_BLANK,
+        selected = false, ring = t.controlled and math.max(t.width, t.height) or 0.0,
+        r = cr, g = cg, b = cb, ground = true }
+    end
+  end
+
+  -- 2. Living token (spritesheet or placeholder pawn), with extended animations & teleport.
   const texture, entry? = self:sheet_texture(sc, t)
   local sprite = self:pawn_sprite(t, a.facing)
   local l = self.layout
+  local scale = math.max(t.width, t.height) * map.half_w / 64.0
+  local use_tp_fallback = a.tp_phase ~= 0
+
   if entry ~= nil then
     const s? = entry.sheet
     const sl? = entry.layout
     if s ~= nil and sl ~= nil then
-      sprite = s:frame(a.facing, a.moving, a.moving and a.walked or self.time)
       l = sl
+      scale = math.max(t.width, t.height) * s:draw_scale(map.half_w)
+      if a.tp_phase ~= 0 then
+        a.idle_anim = ""
+        if s:has("teleport") then
+          sprite = s:frame_of("teleport", a.facing, a.tp_time, a.tp_phase == 2)
+          use_tp_fallback = false
+        else
+          sprite = s:frame_of("idle", a.facing, self.still and 0.0 or self.ambient_time, false)
+        end
+      elseif a.moving then
+        a.idle_anim = ""
+        local anim = a.move_anim
+        if not s:has(anim) then anim = "run" end
+        sprite = s:frame_of(anim, a.facing, a.walked, false)
+      else
+        const idle_name = sheet_idle_anim(s, t)
+        if a.idle_anim ~= idle_name or a.idle_sheet ~= t.sheet then
+          a.idle_anim = idle_name
+          a.idle_sheet = t.sheet
+          a.idle_start = self.ambient_time
+        end
+        const elapsed = self.still and 0.0 or math.max(0.0, self.ambient_time - a.idle_start)
+        sprite = s:frame_of(idle_name, a.facing, elapsed, false)
+        self:note_ambient_anim(s, idle_name, elapsed)
+      end
     end
   end
+
   const sp = l.sprites[sprite]
+  local w = sp.w * scale
+  local h = sp.h * scale
+  local ox = sp.ox * scale
+  local oy = sp.oy * scale
+  local alpha = base_alpha
+
+  -- Smooth vanish/materialize fallback when teleporting without a spritesheet "teleport" anim.
+  if use_tp_fallback then
+    const u = clamp(a.tp_time / math.max(a.tp_dur, 0.01), 0.0, 1.0)
+    const k = (a.tp_phase == 1) and (1.0 - u) or u
+    const sx = 0.3 + 0.7 * k
+    const sy = 1.0 + 0.25 * (1.0 - k)
+    alpha = base_alpha * k
+    w = w * sx
+    h = h * sy
+    ox = ox * sx
+    oy = oy * sy
+  end
+
   return renderer.Figure {
-    x = a.x, y = a.y, lift = self:lift_of(t), texture = texture, sprite = sprite, u0 = sp.u0, v0 = sp.v0, u1 = sp.u1,
-    v1 = sp.v1, w = sp.w * scale, h = sp.h * scale, ox = sp.ox * scale, oy = sp.oy * scale,
-    alpha = t.hidden and 0.5 or 1.0, unlit = self.mode == renderer.MODE_BLANK, selected = t.controlled,
-    ring = t.controlled and math.max(t.width, t.height) or 0.0, r = cr, g = cg, b = cb }
+    x = a.x, y = a.y, lift = self:lift_of(t), texture = texture, sprite = sprite,
+    u0 = sp.u0, v0 = sp.v0, u1 = sp.u1, v1 = sp.v1, w = w, h = h, ox = ox, oy = oy,
+    alpha = alpha, unlit = self.mode == renderer.MODE_BLANK, selected = t.controlled,
+    ring = t.controlled and math.max(t.width, t.height) or 0.0, r = cr, g = cg, b = cb, ground = false }
 end
 
--- Whether the user sees token `t` now.
-local function View:shows(t: state.Token): boolean
+-- Whether the user sees token `t` standing at ground point `(gx, gy)` now.
+local function View:shows_at(t: state.Token, gx: float, gy: float): boolean
   const snap = self.snap
   if t.hidden and not snap.is_gm then return false end
   if t.controlled then return true end
@@ -120,7 +266,6 @@ local function View:shows(t: state.Token): boolean
     return t.owner
   end
   if self.mode == renderer.MODE_SIGHT then
-    const gx, gy = self:token_ground(t)
     return self.light:sees_area(self.map, gx, gy, t.width, t.height, snap.global_light)
   end
   return true
@@ -130,6 +275,7 @@ end
 local function View:compose(sc: renderer.Renderer): (float, float, float)
   const snap = self.snap
   const map = self.map
+  self.ambient_wakeup = 0.0
   const viewers = self:viewers_of()
   self.light:update(map, viewers)
   local mode = renderer.MODE_FULL
@@ -148,9 +294,15 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
     const a? = self.actors[t.id]
-    if a ~= nil and self:shows(t) then
-      figures[#figures + 1] = self:figure_of(sc, t, a)
-      ids[#figures] = t.id
+    if a ~= nil then
+      -- During teleport playback, test visibility at active visual (a.x, a.y) so fog boundaries
+      -- never leak origin or destination prematurely.
+      local vis_x, vis_y = self:token_ground(t)
+      if a.tp_phase ~= 0 then vis_x, vis_y = a.x, a.y end
+      if self:shows_at(t, vis_x, vis_y) then
+        figures[#figures + 1] = self:figure_of(sc, t, a)
+        ids[#figures] = t.id
+      end
     end
   end
   -- The lightmap's base: the global light; else what the darkness level leaves (none where only
@@ -189,7 +341,7 @@ local function View:draw_into(target: gpu.Target, dev: gpu.Device, dt: float)
             remembered)
 end
 
--- Draws the picture on `dev` into the viewport's target, `pw` x `pw` pixels. Returns whether
+-- Draws the picture on `dev` into the viewport's target, `pw` x `ph` pixels. Returns whether
 -- it drew (false: no target now), and what it raised.
 local function try_draw(v: View, dev: gpu.Device, pw: integer, ph: integer, dt: float): (boolean, value)
   const target? = v.view:target_for(pw, ph)
@@ -204,10 +356,7 @@ end
 local const LOSS_RETRY: float = 0.1
 
 -- Draws the picture into the viewport's target, sized to the canvas in pixels (at most what the
--- device allows per side; the picture keeps the canvas's proportions in points). When the
--- context is lost, also halfway through, the GPU objects are let go and a later frame draws on
--- the host's next device; the Scene, its assets and the explored ground stay. Returns whether
--- to draw again.
+-- device allows per side; the picture keeps the canvas's proportions in points).
 local function View:render_frame(w: float, h: float, dt: float): boolean
   const dev? = self.host:device()
   if dev == nil then return false end
@@ -232,11 +381,69 @@ local const WHITE: cui.Color = cui.rgba(0xffffffff)
 local const INK: cui.Color = cui.rgba(0x0b0c10d8)
 local const GOOD: cui.Color = cui.rgba(0x8fe3a2ff)
 local const BAD: cui.Color = cui.rgba(0xff6b5eff)
+local const TELEPORT_COLOR: cui.Color = cui.rgba(0xb48cffff)
 local const HOVER: cui.Color = cui.rgba(0xffffff66)
 local const DOOR_COLOR: cui.Color = cui.rgba(0xffd27aff)
 local const TALLY_COLOR: cui.Color = cui.rgba(0x9bd4ffff)
 local const TALLY_HOVER: cui.Color = cui.rgba(0xe0f2ffff)
+local const ICON_BG: cui.Color = cui.rgba(0x0b0c10cc)
+local const ICON_BORDER: cui.Color = cui.rgba(0xffffff44)
 local const PILL_PAD: float = 9.0
+
+local function color_with_alpha(rgba: integer, alpha: integer): cui.Color
+  return cui.rgba((rgba & 0xffffff00) | (alpha & 0xff))
+end
+
+local function pill_text_color(rgba: integer, hovered: boolean): cui.Color
+  if hovered then return WHITE end
+  const r = (((rgba >> 24) & 0xff) * 55 + 255 * 45) // 100
+  const g = (((rgba >> 16) & 0xff) * 55 + 255 * 45) // 100
+  const b = (((rgba >> 8) & 0xff) * 55 + 255 * 45) // 100
+  return cui.rgba((r << 24) | (g << 16) | (b << 8) | 0xff)
+end
+
+-- Leaf helper for context-loss-safe CUI icon image creation.
+local function create_icon_image(ui: cui.Context, rgba: string): draw.Image?
+  return draw.create_image(ui, ICON_SIZE, ICON_SIZE, rgba)
+catch
+  return nil
+end
+
+-- Prepares CUI textures for loaded status-effect icons OUTSIDE the `paint` callback
+-- (`draw.create_image` and `Image:close` raise `callback.reentry` inside `paint`).
+local function View:prepare_icons(ui: cui.Context)
+  local retry = false
+  for _, entry in iteration.pairs(self.icon_cache) do
+    if not entry.failed and not entry.loading then
+      const existing? = entry.img
+      if existing ~= nil and (existing:is_lost() or existing:is_closed()) then
+        if not existing:is_closed() then existing:close() end
+        entry.img = nil
+      end
+      if entry.img == nil then
+        const rgba? = entry.rgba
+        if rgba ~= nil then
+          const made? = create_icon_image(ui, rgba)
+          if made ~= nil then
+            entry.img = made
+          else
+            retry = true
+          end
+        end
+      end
+    end
+  end
+  if retry and not ui:is_closed() then ui:request_wakeup(LOSS_RETRY) end
+end
+
+-- Purely read-only lookup of a prepared status-effect icon texture, safe inside `overlay()`/`paint`.
+local function View:icon_image(url: string): draw.Image?
+  const entry? = self.icon_cache[url]
+  if entry == nil or entry.failed or entry.loading then return nil end
+  const existing? = entry.img
+  if existing == nil or existing:is_lost() or existing:is_closed() then return nil end
+  return existing
+end
 
 -- A label on a dark pill centered at (x, y), returning its screen bounds (x0, y0, x1, y1).
 local function label_box(ui: cui.Context, d: draw.DrawList, x: float, y: float, text: string, color: cui.Color,
@@ -252,6 +459,7 @@ end
 local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text: string, color: cui.Color, size: float)
   label_box(ui, d, x, y, text, color, size)
 end
+
 -- The outline of cell (x, y) on its floor.
 local function View:diamond(d: draw.DrawList, x: integer, y: integer, color: cui.Color, thickness: float)
   const m = self.map
@@ -267,11 +475,453 @@ local function View:diamond(d: draw.DrawList, x: integer, y: integer, color: cui
   d:polyline({ p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }, thickness, color, true)
 end
 
+-- Filled diamond of cell (x, y) on its floor.
+local function View:fill_diamond(d: draw.DrawList, x: integer, y: integer, color: cui.Color)
+  const m = self.map
+  const lift = m:floor_lift(x, y)
+  const ax, ay = m:iso(x - 0.5, y - 0.5)
+  const bx, by = m:iso(x + 0.5, y - 0.5)
+  const cx, cy = m:iso(x + 0.5, y + 0.5)
+  const ex, ey = m:iso(x - 0.5, y + 0.5)
+  const p1x, p1y = self:canvas_point(ax, ay - lift)
+  const p2x, p2y = self:canvas_point(bx, by - lift)
+  const p3x, p3y = self:canvas_point(cx, cy - lift)
+  const p4x, p4y = self:canvas_point(ex, ey - lift)
+  d:polygon({ p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }, color)
+end
+
 -- The canvas point of ground point (x, y) on its floor.
 local function View:floor_point(x: float, y: float): (float, float)
   const cx, cy = model.cell_of(x, y)
   const px, py = self.map:iso(x, y)
   return self:canvas_point(px, py - self.map:floor_lift(cx, cy))
+end
+
+-- Whether cell `(cx, cy)` lies inside a spell area template (`circle`, `cone`, or `line`).
+-- Shared between `draw.titan` (overlay + fog clipping) and `input.titan` (right-click delete).
+local function template_covers_cell(kind: string, ox: float, oy: float, dist: float, angle: float, width: float,
+                                    rot: float, cx: integer, cy: integer): boolean
+  const dx = cx * 1.0 - ox
+  const dy = cy * 1.0 - oy
+  if kind == "circle" then
+    const r = dist + 1.0e-5
+    return dx * dx + dy * dy <= r * r
+  end
+  if kind == "cone" then
+    const d2 = dx * dx + dy * dy
+    const r = dist + 1.0e-5
+    if d2 > r * r then return false end
+    if d2 < 1.0e-6 then return true end
+    if angle >= 360.0 then return true end
+    const ux, uy = direction_of(rot)
+    const cos_half = math.cos(angle * 0.5 * math.pi / 180.0)
+    return (dx * ux + dy * uy) / math.sqrt(d2) >= cos_half - 1.0e-5
+  end
+  if kind == "line" then
+    const ux, uy = direction_of(rot)
+    const px, py = -uy, ux
+    const along = dx * ux + dy * uy
+    const across = math.abs(dx * px + dy * py)
+    return along >= -1.0e-5 and along <= dist + 1.0e-5 and across <= width * 0.5 + 1.0e-5
+  end
+  return false
+end
+
+-- Viewport ground cell bounds `[x0 .. x1] x [y0 .. y1]`, clamped to `[0 .. cols - 1] x [0 .. rows - 1]`.
+local function View:viewport_cell_bounds(w: float, h: float): (integer, integer, integer, integer)
+  const m = self.map
+  const p1x, p1y = self:iso_point(0.0, 0.0)
+  const p2x, p2y = self:iso_point(w, 0.0)
+  const p3x, p3y = self:iso_point(w, h)
+  const p4x, p4y = self:iso_point(0.0, h)
+  const g1x, g1y = m:ground(p1x, p1y)
+  const g2x, g2y = m:ground(p2x, p2y)
+  const g3x, g3y = m:ground(p3x, p3y)
+  const g4x, g4y = m:ground(p4x, p4y)
+  const min_gx = math.min(math.min(g1x, g2x), math.min(g3x, g4x))
+  const max_gx = math.max(math.max(g1x, g2x), math.max(g3x, g4x))
+  const min_gy = math.min(math.min(g1y, g2y), math.min(g3y, g4y))
+  const max_gy = math.max(math.max(g1y, g2y), math.max(g3y, g4y))
+  const x0 = math.max(0, (math.tointeger(math.floor(min_gx)) or 0) - 2)
+  const x1 = math.min(m.cols - 1, (math.tointeger(math.ceil(max_gx)) or 0) + 2)
+  const y0 = math.max(0, (math.tointeger(math.floor(min_gy)) or 0) - 2)
+  const y1 = math.min(m.rows - 1, (math.tointeger(math.ceil(max_gy)) or 0) + 2)
+  return x0, y0, x1, y1
+end
+
+-- 2D cross product `(b - a) x (c - a)` for convex quad validation and point-in-quad tests.
+local function cross2(ax: float, ay: float, bx: float, by: float, cx: float, cy: float): float
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+end
+
+-- Whether ground point `(px, py)` lies inside clockwise convex quad `(c0, c1, c2, c3)`.
+local function point_in_quad(px: float, py: float, c0x: float, c0y: float, c1x: float, c1y: float,
+                             c2x: float, c2y: float, c3x: float, c3y: float): boolean
+  return cross2(c0x, c0y, c1x, c1y, px, py) >= 0.0
+     and cross2(c1x, c1y, c2x, c2y, px, py) >= 0.0
+     and cross2(c2x, c2y, c3x, c3y, px, py) >= 0.0
+     and cross2(c3x, c3y, c0x, c0y, px, py) >= 0.0
+end
+
+-- Perpendicular screen width (canvas points) across one cell diamond edge-to-opposite-edge.
+local function View:sight_perp_cell(): float
+  const m = self.map
+  return (2.0 * m.half_w * m.half_h * self.zoom) / math.sqrt(m.half_w * m.half_w + m.half_h * m.half_h)
+end
+
+-- Cell-unit inward fog margin guaranteeing >= 2.5 screen points clearance from any unknown neighbor.
+local function View:sight_fog_inset(): float
+  return 2.5 / math.max(self:sight_perp_cell(), 1.0e-3)
+end
+
+-- Computes the strictly convex inset quad `(c0..c3)` inside known cell `(cx, cy)` keeping at least
+-- `fog_inset` cells (>= 2.5 screen points) away from every unknown orthogonal and diagonal neighbor.
+-- Returns `ok = false` when the cell is too small at the current zoom to render without fog bleed.
+local function View:sight_cell_quad(cx: integer, cy: integer,
+                                    fog_inset: float): (boolean, float, float, float, float, float, float, float, float)
+  const kn_n = self:knows_cell(cx, cy - 1)
+  const kn_e = self:knows_cell(cx + 1, cy)
+  const kn_s = self:knows_cell(cx, cy + 1)
+  const kn_w = self:knows_cell(cx - 1, cy)
+  const x_lo = cx - 0.5 + (kn_w and 0.0 or fog_inset)
+  const x_hi = cx + 0.5 - (kn_e and 0.0 or fog_inset)
+  const y_lo = cy - 0.5 + (kn_n and 0.0 or fog_inset)
+  const y_hi = cy + 0.5 - (kn_s and 0.0 or fog_inset)
+  if x_hi <= x_lo or y_hi <= y_lo then
+    return false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+  end
+  local c0x, c0y = x_lo, y_lo
+  if kn_w and kn_n and not self:knows_cell(cx - 1, cy - 1) then c0x, c0y = c0x + fog_inset, c0y + fog_inset end
+  local c1x, c1y = x_hi, y_lo
+  if kn_e and kn_n and not self:knows_cell(cx + 1, cy - 1) then c1x, c1y = c1x - fog_inset, c1y + fog_inset end
+  local c2x, c2y = x_hi, y_hi
+  if kn_e and kn_s and not self:knows_cell(cx + 1, cy + 1) then c2x, c2y = c2x - fog_inset, c2y - fog_inset end
+  local c3x, c3y = x_lo, y_hi
+  if kn_w and kn_s and not self:knows_cell(cx - 1, cy + 1) then c3x, c3y = c3x + fog_inset, c3y - fog_inset end
+  if c0x > x_hi or c0y > y_hi or c1x < x_lo or c1y > y_hi or c2x < x_lo or c2y < y_lo or c3x > x_hi or c3y < y_lo then
+    return false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+  end
+  if cross2(c0x, c0y, c1x, c1y, c2x, c2y) <= 1.0e-6 or cross2(c1x, c1y, c2x, c2y, c3x, c3y) <= 1.0e-6
+     or cross2(c2x, c2y, c3x, c3y, c0x, c0y) <= 1.0e-6 or cross2(c3x, c3y, c0x, c0y, c1x, c1y) <= 1.0e-6 then
+    return false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+  end
+  return true, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y
+end
+
+-- Exact 2D SAT check: whether every cell diamond intersecting iso-plane rect `[ix0, ix1] x [iy0 + lift, iy1 + lift]`
+-- is known (when `only_lift` is true, tests raised cells matching `lift`). Suppresses conservatively if > 64 cells wide.
+local function View:iso_rect_known_at_lift(ix0: float, iy0: float, ix1: float, iy1: float, lift: float,
+                                           only_lift: boolean): boolean
+  const m = self.map
+  const hw, hh = m.half_w, m.half_h
+  const jy0, jy1 = iy0 + lift, iy1 + lift
+  const gmin_x = (ix0 / hw + jy0 / hh) * 0.5
+  const gmax_x = (ix1 / hw + jy1 / hh) * 0.5
+  const gmin_y = (jy0 / hh - ix1 / hw) * 0.5
+  const gmax_y = (jy1 / hh - ix0 / hw) * 0.5
+  const cx0 = math.tointeger(math.ceil(gmin_x - 0.5)) or 0
+  const cx1 = math.tointeger(math.floor(gmax_x + 0.5)) or -1
+  const cy0 = math.tointeger(math.ceil(gmin_y - 0.5)) or 0
+  const cy1 = math.tointeger(math.floor(gmax_y + 0.5)) or -1
+  if cx1 < cx0 or cy1 < cy0 then return not only_lift and false or true end
+  if cx1 - cx0 >= 64 or cy1 - cy0 >= 64 then return false end
+  for cy = cy0, cy1 do
+    for cx = cx0, cx1 do
+      const dcx = (cx - cy) * hw
+      const dcy = (cx + cy) * hh
+      if ix0 <= dcx + hw and ix1 >= dcx - hw and jy0 <= dcy + hh and jy1 >= dcy - hh then
+        if only_lift then
+          if m:floor_lift(cx, cy) == lift and not self:knows_cell(cx, cy) then return false end
+        else
+          if not self:knows_cell(cx, cy) then return false end
+        end
+      end
+    end
+  end
+  return true
+end
+
+-- Conservatively tests ALL ground cells intersecting screen rect `[x0, x1] x [y0, y1]` (padded 2 px
+-- outward for AA/border safety) so pills at any zoom can never bridge an unseen hole or fog edge.
+local function View:screen_rect_known(x0: float, y0: float, x1: float, y1: float): boolean
+  const ix0, iy0 = self:iso_point(x0 - 2.0, y0 - 2.0)
+  const ix1, iy1 = self:iso_point(x1 + 2.0, y1 + 2.0)
+  if not self:iso_rect_known_at_lift(ix0, iy0, ix1, iy1, 0.0, false) then return false end
+  const levels = self.floor_lifts
+  for k = 1, #levels do
+    if not self:iso_rect_known_at_lift(ix0, iy0, ix1, iy1, levels[k], true) then return false end
+  end
+  return true
+end
+
+-- Draws a smooth ground-plane template shape in `MODE_FULL` (never called in `MODE_SIGHT`).
+local function View:draw_template_full_shape(d: draw.DrawList, kind: string, ox: float, oy: float, dist: float,
+                                             angle: float, width: float, rot: float, fill: cui.Color,
+                                             stroke: cui.Color)
+  if kind == "circle" then
+    const pts: {float} = {}
+    const segs = 48
+    for i = 0, segs - 1 do
+      const a = (i * 2.0 * math.pi) / segs
+      const sx, sy = self:floor_point(ox + dist * math.cos(a), oy + dist * math.sin(a))
+      pts[2 * i + 1], pts[2 * i + 2] = sx, sy
+    end
+    d:polygon(pts, fill)
+    d:polyline(pts, 2.0, stroke, true)
+  elseif kind == "cone" then
+    const segs = 24
+    const ax, ay = self:floor_point(ox, oy)
+    const half = angle * 0.5
+    const arc_x: {float} = {}
+    const arc_y: {float} = {}
+    for i = 0, segs do
+      const deg = rot - half + (angle * i) / segs
+      const ux, uy = direction_of(deg)
+      const sx, sy = self:floor_point(ox + ux * dist, oy + uy * dist)
+      arc_x[i + 1], arc_y[i + 1] = sx, sy
+    end
+    const outline: {float} = { ax, ay }
+    for i = 1, segs + 1 do
+      outline[#outline + 1] = arc_x[i]
+      outline[#outline + 1] = arc_y[i]
+    end
+    if angle <= 180.0 then
+      d:polygon(outline, fill)
+    else
+      -- `DrawList:polygon` requires convex polygons: fan wide cones (> 180 deg) from apex.
+      for i = 1, segs do
+        d:polygon({ ax, ay, arc_x[i], arc_y[i], arc_x[i + 1], arc_y[i + 1] }, fill)
+      end
+    end
+    d:polyline(outline, 2.0, stroke, true)
+  elseif kind == "line" then
+    const ux, uy = direction_of(rot)
+    const px, py = -uy * width * 0.5, ux * width * 0.5
+    const p1x, p1y = self:floor_point(ox - px, oy - py)
+    const p2x, p2y = self:floor_point(ox + ux * dist - px, oy + uy * dist - py)
+    const p3x, p3y = self:floor_point(ox + ux * dist + px, oy + uy * dist + py)
+    const p4x, p4y = self:floor_point(ox + px, oy + py)
+    const pts: {float} = { p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }
+    d:polygon(pts, fill)
+    d:polyline(pts, 2.0, stroke, true)
+  end
+end
+
+-- Draws one spell template (placed or live preview), honoring `MODE_FULL` vs strict pixel-exact
+-- `MODE_SIGHT` fog clipping (never drawing unclipped polygons or leaking AA strokes over fog).
+local function View:draw_template(ui: cui.Context, d: draw.DrawList, id: string, kind: string, ox: float, oy: float,
+                                  dist: float, angle: float, width: float, rot: float, rgba: integer,
+                                  removable: boolean, label_text: string, vx0: integer, vy0: integer, vx1: integer,
+                                  vy1: integer)
+  const pad = dist + width * 0.5 + 1.0
+  const x0 = math.max(vx0, math.tointeger(math.floor(ox - pad)) or vx0)
+  const x1 = math.min(vx1, math.tointeger(math.ceil(ox + pad)) or vx1)
+  const y0 = math.max(vy0, math.tointeger(math.floor(oy - pad)) or vy0)
+  const y1 = math.min(vy1, math.tointeger(math.ceil(oy + pad)) or vy1)
+  const stroke = color_with_alpha(rgba, 0xd8)
+  const pill_col = pill_text_color(rgba, id ~= "" and self.hover_template == id)
+  const text = removable and (label_text .. " ×") or label_text
+
+  if self.mode == renderer.MODE_FULL then
+    const cell_fill = color_with_alpha(rgba, 0x28)
+    const shape_fill = color_with_alpha(rgba, 0x38)
+    for cy = y0, y1 do
+      for cx = x0, x1 do
+        if self.map:is_floor(cx, cy) and template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy) then
+          self:fill_diamond(d, cx, cy, cell_fill)
+        end
+      end
+    end
+    self:draw_template_full_shape(d, kind, ox, oy, dist, angle, width, rot, shape_fill, stroke)
+    if text ~= "" then
+      const lx, ly = self:floor_point(ox, oy)
+      const px0, py0, px1, py1 = label_box(ui, d, lx, ly, text, pill_col, 13.0)
+      if removable and id ~= "" then
+        self.template_pills[#self.template_pills + 1] = PillBox { id = id, x0 = px0, y0 = py0, x1 = px1, y1 = py1 }
+      end
+    end
+    return
+  end
+
+  -- MODE_SIGHT: strictly render ONLY clipped known-cell geometry keeping true pixel margins
+  -- (`>= 2.5` px for fills, `>= 4.0` px for stroke endpoints/caps) away from every unknown
+  -- orthogonal/diagonal neighbor, omitting unsafe fills/strokes at low zoom (zero pixel bleed).
+  const m = self.map
+  const cell_fill = color_with_alpha(rgba, 0x48)
+  const perp = math.max(self:sight_perp_cell(), 1.0e-3)
+  const fog_inset = 2.5 / perp
+  const stroke_inset = 1.5 / perp
+  const stroke_margin = 4.0 / perp
+
+  const known_x: {integer} = {}
+  const known_y: {integer} = {}
+  local sum_x, sum_y = 0.0, 0.0
+  const o_cx, o_cy = model.cell_of(ox, oy)
+  local origin_known = false
+
+  for cy = y0, y1 do
+    for cx = x0, x1 do
+      if self:knows_cell(cx, cy) and template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy) then
+        const ok, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y = self:sight_cell_quad(cx, cy, fog_inset)
+        if ok then
+          const n = #known_x + 1
+          known_x[n], known_y[n] = cx, cy
+          sum_x = sum_x + cx * 1.0
+          sum_y = sum_y + cy * 1.0
+          if cx == o_cx and cy == o_cy then origin_known = true end
+
+          const lift = m:floor_lift(cx, cy)
+          const a0x, a0y = m:iso(c0x, c0y)
+          const a1x, a1y = m:iso(c1x, c1y)
+          const a2x, a2y = m:iso(c2x, c2y)
+          const a3x, a3y = m:iso(c3x, c3y)
+          const p0x, p0y = self:canvas_point(a0x, a0y - lift)
+          const p1x, p1y = self:canvas_point(a1x, a1y - lift)
+          const p2x, p2y = self:canvas_point(a2x, a2y - lift)
+          const p3x, p3y = self:canvas_point(a3x, a3y - lift)
+          d:polygon({ p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y }, cell_fill)
+
+          -- Exposed outer strokes: draw ONLY along edges whose neighbor is KNOWN (and outside the
+          -- template), trimmed >= 4 px away from any unknown orthogonal/diagonal neighbor so stroke
+          -- width, endcaps, and AA never bleed across fog borders at any zoom.
+          if stroke_inset < 0.45 then
+            const kn_n = self:knows_cell(cx, cy - 1)
+            const kn_e = self:knows_cell(cx + 1, cy)
+            const kn_s = self:knows_cell(cx, cy + 1)
+            const kn_w = self:knows_cell(cx - 1, cy)
+            const kn_nw = self:knows_cell(cx - 1, cy - 1)
+            const kn_ne = self:knows_cell(cx + 1, cy - 1)
+            const kn_se = self:knows_cell(cx + 1, cy + 1)
+            const kn_sw = self:knows_cell(cx - 1, cy + 1)
+            if kn_n and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy - 1) then
+              const sy = cy - 0.5 + stroke_inset
+              if kn_s or sy <= cy + 0.5 - stroke_margin then
+                const sx0 = cx - 0.5 + ((not kn_w or not kn_nw or (not kn_sw and cy + 0.5 - sy < stroke_margin)) and stroke_margin or 0.0)
+                const sx1 = cx + 0.5 - ((not kn_e or not kn_ne or (not kn_se and cy + 0.5 - sy < stroke_margin)) and stroke_margin or 0.0)
+                if sx1 > sx0 + 1.0e-3 then
+                  const iax, iay = m:iso(sx0, sy)
+                  const ibx, iby = m:iso(sx1, sy)
+                  const q0x, q0y = self:canvas_point(iax, iay - lift)
+                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
+                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
+                end
+              end
+            end
+            if kn_e and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx + 1, cy) then
+              const sx = cx + 0.5 - stroke_inset
+              if kn_w or sx >= cx - 0.5 + stroke_margin then
+                const sy0 = cy - 0.5 + ((not kn_n or not kn_ne or (not kn_nw and sx - (cx - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                const sy1 = cy + 0.5 - ((not kn_s or not kn_se or (not kn_sw and sx - (cx - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                if sy1 > sy0 + 1.0e-3 then
+                  const iax, iay = m:iso(sx, sy0)
+                  const ibx, iby = m:iso(sx, sy1)
+                  const q0x, q0y = self:canvas_point(iax, iay - lift)
+                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
+                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
+                end
+              end
+            end
+            if kn_s and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy + 1) then
+              const sy = cy + 0.5 - stroke_inset
+              if kn_n or sy >= cy - 0.5 + stroke_margin then
+                const sx0 = cx - 0.5 + ((not kn_w or not kn_sw or (not kn_nw and sy - (cy - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                const sx1 = cx + 0.5 - ((not kn_e or not kn_se or (not kn_ne and sy - (cy - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                if sx1 > sx0 + 1.0e-3 then
+                  const iax, iay = m:iso(sx0, sy)
+                  const ibx, iby = m:iso(sx1, sy)
+                  const q0x, q0y = self:canvas_point(iax, iay - lift)
+                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
+                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
+                end
+              end
+            end
+            if kn_w and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx - 1, cy) then
+              const sx = cx - 0.5 + stroke_inset
+              if kn_e or sx <= cx + 0.5 - stroke_margin then
+                const sy0 = cy - 0.5 + ((not kn_n or not kn_nw or (not kn_ne and cx + 0.5 - sx < stroke_margin)) and stroke_margin or 0.0)
+                const sy1 = cy + 0.5 - ((not kn_s or not kn_sw or (not kn_se and cx + 0.5 - sx < stroke_margin)) and stroke_margin or 0.0)
+                if sy1 > sy0 + 1.0e-3 then
+                  const iax, iay = m:iso(sx, sy0)
+                  const ibx, iby = m:iso(sx, sy1)
+                  const q0x, q0y = self:canvas_point(iax, iay - lift)
+                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
+                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  const count = #known_x
+  if count == 0 or text == "" then return end
+
+  -- Choose an actual safely drawn known covered cell as pill anchor (origin if drawn, else the
+  -- drawn known covered cell closest to the visible set's centroid).
+  local ax, ay = o_cx, o_cy
+  if not origin_known then
+    const mean_x, mean_y = sum_x / count, sum_y / count
+    local best_d2 = 1.0e18
+    for i = 1, count do
+      const ddx, ddy = known_x[i] * 1.0 - mean_x, known_y[i] * 1.0 - mean_y
+      const d2 = ddx * ddx + ddy * ddy
+      if d2 < best_d2 then
+        best_d2 = d2
+        ax, ay = known_x[i], known_y[i]
+      end
+    end
+  end
+
+  const lx, ly = self:floor_point(ax * 1.0, ay * 1.0)
+  const tm = theme.measure_text(ui, text, 13.0)
+  const pw, ph = tm.width + 2.0 * PILL_PAD, tm.height + 10.0
+  const px0, py0 = lx - pw * 0.5, ly - ph * 0.5
+  const px1, py1 = px0 + pw, py0 + ph
+  -- Conservatively suppress pill & hitbox unless EVERY intersected ground cell (padded 2 px) is known.
+  if not self:screen_rect_known(px0, py0, px1, py1) then
+    return
+  end
+  d:rect(px0, py0, pw, ph, INK, ph * 0.5)
+  d:text(lx - tm.width * 0.5, ly - tm.height * 0.5, text, pill_col, 13.0)
+  if removable and id ~= "" then
+    self.template_pills[#self.template_pills + 1] = PillBox { id = id, x0 = px0, y0 = py0, x1 = px1, y1 = py1 }
+  end
+end
+
+-- Draws Foundry status-effect icons at the top-left corner of token `fg` (`clamp(18*zoom, 14, 22)`,
+-- 4 per row, up to 8 slots with `+N` overflow badge).
+local function View:draw_effect_icons(ui: cui.Context, d: draw.DrawList, t: state.Token, fg: renderer.Figure)
+  const effects = t.effects
+  const total = #effects
+  if total == 0 then return end
+  const px, py = self.map:iso(fg.x, fg.y)
+  const left, top = self:canvas_point(px + fg.ox, py + fg.oy - fg.lift)
+  const bs = clamp(18.0 * self.zoom, 14.0, 22.0)
+  const gap = 2.0
+  const overflow = total > 8
+  const show_count = overflow and 7 or total
+  for idx = 0, show_count - 1 do
+    const eff = effects[idx + 1]
+    const col = idx % 4
+    const row = idx // 4
+    const bx = left + col * (bs + gap)
+    const by = top + row * (bs + gap)
+    d:rect_border(bx, by, bs, bs, ICON_BG, ICON_BORDER, 1.0, 4.0)
+    const im? = self:icon_image(eff.img)
+    if im ~= nil then
+      d:image(im, bx + 1.5, by + 1.5, bs - 3.0, bs - 3.0, nil, nil, nil, nil, cui.rgba(eff.tint), 3.0)
+    end
+  end
+  if overflow then
+    const bx = left + 3 * (bs + gap)
+    const by = top + (bs + gap)
+    d:rect_border(bx, by, bs, bs, INK, ICON_BORDER, 1.0, 4.0)
+    const badge = "+" .. (total - 7)
+    const tm = theme.measure_text(ui, badge, 10.0)
+    d:text(bx + (bs - tm.width) * 0.5, by + (bs - tm.height) * 0.5, badge, WHITE, 10.0)
+  end
 end
 
 -- What a picture without the map says: why there is nothing to see.
@@ -281,16 +931,37 @@ local function View:blank_text(): string
   return self:text("BlankSelect")
 end
 
--- What CUI draws over the picture: the path being measured or walked, hover hints, messages. It
--- paints at the end of the frame, with the frame's camera and state.
+-- What CUI draws over the picture: spell templates, condition icons, movement tallies, paths,
+-- hover hints, messages. Paints at the end of the frame with the frame's camera and state.
 local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: float)
   const map = self.map
   const pills = self.tally_pills
   for i = #pills, 1, -1 do pills[i] = nil end
+  const tpl_pills = self.template_pills
+  for i = #tpl_pills, 1, -1 do tpl_pills[i] = nil end
   if self.mode == renderer.MODE_BLANK then
     label(ui, d, w * 0.5, h * 0.5, self:blank_text(), WHITE, 15.0)
     return
   end
+
+  -- 1. Placed spell templates and active template drag preview (culled to viewport & map bounds).
+  const templates = self.snap.templates
+  if #templates > 0 or self.tpl_active then
+    const vx0, vy0, vx1, vy1 = self:viewport_cell_bounds(w, h)
+    for i = 1, #templates do
+      const tpl = templates[i]
+      const lbl = self:format_template_label(tpl.kind, tpl.distance, tpl.width)
+      self:draw_template(ui, d, tpl.id, tpl.kind, tpl.x, tpl.y, tpl.distance, tpl.angle, tpl.width, tpl.rotation,
+                         tpl.color, tpl.owner, lbl, vx0, vy0, vx1, vy1)
+    end
+    if self.tpl_active then
+      self:draw_template(ui, d, "", self.tpl_kind, self.tpl_x, self.tpl_y, self.tpl_distance, self.tpl_angle,
+                         self.tpl_width, self.tpl_rotation, self.snap.user_color, false, self.tpl_label,
+                         vx0, vy0, vx1, vy1)
+    end
+  end
+
+  -- 2. Token condition icons (top-left) and movement-tally pills (top-center).
   const sc? = self.scene
   if sc ~= nil then
     const drawn = sc.drawn
@@ -298,19 +969,27 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
       const k = drawn[n]
       const id = self.figure_ids[k]
       const t? = self:token(id)
-      if t ~= nil and t.moved > 0.0 then
-        const fg = self.figures[k]
-        const px, py = map:iso(fg.x, fg.y)
-        const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
-        const text = format_distance(t.moved, self.snap.grid_units) .. " ×"
-        const col = (self.hover_tally == id) and TALLY_HOVER or TALLY_COLOR
-        const x0, y0, x1, y1 = label_box(ui, d, x, y - 14.0, text, col, 13.0)
-        pills[#pills + 1] = TallyPill { id = id, x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+      const fg = self.figures[k]
+      if t ~= nil and fg.alpha > 0.0 then
+        -- PO #3: hide status icons on dead bloodsplats unless hovered or selected.
+        if #t.effects > 0 and (not t.dead or t.controlled or self.hover_token == id) then
+          self:draw_effect_icons(ui, d, t, fg)
+        end
+        if t.moved > 0.0 then
+          const px, py = map:iso(fg.x, fg.y)
+          const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
+          const text = format_distance(t.moved, self.snap.grid_units) .. " ×"
+          const col = (self.hover_tally == id) and TALLY_HOVER or TALLY_COLOR
+          const x0, y0, x1, y1 = label_box(ui, d, x, y - 14.0, text, col, 13.0)
+          pills[#pills + 1] = PillBox { id = id, x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+        end
       end
     end
   end
+
+  -- 3. Active drag / ruler / teleport path preview.
   if #self.path >= 4 then
-    const color = self.path_ok and GOOD or BAD
+    const color = (not self.path_ok) and BAD or (self.path_teleport and TELEPORT_COLOR or GOOD)
     const points: {float} = {}
     for i = 1, #self.path, 2 do
       const x, y = self:floor_point(self.path[i], self.path[i + 1])
@@ -324,8 +1003,10 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     if text ~= "" then label(ui, d, points[n - 1], points[n] - 26.0, text, color, 14.0) end
     return
   end
+
+  -- 4. Hover hints (door state, token nameplate, or floor cell diamond).
   if self.gesture ~= IDLE and self.gesture ~= PRESSED then return end
-  if self.hover_tally ~= "" then return end
+  if self.hover_tally ~= "" or self.hover_template ~= "" then return end
   if self.hover_door ~= "" then
     const door? = self:door(self.hover_door)
     if door ~= nil then

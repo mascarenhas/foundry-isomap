@@ -16,6 +16,10 @@
       "Hint": "An 8-bit PNG that draws this token on isometric maps: either a grid of frames (one row per facing) or a single frame. Without one, the token appears as a pawn in its disposition's color.",
       "NotPng": "An isometric spritesheet is a PNG image."
     },
+    "SemiGhost": {
+      "Label": "Semi-Ghost Movement",
+      "Hint": "Ignore interior room props and narrow passage widths on isometric maps while still being blocked by walls and closed doors (useful for large tokens)."
+    },
     "Settings": {
       "Flicker": {
         "Name": "Flickering lights",
@@ -36,7 +40,35 @@
       "moveDownLeft": "Isometric map: step left",
       "moveDownRight": "Isometric map: step down",
       "fitView": "Isometric map: show the whole map",
-      "resetMovement": "Isometric map: reset movement tally"
+      "resetMovement": "Isometric map: reset movement tally",
+      "rotateLeft": "Isometric map: rotate facing counter-clockwise",
+      "rotateRight": "Isometric map: rotate facing clockwise",
+      "cutToken": "Isometric map: cut selected tokens for teleport",
+      "pasteToken": "Isometric map: teleport cut tokens to cursor",
+      "dismissHud": "Isometric map: close Token HUD or cancel active drag/template/cut"
+    },
+    "Hud": {
+      "TokenConfig": "Token Configuration",
+      "ActorSheet": "Actor Sheet",
+      "Conditions": "Status Effects",
+      "MovementMode": "Movement Mode"
+    },
+    "Templates": {
+      "Circle": "Spell template: Circle",
+      "Cone": "Spell template: Cone",
+      "Line": "Spell template: Line",
+      "Clear": "Clear spell templates",
+      "ConeAngle": "Cone angle",
+      "LineWidth": "Line width",
+      "CellsUnit": "{n} cell(s)",
+      "NoGM": "No active Gamemaster is connected to modify spell templates.",
+      "NoPermission": "You do not have permission to send template requests to the Gamemaster.",
+      "Denied": "That spell template change was not allowed.",
+      "LimitReached": "Spell template limit reached for this level."
+    },
+    "Teleport": {
+      "Cut": "Cut {count} token(s) for teleport; point and press Ctrl+V to place.",
+      "InvalidPaste": "Cannot teleport the cut formation there: one or more tokens would land outside valid floor."
     },
     "NeedsChrome": "Isometric Maps cannot show the Scene “{scene}” in this browser: it requires WebAssembly JavaScript Promise Integration (JSPI), which current Chrome and Chromium-based browsers (such as Edge) provide.",
     "SquareGrid": "Isometric Maps draws “{scene}” on a square grid; because this Scene's grid is not square, measured distances follow Foundry's grid rather than the map cells.",
@@ -44,6 +76,7 @@
     "ResetMovement": "Reset movement tally",
     "SheetFailed": "Isometric Maps: the spritesheet of token “{token}” could not be used ({reason}); showing a placeholder.",
     "SheetUpload": "the GPU refused the image",
+    "SheetRescaleClamped": "Isometric Maps: spritesheet of “{token}” was clamped to fit GPU texture limits while preserving aspect ratio.",
     "DoorLocked": "The door is locked.",
     "DoorGmOnly": "Only a Gamemaster can lock or unlock doors.",
     "NoPath": "No clear path: one or more selected tokens have no way there.",

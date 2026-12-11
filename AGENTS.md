@@ -10,18 +10,18 @@ Foundry VTT stays the **single source of truth** for Scenes, Levels, Tokens, Act
 
 1. `module/scripts/bridge.mjs` serializes Foundry's live state into a JSON snapshot (`Bridge#snapshot()`) and notifies Wasm on Foundry hooks (`Bridge#changed()`).
 2. `src/main/` + `src/isomap/` render the isometric WebGL2 frame, compute dynamic lighting/sightlines/cutaway, and interpret pointer/keyboard gestures.
-3. User intents cross back to Foundry strictly through typed functions declared in `src/isomap/bridge.d.ts` (generated into `src/isomap/bridge.browser.titan` and `src/isomap/bridge.bindings.mjs` via `titan-dts-gen`), which invoke Foundry's own document/layer APIs (`TokenDocument#update`, `Token#control`, `Scene#setFlag`, `BaseGrid#measurePath`, `FogExploration`).
+3. User intents cross back to Foundry strictly through typed functions declared in `src/isomap/bridge.d.ts` (generated into `src/isomap/bridge.browser.titan` and `src/isomap/bridge.bindings.mjs` via `titan-dts-gen`), which invoke Foundry's own document/layer APIs (`TokenDocument#move`, `TokenDocument#update`, `Token#control`, `Scene#setFlag`, `CONFIG.queries["foundry-isomap.template"]`, `BaseGrid#measurePath`, `FogExploration`).
 
 ### Repository Map
 
 | Path | Ownership |
 |---|---|
-| `src/isomap/` | Pure-Titan map model, ZIP/PNG/DEFLATE decoders, visibility & lighting (`sight.titan`, `lighting.titan`, `explored.titan`), spritesheets & placeholder pawns (`sheet.titan`, `pawn.titan`, `atlas.titan`), WebGL2 renderer (`renderer/`), and generated JS bridge (`bridge.d.ts` → `bridge.browser.titan`, `bridge.bindings.mjs`). |
-| `src/main/` | Folder module for the live view: `main.titan` (state/lifecycle), `scene.titan` (snapshots, events, walk animation, frame loop), `draw.titan` (scene composition, GPU frame, CUI overlay pills), `input.titan` (pointer, keyboard, drag/right-click moves), `camera.titan` (projection, zoom/pan, Foundry rotation math), `load.titan` (bundle fetch), `report.titan` (state published to JS). |
-| `module/` | The shippable Foundry module: `module.json`, `scripts/{isomap,stage,bridge,scene,token-config}.mjs`, `styles/isomap.css`, `lang/en.json`, sample `maps/arcane-library.zip` and `tokens/kenney-adventurer.png`, and staged runtime `wasm/` artifacts. |
-| `tests/` | Real Foundry VTT V14 + headless Chromium HW-GPU Playwright E2E suite (`tests/run.mjs`, 32 tests) with a minimal test system (`tests/fixtures/isomap-test-system/`). |
+| `src/isomap/` | Pure-Titan map model & A* routing (`model.titan`), ZIP/PNG/DEFLATE decoders, visibility & lighting (`sight.titan`, `lighting.titan`, `explored.titan`), spritesheets, resampler, bloodsplats & placeholder pawns (`sheet.titan`, `resample.titan`, `bloodsplat.titan`, `pawn.titan`, `atlas.titan`), WebGL2 renderer (`renderer/`), and generated JS bridge (`bridge.d.ts` → `bridge.browser.titan`, `bridge.bindings.mjs`). |
+| `src/main/` | Folder module for the live view: `main.titan` (state/lifecycle), `scene.titan` (snapshots, events, walk/teleport/bloodsplat animation, frame loop), `draw.titan` (scene composition, GPU frame, templates, condition icons, CUI overlay pills), `input.titan` (pointer, keyboard, drag/right-click/teleport/template gestures), `camera.titan` (projection, zoom/pan, Foundry rotation math), `load.titan` (bundle fetch), `report.titan` (state published to JS). |
+| `module/` | The shippable Foundry module: `module.json`, `scripts/{isomap,stage,bridge,hud,scene,token-config}.mjs`, `styles/isomap.css`, `lang/en.json`, sample `maps/arcane-library.zip` and `tokens/kenney-adventurer.png`, and staged runtime `wasm/` artifacts. |
+| `tests/` | Real Foundry VTT V14 + headless Chromium HW-GPU Playwright E2E suite (`tests/run.mjs`, 42 tests) with a minimal test system (`tests/fixtures/isomap-test-system/`). |
 | `tools/` | `make_sample_map.py`, `make_sample_token.py`, `strip_source_map.py`. |
-| `doc/map-format.md`, `README.md`, `shots/README.md` | Map bundle & spritesheet spec, user manual, and screenshot gallery. |
+| `doc/map-format.md`, `doc/spritesheet-format.md`, `README.md`, `shots/README.md` | Map bundle spec, spritesheet spec, user manual, and screenshot gallery (66 PNGs). |
 
 ## Build, Lint, Test, and Release Commands
 
@@ -33,7 +33,7 @@ make gen-check    # Verify generated bridge files match bridge.d.ts
 make build        # Compile build/wasm/isomap.* and stage runtime-only files into module/wasm/
 make lint         # Strict Titan browser lint (--lint-enable=all --lint-deny=warnings --lint-deny=hints)
 make check-js     # node --check on module/scripts/*.mjs and tests/**/*.mjs
-make test         # Build and run all 32 Foundry V14 HW-GPU E2E tests (or: node tests/run.mjs "16.")
+make test         # Build and run all 42 Foundry VTT V14 HW-GPU E2E tests (or: node tests/run.mjs "16.")
 make package      # Build build/release/foundry-isomap.zip and build/release/module.json
 ```
 
@@ -41,9 +41,9 @@ make package      # Build build/release/foundry-isomap.zip and build/release/mod
 
 - `tests/lib/foundry-data.mjs` creates a clean scratch Foundry user-data directory at `build/foundry-data` (port `30614`, copying only `~/foundrydata/Config/license.json`, never touching live worlds) and symlinks `module/` and `tests/fixtures/isomap-test-system/`.
 - `tests/lib/server.mjs` launches `~/foundryvtt/main.js` automatically if port `30614` is not listening, and tears it down when finished. Always verify port `30614` is free after interrupted runs (`ss -tlnp | grep 30614`).
-- Filter individual tests by substring: `node tests/run.mjs "9b."` or `node tests/run.mjs "16."`. Note that `"6."` matches `"6a."`, `"6b."`, `"16."`, and `"26."`.
+- Filter individual tests by substring: `node tests/run.mjs "9b."` or `node tests/run.mjs "16."`. Note that `"6."` matches `"16."` and `"26."` (not `"6a."` or `"6b."`).
 - Set `ISOMAP_TEST_WEBGL=software` to exercise SwiftShader software WebGL2.
-- Every test calls `reset()` (`tests/run.mjs`), which resets scene darkness/grid/fog/doors and clears token flags (including `flags.foundry-isomap.moved`). Keep `reset()` updated whenever adding new persistent Scene or Token flags.
+- Most tests call `reset()` (`tests/run.mjs`), which resets scene darkness/grid/fog/doors/templates and clears token state (`movementAction`, `flags.foundry-isomap.moved`, `flags.foundry-isomap.semiGhost`). Keep `reset()` updated whenever adding new persistent Scene or Token flags.
 
 ---
 
@@ -70,9 +70,11 @@ These are concrete traps we hit and solved against Foundry VTT V14 (build 14.369
 - Deleting `controls.lighting` also deletes Foundry's native **Reset Fog of War** tool (`controls.lighting.tools.reset`, which shows `DialogV2.confirm` and triggers `canvas.fog.reset()`). Capture `controls.lighting?.tools?.reset` **before** pruning `controls` and graft it onto `controls.tokens.tools.resetFog` for GMs (`module/scripts/scene.mjs`).
 - Action buttons need `button: true`, numeric `order`, `visible: true` (when copied from a hidden control), and `onChange: () => ...`.
 
-### 5. Document Flags, Deletion, and Piggybacked Updates
+### 5. Document Flags, `TokenDocument#move`, and Authenticated Queries
+- **Module flags:** Scene (`flags.foundry-isomap.doors`, level-scoped `flags.foundry-isomap.templates`), Token & Prototype Token (`flags.foundry-isomap.spritesheet`, `flags.foundry-isomap.semiGhost`), placed Token (`flags.foundry-isomap.moved`), FogExploration (`flags.foundry-isomap.explored`).
 - Delete flags in V14 via `document.unsetFlag(MODULE_ID, key)` or `new foundry.data.operators.ForcedDeletion()` in batch `updateEmbeddedDocuments` / `scene.update` calls.
-- Piggyback per-move state (such as `flags.foundry-isomap.moved`) onto the **same** `TokenDocument#update(update)` call that updates `x`/`y`/`rotation`. That avoids extra database round trips, stays atomic, and synchronizes immediately to both owners and GM.
+- Position changes go through `TokenDocument#move({ x, y, action, snapped: true, ...extra }, { animate: false, autoRotate: false, showRuler: false, constrainOptions: { ignoreWalls: true, ignoreCost: true }, isomapMove })`, piggybacking `rotation` (persisted even when `lockRotation: true`) and `flags.foundry-isomap.moved` on the same atomic write; rotation-only updates use `TokenDocument#update`.
+- Spell template mutations from non-active-GM clients route through Foundry V14's authenticated `User#query` handler **`CONFIG.queries["foundry-isomap.template"]`**, serialized per `(sceneId, levelId)` on `game.users.activeGM` with Scene/Level authorization and per-level quotas (`32` total / `8` per non-GM player).
 - Foundry V14's built-in `TokenDocument#_shouldRecordMovementHistory()` only records while `combat.started` is `true`. Tracking movement during exploration requires a module flag; hooking `updateCombat` (`"turn" in changed || "round" in changed`) and `deleteCombat` clears it automatically during combat. Gate scene-wide clears on **`game.users.activeGM === game.user`** so multiple connected clients never race to write the same tokens.
 
 ### 6. Fog Exploration Persistence & Races
@@ -94,7 +96,7 @@ These are concrete traps we hit and solved against Foundry VTT V14 (build 14.369
 
 ### 9. Keybindings and Pointer Interop
 - Register module keybindings with `precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY` and `editable` arrays (never `uneditable`), returning `false` when no isometric stage is mounted so normal Scenes pass through to Foundry.
-- Check `~/foundryvtt/client/helpers/interaction/client-keybindings.mjs` before choosing defaults: Foundry already claims `Backspace`/`Delete` (delete token!), `R` (ruler), `U` (unconstrained movement), `T` (target), `C` (character sheet), and `Ctrl+A/Z/X/C/V`. `M`, `0`, and `Home` are free.
+- Check `~/foundryvtt/client/helpers/interaction/client-keybindings.mjs` before choosing defaults: Foundry already claims `Backspace`/`Delete` (delete token!), `R` (ruler), `U` (unconstrained movement), `T` (target), `C` (character sheet), and `Ctrl+A/Z/X/C/V`. `M`, `0`, and `Home` are free; `cutToken`/`pasteToken` (`Ctrl+X`/`Ctrl+V`) yield when browser text is selected, and `dismissHud` (`Escape`) yields to open Foundry menus/context menus/tours first, closes the isometric Token HUD if open, and otherwise yields to open framed Foundry windows before cancelling active isometric gestures.
 - Always clear held movement keys on `window.blur` and stage unmount (`releaseKeys()` in `stage.mjs`) so keys never stick when switching windows or typing in chat/dialogs.
 
 ### 10. HTTP Caching Under Foundry Express + Reverse Proxies (Cloudflare)
@@ -116,7 +118,8 @@ These are concrete traps we hit and solved against Foundry VTT V14 (build 14.369
 - Accumulate lighting in **linear light** (`v ^ 2.2`) and multiply in a single pass — a second multiply squares alpha on translucent tiles and cutaway walls.
 - Flush/separate main-pass batch runs before drawing occluded-token silhouettes (`SILHOUETTE_FS` + D24S8 stencil) so map quads never merge into the silhouette shader.
 - Grow vertex buffers dynamically rather than capping chunk counts (200 × 200 maps exceed 16k quads).
-- `View:overlay()` (`src/main/draw.titan`) paints at `cui_end_frame` *after* `View:input()`. Storing screen hitboxes (like `tally_pills`) during `overlay()` gives exact pixel hit-testing against what the user actually saw on screen. When stacking pills above a token, offset the hover name label (`y - 40.0`) whenever a movement tally pill (`y - 14.0`) is present.
+- `View:overlay()` (`src/main/draw.titan`) paints at `cui_end_frame` *after* `View:input()`. Storing screen hitboxes (`tally_pills`, `template_pills`) during `overlay()` gives exact pixel hit-testing against what the user actually saw on screen. When stacking pills above a token, offset the hover name label (`y - 40.0`) whenever a movement tally pill (`y - 14.0`) is present.
+- Create and close CUI status-effect `draw.Image` textures outside `paint` callbacks (`View:prepare_icons` in `src/main/draw.titan`) to avoid `callback.reentry`, and retain the rasterized straight RGBA bytes so icons rebuild after WebGL2 context loss.
 
 ### Titan `0.6.5` Compiler & Browser Packaging Rules
 - **`nil is boolean` evaluates to `true` in Titan `0.6.5`:** Always write `v ~= nil and v is boolean` (use `src/isomap/jsonutil.titan` helpers; never bare `v is boolean` on nullable `value`s).
@@ -128,7 +131,7 @@ These are concrete traps we hit and solved against Foundry VTT V14 (build 14.369
 ## Packaging and Local Deployment Checklist
 
 Before pushing or cutting a release:
-1. Run `make gen-check && make build && make lint && make check-js && make test` (confirm `32 passed, 0 failed` and port `30614` free).
+1. Run `make gen-check && make build && make lint && make check-js && make test` (confirm `42 passed, 0 failed` and port `30614` free).
 2. Run `make package` and confirm `build/release/foundry-isomap.zip` contains no `.wasm.map` or `.titan-build.lock`.
-3. Update `README.md`, `doc/map-format.md`, and `shots/README.md` if controls, formats, or screenshots changed.
+3. Update `README.md`, `doc/map-format.md`, `doc/spritesheet-format.md`, and `shots/README.md` if controls, formats, or screenshots changed.
 4. For local testing against Foundry data directories (e.g. `~/foundrydata` and `~/foundrydata-polis`), copy `module/.` into `<foundrydata>/Data/modules/foundry-isomap/` (without `.titan-build.lock` or `.wasm.map`).

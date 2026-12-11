@@ -1,0 +1,429 @@
+--- High-quality spritesheet resampler and atlas-packing preflight for `tile_size` auto-rescaling.
+--
+-- Resamples frames with a separable 2-pass horizontal-then-vertical filter in linear-light
+-- premultiplied RGBA (Lanczos-3 for downscaling, Mitchell-Netravali bicubic for upscaling),
+-- clamping alpha to [0, 1] and premultiplied RGB to [0, alpha] after each pass so negative filter
+-- lobes never produce ringing halos or dark alpha fringes.
+--
+-- One `Plan` precomputes the 1D tap tables and allocates a single reusable intermediate float
+-- buffer shared across every frame of a spritesheet.
+-- @module isomap.resample
+local math = import "math"
+local inflate = import "isomap.inflate"
+local png = import "isomap.png"
+
+--- Atlas packing constants matching `isomap.atlas` (`GRID` and `GAP`).
+const ATLAS_GRID: integer = 4
+const ATLAS_GAP: integer = 4
+
+--- Hard preflight limits protecting Wasm memory and GPU texture budgets.
+const MAX_FRAMES: integer = 4096
+const MAX_FRAME_SIDE: integer = 2048
+const MAX_OUTPUT_PIXELS: integer = 8388608
+const MAX_INTERMEDIATE_BYTES: integer = 16777216
+const MAX_EFFECTIVE_SCALE: float = 10000.0
+
+-- Precomputed 256-entry sRGB -> linear LUT (1-based: index b + 1 for byte b in 0..255),
+-- populated in the module's root `do ... end` initializer.
+local const SRGB_TO_LIN: {float} = {}
+
+local function is_finite(x: float): boolean
+  return x == x and (x - x) == 0.0
+end
+
+local function clampf(v: float, lo: float, hi: float): float
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local function align4(v: integer): integer
+  return (v + ATLAS_GRID - 1) // ATLAS_GRID * ATLAS_GRID
+end
+
+local function srgb_to_linear(c: float): float
+  if c <= 0.0 then return 0.0 end
+  if c >= 1.0 then return 1.0 end
+  if c <= 0.04045 then return c / 12.92 end
+  return ((c + 0.055) / 1.055) ^ 2.4
+end
+
+local function linear_to_srgb(c: float): float
+  if c <= 0.0 then return 0.0 end
+  if c >= 1.0 then return 1.0 end
+  if c <= 0.0031308 then return c * 12.92 end
+  return 1.055 * (c ^ (1.0 / 2.4)) - 0.055
+end
+
+local function to_byte(v: float, hi: integer): integer
+  const n = math.tointeger(math.floor(v * 255.0 + 0.5)) or 0
+  if n < 0 then return 0 end
+  if n > hi then return hi end
+  return n
+end
+
+--- Zero-allocation uniform-frame geometry preflight mirroring `atlas.pack` (`GRID = 4`, `GAP = 4`)
+-- plus the `MAX_FRAMES` frame-record cap. Does not impose `MAX_FRAME_SIDE` so unscaled sheets up
+-- to `limit - ATLAS_GAP` continue to pack.
+function fits_pack(fw: integer, fh: integer, total_frames: integer, limit: integer): boolean
+  if limit < ATLAS_GRID + ATLAS_GAP or total_frames < 1 or total_frames > MAX_FRAMES then return false end
+  const cap = math.min(limit, png.MAX_SIDE)
+  if fw < 1 or fh < 1 or fw > cap - ATLAS_GAP or fh > cap - ATLAS_GAP then return false end
+  const stride_x = align4(fw + ATLAS_GAP)
+  const stride_y = align4(fh + ATLAS_GAP)
+  const slot_w = align4(fw) + ATLAS_GAP
+  const slot_h = align4(fh) + ATLAS_GAP
+  const area = slot_w * slot_h * total_frames
+  local width = 512
+  while (width * width < area * 5 // 4 or width < fw + ATLAS_GAP) and width < limit do width = width * 2 end
+  if width > limit then width = limit end
+  if fw + ATLAS_GAP > width then return false end
+  const per_row = (width - fw) // stride_x + 1
+  if per_row < 1 then return false end
+  const rows = (total_frames + per_row - 1) // per_row
+  const height = align4(rows * stride_y)
+  return height >= ATLAS_GRID and height <= limit
+end
+
+--- Exact uniform-frame preflight for resampled sheets: enforces `fits_pack` shelf/width rules,
+-- `MAX_FRAME_SIDE`, total output pixel cap (`MAX_OUTPUT_PIXELS`), and intermediate float buffer
+-- cap (`MAX_INTERMEDIATE_BYTES`). Pass `src_fh` when resampling so the horizontal-first
+-- intermediate buffer (`new_fw * src_fh * 16` bytes) is bounded accurately.
+function fits_atlas(new_fw: integer, new_fh: integer, total_frames: integer, limit: integer,
+                    src_fh: integer?): boolean
+  if limit < ATLAS_GRID + ATLAS_GAP or total_frames < 1 or total_frames > MAX_FRAMES then return false end
+  if new_fw < 1 or new_fh < 1 then return false end
+  const max_side = math.min(MAX_FRAME_SIDE, limit - ATLAS_GAP)
+  if new_fw > max_side or new_fh > max_side then return false end
+  if new_fw * new_fh > MAX_OUTPUT_PIXELS // total_frames then return false end
+  const inter_h = src_fh or new_fh
+  if inter_h < 1 or new_fw > (MAX_INTERMEDIATE_BYTES // 16) // inter_h then return false end
+  return fits_pack(new_fw, new_fh, total_frames, limit)
+end
+
+local function scaled_dim(dim: integer, ratio: float): integer
+  const raw = dim * ratio + 0.5
+  if not is_finite(raw) or raw < 1.0 or raw > 1.0e9 then return 0 end
+  return math.tointeger(math.floor(raw)) or 0
+end
+
+--- Computes target frame dimensions and residual draw scale `(new_fw, new_fh, effective_scale, ok)`
+-- for a spritesheet of `total_frames` frames (`fw` x `fh`) assuming `tile_size` pixels per tile
+-- rendered on a map of `target_tile_w` pixels per tile within `limit` atlas side.
+-- Preserves `fw : fh` aspect ratio when clamping extreme ratios; returns `(fw, fh, 1.0, false)`
+-- on invalid, non-finite, or un-packable inputs.
+function plan_scale(fw: integer, fh: integer, total_frames: integer, tile_size: float,
+                    target_tile_w: float, limit: integer): (integer, integer, float, boolean)
+  if fw < 1 or fh < 1 or total_frames < 1 or total_frames > MAX_FRAMES or limit < ATLAS_GRID + ATLAS_GAP then
+    return fw, fh, 1.0, false
+  end
+  if not is_finite(tile_size) or tile_size <= 0.0 or tile_size >= 1.0e9 then return fw, fh, 1.0, false end
+  if not is_finite(target_tile_w) or target_tile_w <= 0.0 or target_tile_w >= 1.0e9 then return fw, fh, 1.0, false end
+  const ratio = target_tile_w / tile_size
+  if not is_finite(ratio) or ratio <= 0.0 or ratio >= 1.0e6 then return fw, fh, 1.0, false end
+
+  const min_ratio = math.max(1.0 / fw, 1.0 / fh)
+  if ratio < min_ratio then
+    const nw = math.max(1, scaled_dim(fw, min_ratio))
+    const nh = math.max(1, scaled_dim(fh, min_ratio))
+    if not fits_atlas(nw, nh, total_frames, limit, fh) then return fw, fh, 1.0, false end
+    const eff = ratio / min_ratio
+    if not is_finite(eff) or eff <= 0.0 or eff > MAX_EFFECTIVE_SCALE then return fw, fh, 1.0, false end
+    return nw, nh, eff, true
+  end
+
+  const cand_w, cand_h = scaled_dim(fw, ratio), scaled_dim(fh, ratio)
+  if cand_w >= 1 and cand_h >= 1 and fits_atlas(cand_w, cand_h, total_frames, limit, fh) then
+    return cand_w, cand_h, 1.0, true
+  end
+
+  -- Clamp uniformly while preserving exact fw : fh aspect ratio.
+  const min_w = math.max(1, scaled_dim(fw, min_ratio))
+  const min_h = math.max(1, scaled_dim(fh, min_ratio))
+  if not fits_atlas(min_w, min_h, total_frames, limit, fh) then return fw, fh, 1.0, false end
+
+  const max_side = math.min(MAX_FRAME_SIDE, limit - ATLAS_GAP)
+  const cap_hi = (max_side + 0.49) / math.max(fw, fh)
+  local lo = min_ratio
+  local hi = math.min(ratio, cap_hi)
+  local best_r, best_w, best_h = min_ratio, min_w, min_h
+  if hi > lo then
+    for _ = 1, 24 do
+      const mid = (lo + hi) * 0.5
+      const mw, mh = scaled_dim(fw, mid), scaled_dim(fh, mid)
+      if mw >= 1 and mh >= 1 and fits_atlas(mw, mh, total_frames, limit, fh) then
+        best_r, best_w, best_h = mid, mw, mh
+        lo = mid
+      else
+        hi = mid
+      end
+    end
+  end
+  const eff = ratio / best_r
+  if not is_finite(eff) or eff <= 0.0 or eff > MAX_EFFECTIVE_SCALE then return fw, fh, 1.0, false end
+  return best_w, best_h, eff, true
+end
+
+-- 1D filter kernels ---------------------------------------------------------------------------
+
+-- Lanczos-3 kernel (a = 3.0), evaluated at scaled distance x.
+local function lanczos3(x: float): float
+  const ax = math.abs(x)
+  if ax >= 3.0 then return 0.0 end
+  if ax < 1.0e-7 then return 1.0 end
+  const px = math.pi * ax
+  const px3 = px / 3.0
+  return (math.sin(px) / px) * (math.sin(px3) / px3)
+end
+
+-- Mitchell-Netravali bicubic kernel (B = 1/3, C = 1/3).
+local function mitchell(x: float): float
+  const ax = math.abs(x)
+  if ax < 1.0 then
+    return ((7.0 * ax - 12.0) * ax * ax + 16.0 / 3.0) / 6.0
+  elseif ax < 2.0 then
+    return (((-7.0 / 3.0) * ax + 12.0) * ax * ax - 20.0 * ax + 32.0 / 3.0) / 6.0
+  end
+  return 0.0
+end
+
+-- Precomputed 1D tap table for resampling `src_n` samples into `dst_n` samples.
+local record AxisTaps
+  const dst_n: integer
+  const first: {integer}
+  const count: {integer}
+  const offset: {integer}
+  const weights: {float}
+end
+
+local function build_taps(src_n: integer, dst_n: integer): AxisTaps
+  const first: {integer} = {}
+  const count: {integer} = {}
+  const offset: {integer} = {}
+  const weights: {float} = {}
+  if src_n == dst_n then
+    for i = 0, dst_n - 1 do
+      const k = i + 1
+      first[k] = i
+      count[k] = 1
+      offset[k] = k
+      weights[k] = 1.0
+    end
+    return AxisTaps { dst_n = dst_n, first = first, count = count, offset = offset, weights = weights }
+  end
+  const down = dst_n < src_n
+  const scale = dst_n / (src_n * 1.0)
+  const inv_scale = src_n / (dst_n * 1.0)
+  const support = down and (3.0 / scale) or 2.0
+  const filter_scale = down and scale or 1.0
+  for i = 0, dst_n - 1 do
+    const center = (i + 0.5) * inv_scale - 0.5
+    local lo = math.tointeger(math.floor(center - support)) or 0
+    local hi = math.tointeger(math.ceil(center + support)) or (src_n - 1)
+    if lo < 0 then lo = 0 end
+    if hi >= src_n then hi = src_n - 1 end
+    if lo > hi then
+      const c = math.max(0, math.min(src_n - 1, math.tointeger(math.floor(center + 0.5)) or 0))
+      lo, hi = c, c
+    end
+    const off = #weights + 1
+    local sum = 0.0
+    for s = lo, hi do
+      const d = (s - center) * filter_scale
+      const w = down and lanczos3(d) or mitchell(d)
+      weights[#weights + 1] = w
+      sum = sum + w
+    end
+    const n = hi - lo + 1
+    if math.abs(sum) > 1.0e-9 then
+      const inv = 1.0 / sum
+      for j = 0, n - 1 do weights[off + j] = weights[off + j] * inv end
+    else
+      const inv = 1.0 / n
+      for j = 0, n - 1 do weights[off + j] = inv end
+    end
+    const k = i + 1
+    first[k] = lo
+    count[k] = n
+    offset[k] = off
+  end
+  return AxisTaps { dst_n = dst_n, first = first, count = count, offset = offset, weights = weights }
+end
+
+--- Reusable resampling plan for a uniform batch of `(src_w, src_h)` -> `(dst_w, dst_h)` frames.
+record Plan
+  const src_w: integer
+  const src_h: integer
+  const dst_w: integer
+  const dst_h: integer
+  local const x_taps: AxisTaps
+  local const y_taps: AxisTaps
+  local const scratch: owned float[]
+  local const out_buf: inflate.Bytes
+end
+
+function Plan.new(src_w: integer, src_h: integer, dst_w: integer, dst_h: integer): Plan
+  if src_w < 1 or src_h < 1 or dst_w < 1 or dst_h < 1 then
+    raise "isomap.resample: invalid dimensions " .. src_w .. "x" .. src_h .. " -> " .. dst_w .. "x" .. dst_h
+  end
+  if dst_w > (MAX_INTERMEDIATE_BYTES // 16) // src_h then
+    raise "isomap.resample: intermediate buffer exceeds limit"
+  end
+  return {
+    src_w = src_w, src_h = src_h, dst_w = dst_w, dst_h = dst_h,
+    x_taps = build_taps(src_w, dst_w),
+    y_taps = build_taps(src_h, dst_h),
+    scratch = foreign float.new_array(dst_w * src_h * 4),
+    out_buf = inflate.bytes(dst_w * dst_h * 4),
+  }
+end
+
+--- Resamples one `(src_w, src_h)` image into `(dst_w, dst_h)` using this plan's tap tables and
+-- reusable buffers. Input and output are byte-space premultiplied sRGB RGBA (`png.Image`).
+function Plan:resize(image: png.Image): png.Image
+  const sw, sh, dw, dh = self.src_w, self.src_h, self.dst_w, self.dst_h
+  if image.width ~= sw or image.height ~= sh then
+    raise "isomap.resample: frame size mismatch"
+  end
+  if sw == dw and sh == dh then
+    return png.Image { width = sw, height = sh, pixels = image.pixels, text = {} }
+  end
+  if #image.pixels < sw * sh * 4 then
+    raise "isomap.resample: pixel buffer too short"
+  end
+
+  const src_ptr: foreign const *char = image.pixels
+  const scratch: foreign *float = self.scratch
+  const xt = self.x_taps
+  const x_first, x_count, x_off, x_w = xt.first, xt.count, xt.offset, xt.weights
+
+  -- Pass 1: horizontal (sw x sh -> dw x sh) in linear-light premultiplied RGBA.
+  for y = 0, sh - 1 do
+    const row_src = y * sw * 4
+    const row_dst = y * dw * 4
+    for dx = 0, dw - 1 do
+      const k = dx + 1
+      const s0 = x_first[k]
+      const n = x_count[k]
+      const w0 = x_off[k]
+      local r, g, b, a = 0.0, 0.0, 0.0, 0.0
+      for j = 0, n - 1 do
+        const p = row_src + (s0 + j) * 4
+        const pa = (src_ptr[p + 3] as integer) & 0xFF
+        if pa > 0 then
+          const wt = x_w[w0 + j]
+          const pr = (src_ptr[p] as integer) & 0xFF
+          const pg = (src_ptr[p + 1] as integer) & 0xFF
+          const pb = (src_ptr[p + 2] as integer) & 0xFF
+          if pa == 255 then
+            r = r + SRGB_TO_LIN[pr + 1] * wt
+            g = g + SRGB_TO_LIN[pg + 1] * wt
+            b = b + SRGB_TO_LIN[pb + 1] * wt
+            a = a + wt
+          else
+            const af = pa / 255.0
+            const inv_pa = 1.0 / pa
+            const wa = af * wt
+            r = r + srgb_to_linear(pr * inv_pa) * wa
+            g = g + srgb_to_linear(pg * inv_pa) * wa
+            b = b + srgb_to_linear(pb * inv_pa) * wa
+            a = a + wa
+          end
+        end
+      end
+      -- Clamp per pass: alpha in [0, 1], premultiplied RGB in [0, alpha].
+      a = clampf(a, 0.0, 1.0)
+      const o = row_dst + dx * 4
+      scratch[o] = clampf(r, 0.0, a) as foreign float
+      scratch[o + 1] = clampf(g, 0.0, a) as foreign float
+      scratch[o + 2] = clampf(b, 0.0, a) as foreign float
+      scratch[o + 3] = a as foreign float
+    end
+  end
+
+  -- Pass 2: vertical (dw x sh -> dw x dh), re-encoding to sRGB premultiplied bytes.
+  const out_ptr: foreign *unsigned char = self.out_buf
+  const yt = self.y_taps
+  const y_first, y_count, y_off, y_w = yt.first, yt.count, yt.offset, yt.weights
+  const stride_f = dw * 4
+  for dy = 0, dh - 1 do
+    const k = dy + 1
+    const s0 = y_first[k]
+    const n = y_count[k]
+    const w0 = y_off[k]
+    const row_out = dy * dw * 4
+    for dx = 0, dw - 1 do
+      local r, g, b, a = 0.0, 0.0, 0.0, 0.0
+      const col = dx * 4
+      for j = 0, n - 1 do
+        const wt = y_w[w0 + j]
+        const p = (s0 + j) * stride_f + col
+        const sa: float = scratch[p + 3]
+        if sa > 0.0 then
+          const sr: float = scratch[p]
+          const sg: float = scratch[p + 1]
+          const sb: float = scratch[p + 2]
+          r = r + sr * wt
+          g = g + sg * wt
+          b = b + sb * wt
+          a = a + sa * wt
+        end
+      end
+      a = clampf(a, 0.0, 1.0)
+      const o = row_out + col
+      const pa = to_byte(a, 255)
+      if pa == 0 then
+        out_ptr[o] = 0 as foreign unsigned char
+        out_ptr[o + 1] = 0 as foreign unsigned char
+        out_ptr[o + 2] = 0 as foreign unsigned char
+        out_ptr[o + 3] = 0 as foreign unsigned char
+      else
+        const inv_a = 1.0 / a
+        const sr = linear_to_srgb(clampf(r, 0.0, a) * inv_a)
+        const sg = linear_to_srgb(clampf(g, 0.0, a) * inv_a)
+        const sb = linear_to_srgb(clampf(b, 0.0, a) * inv_a)
+        out_ptr[o] = to_byte(sr * a, pa) as foreign unsigned char
+        out_ptr[o + 1] = to_byte(sg * a, pa) as foreign unsigned char
+        out_ptr[o + 2] = to_byte(sb * a, pa) as foreign unsigned char
+        out_ptr[o + 3] = pa as foreign unsigned char
+      end
+    end
+  end
+
+  return png.Image { width = dw, height = dh, pixels = inflate.text_of(self.out_buf, 0, dw * dh * 4), text = {} }
+end
+
+--- Resizes a single image to `(dst_w, dst_h)`.
+function resize(image: png.Image, dst_w: integer, dst_h: integer): png.Image
+  if image.width == dst_w and image.height == dst_h then
+    return png.Image { width = dst_w, height = dst_h, pixels = image.pixels, text = {} }
+  end
+  const plan = Plan(image.width, image.height, dst_w, dst_h)
+  return plan:resize(image)
+end
+
+--- Resizes a batch of same-sized frames to `(dst_w, dst_h)` using one shared `Plan`.
+function resize_batch(frames: {png.Image}, dst_w: integer, dst_h: integer): {png.Image}
+  const n = #frames
+  const out: {png.Image} = {}
+  if n == 0 then return out end
+  const first = frames[1]
+  if first.width == dst_w and first.height == dst_h then
+    for i = 1, n do out[i] = frames[i] end
+    return out
+  end
+  const plan = Plan(first.width, first.height, dst_w, dst_h)
+  for i = 1, n do out[i] = plan:resize(frames[i]) end
+  return out
+end
+
+do
+  for b = 0, 255 do
+    const c = b / 255.0
+    if c <= 0.04045 then
+      SRGB_TO_LIN[b + 1] = c / 12.92
+    else
+      SRGB_TO_LIN[b + 1] = ((c + 0.055) / 1.055) ^ 2.4
+    end
+  end
+end

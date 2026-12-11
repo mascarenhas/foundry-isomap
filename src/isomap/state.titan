@@ -6,6 +6,38 @@
 local jsonutil = import "isomap.jsonutil"
 local iteration = import "iteration"
 
+local const DEFAULT_TINT: integer = 0xffffffff
+local const DEFAULT_COLOR: integer = 0xff6b35ff
+
+--- A visible status-effect icon on a Token (`Token#_drawEffects`).
+record EffectIcon
+  const img: string
+  --- Packed unsigned 32-bit `0xRRGGBBAA` tint matching `cui.rgba`.
+  const tint: integer
+end
+
+--- A spell area template overlay on the viewed Level (module flag or read-only V14 Region shape).
+record Template
+  const id: string
+  --- `"circle"`, `"cone"`, or `"line"`.
+  const kind: string
+  --- Origin in ground cell coordinates.
+  const x: float
+  const y: float
+  --- Radius (circle/cone) or length (line), in grid cells.
+  const distance: float
+  --- Full cone spread angle in degrees (0 for circle/line).
+  const angle: float
+  --- Line width in grid cells (0 for circle/cone).
+  const width: float
+  --- Direction in degrees, 0 facing +y clockwise (isomap convention).
+  const rotation: float
+  --- Packed unsigned 32-bit `0xRRGGBBAA` color matching `cui.rgba`.
+  const color: integer
+  --- Whether the current user may remove this template (false for read-only Regions).
+  const owner: boolean
+end
+
 --- A Token of the viewed Level (`TokenDocument`).
 record Token
   const id: string
@@ -26,6 +58,23 @@ record Token
   const disposition: integer
   --- The spritesheet URL (the module's token flag), or "".
   const sheet: string
+  --- Visible status-effect icons on this Token (`Token#_drawEffects`).
+  const effects: const {EffectIcon}
+  --- All active Foundry status IDs on this Token's Actor (`actor.statuses`).
+  const statuses: const {string}
+  --- Whether the Token carries Foundry's defeated/dead status condition.
+  const dead: boolean
+  --- Module flag `flags.foundry-isomap.semiGhost`: ignores interior props and passage width.
+  const semi_ghost: boolean
+  --- Effective Foundry V14 `TokenDocument#movementAction` (default `"walk"`).
+  const movement_action: string
+  --- Whether `movement_action` is configured as a teleport action in Foundry.
+  const is_teleport: boolean
+  --- Committed Foundry movement correlation (for local & remote teleport playback).
+  const move_id: string
+  const move_x: float
+  const move_y: float
+  const move_teleport: boolean
   --- The user may control and move it.
   const owner: boolean
   const controlled: boolean
@@ -64,7 +113,7 @@ record Snapshot
   --- Where the Scene rectangle starts in Scene pixels (the padding).
   const origin_x: float
   const origin_y: float
-  --- The active tool of Foundry's token controls: "select" or "ruler".
+  --- The active tool of Foundry's token controls ("select", "ruler", "templateCircle/Cone/Line").
   const tool: string
   --- The GM's "unconstrained movement" toggle.
   const unconstrained: boolean
@@ -73,33 +122,97 @@ record Snapshot
   --- The user's "wall cutaway" and "flickering lights" settings.
   const cutaway: boolean
   const flicker: boolean
+  --- Packed unsigned 32-bit `0xRRGGBBAA` color of the current Foundry user (for live previews).
+  const user_color: integer
   --- Door states the Scene overrides, by door id.
   const doors: {string: string}
+  --- Level-scoped spell area templates (module flags + visible read-only V14 Regions).
+  const templates: const {Template}
   const tokens: {Token}
 end
 
 --- An empty Scene, before the first snapshot.
 function empty(): Snapshot
+  const templates: {Template} = {}
   return Snapshot { scene = "", is_gm = false, token_vision = true, darkness = 0.0, global_light = false,
                     grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, diagonal_rule = 0,
-                    origin_x = 0.0,
-                    origin_y = 0.0, tool = "select", unconstrained = false, fog = false, cutaway = true, flicker = true,
-                    doors = {}, tokens = {} }
+                    origin_x = 0.0, origin_y = 0.0, tool = "select", unconstrained = false, fog = false,
+                    cutaway = true, flicker = true, user_color = DEFAULT_COLOR, doors = {},
+                    templates = templates as const {Template}, tokens = {} }
+end
+
+local function effects_of(raw: value): const {EffectIcon}
+  const out: {EffectIcon} = {}
+  const list = jsonutil.list_or_empty(raw)
+  for i = 1, #list do
+    const item = list[i]
+    if item ~= nil and item is {string: value} then
+      const e = item as {string: value}
+      const img = jsonutil.text_or(e["img"], "")
+      if img ~= "" then
+        out[#out + 1] = EffectIcon { img = img, tint = jsonutil.whole_or(e["tint"], DEFAULT_TINT) & 0xffffffff }
+      end
+    end
+  end
+  return out as const {EffectIcon}
+end
+
+local function statuses_of(raw: value): const {string}
+  const out: {string} = {}
+  const list = jsonutil.list_or_empty(raw)
+  for i = 1, #list do
+    const item = list[i]
+    if item ~= nil and item is string then
+      const s = item as string
+      if s ~= "" then out[#out + 1] = s end
+    end
+  end
+  return out as const {string}
+end
+
+local function templates_of(raw: value): const {Template}
+  const number_or, flag_or, text_or, whole_or = jsonutil.number_or, jsonutil.flag_or, jsonutil.text_or, jsonutil.whole_or
+  const out: {Template} = {}
+  const list = jsonutil.list_or_empty(raw)
+  for i = 1, #list do
+    const item = list[i]
+    if item ~= nil and item is {string: value} then
+      const t = item as {string: value}
+      const kind = text_or(t["kind"], "")
+      const distance = number_or(t["distance"], 0.0)
+      if (kind == "circle" or kind == "cone" or kind == "line") and distance > 0.0 then
+        out[#out + 1] = Template {
+          id = text_or(t["id"], ""), kind = kind, x = number_or(t["x"], 0.0), y = number_or(t["y"], 0.0),
+          distance = distance, angle = number_or(t["angle"], 0.0), width = number_or(t["width"], 0.0),
+          rotation = number_or(t["rotation"], 0.0), color = whole_or(t["color"], DEFAULT_COLOR) & 0xffffffff,
+          owner = flag_or(t["owner"], false) }
+      end
+    end
+  end
+  return out as const {Template}
 end
 
 local function token_of(t: {string: value}): Token
   const number_or, flag_or, text_or = jsonutil.number_or, jsonutil.flag_or, jsonutil.text_or
   const sight = jsonutil.object_or_empty(t["sight"])
+  const x = number_or(t["x"], 0.0)
+  const y = number_or(t["y"], 0.0)
+  local action = text_or(t["movementAction"], "walk")
+  if action == "" then action = "walk" end
   return Token {
-    id = text_or(t["id"], ""), name = text_or(t["name"], ""), x = number_or(t["x"], 0.0), y = number_or(t["y"], 0.0),
+    id = text_or(t["id"], ""), name = text_or(t["name"], ""), x = x, y = y,
     width = number_or(t["width"], 1.0), height = number_or(t["height"], 1.0), elevation = number_or(t["elevation"], 0.0),
     rotation = number_or(t["rotation"], 0.0), lock_rotation = flag_or(t["lockRotation"], false),
     hidden = flag_or(t["hidden"], false), disposition = jsonutil.whole_or(t["disposition"], 0),
-    sheet = text_or(t["sheet"], ""), owner = flag_or(t["owner"], false), controlled = flag_or(t["controlled"], false),
-    located = flag_or(t["located"], true), sees = flag_or(sight["sees"], false),
-    sight_radius = number_or(sight["radius"], 0.0), sight_angle = number_or(sight["angle"], 360.0),
-    vision_mode = text_or(sight["visionMode"], "basic"), attenuation = number_or(sight["attenuation"], 0.1),
-    moved = number_or(t["moved"], 0.0) }
+    sheet = text_or(t["sheet"], ""), effects = effects_of(t["effects"]), statuses = statuses_of(t["statuses"]),
+    dead = flag_or(t["dead"], false), semi_ghost = flag_or(t["semiGhost"], false), movement_action = action,
+    is_teleport = flag_or(t["isTeleport"], false), move_id = text_or(t["moveId"], ""),
+    move_x = number_or(t["moveX"], x), move_y = number_or(t["moveY"], y),
+    move_teleport = flag_or(t["moveTeleport"], false), owner = flag_or(t["owner"], false),
+    controlled = flag_or(t["controlled"], false), located = flag_or(t["located"], true),
+    sees = flag_or(sight["sees"], false), sight_radius = number_or(sight["radius"], 0.0),
+    sight_angle = number_or(sight["angle"], 360.0), vision_mode = text_or(sight["visionMode"], "basic"),
+    attenuation = number_or(sight["attenuation"], 0.1), moved = number_or(t["moved"], 0.0) }
 end
 
 --- Parses a snapshot. Raises `isomap.state: ...` when it is not JSON.
@@ -109,13 +222,13 @@ function parse(source: string): Snapshot
   const grid = jsonutil.object_or_empty(doc["grid"])
   const doors: {string: string} = {}
   for id, state in iteration.pairs(jsonutil.object_or_empty(doc["doors"])) do
-    if state is string then doors[id] = state as string end
+    if state ~= nil and state is string then doors[id] = state as string end
   end
   const tokens: {Token} = {}
   const list = jsonutil.list_or_empty(doc["tokens"])
   for i = 1, #list do
     const t = list[i]
-    if t is {string: value} then tokens[#tokens + 1] = token_of(t as {string: value}) end
+    if t ~= nil and t is {string: value} then tokens[#tokens + 1] = token_of(t as {string: value}) end
   end
   local size = number_or(grid["size"], 100.0)
   if size < 1.0 then size = 100.0 end
@@ -129,5 +242,8 @@ function parse(source: string): Snapshot
                     origin_x = number_or(doc["originX"], 0.0), origin_y = number_or(doc["originY"], 0.0),
                     tool = text_or(doc["tool"], "select"), unconstrained = flag_or(doc["unconstrained"], false),
                     fog = flag_or(doc["fog"], false), cutaway = flag_or(doc["cutaway"], true),
-                    flicker = flag_or(doc["flicker"], true), doors = doors, tokens = tokens }
+                    flicker = flag_or(doc["flicker"], true),
+                    user_color = jsonutil.whole_or(doc["userColor"], DEFAULT_COLOR) & 0xffffffff,
+                    doors = doors, templates = templates_of(doc["templates"]), tokens = tokens }
 end
+

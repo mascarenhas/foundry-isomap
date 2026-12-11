@@ -86,7 +86,9 @@ local function Renderer:emit_ground(vx0: float, vy0: float, vx1: float, vy1: flo
 end
 
 -- Where each figure goes in the pieces' depth order (`place`), and how much each piece is cut
--- away as a whole: the pieces whose opaque pixels cover a selected token fade.
+-- away as a whole: the pieces whose opaque pixels cover a selected token fade. Ground-plane
+-- figures (`fg.ground == true`) stay at `place = -1` so they emit right after the floor tiles,
+-- beneath all pieces and upright figures.
 local function Renderer:place_figures(f: Frame, figures: {Figure})
   const map = self.map
   const pieces = map.pieces
@@ -94,9 +96,15 @@ local function Renderer:place_figures(f: Frame, figures: {Figure})
   const place, low, high = self.place, self.low, self.high
   const count = #figures
   for k = 1, count do
-    place[k] = 0
-    low[k] = 0
-    high[k] = #pieces + 1
+    if figures[k].ground then
+      place[k] = -1
+      low[k] = -1
+      high[k] = 0
+    else
+      place[k] = 0
+      low[k] = 0
+      high[k] = #pieces + 1
+    end
   end
   const fade = math.min(1.0, f.dt * 9.0)
   for i = 1, #pieces do
@@ -104,15 +112,22 @@ local function Renderer:place_figures(f: Frame, figures: {Figure})
     local want = 1.0
     for k = 1, count do
       const fg = figures[k]
-      if p.depth <= fg.x + fg.y then place[k] = i end
-      if self:piece_overlaps_figure(i, k) then
-        if in_front(p, fg.x, fg.y) then
-          if i < high[k] then high[k] = i end
-          if want > CUTAWAY_ALPHA and f.cutaway and fg.selected and p.cutaway and self:covers(i, k, fg) then
-            want = CUTAWAY_ALPHA
+      if fg.ground then
+        if want > CUTAWAY_ALPHA and f.cutaway and fg.selected and p.cutaway
+           and self:piece_overlaps_figure(i, k) and in_front(p, fg.x, fg.y) and self:covers(i, k, fg) then
+          want = CUTAWAY_ALPHA
+        end
+      else
+        if p.depth <= fg.x + fg.y then place[k] = i end
+        if self:piece_overlaps_figure(i, k) then
+          if in_front(p, fg.x, fg.y) then
+            if i < high[k] then high[k] = i end
+            if want > CUTAWAY_ALPHA and f.cutaway and fg.selected and p.cutaway and self:covers(i, k, fg) then
+              want = CUTAWAY_ALPHA
+            end
+          elseif i > low[k] then
+            low[k] = i
           end
-        elseif i > low[k] then
-          low[k] = i
         end
       end
     end
@@ -122,7 +137,8 @@ local function Renderer:place_figures(f: Frame, figures: {Figure})
     end
     if p.alpha < 0.99 then st.faded = st.faded + 1 end
   end
-  -- Drawing order: by place, then by depth; equal ones keep the figures' order (stable).
+  -- Drawing order: ground figures first (place = -1), then upright figures by place and depth;
+  -- equal keys keep the figures' order (stable).
   const order = self.drawn
   for k = #order, count + 1, -1 do order[k] = nil end
   for k = 1, count do
@@ -139,6 +155,37 @@ local function Renderer:place_figures(f: Frame, figures: {Figure})
   end
 end
 
+-- A ground-plane decal figure (e.g. a dead bloodsplat), emitted right after `emit_ground`, lit
+-- per ground corner in linear light, and excluded from upright silhouette masking.
+local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, vy0: float, vx1: float, vy1: float)
+  const map = self.map
+  const batch = self.batch
+  const gx, gy = map:iso(fg.x, fg.y)
+  if fg.alpha > 0.0 then
+    const x0, y0 = gx + fg.ox, gy + fg.oy - fg.lift
+    const x1, y1 = x0 + fg.w, y0 + fg.h
+    if overlaps(x0, y0, x1, y1, vx0, vy0, vx1, vy1) then
+      const ax, ay = map:ground(x0, y0 + fg.lift)
+      const bx, by = map:ground(x1, y0 + fg.lift)
+      const cx, cy = map:ground(x1, y1 + fg.lift)
+      const dx, dy = map:ground(x0, y1 + fg.lift)
+      batch:quad(fg.texture, x0, y0, x1, y1, fg.u0, fg.v0, fg.u1, fg.v1, ax, ay, bx, by, cx, cy, dx, dy, fg.alpha,
+                 fg.unlit and 1.0 or 0.0, 0.0, 0.0)
+    end
+  end
+  if fg.ring > 0.0 then
+    const sp = self.layout.sprites[self.ring_sprite]
+    const s = fg.ring
+    const left, top = gx + sp.ox * s, gy + sp.oy * s - fg.lift
+    if overlaps(left, top, left + sp.w * s, top + sp.h * s, vx0, vy0, vx1, vy1) then
+      const first = batch.quads
+      batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y,
+                 fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+      self:item(ITEM_RING, k, first)
+    end
+  end
+end
+
 local function Renderer:emit_figure(k: integer, fg: Figure)
   const map = self.map
   const batch = self.batch
@@ -152,6 +199,7 @@ local function Renderer:emit_figure(k: integer, fg: Figure)
                fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
     self:item(ITEM_RING, k, first)
   end
+  if fg.alpha <= 0.0 then return end
   const first = batch.quads
   const left, top = gx + fg.ox, gy + fg.oy - fg.lift
   const s = self.fig_span
@@ -162,7 +210,7 @@ local function Renderer:emit_figure(k: integer, fg: Figure)
   self:item(ITEM_FIGURE, k, first)
 end
 
--- The ground, the pieces and the figures, in drawing order.
+-- The ground, the ground figures, the pieces and the upright figures, in drawing order.
 local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float, vx1: float, vy1: float)
   const map = self.map
   const batch = self.batch
@@ -189,6 +237,10 @@ local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float
   self:place_figures(f, figures)
   const order = self.drawn
   local next = 1
+  while next <= count and self.place[order[next]] < 0 do
+    self:emit_ground_figure(order[next], figures[order[next]], vx0, vy0, vx1, vy1)
+    next = next + 1
+  end
   while next <= count and self.place[order[next]] == 0 do
     self:emit_figure(order[next], figures[order[next]])
     next = next + 1
@@ -261,7 +313,8 @@ local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
       if self.map.pieces[i].alpha >= OCCLUDER_ALPHA then
         for k = 1, count do
           const at = self.fig_item[k]
-          if not candidate[k] and at > 0 and at < n and figures[k].alpha > 0.0 and self:piece_overlaps_figure(i, k) then
+          if not candidate[k] and not figures[k].ground and at > 0 and at < n and figures[k].alpha > 0.0
+             and self:piece_overlaps_figure(i, k) then
             candidate[k] = true
             if at < first_item then first_item = at end
           end
@@ -285,7 +338,7 @@ local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
     const kind, ref = self.item_kind[n], self.item_ref[n]
     local stencil = -1
     local texture = 0
-    if kind == ITEM_FIGURE and near_candidate(kind, ref) then
+    if kind == ITEM_FIGURE and not figures[ref].ground and figures[ref].alpha > 0.0 and near_candidate(kind, ref) then
       stencil, texture = 0, figures[ref].texture
     elseif kind == ITEM_PIECE and self.map.pieces[ref].alpha >= OCCLUDER_ALPHA and near_candidate(kind, ref) then
       stencil = 1

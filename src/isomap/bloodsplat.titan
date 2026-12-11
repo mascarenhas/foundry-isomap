@@ -1,0 +1,321 @@
+--- Procedural animated bloodsplat sprites for dead tokens, grounded on the 2:1 isometric plane.
+--
+-- Generated lazily per size tier (1: small/medium, 2: large, 3: huge+) so maps with no dead
+-- tokens pay zero CPU/VRAM cost. Each tier packs 3 deterministic organic variants x 7 one-shot
+-- splash frames into its own compact atlas:
+--   Tier 1 (<= 1 cell):  96 x 48 px -> 512 x 260 atlas (~0.70 MiB VRAM with mip chain)
+--   Tier 2 (<= 2 cells): 144 x 72 px -> 1024 x 304 atlas (~1.63 MiB VRAM with mip chain)
+--   Tier 3 (> 2 cells):  192 x 96 px -> 1024 x 500 atlas (~2.69 MiB VRAM with mip chain)
+-- @module isomap.bloodsplat
+local math = import "math"
+local strings = import "string"
+local atlas = import "isomap.atlas"
+local inflate = import "isomap.inflate"
+local png = import "isomap.png"
+
+--- Number of size tiers, organic variants per tier, and animation frames per variant.
+const TIERS: integer = 3
+const VARIANTS: integer = 3
+const FRAMES: integer = 7
+const FPS: float = 14.0
+const DURATION: float = 7.0 / 14.0
+
+local const TIER_W: const {integer} = { 96, 144, 192 }
+local const TIER_H: const {integer} = { 48, 72, 96 }
+local const TIER_KEYS: const {string} = { "__blood_1__", "__blood_2__", "__blood_3__" }
+
+-- Metaball surface threshold in normalized ground space.
+local const THRESH: float = 0.24
+
+-- One elliptical metaball contribution in normalized 2:1 ground coordinates ([-1, 1] x [-1, 1]).
+local record Blob
+  const cx: float
+  const cy: float
+  const dx: float
+  const dy: float
+  const inv_a2: float
+  const inv_b2: float
+  const weight: float
+  const bx0: float
+  const by0: float
+  const bx1: float
+  const by1: float
+end
+
+-- Seeded linear congruential generator (31-bit deterministic state).
+local record Rng
+  state: integer
+end
+
+local function Rng:next(): float
+  self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+  return (self.state >> 8) / 8388608.0
+end
+
+local function Rng:range(lo: float, hi: float): float
+  return lo + (hi - lo) * self:next()
+end
+
+local function clampf(v: float, lo: float, hi: float): float
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local function clamp_tier(tier: integer): integer
+  if tier <= 1 then return 1 end
+  if tier >= TIERS then return TIERS end
+  return tier
+end
+
+--- Size tier (1 .. 3) for a token of footprint `width` x `height` cells.
+function tier_of(width: float, height: float): integer
+  const size = math.max(width, height)
+  if size <= 1.0 then return 1 end
+  if size <= 2.0 then return 2 end
+  return 3
+end
+
+--- Renderer texture cache key for `tier` (`"__blood_1__"` .. `"__blood_3__"`).
+function texture_key(tier: integer): string
+  return TIER_KEYS[clamp_tier(tier)]
+end
+
+--- Deterministic organic variant (`0 .. 2`) for token `id`.
+function variant_of(id: string): integer
+  local h = 2166136261
+  for i = 1, #id do
+    h = ((h ~ (strings.byte(id, i) or 0)) * 16777619) & 0x7FFFFFFF
+  end
+  return h % VARIANTS
+end
+
+--- 1-based sprite index (`1 .. 21`) in a tier's atlas for `variant` (`0 .. 2`) at `time` seconds.
+-- When `settled` is true, returns the final resting pool frame (`FRAMES`).
+function frame_of(variant: integer, time: float, settled: boolean): integer
+  const v = ((variant % VARIANTS) + VARIANTS) % VARIANTS
+  if settled then return v * FRAMES + FRAMES end
+  local f = 1
+  if time == time and (time - time) == 0.0 and time > 0.0 then
+    f = (math.tointeger(math.floor(time * FPS)) or 0) + 1
+  end
+  if f < 1 then f = 1 elseif f > FRAMES then f = FRAMES end
+  return v * FRAMES + f
+end
+
+--- Draw-time scale multiplier for a bloodsplat of `tier` under a token of footprint `width` x
+-- `height` cells on a map with tile half-width `map_half_w`.
+function draw_scale(tier: integer, width: float, height: float, map_half_w: float): float
+  const t = clamp_tier(tier)
+  const size = math.max(0.25, math.max(width, height))
+  return size * map_half_w * 2.0 / (TIER_W[t] * 1.0)
+end
+
+-- Appends one elliptical metaball with semi-axes `ra` (along angle `ang`) and `rb` (across),
+-- keeping its bounding box tight for fast pixel rejection.
+local function push_blob(blobs: {Blob}, cx: float, cy: float, ang: float, ra: float, rb: float, weight: float)
+  const dx, dy = math.cos(ang), math.sin(ang)
+  const a = math.max(0.02, ra)
+  const b = math.max(0.02, rb)
+  const ex = math.sqrt((a * dx) * (a * dx) + (b * dy) * (b * dy))
+  const ey = math.sqrt((a * dy) * (a * dy) + (b * dx) * (b * dx))
+  blobs[#blobs + 1] = Blob {
+    cx = cx, cy = cy, dx = dx, dy = dy,
+    inv_a2 = 1.0 / (a * a), inv_b2 = 1.0 / (b * b), weight = weight,
+    bx0 = cx - ex, by0 = cy - ey, bx1 = cx + ex, by1 = cy + ey,
+  }
+end
+
+-- Builds the metaball set for `(tier, variant, frame)` (`variant` 0..2, `frame` 1..7).
+local function frame_blobs(tier: integer, variant: integer, frame: integer): ({Blob}, float, float, float, float)
+  const rng = Rng { state = (tier * 7919 + variant * 104729 + 31337) & 0x7FFFFFFF }
+  const u = (frame - 1) / ((FRAMES - 1) * 1.0)
+  const inv_u = 1.0 - u
+  const spread = 1.0 - inv_u * inv_u
+  const pool_g = 0.30 + 0.70 * spread
+  const tendril_g = 0.24 + 0.76 * (1.0 - inv_u * inv_u * inv_u)
+  const drop_g = 0.32 + 0.68 * (1.0 - inv_u * inv_u * math.sqrt(inv_u + 1.0e-6))
+  const stretch = 1.0 + 1.15 * inv_u
+  const blobs: {Blob} = {}
+
+  -- Dominant splatter bias angle for this variant.
+  const main_ang = variant * 2.15 + rng:range(-0.35, 0.35)
+
+  -- 1. Core central pool (4-5 overlapping asymmetric lobes).
+  const core_count = 3 + tier
+  push_blob(blobs, rng:range(-0.04, 0.04) * pool_g, rng:range(-0.04, 0.04) * pool_g,
+            main_ang, 0.45 * pool_g, 0.38 * pool_g, 1.35)
+  for _ = 1, core_count do
+    const ang = rng:range(0.0, 2.0 * math.pi)
+    const dist = rng:range(0.09, 0.28) * pool_g
+    const ra = rng:range(0.24, 0.38) * pool_g
+    const rb = ra * rng:range(0.74, 0.96)
+    push_blob(blobs, math.cos(ang) * dist, math.sin(ang) * dist, ang, ra, rb, 1.05)
+  end
+
+  -- 2. Organic radial tendrils (unevenly distributed, slightly denser toward `main_ang`).
+  const tendril_count = 6 + tier
+  for i = 1, tendril_count do
+    const base_ang = (i - 1) * (2.0 * math.pi / tendril_count) + rng:range(-0.32, 0.32)
+    const bias = math.cos(base_ang - main_ang) * 0.14
+    const reach = clampf(rng:range(0.36, 0.60) + bias, 0.30, 0.70) * tendril_g
+    const ca, sa = math.cos(base_ang), math.sin(base_ang)
+    -- Bridge lobe linking tendril into the main pool.
+    push_blob(blobs, ca * reach * 0.52, sa * reach * 0.52, base_ang,
+              rng:range(0.16, 0.24) * tendril_g, rng:range(0.09, 0.15) * tendril_g, 0.9)
+    -- Outer tendril tip (slightly stretched on early impact frames).
+    const tip_a = rng:range(0.12, 0.20) * tendril_g * (0.9 + 0.2 * stretch)
+    const tip_b = rng:range(0.075, 0.12) * tendril_g
+    push_blob(blobs, ca * reach, sa * reach, base_ang, tip_a, tip_b, 0.95)
+  end
+
+  -- 3. Detached radial splash droplets launching outward and settling into spots.
+  const drop_count = 8 + tier * 3
+  for _ = 1, drop_count do
+    const ang = main_ang + rng:range(-math.pi, math.pi)
+    const radius = rng:range(0.045, 0.095) * (0.65 + 0.35 * spread)
+    const max_dist = 0.94 - radius * stretch
+    const target = clampf(rng:range(0.50, 0.88), 0.44, max_dist)
+    const dist = target * drop_g
+    const ra = math.min(0.95 - dist, radius * stretch)
+    const rb = radius * (0.78 + 0.22 * u)
+    push_blob(blobs, math.cos(ang) * dist, math.sin(ang) * dist, ang, math.max(0.03, ra), rb, 0.95)
+  end
+
+  local min_x, min_y, max_x, max_y = 1.0, 1.0, -1.0, -1.0
+  for i = 1, #blobs do
+    const b = blobs[i]
+    if b.bx0 < min_x then min_x = b.bx0 end
+    if b.by0 < min_y then min_y = b.by0 end
+    if b.bx1 > max_x then max_x = b.bx1 end
+    if b.by1 > max_y then max_y = b.by1 end
+  end
+  return blobs, min_x, min_y, max_x, max_y
+end
+
+-- Evaluates the metaball field at normalized ground point (ux, uy).
+local function eval_field(blobs: {Blob}, ux: float, uy: float): float
+  local sum = 0.0
+  for i = 1, #blobs do
+    const b = blobs[i]
+    if ux >= b.bx0 and ux <= b.bx1 and uy >= b.by0 and uy <= b.by1 then
+      const rx, ry = ux - b.cx, uy - b.cy
+      const u = rx * b.dx + ry * b.dy
+      const v = -rx * b.dy + ry * b.dx
+      const q = u * u * b.inv_a2 + v * v * b.inv_b2
+      if q < 1.0 then
+        const t = 1.0 - q
+        sum = sum + b.weight * t * t
+      end
+    end
+  end
+  return sum
+end
+
+local function byte_of(v: float): foreign unsigned char
+  local n = math.tointeger(math.floor(v * 255.0 + 0.5)) or 0
+  if n < 0 then n = 0 elseif n > 255 then n = 255 end
+  return n as foreign unsigned char
+end
+
+-- Renders one 2x2-supersampled bloodsplat frame into premultiplied sRGB RGBA bytes.
+local function render_frame(tier: integer, variant: integer, frame: integer): png.Image
+  const w, h = TIER_W[tier], TIER_H[tier]
+  const blobs, min_x, min_y, max_x, max_y = frame_blobs(tier, variant, frame)
+  const out = inflate.bytes(w * h * 4)
+  const dst: foreign *unsigned char = out
+
+  const u = (frame - 1) / ((FRAMES - 1) * 1.0)
+  -- Fresh arterial crimson (frame 1) darkening to rich dark crimson (frame 7), readable under dim light.
+  const mid_r = 0.72 - 0.14 * u
+  const mid_g = 0.050 - 0.022 * u
+  const mid_b = 0.045 - 0.014 * u
+  const core_r = 0.44 - 0.09 * u
+  const core_g = 0.020 - 0.006 * u
+  const core_b = 0.024 - 0.004 * u
+  const rim_r = 0.50 - 0.10 * u
+  const rim_g = 0.030 - 0.010 * u
+  const rim_b = 0.028 - 0.006 * u
+
+  const inv_rx = 1.0 / (w * 0.48)
+  const inv_ry = 1.0 / (h * 0.48)
+  const cx, cy = w * 0.5, h * 0.5
+  const pad_x, pad_y = inv_rx * 1.2, inv_ry * 1.2
+
+  for y = 0, h - 1 do
+    const uy_c = (y + 0.5 - cy) * inv_ry
+    if uy_c + pad_y >= min_y and uy_c - pad_y <= max_y then
+      const row = y * w * 4
+      for x = 0, w - 1 do
+        const ux_c = (x + 0.5 - cx) * inv_rx
+        if ux_c + pad_x >= min_x and ux_c - pad_x <= max_x then
+          local sr, sg, sb, sa = 0.0, 0.0, 0.0, 0.0
+          for sy = 0, 1 do
+            const uy = (y + 0.25 + sy * 0.5 - cy) * inv_ry
+            for sx = 0, 1 do
+              const ux = (x + 0.25 + sx * 0.5 - cx) * inv_rx
+              const f = eval_field(blobs, ux, uy)
+              if f > THRESH then
+                const edge = clampf((f - THRESH) / 0.14, 0.0, 1.0)
+                const depth = clampf((f - THRESH) / 1.05, 0.0, 1.0)
+                const a = edge * (0.62 + 0.32 * depth)
+                -- Blend rim -> rich mid-ring -> deeper coagulated core.
+                local cr, cg, cb = 0.0, 0.0, 0.0
+                if depth < 0.35 then
+                  const k = depth / 0.35
+                  cr = rim_r + (mid_r - rim_r) * k
+                  cg = rim_g + (mid_g - rim_g) * k
+                  cb = rim_b + (mid_b - rim_b) * k
+                else
+                  const k = (depth - 0.35) / 0.65
+                  cr = mid_r + (core_r - mid_r) * k
+                  cg = mid_g + (core_g - mid_g) * k
+                  cb = mid_b + (core_b - mid_b) * k
+                end
+                -- Subtle wet specular sheen on upper-left of deep pool.
+                const hx, hy = ux + 0.14, uy + 0.16
+                const h2 = hx * hx + hy * hy
+                if depth > 0.28 and h2 < 0.16 then
+                  const spec = (1.0 - h2 / 0.16) * (1.0 - h2 / 0.16) * clampf((depth - 0.28) / 0.35, 0.0, 1.0)
+                  const sheen = spec * (0.85 - 0.25 * u)
+                  cr = clampf(cr + 0.18 * sheen, 0.0, 1.0)
+                  cg = clampf(cg + 0.045 * sheen, 0.0, 1.0)
+                  cb = clampf(cb + 0.045 * sheen, 0.0, 1.0)
+                end
+                sr = sr + cr * a
+                sg = sg + cg * a
+                sb = sb + cb * a
+                sa = sa + a
+              end
+            end
+          end
+          if sa > 0.0 then
+            const o = row + x * 4
+            dst[o] = byte_of(sr * 0.25)
+            dst[o + 1] = byte_of(sg * 0.25)
+            dst[o + 2] = byte_of(sb * 0.25)
+            dst[o + 3] = byte_of(sa * 0.25)
+          end
+        end
+      end
+    end
+  end
+  return png.Image { width = w, height = h, pixels = inflate.text_of(out, 0, w * h * 4), text = {} }
+end
+
+--- Lazily generates and packs all `VARIANTS * FRAMES` (21) bloodsplat frames for `tier` (`1 .. 3`),
+-- anchored at each frame's center `(w * 0.5, h * 0.5)`.
+function layout(tier: integer, limit: integer): atlas.Layout
+  const t = clamp_tier(tier)
+  const images: {png.Image} = {}
+  const anchors: {float} = {}
+  const ax, ay = TIER_W[t] * 0.5, TIER_H[t] * 0.5
+  for v = 0, VARIANTS - 1 do
+    for f = 1, FRAMES do
+      const n = #images + 1
+      images[n] = render_frame(t, v, f)
+      anchors[2 * n - 1], anchors[2 * n] = ax, ay
+    end
+  end
+  return atlas.pack(images, anchors, limit)
+end

@@ -1,9 +1,11 @@
-# Map Bundle and Spritesheet Format Reference
+# Map Bundle Format Reference
 
 An isometric map bundle is a single `.zip` archive containing a root `map.json` manifest and the
-PNG tile images it references. A Foundry VTT Scene renders isometrically when the background of
-its viewed Level is set to `#path/to/map.zip` (the Scene and Level configuration forms add the
-`#` prefix automatically when you pick or enter a `.zip` path).
+PNG tile images it references (for token spritesheets, see the
+[Token Spritesheet Format Reference](spritesheet-format.md)). A Foundry VTT Scene renders
+isometrically when the background of its viewed Level is set to `#path/to/map.zip` (the Scene
+and Level configuration forms add the `#` prefix automatically when you pick or enter a `.zip`
+path).
 
 ```text
 arcane-library.zip
@@ -15,9 +17,12 @@ arcane-library.zip
 ```
 
 The bundle owns map geometry and lighting: tiles, layers, walls, doors, and map lights. Foundry
-VTT remains the source of truth for everything else: tokens and their sight, grid size and
-distance units (`scene.grid`), darkness and global illumination (`scene.environment`), door
-state overrides (`flags.foundry-isomap.doors`), and explored fog (`FogExploration`).
+VTT remains the source of truth for everything else: tokens, conditions, movement modes, and
+sight; grid size and distance units (`scene.grid`) plus the world diagonal rule
+(`core.gridDiagonals`); darkness and global
+illumination (`scene.environment`); door state overrides (`flags.foundry-isomap.doors`);
+level-scoped spell area templates (`flags.foundry-isomap.templates`); and explored fog
+(`FogExploration`).
 
 ## Archive and image constraints
 
@@ -110,7 +115,7 @@ image pixel `(ax, ay)` that sits on a cell's ground center `(x, y)`:
 | Character | Meaning |
 |---|---|
 | `#` | Walkable floor a token can stand on |
-| `x` | Occupied floor (column, table, furniture); drawn as floor but not walkable |
+| `x` | Occupied floor (column, table, furniture); drawn as floor, blocked for normal walking, passable by flying, teleporting, and semi-ghost tokens; jumping tokens may leap across `x` cells but cannot land on them (diagonal walking may step past one `x` neighbor when the opposite orthogonal neighbor is `#`) |
 | `.` (or any other byte) | Void / outside the map |
 
 ### `layers`

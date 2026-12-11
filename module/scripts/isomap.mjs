@@ -2,12 +2,12 @@
 // drawn isometrically, with WebGL2, by a WebAssembly renderer mounted over Foundry's canvas.
 // Foundry's documents stay the source of truth (scene.mjs, bridge.mjs); the bundle supplies the
 // map (doc/map-format.md).
-import { registerDoorSocket } from "./bridge.mjs";
+import { registerDoorSocket, registerTemplateQuery } from "./bridge.mjs";
 import {
   MODULE_ID, bundlePath, enhanceBackgroundField, filterControls, isIsometric, registerCreationGuards, sceneBundle,
 } from "./scene.mjs";
-import { accelerationNotice, currentStage, onMoveKey, probeWebGL2, showScene } from "./stage.mjs";
-import { addSpritesheetField, spritesheetOf } from "./token-config.mjs";
+import { accelerationNotice, currentStage, onMoveKey, probeWebGL2, releaseKeys, showScene } from "./stage.mjs";
+import { addSpritesheetField, semiGhostOf, spritesheetOf } from "./token-config.mjs";
 
 /** The movement keybindings: the direction each steps, and its default keys (editable). */
 const MOVE_KEYS = {
@@ -66,11 +66,71 @@ Hooks.once("init", () => {
     },
     precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
   });
+  const CONTROL = foundry.helpers.interaction.KeyboardManager.MODIFIER_KEYS.CONTROL;
+  game.keybindings.register(MODULE_ID, "rotateLeft", {
+    name: "ISOMAP.Keys.rotateLeft",
+    editable: [{ key: "ArrowLeft", modifiers: [CONTROL] }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge) return false;
+      releaseKeys();
+      stage.bridge.rotate(-1);
+      return true;
+    },
+    repeat: true,
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
+  game.keybindings.register(MODULE_ID, "rotateRight", {
+    name: "ISOMAP.Keys.rotateRight",
+    editable: [{ key: "ArrowRight", modifiers: [CONTROL] }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge) return false;
+      releaseKeys();
+      stage.bridge.rotate(1);
+      return true;
+    },
+    repeat: true,
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
+  game.keybindings.register(MODULE_ID, "cutToken", {
+    name: "ISOMAP.Keys.cutToken",
+    editable: [{ key: "KeyX", modifiers: [CONTROL] }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge) return false;
+      if (window.getSelection?.().toString()) return false;
+      stage.bridge.clipboard("cut");
+      return true;
+    },
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
+  game.keybindings.register(MODULE_ID, "pasteToken", {
+    name: "ISOMAP.Keys.pasteToken",
+    editable: [{ key: "KeyV", modifiers: [CONTROL] }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge) return false;
+      if (window.getSelection?.().toString()) return false;
+      stage.bridge.clipboard("paste");
+      return true;
+    },
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
+  game.keybindings.register(MODULE_ID, "dismissHud", {
+    name: "ISOMAP.Keys.dismissHud",
+    editable: [{ key: "Escape" }],
+    onDown: () => currentStage()?.dismiss() ?? false,
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
+
+  registerTemplateQuery();
+
   registerCreationGuards();
   game.modules.get(MODULE_ID).api = {
     /** The mounted stage (its `state` is the renderer's last report), or null. */
     get stage() { return currentStage(); },
-    isIsometric, sceneBundle, bundlePath, spritesheetOf, probeWebGL2,
+    isIsometric, sceneBundle, bundlePath, spritesheetOf, semiGhostOf, probeWebGL2,
   };
 });
 
@@ -93,7 +153,9 @@ Hooks.on("canvasTearDown", () => showScene(null, null));
 Hooks.on("getSceneControlButtons", controls => filterControls(controls, {
   fitView: () => currentStage()?.fitView(),
   resetMovement: () => currentStage()?.bridge?.resetMovement(""),
+  clearTemplates: () => currentStage()?.bridge?.clearTemplates(),
 }));
+
 
 for (const name of ["renderSceneConfig", "renderLevelConfig"]) Hooks.on(name, enhanceBackgroundField);
 for (const name of ["renderTokenConfig", "renderPrototypeTokenConfig"]) Hooks.on(name, addSpritesheetField);
