@@ -30,8 +30,10 @@ local strings = import "string"
 local timer = import "timer"
 local iteration = import "iteration"
 local atlas = import "isomap.atlas"
+local bloodsplat = import "isomap.bloodsplat"
 local bridge = import "isomap.bridge"
 local explored = import "isomap.explored"
+local jsonutil = import "isomap.jsonutil"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 local pawn = import "isomap.pawn"
@@ -56,13 +58,18 @@ local const PICK_ALPHA: integer = 64
 local const PICK_SLOP: float = 3.0
 --- Seconds between two stores of the explored record.
 local const SAVE_INTERVAL: float = 2.0
+--- Seconds per phase for fallback teleport vanish/materialize when sheet has no "teleport" anim.
+local const TELEPORT_FALLBACK_DUR: float = 0.22
+--- Pixel size for rasterized status-effect icons.
+local const ICON_SIZE: integer = 32
 
--- Pointer gestures.
+-- Pointer gestures (mirrored in module/scripts/stage.mjs).
 local const IDLE: integer = 0
 local const PRESSED: integer = 1
 local const PANNING: integer = 2
 local const DRAGGING_TOKEN: integer = 3
 local const MEASURING: integer = 4
+local const GESTURE_TEMPLATE: integer = 5
 
 -- A token as it is drawn: where it is on its way to where Foundry says it is. Only the drawing
 -- walks; what the token sees and reveals is where Foundry has it (`tx`, `ty`).
@@ -77,7 +84,32 @@ local record Actor
   route_at: integer
   moving: boolean
   facing: integer
+  last_rotation: float
   walked: float
+  -- Movement animation key for the active walk (falls back to "run").
+  move_anim: string
+  -- Committed teleport correlation and two-phase playback (0 = none, 1 = depart, 2 = arrive).
+  last_move_id: string
+  tp_phase: integer
+  tp_time: float
+  tp_dur: float
+  -- Dead bloodsplat lifecycle (already-dead tokens start settled on final frame).
+  dead_was: boolean
+  dead_t: float
+  dead_settled: boolean
+  -- Active idle/status spritesheet animation and its transition start on `ambient_time`.
+  idle_anim: string
+  idle_sheet: string
+  idle_start: float
+end
+
+-- A token captured by Ctrl+X (Cut for teleport) with its original cell position & footprint.
+local record CutItem
+  const id: string
+  const x: float
+  const y: float
+  const width: float
+  const height: float
 end
 
 -- A spritesheet being fetched (`sheet` is nil), ready, or failed.
@@ -87,8 +119,17 @@ local record SheetEntry
   failed: boolean
 end
 
--- Screen bounds of a drawn movement-tally pill (in canvas points), for click-to-reset hit testing.
-local record TallyPill
+-- A status-effect icon being rasterized (`loading`), ready (`rgba` retained for context-loss
+-- rebuilds), or failed.
+local record IconEntry
+  img: draw.Image?
+  rgba: string?
+  loading: boolean
+  failed: boolean
+end
+
+-- Screen bounds of a drawn pill (movement tally or template delete button), in canvas points.
+local record PillBox
   const id: string
   const x0: float
   const y0: float
@@ -101,6 +142,8 @@ local record View
   const host: gcui.Host
   const view: gcui.Viewport
   const map: model.Map
+  -- Distinct positive ground-tile lifts in `map.flats` (for raised-floor fog containment).
+  const floor_lifts: {float}
   const layout: atlas.Layout
   -- The first pawn sprite in `layout` (after the tiles), and the selection ring's.
   const pawns: integer
@@ -127,8 +170,26 @@ local record View
   needs_redraw: boolean
   nudge_x: integer
   nudge_y: integer
+  rotate_steps: integer
+  -- Live modifier bitmask from the page (`1 = Ctrl/Meta`, `2 = Shift`), valid even when the
+  -- CUI canvas does not hold keyboard focus.
+  page_mods: integer
+  -- Modifier bitmask latched from the browser's `pointerup` (`"up:<mask>"`), or `-1` when none.
+  -- Preserves exact release-moment Ctrl/Shift even if `keyup` fires before the next rAF frame.
+  release_mods: integer
+  -- Set by `event("cancel", ...)` from JS priority Escape; processed before pointer release.
+  cancel_pending: boolean
+  -- After canceling a held left-button gesture, ignore the old press until left is released.
+  ignore_left: boolean
+  clipboard_cmd: string
+
+  const cut_tokens: {CutItem}
+  cut_anchor_x: float
+  cut_anchor_y: float
   const actors: {string: Actor}
   const sheet_cache: {string: SheetEntry}
+  const icon_cache: {string: IconEntry}
+  const blood_layouts: {integer: atlas.Layout}
   -- Localized texts already asked for.
   const texts: {string: string}
   -- Camera: iso-plane point at the canvas center, and points per iso pixel.
@@ -158,23 +219,39 @@ local record View
   last_y: float
   press_token: string
   press_tally: string
+  press_template: string
   last_click_token: string
   last_click_time: float
   -- The path of the gesture: ground points (x, y pairs), whether it can be walked, its length.
   path: {float}
   path_ok: boolean
+  path_teleport: boolean
   path_distance: float
   path_label: string
   label_key: string
   plan_key: string
+  -- Spell area template placement options and live drag preview.
+  tpl_cone_angle: float
+  tpl_line_width: float
+  tpl_active: boolean
+  tpl_kind: string
+  tpl_x: float
+  tpl_y: float
+  tpl_distance: float
+  tpl_angle: float
+  tpl_width: float
+  tpl_rotation: float
+  tpl_label: string
   -- Hover.
   hover_x: integer
   hover_y: integer
   hover_token: string
   hover_door: string
   hover_tally: string
-  -- Drawn movement-tally pills from the last overlay paint (back to front).
-  const tally_pills: {TallyPill}
+  hover_template: string
+  -- Drawn pill hitboxes from the last overlay paint (back to front).
+  const tally_pills: {PillBox}
+  const template_pills: {PillBox}
   -- What the last frame showed: the figures (with the ids of their tokens), and the counts that
   -- decide what a blank picture says.
   mode: integer
@@ -184,7 +261,11 @@ local record View
   const figures: {renderer.Figure}
   const figure_ids: {string}
   time: float
+  -- Unclamped monotonic elapsed seconds since startup (drives ambient spritesheet frames).
+  ambient_time: float
   animating: boolean
+  -- Minimum wakeup interval (seconds) requested by ambient idle/condition/fly animations (0: none).
+  ambient_wakeup: float
   -- Whether the pointer is over the map rather than over the page's interface.
   pointer_inside: boolean
   -- What the page was last told.
@@ -283,6 +364,16 @@ local function View:notify(level: string, message: string)
   if not self.window:ui():is_closed() then bridge.notify(level, message) end
 end
 
+local function close_icons(v: View)
+  for _, entry in iteration.pairs(v.icon_cache) do
+    const im? = entry.img
+    if im ~= nil then
+      if not im:is_closed() then im:close() end
+      entry.img = nil
+    end
+  end
+end
+
 local function run(args: {string}): integer
   const url? = option(args, "--map=")
   if url == nil then fail("no --map=URL argument") end
@@ -295,6 +386,7 @@ local function run(args: {string}): integer
   defer do
     const vv? = v
     if vv ~= nil then
+      close_icons(vv)
       const sc? = vv.scene
       if sc ~= nil then sc:close() end
     end

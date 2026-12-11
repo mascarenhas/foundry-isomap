@@ -4,8 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
-/** A PNG of `width` x `height` RGBA pixels: `pixel(x, y)` returns [r, g, b, a] (straight alpha). */
-export function png(width, height, pixel) {
+/**
+ * A PNG of `width` x `height` RGBA pixels: `pixel(x, y)` returns [r, g, b, a] (straight alpha).
+ * Optional `text` maps PNG `tEXt` chunk keywords to UTF-8 strings (e.g. `{ isomap: JSON.stringify(meta) }`).
+ */
+export function png(width, height, pixel, text = null) {
   const raw = Buffer.alloc((width * 4 + 1) * height);
   for (let y = 0; y < height; y++) {
     const row = y * (width * 4 + 1);
@@ -23,8 +26,27 @@ export function png(width, height, pixel) {
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
   header.set([8, 6, 0, 0, 0], 8);
+  const textChunks = [];
+  if (text) {
+    for (const [key, value] of Object.entries(text)) {
+      textChunks.push(chunk("tEXt", Buffer.concat([Buffer.from(key, "latin1"), Buffer.from([0]), Buffer.from(String(value), "utf8")])));
+    }
+  }
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header),
-    chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+    ...textChunks, chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+/**
+ * Builds a synthetic PNG token spritesheet with an embedded `isomap` `tEXt` JSON chunk.
+ * `pixel(col, row, lx, ly)` receives the 0-based grid cell and frame-local coordinates.
+ */
+export function spritesheet(meta, cols, rows, pixel) {
+  const [fw, fh] = meta.frame;
+  return png(fw * cols, fh * rows, (x, y) => {
+    const col = Math.floor(x / fw);
+    const row = Math.floor(y / fh);
+    return pixel(col, row, x - col * fw, y - row * fh);
+  }, { isomap: JSON.stringify(meta) });
 }
 
 /** A .zip of `files` (name -> Buffer or string), every entry stored. */
@@ -76,7 +98,7 @@ export function diamond(color) {
  * the further `layers`, from the images `tiles` (name -> PNG Buffer, anchored at their center);
  * no walls, doors or lights.
  */
-export function mapBundle({ name, cols, rows, tiles, floor, layers = [] }) {
+export function mapBundle({ name, cols, rows, tiles, floor, layers = [], cells = null, walls = [], doors = [], lights = [] }) {
   const files = {};
   const defs = {};
   for (const [tile, image] of Object.entries(tiles)) {
@@ -85,8 +107,8 @@ export function mapBundle({ name, cols, rows, tiles, floor, layers = [] }) {
   }
   const map = {
     format: "foundry-isomap", version: 1, name, grid: { cols, rows }, projection: { tileWidth: 128, tileHeight: 64 },
-    tiles: defs, cells: Array.from({ length: rows }, () => "#".repeat(cols)),
-    layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: floor }, ...layers], walls: [], doors: [], lights: [],
+    tiles: defs, cells: cells ?? Array.from({ length: rows }, () => "#".repeat(cols)),
+    layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: floor }, ...layers], walls, doors, lights,
   };
   return zip({ "map.json": JSON.stringify(map), ...files });
 }

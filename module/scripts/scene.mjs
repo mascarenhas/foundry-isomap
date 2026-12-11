@@ -51,10 +51,11 @@ export function isIsometric(scene) {
 }
 
 /**
- * Leaves only the controls and tools that work on an isometric Scene, and adds tools for showing
- * the whole map, resetting movement tallies, and (for GMs) resetting Fog of War.
+ * Leaves only the controls and tools that work on an isometric Scene, and adds tools for spell
+ * area templates, showing the whole map, resetting movement tallies, and (for GMs) resetting
+ * Fog of War.
  */
-export function filterControls(controls, { fitView, resetMovement }) {
+export function filterControls(controls, { fitView, resetMovement, clearTemplates }) {
   if (!isIsometric(canvas.scene)) return;
   const resetFog = controls.lighting?.tools?.reset;
   for (const name of Object.keys(controls)) {
@@ -65,6 +66,20 @@ export function filterControls(controls, { fitView, resetMovement }) {
   for (const name of Object.keys(tools)) {
     if (!KEPT_TOOLS.has(name)) delete tools[name];
   }
+  // `control: true` keeps the user's selected tokens (and sightlines) active while placing templates.
+  tools.templateCircle = {
+    name: "templateCircle", order: 50, title: "ISOMAP.Templates.Circle", icon: "fa-solid fa-circle", control: true,
+  };
+  tools.templateCone = {
+    name: "templateCone", order: 51, title: "ISOMAP.Templates.Cone", icon: "fa-solid fa-location-arrow", control: true,
+  };
+  tools.templateLine = {
+    name: "templateLine", order: 52, title: "ISOMAP.Templates.Line", icon: "fa-solid fa-minus", control: true,
+  };
+  tools.clearTemplates = {
+    name: "clearTemplates", order: 53, title: "ISOMAP.Templates.Clear", icon: "fa-solid fa-eraser", button: true,
+    onChange: () => clearTemplates?.(),
+  };
   tools.isomapFit = {
     name: "isomapFit", order: 100, title: "ISOMAP.FitView", icon: "fa-solid fa-magnifying-glass-minus", button: true,
     onChange: () => fitView(),
@@ -77,6 +92,7 @@ export function filterControls(controls, { fitView, resetMovement }) {
     tools.resetFog = { ...resetFog, name: "resetFog", order: 102, visible: true };
   }
 }
+
 
 /** Refuses the documents the bundle defines (`preCreate<Document>` hooks). */
 export function registerCreationGuards() {

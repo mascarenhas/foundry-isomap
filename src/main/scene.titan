@@ -1,22 +1,55 @@
 --- Contributor of `main`: the Scene as Foundry has it (snapshots and events), spritesheets,
--- tokens walking, and the frame loop.
+-- status icons, tokens walking/teleporting, dead bloodsplats, and the frame loop.
+
+local function distinct_lifts(map: model.Map): {float}
+  const lifts: {float} = {}
+  for i = 1, #map.flats do
+    const lift = map.flats[i].lift
+    if lift > 0.0 then
+      local seen = false
+      for k = 1, #lifts do
+        if lifts[k] == lift then
+          seen = true
+          break
+        end
+      end
+      if not seen then lifts[#lifts + 1] = lift end
+    end
+  end
+  return lifts
+end
 
 local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map: model.Map, packed: atlas.Layout,
                         pawns: integer, ring: integer, still: boolean, start_view: string): View
   return View {
-    window = window, host = host, view = vp, map = map, layout = packed, pawns = pawns, ring = ring,
+    window = window, host = host, view = vp, map = map, floor_lifts = distinct_lifts(map), layout = packed,
+    pawns = pawns, ring = ring,
     light = lighting.Lighting(), memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
     memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_loaded = false, still = still,
-    start_view = start_view, scene = nil, snap = state.empty(), stale = true, needs_redraw = false, nudge_x = 0, nudge_y = 0, actors = {},
-    sheet_cache = {}, texts = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0,
-    anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0, height = 0.0,
-    scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0,
-    last_y = 0.0, press_token = "", press_tally = "", last_click_token = "", last_click_time = -10.0,
-    path = {}, path_ok = false, path_distance = 0.0, path_label = "", label_key = "",
-    plan_key = "", hover_x = -1, hover_y = -1, hover_token = "", hover_door = "", hover_tally = "", tally_pills = {},
-    mode = renderer.MODE_FULL,
-    viewers = 0, owned_count = 0, controlled_count = 0, figures = {}, figure_ids = {}, time = 0.0, animating = false,
+    start_view = start_view, scene = nil, snap = state.empty(), stale = true, needs_redraw = false,
+    nudge_x = 0, nudge_y = 0, rotate_steps = 0, page_mods = 0, release_mods = -1, cancel_pending = false,
+    ignore_left = false,
+    clipboard_cmd = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0, actors = {}, sheet_cache = {},
+    icon_cache = {}, blood_layouts = {}, texts = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0,
+    anchor_x = 0.0, anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0,
+    height = 0.0, scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0,
+    last_x = 0.0, last_y = 0.0, press_token = "", press_tally = "", press_template = "", last_click_token = "",
+    last_click_time = -10.0, path = {}, path_ok = false, path_teleport = false, path_distance = 0.0,
+    path_label = "", label_key = "", plan_key = "", tpl_cone_angle = 53.13, tpl_line_width = 1.0,
+    tpl_active = false, tpl_kind = "", tpl_x = 0.0, tpl_y = 0.0, tpl_distance = 0.0, tpl_angle = 53.13,
+    tpl_width = 1.0, tpl_rotation = 0.0, tpl_label = "", hover_x = -1, hover_y = -1, hover_token = "",
+    hover_door = "", hover_tally = "", hover_template = "", tally_pills = {}, template_pills = {},
+    mode = renderer.MODE_FULL, viewers = 0, owned_count = 0, controlled_count = 0, figures = {},
+    figure_ids = {}, time = 0.0, ambient_time = 0.0, animating = false, ambient_wakeup = 0.0,
     pointer_inside = true, report = new_report() }
+end
+
+local function decode_template_config(payload: string): {string: value}?
+  const doc = jsonutil.decode(payload, "isomap.main", "templateConfig")
+  if doc ~= nil and doc is {string: value} then return doc as {string: value} end
+  return nil
+catch
+  return nil
 end
 
 -- What the page says between frames (see `watch` in bridge.d.ts).
@@ -50,6 +83,35 @@ local function View:on_event(name: string, payload: string)
     if comma ~= nil then
       self.nudge_x = math.tointeger(math.tonumber(strings.sub(payload, 1, comma - 1))) or 0
       self.nudge_y = math.tointeger(math.tonumber(strings.sub(payload, comma + 1))) or 0
+    end
+  elseif name == "rotate" then
+    const delta = math.tointeger(math.tonumber(payload)) or 0
+    if delta ~= 0 then self.rotate_steps = self.rotate_steps + delta end
+  elseif name == "mods" then
+    if strings.sub(payload, 1, 3) == "up:" then
+      self.release_mods = (math.tointeger(math.tonumber(strings.sub(payload, 4))) or 0) & 3
+    else
+      self.page_mods = (math.tointeger(math.tonumber(payload)) or 0) & 3
+    end
+  elseif name == "cancel" then
+    self.cancel_pending = true
+  elseif name == "clipboard" then
+    if payload == "cut" or payload == "paste" then self.clipboard_cmd = payload end
+  elseif name == "templateConfig" then
+    const cfg? = decode_template_config(payload)
+    if cfg ~= nil then
+      const angle = clamp(jsonutil.number_or(cfg["coneAngle"], self.tpl_cone_angle), 5.0, 360.0)
+      const width = clamp(jsonutil.number_or(cfg["lineWidth"], self.tpl_line_width), 0.5, 20.0)
+      self.tpl_cone_angle = angle
+      self.tpl_line_width = width
+      if self.tpl_active then
+        if self.tpl_kind == "cone" then self.tpl_angle = angle end
+        if self.tpl_kind == "line" then
+          self.tpl_width = width
+          self.tpl_label = self:format_template_label(self.tpl_kind, self.tpl_distance, self.tpl_width)
+        end
+        self.needs_redraw = true
+      end
     end
   else
     self.stale = true
@@ -93,15 +155,48 @@ local function View:token(id: string): state.Token?
   return nil
 end
 
--- Takes a new snapshot: door states, and where every token is going.
+-- Duration (seconds) of one teleport phase for token `t` (origin departure or destination arrival).
+local function View:teleport_duration(t: state.Token): float
+  if t.sheet ~= "" then
+    const entry? = self.sheet_cache[t.sheet]
+    if entry ~= nil then
+      const s? = entry.sheet
+      if s ~= nil and s:has("teleport") then
+        const d = s:duration("teleport")
+        if d > 0.0 then return d end
+      end
+    end
+  end
+  return TELEPORT_FALLBACK_DUR
+end
+
+-- Takes a new snapshot: door states, movement rules, icons/sheets, and where every token is going.
 local function View:refresh()
   self.stale = false
+  const old_scene = self.snap.scene
   const old_tool = self.snap.tool
   const snap = state.parse(bridge.snapshot())
   self.snap = snap
-  if snap.tool ~= old_tool then self:clear_path() end
+  if snap.scene ~= old_scene then
+    for i = #self.cut_tokens, 1, -1 do self.cut_tokens[i] = nil end
+    self.release_mods = -1
+    self:clear_path()
+    self:clear_template_preview()
+  end
+  if snap.tool ~= old_tool then
+    self:clear_path()
+    self:clear_template_preview()
+    if self.gesture == GESTURE_TEMPLATE or self.gesture == MEASURING then
+      self.gesture = IDLE
+      self.button = 0
+      if not self.window:ui():is_closed() and self.window:ui():mouse_down(cui.MOUSE_LEFT) then
+        self.ignore_left = true
+      end
+    end
+  end
   const map = self.map
   map:set_diagonals(snap.diagonals)
+  map:set_diagonal_rule(snap.diagonal_rule)
   for i = 1, #map.doors do
     const d = map.doors[i]
     map:set_door(d.id, snap.doors[d.id] or d.initial)
@@ -114,52 +209,135 @@ local function View:refresh()
     const dx, dy = direction_of(t.rotation)
     const a? = self.actors[t.id]
     if a ~= nil then
-      if a.tx ~= gx or a.ty ~= gy then self:walk(a, t, gx, gy) end
-      if not a.moving then a.facing = pawn.facing_of(dx, dy) end
+      -- Dead bloodsplat transition: live alive -> dead animates once; dead -> alive restores.
+      if t.dead and not a.dead_was then
+        a.dead_was = true
+        a.dead_t = 0.0
+        a.dead_settled = false
+        self.needs_redraw = true
+      elseif not t.dead and a.dead_was then
+        a.dead_was = false
+        a.dead_t = 0.0
+        a.dead_settled = false
+        self.needs_redraw = true
+      end
+      -- Committed Foundry teleport correlation (never inferred from animate:false or selected mode).
+      const committed_tp = t.move_teleport and t.move_id ~= "" and t.move_id ~= a.last_move_id
+        and math.abs(t.move_x - t.x) < 1.0e-3 and math.abs(t.move_y - t.y) < 1.0e-3
+      if t.move_id ~= "" then a.last_move_id = t.move_id end
+
+      if a.tx ~= gx or a.ty ~= gy then
+        if committed_tp then
+          const dur = self:teleport_duration(t)
+          if a.tp_phase == 1 then
+            -- Already departing: retarget destination cleanly without restarting vanish.
+            a.tx, a.ty = gx, gy
+            a.tp_dur = dur
+          else
+            -- Idle, mid-walk, or arriving at prior target: cancel walk and depart from current (x, y).
+            a.moving = false
+            a.route = {}
+            a.route_at = 1
+            a.walked = 0.0
+            a.tx, a.ty = gx, gy
+            a.tp_phase = 1
+            a.tp_time = 0.0
+            a.tp_dur = dur
+          end
+          if math.abs(t.rotation - a.last_rotation) > 1.0e-3 then
+            a.facing = pawn.facing_of(dx, dy)
+          end
+          a.last_rotation = t.rotation
+        else
+          -- Walk or external move: if mid-teleport, snap to prior committed target then walk.
+          if a.tp_phase ~= 0 then
+            a.x, a.y = a.tx, a.ty
+            a.tp_phase = 0
+            a.tp_time = 0.0
+          end
+          self:walk(a, t, gx, gy)
+          a.last_rotation = t.rotation
+        end
+      elseif not a.moving and math.abs(t.rotation - a.last_rotation) > 1.0e-3 then
+        -- Explicit rotation change from Foundry (Ctrl+Left/Right, wheel, external update).
+        a.facing = pawn.facing_of(dx, dy)
+        a.last_rotation = t.rotation
+      end
     else
-      self.actors[t.id] = Actor { id = t.id, x = gx, y = gy, tx = gx, ty = gy, route = {}, route_at = 1, moving = false,
-                                  facing = pawn.facing_of(dx, dy), walked = 0.0 }
+      -- Initial sight of token: already-dead tokens start settled on final resting pool frame.
+      self.actors[t.id] = Actor {
+        id = t.id, x = gx, y = gy, tx = gx, ty = gy, route = {}, route_at = 1, moving = false,
+        facing = pawn.facing_of(dx, dy), last_rotation = t.rotation, walked = 0.0, move_anim = "run",
+        last_move_id = t.move_id, tp_phase = 0, tp_time = 0.0, tp_dur = TELEPORT_FALLBACK_DUR,
+        dead_was = t.dead, dead_t = t.dead and bloodsplat.DURATION or 0.0, dead_settled = t.dead,
+        idle_anim = "", idle_sheet = "", idle_start = self.ambient_time }
     end
     if t.sheet ~= "" and self.sheet_cache[t.sheet] == nil then self:load_sheet(t.sheet, t.name) end
+    const effects = t.effects
+    for k = 1, #effects do
+      const img_url = effects[k].img
+      if img_url ~= "" and self.icon_cache[img_url] == nil then self:load_icon(img_url) end
+    end
   end
   for id, _ in iteration.pairs(self.actors) do
     if present[id] ~= true then self.actors[id] = nil end
   end
+  -- Invalidate the entire cut-for-teleport buffer if any member disappeared, lost move permission,
+  -- or changed footprint size (never leave a partial formation behind).
+  if #self.cut_tokens > 0 then
+    local valid_cut = true
+    for i = 1, #self.cut_tokens do
+      const item = self.cut_tokens[i]
+      const t? = self:token(item.id)
+      if present[item.id] ~= true or t == nil or not self:may_move(t)
+         or t.width ~= item.width or t.height ~= item.height then
+        valid_cut = false
+        break
+      end
+    end
+    if not valid_cut then self:clear_cut() end
+  end
+
   if self.press_token ~= "" and present[self.press_token] ~= true then
     self.press_token = ""
     if self.gesture == DRAGGING_TOKEN then self.gesture = IDLE end
   end
   if self.press_tally ~= "" and present[self.press_tally] ~= true then self.press_tally = "" end
+  if self.press_template ~= "" then
+    local found_tpl = false
+    for i = 1, #snap.templates do
+      if snap.templates[i].id == self.press_template then
+        found_tpl = true
+        break
+      end
+    end
+    if not found_tpl then self.press_template = "" end
+  end
 end
 
--- Sends actor `a` (token `t`) walking to ground point (gx, gy): along the cells when a 1 x 1
--- token has a way there, else straight. Only the drawing walks.
+-- Sends actor `a` (token `t`) walking to ground point (gx, gy) under the unified movement policy
+-- (no arbitrary path-length wall-crossing fallback). Only the drawing walks.
 local function View:walk(a: Actor, t: state.Token, gx: float, gy: float)
   a.tx, a.ty = gx, gy
+  const mode = self:move_mode(t, false)
+  const found? = self.map:route_token(a.x, a.y, gx, gy, t.width, t.height, mode)
   local route: {float} = {}
-  if t.width == 1.0 and t.height == 1.0 then
-    const sx, sy = model.cell_of(a.x, a.y)
-    const ex, ey = model.cell_of(gx, gy)
-    const found? = self.map:route(sx, sy, ex, ey)
-    if found ~= nil and #found <= 240 then route = found end
-  end
-  const n = #route
-  if n >= 2 then
-    route[n - 1], route[n] = gx, gy
+  if found ~= nil and #found >= 2 then
+    route = found
   else
     route[1], route[2] = gx, gy
   end
   a.route = route
   a.route_at = 1
   a.moving = true
+  a.walked = 0.0
+  a.move_anim = t.movement_action
 end
 
--- Decodes a fetched spritesheet: its layout, and an atlas of its frames.
-local function decode_sheet(bytes: string, limit: integer): (sheets.Sheet, atlas.Layout)
+-- Decodes a fetched spritesheet: its layout (optionally rescaled to `target_tile_w`) and atlas.
+local function decode_sheet(bytes: string, limit: integer, target_tile_w: float): (sheets.Sheet, atlas.Layout)
   const s = sheets.Sheet(png.decode(bytes))
-  const anchors: {float} = {}
-  const frames = s:frames(anchors)
-  return s, atlas.pack(frames, anchors, limit)
+  return s, s:pack(target_tile_w, limit)
 end
 
 -- Fetches and decodes spritesheet `url` (of token `name`) in its own Task; tokens show a pawn
@@ -171,11 +349,15 @@ local function View:load_sheet(url: string, name: string)
   local limit = 8192
   const dev? = self.host:device()
   if dev ~= nil then limit = math.min(limit, dev:limits().max_texture_size) end
+  const target_tile_w = self.map.half_w * 2.0
   async.run(function (): boolean
     do
-      const s, l = decode_sheet(fetch(url), limit)
+      const s, l = decode_sheet(fetch(url), limit, target_tile_w)
       entry.layout = l
       entry.sheet = s
+      if s.clamped then
+        self:notify("warn", self:text("SheetRescaleClamped", json.encode({ ["token"] = name } as {string: value})))
+      end
     catch
       entry.failed = true
       self:sheet_failed(name, error)
@@ -191,11 +373,63 @@ local function View:sheet_failed(name: string, e: value)
                                                            as {string: value})))
 end
 
--- Walks the actors toward their targets. Returns whether any is still moving.
+-- Leaf helper so `catch` stays out of large functions (Wasm SjLj hygiene).
+local function fetch_icon(url: string, size: integer): (string, boolean)
+  return bridge.load_icon(url, size), true
+catch
+  return "", false
+end
+
+-- Fetches and rasterizes a status-effect icon in its own Task; retains straight RGBA for
+-- WebGL2 context-loss recreation.
+local function View:load_icon(url: string)
+  const entry = IconEntry { img = nil, rgba = nil, loading = true, failed = false }
+  self.icon_cache[url] = entry
+  const ui = self.window:ui()
+  async.run(function (): boolean
+    const bytes, ok = fetch_icon(url, ICON_SIZE)
+    entry.loading = false
+    if ok and #bytes == ICON_SIZE * ICON_SIZE * 4 then
+      entry.rgba = bytes
+    else
+      entry.failed = true
+    end
+    if not ui:is_closed() then ui:request_redraw() end
+    return not entry.failed
+  end)
+end
+
+-- Advances finite animations: dead bloodsplat splash, two-phase teleport, and walking actors.
+-- Returns whether any finite animation is still in progress.
 local function View:animate(dt: float): boolean
-  local moving = false
+  local active = false
   for _, a in iteration.pairs(self.actors) do
-    if a.moving then
+    if a.dead_was and not a.dead_settled then
+      a.dead_t = a.dead_t + dt
+      if a.dead_t >= bloodsplat.DURATION then
+        a.dead_t = bloodsplat.DURATION
+        a.dead_settled = true
+      else
+        active = true
+      end
+    end
+    if a.tp_phase == 1 then
+      a.tp_time = a.tp_time + dt
+      if a.tp_time >= a.tp_dur then
+        a.x, a.y = a.tx, a.ty
+        a.tp_phase = 2
+        a.tp_time = 0.0
+      end
+      active = true
+    elseif a.tp_phase == 2 then
+      a.tp_time = a.tp_time + dt
+      if a.tp_time >= a.tp_dur then
+        a.tp_phase = 0
+        a.tp_time = 0.0
+      else
+        active = true
+      end
+    elseif a.moving then
       local budget = WALK_SPEED * dt
       -- Far behind (a long route): catch up.
       const left = (#a.route - a.route_at + 1) // 2
@@ -216,29 +450,30 @@ local function View:animate(dt: float): boolean
       end
       a.walked = a.walked + dt
       if a.route_at > #a.route - 1 then
+        -- Preserve final animated movement facing instead of resetting from rotation.
         a.moving = false
         a.x, a.y = a.tx, a.ty
         a.walked = 0.0
-        const t? = self:token(a.id)
-        if t ~= nil then
-          const dx, dy = direction_of(t.rotation)
-          a.facing = pawn.facing_of(dx, dy)
-        end
       else
-        moving = true
+        active = true
       end
     end
   end
-  return moving
+  return active
 end
 
--- One frame.
-local function View:frame(ui: cui.Context, dt: float)
+-- One frame. `dt` is clamped simulation time; `elapsed` is unclamped monotonic seconds since start.
+local function View:frame(ui: cui.Context, dt: float, elapsed: float)
   self.time = self.time + dt
+  self.ambient_time = elapsed
   if self.stale then self:refresh() end
   if self.nudge_x ~= 0 or self.nudge_y ~= 0 then
     self:nudge(self.nudge_x, self.nudge_y)
     self.nudge_x, self.nudge_y = 0, 0
+  end
+  if self.rotate_steps ~= 0 then
+    self:rotate_step(self.rotate_steps)
+    self.rotate_steps = 0
   end
   -- The canvas paints at the end of the frame (`cui_end_frame`), after the input, the camera and
   -- the picture below are up to date: the overlay always matches the picture it is drawn over.
@@ -266,10 +501,21 @@ local function View:frame(ui: cui.Context, dt: float)
   end
   if not self.fitted then self:fit(r.w, r.h) end
   self:input(ui, r, wheel, dt)
+  if self.clipboard_cmd ~= "" then
+    const cmd = self.clipboard_cmd
+    self.clipboard_cmd = ""
+    if cmd == "cut" then
+      self:cut_selection()
+    elseif cmd == "paste" then
+      self:paste_selection()
+    end
+  end
   local animating = self:camera(dt)
   if self:animate(dt) then animating = true end
   if self:render_frame(r.w, r.h, dt) then animating = true end
-  -- Sheets still loading show up when they arrive (their Task asks for a redraw).
+  self:prepare_icons(ui)
+  -- Sheets and icons still loading show up when they arrive (their Task asks for a redraw).
+
   self.animating = animating
   self:save_memory(false)
   self:report_state()
@@ -277,22 +523,28 @@ local function View:frame(ui: cui.Context, dt: float)
   self.needs_redraw = false
   if again then
     ui:request_redraw()
-  elseif self.snap.flicker and not self.still and self.mode ~= renderer.MODE_BLANK and #self.map.lights > 0 then
-    -- Flames flicker at a relaxed rate while nothing else moves.
-    ui:request_wakeup(1.0 / 20.0)
+  elseif not self.still and self.mode ~= renderer.MODE_BLANK then
+    local wakeup = 0.0
+    if self.snap.flicker and #self.map.lights > 0 then wakeup = 1.0 / 20.0 end
+    if self.ambient_wakeup > 0.0 and (wakeup <= 0.0 or self.ambient_wakeup < wakeup) then
+      wakeup = self.ambient_wakeup
+    end
+    if wakeup > 0.0 then ui:request_wakeup(wakeup) end
   end
 end
 
 local function run_loop(window: app.App, view: View)
-  local last = timer.monotonic_ns()
+  const start = timer.monotonic_ns()
+  local last = start
   window:request_redraw()
   while window:frame() do
     const now = timer.monotonic_ns()
+    const elapsed = (now - start) / 1.0e9
     local dt = (now - last) / 1.0e9
     last = now
     if dt > 0.1 then dt = 1.0 / 60.0 end
     layout.box { ui = window:ui(), id = "stage", dir = cui.STACK, width = cui.FILL, height = cui.FILL, body = function ()
-      view:frame(window:ui(), dt)
+      view:frame(window:ui(), dt, elapsed)
     end }
   end
 end

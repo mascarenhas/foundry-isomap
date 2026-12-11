@@ -1,8 +1,9 @@
 # Visual Gallery
 
-All 60 screenshots captured by the end-to-end suite (`node tests/run.mjs`) against Foundry VTT
+All 66 screenshots captured by the end-to-end suite (`node tests/run.mjs`) against Foundry VTT
 V14 in headless Chrome with hardware WebGL2, rendering `modules/foundry-isomap/maps/arcane-library.zip`
-and `modules/foundry-isomap/tokens/kenney-adventurer.png`. Each test run refreshes every image.
+and `modules/foundry-isomap/tokens/kenney-adventurer.png`. Each full, unfiltered test run refreshes
+every image.
 Sample art is from [Kenney](https://www.kenney.nl) (CC0 1.0).
 
 ## 1. WebGL2 renderer lifecycle and acceleration notices
@@ -154,9 +155,10 @@ Double-clicking a token opens its Actor sheet above the isometric stage.
 
 ![Actor sheet opened by double-clicking the Hero token](07-double-click-actor-sheet.png)
 
-Right-clicking a token opens its Token configuration sheet.
+Right-clicking a token opens the simplified Token HUD; pressing its **Token Configuration** button
+opens the Token configuration sheet.
 
-![Token configuration sheet opened by right-clicking the Goblin token](07-right-click-token-sheet.png)
+![Token configuration sheet opened from the simplified right-click Token HUD on the Goblin token](07-right-click-token-sheet.png)
 
 With multiple tokens selected via `Shift`-click, one right-click on the floor walks every
 selected token there while keeping both selected and showing each token's floating movement tally
@@ -293,3 +295,45 @@ A full `200 × 200` map (`40,000` floor tiles) rendered end-to-end with dynamica
 batching and every tile visible.
 
 ![Full 200 by 200 isometric map showing all 40,000 floor tiles](22-huge-map.png)
+
+## 14. Top-left condition and status icons
+
+Baseline Hero token with no active status-effect icons.
+
+![Hero token zoomed in with no condition icons](28-no-icons.png)
+
+Active Foundry status effects matching `Token#_drawEffects` render as tinted badges at the token's
+top-left corner (`Burning` and `Shielded`).
+
+![Hero token showing tinted Burning and Shielded condition badges at the top-left corner](28-condition-icons.png)
+
+## 15. Simplified right-click Token HUD
+
+Right-clicking a token opens the lightweight isometric Token HUD anchored beside it; opening the
+**Status Effects** panel toggles conditions live (`Prone` and `Stunned` active).
+
+![Simplified Token HUD beside the Hero with the Status Effects palette open and Prone and Stunned toggled on](29-token-hud-conditions.png)
+
+## 16. Integrated animated dead bloodsplats
+
+Marking a token dead plays a 7-frame procedural splash that settles into a grounded Tier 1
+(`<= 1` cell) bloodsplat on the floor.
+
+![Dead Hero token rendered as a settled Tier 1 crimson bloodsplat on the floor](30-bloodsplat-tier1.png)
+
+Living tokens render above dead bloodsplats on the same cell and win click priority.
+
+![Living Scout token standing above the dead Hero bloodsplat on the same cell](30-living-over-bloodsplat.png)
+
+## 17. Spell area templates and fog clipping
+
+Circle, 90° Cone, and 2-cell-wide Line spell area templates placed from the Tokens toolbar in
+Gamemaster view (`MODE_FULL`), each showing its grid-unit measurement pill.
+
+![Placed Circle, 90-degree Cone, and 2-cell-wide Line spell templates in full map view](35-templates-full.png)
+
+Under player Token Vision (`MODE_SIGHT`), templates straddling a closed door are clipped
+cell-by-cell to known (seen or explored) cells with inward screen margins so zero pixels leak
+into unseen fog.
+
+![Green circular spell templates clipped strictly to seen corridor cells at a closed door](35-templates-fog-clipped.png)

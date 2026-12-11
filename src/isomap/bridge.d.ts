@@ -4,20 +4,27 @@
 // Token state of its own. The JavaScript side is module/scripts/bridge.mjs.
 
 /**
- * The viewed Scene as JSON: user, settings, grid, environment, active tool, door states, and every Token
- * (position, size, rotation, disposition, sight, spritesheet, ownership, control).
+ * The viewed Scene as JSON: user, settings, grid, environment, active tool, door states,
+ * level-scoped spell templates (plus visible V14 Region templates), and every Token
+ * (position, size, rotation, disposition, sight, spritesheet, semiGhost, movementAction,
+ * committed move correlation, effects, statuses, dead, ownership, control, moved).
  */
 declare function snapshot(): string;
 
 /**
- * Subscribes to the page's events: `event("change", reason)` after each change of what
- * `snapshot` returns, `event("nudge", "dx,dy")` when the user steps the controlled Tokens with
- * the keyboard, and `event("pointer", "enter" | "leave")` as the pointer enters and leaves the
- * map (the page's interface floats over it), `event("view", "fit")` to show the whole map
- * again, and `event("fog", ...)` about the stored exploration: "load" (it arrived), "reset" (it
- * was reset), "saved N" / "failed N" (Foundry stored, or failed to store, revision N sent with
- * `saveExplored`), "flush" (the map goes away: store what is unsaved now). There is one
- * subscriber; it lives until the page disposes the program.
+ * Subscribes to the page's events:
+ * - `event("change", reason)` after each change of what `snapshot` returns
+ * - `event("nudge", "dx,dy")` when the user steps controlled Tokens with the keyboard
+ * - `event("rotate", "-1" | "1")` when the user cycles controlled Token facings with Ctrl+Left/Right
+ * - `event("clipboard", "cut" | "paste")` when the user triggers Cut/Paste teleport
+ * - `event("templateConfig", json)` when template tool options (`coneAngle`, `lineWidth`) change
+ * - `event("mods", payload)` when live modifier keys (`"0"`..`"3"`: `1` = Ctrl/Meta, `2` = Shift)
+ *   change on the page, or `"up:<mask>"` on left-button `pointerup` to latch release-time modifiers
+ * - `event("cancel", reason)` when Escape cancels an active drag, measurement, template tool, or cut buffer
+ * - `event("pointer", "enter" | "leave")` as the pointer enters and leaves the map
+ * - `event("view", "fit")` to show the whole map again
+ * - `event("fog", ...)` about the stored exploration ("load", "reset", "saved N", "failed N", "flush").
+ * There is one subscriber; it lives until the page disposes the program.
  */
 declare function watch(/** @titan-async-callback */ event: (name: string, payload: string) => void): void;
 
@@ -32,21 +39,42 @@ declare function releaseTokens(): void;
 
 /**
  * Moves Token `id` so that its top-left corner is at (`x`, `y`) Scene pixels, facing `rotation`
- * degrees (`TokenDocument#update`). `rotation` < 0 keeps the Token's rotation. When `moved` > 0,
- * adds `moved` (measured in the Scene's grid units) to the Token's movement tally flag.
+ * degrees (`TokenDocument#move` for position changes, `TokenDocument#update` for rotation-only).
+ * `rotation` < 0 keeps the Token's rotation. When `moved` > 0, adds `moved` (measured in the
+ * Scene's grid units) to the Token's movement tally flag. When `teleport` is true, dispatches
+ * the move as a Foundry V14 `"blink"` teleport action correlated on all clients.
  */
-declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number): void;
+declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number, teleport: boolean): void;
 
 /**
  * Clears the movement tally flag on Token `id`, or on the controlled Tokens (or all Tokens on the
  * Scene for a Gamemaster when none are controlled) when `id` is "".
  */
 declare function resetMovement(id: string): void;
+
+/** Opens (or toggles closed) the simplified Token HUD for Token `id`, or closes it when `id` is "". */
+declare function openTokenHud(id: string): void;
+
 /** Opens the sheet of the Actor of Token `id`, if it has one. */
 declare function openActorSheet(id: string): void;
 
 /** Opens the Token configuration sheet of Token `id`. */
 declare function openTokenSheet(id: string): void;
+
+/**
+ * Fetches and rasterizes a status-effect icon (SVG, WebP, PNG, etc.) into a `size` x `size`
+ * straight RGBA byte buffer (`size * size * 4` bytes, or empty on failure). Cached by URL and size.
+ */
+declare function loadIcon(url: string, size: TitanInt): Promise<Uint8Array>;
+
+/** Places a spell area template (JSON `{kind, x, y, distance, angle, width, rotation, color?}`). */
+declare function addTemplate(templateJson: string): void;
+
+/** Removes a placed spell area template by `id` (GM: any; player: own only). */
+declare function removeTemplate(id: string): void;
+
+/** Clears placed spell area templates on the viewed Level (GM: all; player: own only). */
+declare function clearTemplates(): void;
 
 /** Asks for door `id` of the map to become `state` ("open", "closed" or "locked"). */
 declare function setDoor(id: string, state: string): void;

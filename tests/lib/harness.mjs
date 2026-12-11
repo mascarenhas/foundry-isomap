@@ -123,8 +123,17 @@ export async function shot(page, name) {
 export function tokenData(page, id) {
   return page.evaluate(id => {
     const t = canvas.scene.tokens.get(id);
-    return t ? { x: t.x, y: t.y, rotation: t.rotation, controlled: t.object?.controlled === true,
-      sheet: t.flags["foundry-isomap"]?.spritesheet ?? "" } : null;
+    return t ? {
+      x: t.x, y: t.y, width: t.width, height: t.height, rotation: t.rotation,
+      lockRotation: t.lockRotation === true,
+      controlled: t.object?.controlled === true,
+      sheet: t.flags["foundry-isomap"]?.spritesheet ?? "",
+      semiGhost: t.flags["foundry-isomap"]?.semiGhost === true,
+      moved: Number(t.flags["foundry-isomap"]?.moved ?? 0),
+      movementAction: t.movementAction ?? "walk",
+      sourceMovementAction: t._source?.movementAction ?? null,
+      statuses: [...(t.actor?.statuses ?? [])].sort(),
+    } : null;
   }, id);
 }
 

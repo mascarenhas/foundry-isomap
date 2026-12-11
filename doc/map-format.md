@@ -1,9 +1,11 @@
-# Map Bundle and Spritesheet Format Reference
+# Map Bundle Format Reference
 
 An isometric map bundle is a single `.zip` archive containing a root `map.json` manifest and the
-PNG tile images it references. A Foundry VTT Scene renders isometrically when the background of
-its viewed Level is set to `#path/to/map.zip` (the Scene and Level configuration forms add the
-`#` prefix automatically when you pick or enter a `.zip` path).
+PNG tile images it references (for token spritesheets, see the
+[Token Spritesheet Format Reference](spritesheet-format.md)). A Foundry VTT Scene renders
+isometrically when the background of its viewed Level is set to `#path/to/map.zip` (the Scene
+and Level configuration forms add the `#` prefix automatically when you pick or enter a `.zip`
+path).
 
 ```text
 arcane-library.zip
@@ -15,9 +17,12 @@ arcane-library.zip
 ```
 
 The bundle owns map geometry and lighting: tiles, layers, walls, doors, and map lights. Foundry
-VTT remains the source of truth for everything else: tokens and their sight, grid size and
-distance units (`scene.grid`), darkness and global illumination (`scene.environment`), door
-state overrides (`flags.foundry-isomap.doors`), and explored fog (`FogExploration`).
+VTT remains the source of truth for everything else: tokens, conditions, movement modes, and
+sight; grid size and distance units (`scene.grid`) plus the world diagonal rule
+(`core.gridDiagonals`); darkness and global
+illumination (`scene.environment`); door state overrides (`flags.foundry-isomap.doors`);
+level-scoped spell area templates (`flags.foundry-isomap.templates`); and explored fog
+(`FogExploration`).
 
 ## Archive and image constraints
 
@@ -110,7 +115,7 @@ image pixel `(ax, ay)` that sits on a cell's ground center `(x, y)`:
 | Character | Meaning |
 |---|---|
 | `#` | Walkable floor a token can stand on |
-| `x` | Occupied floor (column, table, furniture); drawn as floor but not walkable |
+| `x` | Occupied floor (column, table, furniture); drawn as floor, blocked for normal walking, passable by flying, teleporting, and semi-ghost tokens; jumping tokens may leap across `x` cells but cannot land on them (diagonal walking may step past one `x` neighbor when the opposite orthogonal neighbor is `#`) |
 | `.` (or any other byte) | Void / outside the map |
 
 ### `layers`
@@ -232,46 +237,3 @@ from every `sight` wall and closed door:
 
 Every entry in `lights` renders an additive flame glow halo at `(x, y)` lifted by `height` and
 flickers gently when the client **Flickering lights** setting is enabled.
-
-## Token spritesheets
-
-A token's **Isometric Spritesheet** (`flags.foundry-isomap.spritesheet`) must be an **8-bit
-non-interlaced PNG** (subject to the same `8192 × 8192` / `16,777,216`-pixel limits as map
-tiles). Its frame layout is stored as UTF-8 JSON inside a PNG `tEXt` chunk with keyword
-`isomap`:
-
-```json
-{
-  "frame": [62, 79],
-  "anchor": [31.0, 72.0],
-  "facings": ["ne", "e", "se", "s", "sw", "w", "nw", "n"],
-  "animations": {
-    "idle": { "start": 0, "count": 1, "fps": 6 },
-    "run": { "start": 1, "count": 10, "fps": 14 }
-  }
-}
-```
-
-| Field | Type | Required / Default | Meaning |
-|---|---|---|---|
-| `frame` | `[int, int]` | Required | `[width, height]` of one frame in pixels (`1..image_size`); sheet holds `floor(image_w / w)` columns by `floor(image_h / h)` rows |
-| `anchor` | `[number, number]` | Optional (`[frame_w / 2, frame_h]`) | Pixel within each frame that stands on the token's ground point (typically the character's feet) |
-| `facings` | string[] | Optional (row `0` for all) | Screen direction of each row from top to bottom. Valid tokens: `"nw"`, `"w"`, `"sw"`, `"s"` (toward viewer), `"se"`, `"e"`, `"ne"`, `"n"`. Omitted facings borrow the nearest listed facing |
-| `animations.idle` | object | Optional (`start: 0, count: 1, fps: 6`) | Frame range while standing still: `start` (0-based column), `count` (`>= 1`), optional `fps` (`> 0`, default `6.0`). Multi-frame idle animations play automatically when `count > 1` |
-| `animations.run` | object | Optional (reuses `idle`) | Frame range while walking: `start` (0-based column), `count` (`>= 1`), optional `fps` (`> 0`, default `12.0`) |
-
-**Fallback and gutters:**
-- An image without an `isomap` `tEXt` chunk—or with malformed JSON, out-of-range frame columns,
-  or non-positive `fps`—silently falls back to a **single static frame** anchored at the middle
-  of its bottom edge (`[width / 2, height]`).
-- At load time, the renderer slices each grid cell into its own atlas entry surrounded by a
-  transparent gutter, so linear texture filtering and mipmaps never bleed pixels from adjacent
-  frames. You do not need to add manual padding between frames in the source PNG.
-
-## Reference scripts
-
-- `tools/make_sample_map.py` builds `module/maps/arcane-library.zip` from a plain-text floorplan
-  and Kenney's CC0 tiles, demonstrating how to generate `kind`, `depth`, `cutaway`, walls, and
-  doors from a grid layout.
-- `tools/make_sample_token.py` builds `module/tokens/kenney-adventurer.png` and embeds its
-  `isomap` `tEXt` chunk with Pillow.

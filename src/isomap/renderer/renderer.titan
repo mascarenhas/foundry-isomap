@@ -86,7 +86,11 @@ record Figure
   const r: float
   const g: float
   const b: float
+  --- Ground-plane decal (e.g. dead bloodsplat): emitted right after the floor beneath pieces and
+  -- upright figures, lit per ground corner in linear light, excluded from occlusion silhouettes.
+  const ground: boolean
 end
+
 
 --- What one frame shows (set by the view).
 record Frame

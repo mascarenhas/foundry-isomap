@@ -36,6 +36,23 @@ const OPEN: string = "open"
 const CLOSED: string = "closed"
 const LOCKED: string = "locked"
 
+--- Movement modes: shared policy for landing, stepping, routing, and animation.
+const MOVE_NORMAL: integer = 0
+const MOVE_SEMI_GHOST: integer = 1
+const MOVE_FLY: integer = 2
+const MOVE_JUMP: integer = 3
+const MOVE_BLINK: integer = 4
+const MOVE_UNCONSTRAINED: integer = 5
+
+--- Foundry V14 `CONST.GRID_DIAGONALS` rules.
+const DIAG_EQUIDISTANT: integer = 0
+const DIAG_EXACT: integer = 1
+const DIAG_APPROXIMATE: integer = 2
+const DIAG_RECTILINEAR: integer = 3
+const DIAG_ALTERNATING_1: integer = 4
+const DIAG_ALTERNATING_2: integer = 5
+const DIAG_ILLEGAL: integer = 6
+
 --- A tile image of the bundle: `anchor` is the image pixel on the cell's ground point.
 record Tile
   const name: string
@@ -128,15 +145,20 @@ record Map
   local blocked_revision: integer
   local sight_cache: {float}
   local sight_revision: integer
-  -- Whether a step may be diagonal (Foundry's square grid can forbid it).
+  -- Whether a step may be diagonal and the active Foundry V14 `GRID_DIAGONALS` rule.
   local diagonals: boolean
+  local diagonal_rule: integer
   --- Changes whenever a door changes state.
   revision: integer
-  -- Route search scratch: a cell is reached in the current search when its `visit` is `stamp`.
+  -- Route search scratch (sized lazily to `2 * cols * rows` for 2-parity A*): a state is open
+  -- when `visit[s] == stamp` and settled when `closed[s] == stamp`.
   local const previous: {integer}
   local const visit: {integer}
+  local const closed: {integer}
+  local const g_cost: {integer}
   local stamp: integer
-  local const queue: {integer}
+  local const heap_state: {integer}
+  local const heap_pri: {integer}
 end
 
 -- The eight neighbor steps: straight ones first.
@@ -437,13 +459,9 @@ function parse(source: string): Map
   const lights = parse_lights(doc)
   const n = cols * rows
   const blocked: {integer} = {}
-  const previous: {integer} = {}
-  const visit: {integer} = {}
   const lifts: {float} = {}
   for i = 1, n do
     blocked[i] = 0
-    previous[i] = 0
-    visit[i] = 0
     lifts[i] = -1.0
   end
   const levels: {float} = {}
@@ -480,8 +498,9 @@ function parse(source: string): Map
                tiles = tiles as const {Tile}, flats = flats as const {Flat}, pieces = pieces as const {Piece},
                lights = lights as const {Light}, doors = doors as const {Door}, sight_walls = sight_walls,
                move_walls = move_walls, cells = cells, lifts = lifts, lift_levels = levels, blocked = blocked,
-               blocked_revision = -1, sight_cache = {}, sight_revision = -1, diagonals = true, revision = 0,
-               previous = previous, visit = visit, stamp = 0, queue = {} }
+               blocked_revision = -1, sight_cache = {}, sight_revision = -1, diagonals = true,
+               diagonal_rule = DIAG_EQUIDISTANT, revision = 0, previous = {}, visit = {}, closed = {}, g_cost = {},
+               stamp = 0, heap_state = {}, heap_pri = {} }
 end
 
 -- Projection ----------------------------------------------------------------------------------
@@ -774,6 +793,11 @@ local function Map:refresh_blocked()
   self.blocked_revision = self.revision
 end
 
+--- Whether cell (x, y) is inside the map grid.
+function Map:in_bounds(x: integer, y: integer): boolean
+  return x >= 0 and y >= 0 and x < self.cols and y < self.rows
+end
+
 --- Whether cell (x, y) is floor.
 function Map:is_floor(x: integer, y: integer): boolean
   if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
@@ -786,16 +810,56 @@ function Map:walkable(x: integer, y: integer): boolean
   return self.cells[y * self.cols + x + 1] == 1
 end
 
---- Whether a token can stand on every cell of the `w` x `h` footprint whose top-left cell is
--- (x, y).
-function Map:area_open(x: integer, y: integer, w: integer, h: integer): boolean
-  if w < 1 or h < 1 or x < 0 or y < 0 or x + w > self.cols or y + h > self.rows then return false end
+-- Whether no movement wall or closed door cuts internally across the `w` x `h` footprint whose
+-- top-left cell is (x, y). Assumes the box is inside the grid and `blocked` is up to date.
+local function Map:area_wall_free(x: integer, y: integer, w: integer, h: integer): boolean
+  if w <= 1 and h <= 1 then return true end
+  const cols, b = self.cols, self.blocked
   for cy = y, y + h - 1 do
+    for cx = x, x + w - 2 do
+      if b[cy * cols + cx + 1] & 1 ~= 0 then return false end
+    end
+  end
+  for cy = y, y + h - 2 do
     for cx = x, x + w - 1 do
-      if self.cells[cy * self.cols + cx + 1] ~= 1 then return false end
+      if b[cy * cols + cx + 1] & 2 ~= 0 then return false end
+    end
+  end
+  for cy = y, y + h - 2 do
+    for cx = x, x + w - 2 do
+      if b[cy * cols + cx + 1] & 4 ~= 0 then return false end
+      if b[(cy + 1) * cols + cx + 1] & 8 ~= 0 then return false end
     end
   end
   return true
+end
+
+-- Whether every cell of the `w` x `h` footprint at (x, y) satisfies `require_walkable` (walkable
+-- vs floor) and has no internal movement wall or closed door. Assumes `blocked` is up to date.
+local function Map:area_stand(x: integer, y: integer, w: integer, h: integer, require_walkable: boolean): boolean
+  if w < 1 or h < 1 or x < 0 or y < 0 or x + w > self.cols or y + h > self.rows then return false end
+  const cols, cells = self.cols, self.cells
+  if require_walkable then
+    for cy = y, y + h - 1 do
+      for cx = x, x + w - 1 do
+        if cells[cy * cols + cx + 1] ~= 1 then return false end
+      end
+    end
+  else
+    for cy = y, y + h - 1 do
+      for cx = x, x + w - 1 do
+        if cells[cy * cols + cx + 1] == 0 then return false end
+      end
+    end
+  end
+  return self:area_wall_free(x, y, w, h)
+end
+
+--- Whether a token can stand on every cell of the `w` x `h` footprint whose top-left cell is
+-- (x, y) with no wall or closed door cutting through it.
+function Map:area_open(x: integer, y: integer, w: integer, h: integer): boolean
+  self:refresh_blocked()
+  return self:area_stand(x, y, w, h, true)
 end
 
 --- Allows or forbids diagonal steps (Foundry's square grid can forbid them).
@@ -803,13 +867,76 @@ function Map:set_diagonals(allowed: boolean)
   self.diagonals = allowed
 end
 
--- `step_open` for an origin inside the grid, a step other than (0, 0), and `blocked` up to date.
-local function Map:open(x: integer, y: integer, dx: integer, dy: integer): boolean
+--- Sets Foundry's `CONST.GRID_DIAGONALS` rule for diagonal movement and routing costs.
+function Map:set_diagonal_rule(rule: integer)
+  self.diagonal_rule = rule
+end
+
+-- Whether diagonal steps and diagonal smoothing/jumps are permitted under the active grid rule.
+-- Both `DIAG_ILLEGAL` and `DIAG_RECTILINEAR` enforce strictly 4-way orthogonal movement across
+-- stepping, preview, jumping, and animation (only `MOVE_UNCONSTRAINED` and `MOVE_BLINK` bypass).
+local function Map:diagonals_allowed(): boolean
+  return self.diagonals and self.diagonal_rule ~= DIAG_ILLEGAL and self.diagonal_rule ~= DIAG_RECTILINEAR
+end
+
+--- The integer cell footprint (top-left cell `ox, oy` and size `w, h` in whole cells, at least 1)
+-- of a token of size (`width`, `height`) centered at ground point (`gx`, `gy`). Handles integer,
+-- rectangular, and fractional token sizes consistently.
+function footprint(width: float, height: float, gx: float, gy: float): (integer, integer, integer, integer)
+  const w = math.max(1, math.tointeger(math.ceil(width - 1.0e-6)) or 1)
+  const h = math.max(1, math.tointeger(math.ceil(height - 1.0e-6)) or 1)
+  const ox = math.tointeger(math.floor(gx - w * 0.5 + 1.0)) or 0
+  const oy = math.tointeger(math.floor(gy - h * 0.5 + 1.0)) or 0
+  return ox, oy, w, h
+end
+
+--- The single anchor cell (`ax`, `ay`) and sub-cell ground offset (`off_x`, `off_y`) of a token of
+-- size (`width`, `height`) centered at (`gx`, `gy`). Preserves Foundry grid alignment for even
+-- sizes (`+0.5` offset for 2 x 2) and centers odd sizes (3 x 3 -> middle cell) so semi-ghost and
+-- blink tokens stay on-grid while squeezing through 1-cell doorways.
+function anchor_of(width: float, height: float, gx: float, gy: float): (integer, integer, float, float)
+  const ox, oy, w, h = footprint(width, height, gx, gy)
+  const ax = ox + (w - 1) // 2
+  const ay = oy + (h - 1) // 2
+  return ax, ay, gx - ax * 1.0, gy - ay * 1.0
+end
+
+--- The grid-snapped ground center of a token of size (`width`, `height`) placed where the pointer
+-- is at (`gx`, `gy`) under movement mode `mode`.
+function Map:destination(width: float, height: float, gx: float, gy: float, mode: integer): (float, float)
+  const ox, oy, w, h = footprint(width, height, gx, gy)
+  if mode == MOVE_SEMI_GHOST then
+    const ax = ox + (w - 1) // 2
+    const ay = oy + (h - 1) // 2
+    if not self:is_floor(ax, ay) then
+      const cx, cy = cell_of(gx, gy)
+      if self:is_floor(cx, cy) then
+        const fx = cx - (w - 1) // 2
+        const fy = cy - (h - 1) // 2
+        return fx - 0.5 + width * 0.5, fy - 0.5 + height * 0.5
+      end
+    end
+  end
+  return ox - 0.5 + width * 0.5, oy - 0.5 + height * 0.5
+end
+
+-- Single-cell step predicate for an origin inside the grid, a step other than (0, 0), and
+-- `blocked` up to date. Wall, closed-door, and void corners are always blocked; for
+-- `require_walkable`, a diagonal step past a single interior `'x'` prop is allowed when the
+-- opposite orthogonal neighbor is walkable (blocked if both orthogonal neighbors are `'x'`).
+local function Map:cell_step_open(x: integer, y: integer, dx: integer, dy: integer, require_walkable: boolean): boolean
   const w = self.cols
   const nx, ny = x + dx, y + dy
-  if nx < 0 or ny < 0 or nx >= w or ny >= self.rows then return false end
+  if x < 0 or y < 0 or x >= w or y >= self.rows or nx < 0 or ny < 0 or nx >= w or ny >= self.rows then
+    return false
+  end
   const cells, b = self.cells, self.blocked
-  if cells[ny * w + nx + 1] ~= 1 then return false end
+  const dest = cells[ny * w + nx + 1]
+  if require_walkable then
+    if dest ~= 1 then return false end
+  else
+    if dest == 0 then return false end
+  end
   if dy == 0 then
     if dx == 1 then return b[y * w + x + 1] & 1 == 0 end
     return b[ny * w + nx + 1] & 1 == 0
@@ -818,87 +945,496 @@ local function Map:open(x: integer, y: integer, dx: integer, dy: integer): boole
     if dy == 1 then return b[y * w + x + 1] & 2 == 0 end
     return b[ny * w + nx + 1] & 2 == 0
   end
-  if not self.diagonals then return false end
-  -- Both cells beside the corner can be stood on, the four straight steps around it are clear
-  -- (two along each row, two along each column), and so is the diagonal itself.
-  if cells[y * w + nx + 1] ~= 1 or cells[ny * w + x + 1] ~= 1 then return false end
+  if not self:diagonals_allowed() then return false end
+  const c1, c2 = cells[y * w + nx + 1], cells[ny * w + x + 1]
+  if c1 == 0 or c2 == 0 then return false end
+  if require_walkable and c1 ~= 1 and c2 ~= 1 then return false end
   local lx, ty = x, y
   if nx < x then lx = nx end
   if ny < y then ty = ny end
   if (b[y * w + lx + 1] | b[ny * w + lx + 1]) & 1 ~= 0 then return false end
   if (b[ty * w + x + 1] | b[ty * w + nx + 1]) & 2 ~= 0 then return false end
-  if dx == dy then
-    -- Along (+1, +1), from the upper-left cell of the two.
-    return b[ty * w + lx + 1] & 4 == 0
-  end
-  -- Along (+1, -1), from the left cell of the two (the lower one).
+  if dx == dy then return b[ty * w + lx + 1] & 4 == 0 end
   if dx == 1 then return b[y * w + x + 1] & 8 == 0 end
   return b[ny * w + nx + 1] & 8 == 0
 end
 
+-- Footprint step predicate for a `w` x `h` box starting at (ox, oy) stepping by (dx, dy). Assumes
+-- `blocked` is up to date and (dx, dy) ~= (0, 0).
+local function Map:footprint_step_open(ox: integer, oy: integer, w: integer, h: integer, dx: integer, dy: integer,
+                                       require_walkable: boolean): boolean
+  const nx, ny = ox + dx, oy + dy
+  if ox < 0 or oy < 0 or ox + w > self.cols or oy + h > self.rows
+     or nx < 0 or ny < 0 or nx + w > self.cols or ny + h > self.rows then
+    return false
+  end
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if not self:cell_step_open(ox + i, oy + j, dx, dy, require_walkable) then return false end
+    end
+  end
+  if w > 1 or h > 1 then
+    return self:area_wall_free(nx, ny, w, h)
+  end
+  return true
+end
+
 --- Whether a step from cell (x, y) to its neighbor (x + dx, y + dy), |dx|, |dy| <= 1, crosses no
--- wall or closed door and ends on walkable floor. A diagonal step needs both straight routes
--- around the corner and its own line between the two cell centers to be clear, and diagonals to
--- be allowed. A step of (0, 0) is open where a token can stand.
+-- wall or closed door and ends on walkable floor. Wall/closed-door/void corners are always
+-- blocked; a diagonal step past a single interior `'x'` prop is allowed when diagonals are
+-- enabled and the opposite orthogonal cell is walkable. A step of (0, 0) checks `walkable`.
 function Map:step_open(x: integer, y: integer, dx: integer, dy: integer): boolean
   if dx == 0 and dy == 0 then return self:walkable(x, y) end
   if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return false end
   if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
   self:refresh_blocked()
-  return self:open(x, y, dx, dy)
+  return self:cell_step_open(x, y, dx, dy, true)
 end
 
---- A route from cell (sx, sy) to cell (tx, ty) around walls and closed doors: cell centers as
--- x, y pairs (excluding the start), or nil when there is none. Breadth-first over the 8
--- neighbors (4 when diagonals are forbidden), straight steps first, so routes do not zigzag.
-function Map:route(sx: integer, sy: integer, tx: integer, ty: integer): {float}?
-  if not self:walkable(tx, ty) or sx < 0 or sy < 0 or sx >= self.cols or sy >= self.rows then return nil end
-  if sx == tx and sy == ty then return {} end
-  self:refresh_blocked()
-  const w = self.cols
-  const prev, visit = self.previous, self.visit
-  self.stamp = self.stamp + 1
-  const stamp = self.stamp
-  const start = sy * w + sx + 1
-  const goal = ty * w + tx + 1
-  prev[start] = start
-  visit[start] = stamp
-  const queue = self.queue
-  queue[1] = start
-  local head, tail = 1, 1
-  const steps = self.diagonals and 8 or 4
-  local found = false
-  while head <= tail do
-    const c = queue[head]
-    head = head + 1
-    if c == goal then
-      found = true
-      break
+-- Whether segment (px, py)-(qx, qy) crosses no movement wall or closed door.
+local function Map:segment_wall_clear(px: float, py: float, qx: float, qy: float): boolean
+  const min_x, max_x = math.min(px, qx) - 1.0e-6, math.max(px, qx) + 1.0e-6
+  const min_y, max_y = math.min(py, qy) - 1.0e-6, math.max(py, qy) + 1.0e-6
+  const walls = self.move_walls
+  for i = 1, #walls, 4 do
+    const ax, ay, bx, by = walls[i], walls[i + 1], walls[i + 2], walls[i + 3]
+    if math.max(ax, bx) >= min_x and math.min(ax, bx) <= max_x
+       and math.max(ay, by) >= min_y and math.min(ay, by) <= max_y
+       and crosses(px, py, qx, qy, ax, ay, bx, by) then
+      return false
     end
-    const cx, cy = (c - 1) % w, (c - 1) // w
-    for k = 1, steps do
-      const dx, dy = STEP_X[k], STEP_Y[k]
-      const nc = (cy + dy) * w + cx + dx + 1
-      if self:open(cx, cy, dx, dy) and visit[nc] ~= stamp then
-        visit[nc] = stamp
-        prev[nc] = c
-        tail = tail + 1
-        queue[tail] = nc
+  end
+  for i = 1, #self.doors do
+    const d = self.doors[i]
+    if d.state ~= OPEN then
+      const ax, ay, bx, by = d.ax, d.ay, d.bx, d.by
+      if math.max(ax, bx) >= min_x and math.min(ax, bx) <= max_x
+         and math.max(ay, by) >= min_y and math.min(ay, by) <= max_y
+         and crosses(px, py, qx, qy, ax, ay, bx, by) then
+        return false
       end
     end
   end
-  if not found then return nil end
-  const back: {integer} = {}
-  local c = goal
-  while c ~= start do
-    back[#back + 1] = c
-    c = prev[c]
+  return true
+end
+
+-- Whether a straight footprint corridor from (x0, y0) to (x1, y1) (top-left of `w` x `h` box) is
+-- completely unobstructed: exact integer DDA checking `footprint_step_open` on every cell/corner
+-- crossed, optional lift-level continuity (`check_lift`), plus exact wall/door-post intersection
+-- checks for every cell of the footprint. Assumes `blocked` is up to date.
+local function Map:line_clear(x0: integer, y0: integer, x1: integer, y1: integer, w: integer, h: integer,
+                              require_walkable: boolean, check_lift: boolean): boolean
+  if x0 == x1 and y0 == y1 then return true end
+  const dx, dy = x1 - x0, y1 - y0
+  if dx ~= 0 and dy ~= 0 and not self:diagonals_allowed() then return false end
+  const sx = dx > 0 and 1 or (dx < 0 and -1 or 0)
+  const sy = dy > 0 and 1 or (dy < 0 and -1 or 0)
+  const adx = dx < 0 and -dx or dx
+  const ady = dy < 0 and -dy or dy
+  const cols, lifts = self.cols, self.lifts
+  const base_lift = check_lift and lifts[y0 * cols + x0 + 1] or 0.0
+  local cx, cy = x0, y0
+  local steps_x, steps_y = 0, 0
+  while cx ~= x1 or cy ~= y1 do
+    local step_x, step_y = 0, 0
+    if ady == 0 then
+      step_x = sx
+      steps_x = steps_x + 1
+    elseif adx == 0 then
+      step_y = sy
+      steps_y = steps_y + 1
+    else
+      const nx_num = (2 * steps_x + 1) * ady
+      const ny_num = (2 * steps_y + 1) * adx
+      if nx_num < ny_num then
+        step_x = sx
+        steps_x = steps_x + 1
+      elseif ny_num < nx_num then
+        step_y = sy
+        steps_y = steps_y + 1
+      else
+        step_x, step_y = sx, sy
+        steps_x = steps_x + 1
+        steps_y = steps_y + 1
+      end
+    end
+    if not self:footprint_step_open(cx, cy, w, h, step_x, step_y, require_walkable) then return false end
+    cx, cy = cx + step_x, cy + step_y
+    if check_lift and lifts[cy * cols + cx + 1] ~= base_lift then return false end
   end
-  const out: {float} = {}
+  -- Exact segment intersection against walls & door posts (catches partial segments like jambs).
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if not self:segment_wall_clear((x0 + i) * 1.0, (y0 + j) * 1.0, (x1 + i) * 1.0, (y1 + j) * 1.0) then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+--- Whether a token of size (`width`, `height`) centered at (`gx`, `gy`) may legally stand there
+-- under movement mode `mode` (`MOVE_*`).
+function Map:can_stand(gx: float, gy: float, width: float, height: float, mode: integer): boolean
+  if mode == MOVE_UNCONSTRAINED then
+    const ox, oy, w, h = footprint(width, height, gx, gy)
+    return ox >= 0 and oy >= 0 and ox + w <= self.cols and oy + h <= self.rows
+  end
+  if mode == MOVE_SEMI_GHOST or mode == MOVE_BLINK then
+    const ax, ay, _, _ = anchor_of(width, height, gx, gy)
+    return self:is_floor(ax, ay)
+  end
+  self:refresh_blocked()
+  const ox, oy, w, h = footprint(width, height, gx, gy)
+  if mode == MOVE_FLY then return self:area_stand(ox, oy, w, h, false) end
+  return self:area_stand(ox, oy, w, h, true)
+end
+
+--- Whether a token of size (`width`, `height`) centered at (`gx`, `gy`) may take a single-cell
+-- step by (`dx`, `dy`), |dx|, |dy| <= 1, under movement mode `mode` (`MOVE_*`).
+function Map:can_step(gx: float, gy: float, width: float, height: float, dx: integer, dy: integer,
+                      mode: integer): boolean
+  if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return false end
+  if dx == 0 and dy == 0 then return self:can_stand(gx, gy, width, height, mode) end
+  if mode == MOVE_UNCONSTRAINED or mode == MOVE_BLINK then
+    return self:can_stand(gx + dx * 1.0, gy + dy * 1.0, width, height, mode)
+  end
+  self:refresh_blocked()
+  if mode == MOVE_SEMI_GHOST then
+    const ax, ay, _, _ = anchor_of(width, height, gx, gy)
+    return self:cell_step_open(ax, ay, dx, dy, false)
+  end
+  const ox, oy, w, h = footprint(width, height, gx, gy)
+  if mode == MOVE_FLY then return self:footprint_step_open(ox, oy, w, h, dx, dy, false) end
+  if mode == MOVE_JUMP then
+    if dx ~= 0 and dy ~= 0 and not self:diagonals_allowed() then return false end
+    return self:area_stand(ox + dx, oy + dy, w, h, true)
+       and self:footprint_step_open(ox, oy, w, h, dx, dy, false)
+  end
+  return self:footprint_step_open(ox, oy, w, h, dx, dy, true)
+end
+
+-- Search scratch allocation and binary min-heap helpers ---------------------------------------
+
+local const STRAIGHT_COST: integer = 1000
+local const EXACT_DIAG_COST: integer = 1414
+local const APPROX_DIAG_COST: integer = 1500
+local const ALT_LOW_COST: integer = 1000
+local const ALT_HIGH_COST: integer = 2000
+
+local function Map:ensure_search_scratch()
+  const need = self.cols * self.rows * 2
+  const visit = self.visit
+  if #visit >= need then return end
+  const prev, closed, g_cost = self.previous, self.closed, self.g_cost
+  for i = #visit + 1, need do
+    prev[i] = 0
+    visit[i] = 0
+    closed[i] = 0
+    g_cost[i] = 0
+  end
+end
+
+local function heap_push(states: {integer}, pris: {integer}, len: integer, state: integer, pri: integer): integer
+  local i = len + 1
+  states[i] = state
+  pris[i] = pri
+  while i > 1 do
+    const p = i >> 1
+    if pris[p] <= pris[i] then break end
+    states[p], states[i] = states[i], states[p]
+    pris[p], pris[i] = pris[i], pris[p]
+    i = p
+  end
+  return len + 1
+end
+
+local function heap_pop(states: {integer}, pris: {integer}, len: integer): (integer, integer)
+  const top = states[1]
+  const last_s, last_p = states[len], pris[len]
+  const n = len - 1
+  if n > 0 then
+    local i = 1
+    states[1], pris[1] = last_s, last_p
+    while true do
+      const l = i << 1
+      if l > n then break end
+      local best = l
+      const r = l + 1
+      if r <= n and pris[r] < pris[l] then best = r end
+      if pris[i] <= pris[best] then break end
+      states[i], states[best] = states[best], states[i]
+      pris[i], pris[best] = pris[best], pris[i]
+      i = best
+    end
+  end
+  return top, n
+end
+
+-- Admissible and consistent A* heuristic for Foundry V14 `GRID_DIAGONALS` rules.
+local function astar_heuristic(cx: integer, cy: integer, tx: integer, ty: integer, parity: integer, rule: integer,
+                               allow_diag: boolean): integer
+  const adx = cx < tx and (tx - cx) or (cx - tx)
+  const ady = cy < ty and (ty - cy) or (cy - ty)
+  if not allow_diag or rule == DIAG_RECTILINEAR or rule == DIAG_ILLEGAL then
+    return STRAIGHT_COST * (adx + ady)
+  end
+  const hi = adx > ady and adx or ady
+  const lo = adx < ady and adx or ady
+  if rule == DIAG_EXACT then return STRAIGHT_COST * (hi - lo) + EXACT_DIAG_COST * lo end
+  if rule == DIAG_APPROXIMATE then return STRAIGHT_COST * (hi - lo) + APPROX_DIAG_COST * lo end
+  if rule == DIAG_ALTERNATING_1 or rule == DIAG_ALTERNATING_2 then
+    return STRAIGHT_COST * hi + STRAIGHT_COST * ((lo + parity) // 2)
+  end
+  return STRAIGHT_COST * hi
+end
+
+-- Weighted 8-way (or 4-way) A* over footprint top-left cells (`w` x `h`), with exact 2-parity
+-- state for `ALTERNATING_1` and `ALTERNATING_2`, strict secondary straight-line tie-breaking,
+-- and obstacle-safe line-of-sight smoothing (disabled in `ILLEGAL` and `RECTILINEAR`). Returns
+-- ground waypoints `(x + off_x, y + off_y)` excluding start, or nil when unreachable.
+local function Map:astar_route(sx: integer, sy: integer, tx: integer, ty: integer, w: integer, h: integer,
+                               require_walkable: boolean, off_x: float, off_y: float): {float}?
+  const cols, rows = self.cols, self.rows
+  if sx < 0 or sy < 0 or sx + w > cols or sy + h > rows then return nil end
+  if not self:area_stand(tx, ty, w, h, require_walkable) then return nil end
+  if sx == tx and sy == ty then return {} end
+
+  const allow_diag = self:diagonals_allowed()
+  const rule = allow_diag and self.diagonal_rule or DIAG_ILLEGAL
+  const use_4way = (not allow_diag) or rule == DIAG_RECTILINEAR or rule == DIAG_ILLEGAL
+  const use_parity = allow_diag and (rule == DIAG_ALTERNATING_1 or rule == DIAG_ALTERNATING_2)
+  const start_parity = (rule == DIAG_ALTERNATING_2) and 1 or 0
+  const steps = use_4way and 4 or 8
+
+  self:ensure_search_scratch()
+  self.stamp = self.stamp + 1
+  const stamp = self.stamp
+  const prev, visit, closed, g_cost = self.previous, self.visit, self.closed, self.g_cost
+  const h_state, h_pri = self.heap_state, self.heap_pri
+
+  const start_cell = sy * cols + sx + 1
+  const goal_cell = ty * cols + tx + 1
+  const start_s = (start_cell - 1) * 2 + start_parity + 1
+  prev[start_s] = start_s
+  visit[start_s] = stamp
+  g_cost[start_s] = 0
+  const h0 = astar_heuristic(sx, sy, tx, ty, start_parity, rule, allow_diag)
+  local heap_len = heap_push(h_state, h_pri, 0, start_s, h0 * 1024)
+
+  const gdx, gdy = tx - sx, ty - sy
+  local goal_s = 0
+
+  while heap_len > 0 do
+    const s, next_len = heap_pop(h_state, h_pri, heap_len)
+    heap_len = next_len
+    if closed[s] ~= stamp then
+      closed[s] = stamp
+      const cell = (s - 1) // 2 + 1
+      if cell == goal_cell then
+        goal_s = s
+        break
+      end
+      const cx, cy = (cell - 1) % cols, (cell - 1) // cols
+      const parity = (s - 1) & 1
+      const g = g_cost[s]
+      for k = 1, steps do
+        const dx, dy = STEP_X[k], STEP_Y[k]
+        if self:footprint_step_open(cx, cy, w, h, dx, dy, require_walkable) then
+          const nx, ny = cx + dx, cy + dy
+          const is_diag = k > 4
+          local step_cost = STRAIGHT_COST
+          local np = parity
+          if is_diag then
+            if use_parity then
+              step_cost = (parity == 0) and ALT_LOW_COST or ALT_HIGH_COST
+              np = 1 - parity
+            elseif rule == DIAG_EXACT then
+              step_cost = EXACT_DIAG_COST
+            elseif rule == DIAG_APPROXIMATE then
+              step_cost = APPROX_DIAG_COST
+            end
+          end
+          const ncell = ny * cols + nx + 1
+          const ns = (ncell - 1) * 2 + np + 1
+          if closed[ns] ~= stamp then
+            const ng = g + step_cost
+            if visit[ns] ~= stamp or ng < g_cost[ns] then
+              visit[ns] = stamp
+              g_cost[ns] = ng
+              prev[ns] = s
+              const nh = astar_heuristic(nx, ny, tx, ty, np, rule, allow_diag)
+              local dev = (nx - sx) * gdy - (ny - sy) * gdx
+              if dev < 0 then dev = -dev end
+              if dev > 511 then dev = 511 end
+              heap_len = heap_push(h_state, h_pri, heap_len, ns, (ng + nh) * 1024 + dev)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if goal_s == 0 then return nil end
+
+  -- Reconstruct full cell sequence [1 .. m] from start (1) to goal (m).
+  const back: {integer} = {}
+  local cur = goal_s
+  while cur ~= start_s do
+    back[#back + 1] = (cur - 1) // 2 + 1
+    cur = prev[cur]
+  end
+  const path_x: {integer} = { sx }
+  const path_y: {integer} = { sy }
   for i = #back, 1, -1 do
-    const cc = back[i]
-    out[#out + 1] = ((cc - 1) % w) * 1.0
-    out[#out + 1] = ((cc - 1) // w) * 1.0
+    const c = back[i]
+    path_x[#path_x + 1] = (c - 1) % cols
+    path_y[#path_y + 1] = (c - 1) // cols
+  end
+  const m = #path_x
+  const out: {float} = {}
+
+  if use_4way then
+    -- Strictly disable diagonal smoothing under ILLEGAL and RECTILINEAR; collapse collinear
+    -- orthogonal runs only.
+    for i = 2, m do
+      if i == m then
+        out[#out + 1] = path_x[i] * 1.0 + off_x
+        out[#out + 1] = path_y[i] * 1.0 + off_y
+      else
+        const dx1, dy1 = path_x[i] - path_x[i - 1], path_y[i] - path_y[i - 1]
+        const dx2, dy2 = path_x[i + 1] - path_x[i], path_y[i + 1] - path_y[i]
+        if dx1 ~= dx2 or dy1 ~= dy2 then
+          out[#out + 1] = path_x[i] * 1.0 + off_x
+          out[#out + 1] = path_y[i] * 1.0 + off_y
+        end
+      end
+    end
+    return out
+  end
+
+  -- Obstacle-safe line-of-sight string-pulling (checks farthest direct chord first, then a
+  -- bounded lookahead window so long winding labyrinths stay O(m)).
+  local anchor = 1
+  while anchor < m do
+    local best = anchor + 1
+    if m >= anchor + 2 and self:line_clear(path_x[anchor], path_y[anchor], path_x[m], path_y[m], w, h,
+                                           require_walkable, true) then
+      best = m
+    else
+      const hi = (m - 1 < anchor + 32) and (m - 1) or (anchor + 32)
+      for j = hi, anchor + 2, -1 do
+        if self:line_clear(path_x[anchor], path_y[anchor], path_x[j], path_y[j], w, h, require_walkable, true) then
+          best = j
+          break
+        end
+      end
+    end
+    out[#out + 1] = path_x[best] * 1.0 + off_x
+    out[#out + 1] = path_y[best] * 1.0 + off_y
+    anchor = best
   end
   return out
+end
+
+--- Routes a token of size (`width`, `height`) from ground center (`sx`, `sy`) to (`ex`, `ey`)
+-- under movement mode `mode` (`MOVE_*`). Returns ground waypoints (x, y pairs, excluding start,
+-- ending at exact `(ex, ey)`), `{}` when already at `(ex, ey)`, or `nil` when unreachable/illegal.
+-- Shared single source of truth for drag preview, right-click move, and walk animation.
+function Map:route_token(sx: float, sy: float, ex: float, ey: float, width: float, height: float,
+                         mode: integer): {float}?
+  if mode == MOVE_UNCONSTRAINED or mode == MOVE_BLINK then
+    if not self:can_stand(ex, ey, width, height, mode) then return nil end
+    if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then return {} end
+    return { ex, ey }
+  end
+  self:refresh_blocked()
+
+  if mode == MOVE_SEMI_GHOST then
+    const ax, ay, _, _ = anchor_of(width, height, sx, sy)
+    const tx, ty, off_x, off_y = anchor_of(width, height, ex, ey)
+    if not self:is_floor(tx, ty) then return nil end
+    if ax == tx and ay == ty then
+      if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then return {} end
+      return { ex, ey }
+    end
+    const found? = self:astar_route(ax, ay, tx, ty, 1, 1, false, off_x, off_y)
+    if found == nil then return nil end
+    if #found >= 2 then found[#found - 1], found[#found] = ex, ey end
+    return found
+  end
+
+  const ox, oy, w, h = footprint(width, height, sx, sy)
+  const tx, ty, _, _ = footprint(width, height, ex, ey)
+  const off_x, off_y = ex - tx * 1.0, ey - ty * 1.0
+  const require_walkable = mode ~= MOVE_FLY
+
+  if not self:area_stand(tx, ty, w, h, require_walkable) then return nil end
+  if ox == tx and oy == ty then
+    if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then return {} end
+    return { ex, ey }
+  end
+
+  if mode == MOVE_JUMP then
+    const allow_leap = (ox == tx or oy == ty or self:diagonals_allowed())
+      and ox >= 0 and oy >= 0 and ox + w <= self.cols and oy + h <= self.rows
+      and self:line_clear(ox, oy, tx, ty, w, h, false, false)
+    if allow_leap then return { ex, ey } end
+    -- Blocked by wall/door/void or diagonal leap forbidden under ILLEGAL/RECTILINEAR: fall back to NORMAL.
+  end
+
+  const found? = self:astar_route(ox, oy, tx, ty, w, h, require_walkable, off_x, off_y)
+  if found == nil then return nil end
+  if #found >= 2 then found[#found - 1], found[#found] = ex, ey end
+  return found
+end
+
+--- A route for a 1 x 1 normal token from cell (`sx`, `sy`) to cell (`tx`, `ty`): cell centers as
+-- x, y pairs (excluding start), `{}` if already there, or `nil` when unreachable.
+function Map:route(sx: integer, sy: integer, tx: integer, ty: integer): {float}?
+  self:refresh_blocked()
+  return self:astar_route(sx, sy, tx, ty, 1, 1, true, 0.0, 0.0)
+end
+
+--- Computes one rigid integer cell translation `(dx, dy)` for a group of tokens (`xs, ys, ws, hs`)
+-- moved from (`anchor_x`, `anchor_y`) toward (`target_x`, `target_y`), clamping the combined group
+-- bounding box rigidly inside `[0 .. cols - 1] x [0 .. rows - 1]` so formation and relative sizes
+-- stay intact, and prevalidating every token's landing under `MOVE_UNCONSTRAINED` (`allow_void`)
+-- or `MOVE_BLINK` (`not allow_void`). Returns `(true, dx, dy)` if all pass, else `(false, 0, 0)`.
+function Map:shift_group(xs: const? {float}, ys: const? {float}, ws: const? {float}, hs: const? {float},
+                         anchor_x: float, anchor_y: float, target_x: float, target_y: float,
+                         allow_void: boolean): (boolean, integer, integer)
+  const count = #xs
+  if count < 1 or #ys ~= count or #ws ~= count or #hs ~= count then return false, 0, 0 end
+  local dx = math.tointeger(math.floor(target_x - anchor_x + 0.5)) or 0
+  local dy = math.tointeger(math.floor(target_y - anchor_y + 0.5)) or 0
+  local min_x, min_y = 1000000, 1000000
+  local max_x, max_y = -1000000, -1000000
+  for i = 1, count do
+    const ox, oy, w, h = footprint(ws[i], hs[i], xs[i], ys[i])
+    const sx0, sy0 = ox + dx, oy + dy
+    const sx1, sy1 = sx0 + w - 1, sy0 + h - 1
+    if sx0 < min_x then min_x = sx0 end
+    if sy0 < min_y then min_y = sy0 end
+    if sx1 > max_x then max_x = sx1 end
+    if sy1 > max_y then max_y = sy1 end
+  end
+  if max_x - min_x + 1 > self.cols or max_y - min_y + 1 > self.rows then return false, 0, 0 end
+  if min_x < 0 then
+    dx = dx - min_x
+  elseif max_x >= self.cols then
+    dx = dx - (max_x - self.cols + 1)
+  end
+  if min_y < 0 then
+    dy = dy - min_y
+  elseif max_y >= self.rows then
+    dy = dy - (max_y - self.rows + 1)
+  end
+  const mode = allow_void and MOVE_UNCONSTRAINED or MOVE_BLINK
+  for i = 1, count do
+    if not self:can_stand(xs[i] + dx * 1.0, ys[i] + dy * 1.0, ws[i], hs[i], mode) then
+      return false, 0, 0
+    end
+  end
+  return true, dx, dy
 end
