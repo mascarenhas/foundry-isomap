@@ -1,0 +1,96 @@
+--- Shared access to decoded JSON values: the map bundle's `map.json`, the bridge's snapshots and
+-- the spritesheet layout chunk. Strict accessors raise `PREFIX: WHAT must be ...`; lenient ones
+-- fall back to a default.
+--
+-- Every type test checks `v ~= nil` first: in Titan, `nil is boolean` holds.
+--
+-- `decode` is the only function here with a `catch`: keeping it a small leaf keeps the large
+-- parsers that call it free of the unwinding code a `catch` adds to the function holding it.
+-- @module isomap.jsonutil
+local json = import "json"
+local math = import "math"
+
+--- `source` decoded. A syntax error raises `PREFIX: WHAT is not valid JSON: MESSAGE`.
+function decode(source: string, prefix: string, what: string): value
+  return json.decode(source)
+catch
+  if error is json.Error then
+    const e: json.Error = error
+    raise prefix .. ": " .. what .. " is not valid JSON: " .. e.message
+  end
+  raise
+end
+
+-- Strict ------------------------------------------------------------------------------------
+
+function object(v: value, prefix: string, what: string): {string: value}
+  if v ~= nil and v is {string: value} then return v as {string: value} end
+  raise prefix .. ": " .. what .. " must be an object"
+end
+
+--- An array; a missing value is an empty one.
+function list(v: value, prefix: string, what: string): {value}
+  if v == nil then return {} end
+  if v ~= nil and v is {value} then return v as {value} end
+  raise prefix .. ": " .. what .. " must be an array"
+end
+
+function number(v: value, prefix: string, what: string): float
+  if v ~= nil and v is integer then return (v as integer) * 1.0 end
+  if v ~= nil and v is float then return v as float end
+  raise prefix .. ": " .. what .. " must be a number"
+end
+
+function whole(v: value, prefix: string, what: string): integer
+  if v ~= nil and v is integer then return v as integer end
+  if v ~= nil and v is float then
+    const i? = math.tointeger(v as float)
+    if i ~= nil then return i end
+  end
+  raise prefix .. ": " .. what .. " must be an integer"
+end
+
+function text(v: value, prefix: string, what: string): string
+  if v ~= nil and v is string then return v as string end
+  raise prefix .. ": " .. what .. " must be a string"
+end
+
+-- Lenient -----------------------------------------------------------------------------------
+
+--- An object, or an empty one.
+function object_or_empty(v: value): {string: value}
+  if v ~= nil and v is {string: value} then return v as {string: value} end
+  return {}
+end
+
+--- An array, or an empty one.
+function list_or_empty(v: value): {value}
+  if v ~= nil and v is {value} then return v as {value} end
+  return {}
+end
+
+function number_or(v: value, default: float): float
+  if v ~= nil and v is integer then return (v as integer) * 1.0 end
+  if v ~= nil and v is float then return v as float end
+  return default
+end
+
+--- An integer (a float with an integer value counts), or `default`.
+function whole_or(v: value, default: integer): integer
+  if v ~= nil and v is integer then return v as integer end
+  if v ~= nil and v is float then
+    const i? = math.tointeger(v as float)
+    if i ~= nil then return i end
+  end
+  return default
+end
+
+function text_or(v: value, default: string): string
+  if v ~= nil and v is string then return v as string end
+  return default
+end
+
+function flag_or(v: value, default: boolean): boolean
+  if v ~= nil and v is boolean then return v as boolean end
+  return default
+end

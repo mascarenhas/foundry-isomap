@@ -1,9 +1,14 @@
---- A PNG decoder in Titan: 8-bit grayscale, RGB, palette and RGBA images (with `tRNS`), no
--- interlacing, decoded to premultiplied RGBA; and the `tEXt` chunks, where token spritesheets
--- keep their frame layout.
+--- A PNG decoder in Titan: 8-bit grayscale, grayscale with alpha, RGB, palette and RGBA images
+-- (with `tRNS` transparency for grayscale, RGB and palette images), no interlacing, decoded to
+-- RGBA premultiplied in byte space (`(c * a + 127) // 255`); and the `tEXt` chunks, where token
+-- spritesheets keep their frame layout.
 -- @module isomap.png
-local strings = import "string"
+foreign import "string.h"
 local inflate = import "isomap.inflate"
+
+--- The largest image: a side of 8192 pixels, and 16,777,216 pixels in all (64 MiB of RGBA).
+const MAX_SIDE: integer = 8192
+const MAX_PIXELS: integer = 16777216
 
 --- A decoded image.
 record Image
@@ -15,9 +20,17 @@ record Image
   const text: {string: string}
 end
 
+local function fail(message: string)
+  raise "isomap.png: " .. message
+end
+
 local function u32be(d: inflate.Bytes, at: integer): integer
   return ((d[at] as integer) << 24) | ((d[at + 1] as integer) << 16) | ((d[at + 2] as integer) << 8)
          | (d[at + 3] as integer)
+end
+
+local function u16be(d: inflate.Bytes, at: integer): integer
+  return ((d[at] as integer) << 8) | (d[at + 1] as integer)
 end
 
 local function paeth(a: integer, b: integer, c: integer): integer
@@ -32,140 +45,237 @@ local function paeth(a: integer, b: integer, c: integer): integer
 end
 
 -- Undoes the scanline filters in place: `raw` holds `height` rows of 1 filter byte + `stride`.
+-- (Through a plain pointer: the bounds are those of `raw`, checked by the caller's sizes.)
 local function unfilter(raw: inflate.Bytes, height: integer, stride: integer, bpp: integer)
+  if #raw < height * (stride + 1) then fail("the image data is too short") end
+  const r: foreign *unsigned char = raw
   for y = 0, height - 1 do
     const row = y * (stride + 1) + 1
     const up = row - (stride + 1)
-    const kind = raw[row - 1] as integer
+    const kind = r[row - 1] as integer
     if kind == 1 then
       for i = bpp, stride - 1 do
-        raw[row + i] = (((raw[row + i] as integer) + (raw[row + i - bpp] as integer)) & 0xFF) as foreign unsigned char
+        r[row + i] = (((r[row + i] as integer) + (r[row + i - bpp] as integer)) & 0xFF) as foreign unsigned char
       end
     elseif kind == 2 then
       if y > 0 then
         for i = 0, stride - 1 do
-          raw[row + i] = (((raw[row + i] as integer) + (raw[up + i] as integer)) & 0xFF) as foreign unsigned char
+          r[row + i] = (((r[row + i] as integer) + (r[up + i] as integer)) & 0xFF) as foreign unsigned char
         end
       end
     elseif kind == 3 then
       for i = 0, stride - 1 do
         local a, b = 0, 0
-        if i >= bpp then a = raw[row + i - bpp] as integer end
-        if y > 0 then b = raw[up + i] as integer end
-        raw[row + i] = (((raw[row + i] as integer) + ((a + b) >> 1)) & 0xFF) as foreign unsigned char
+        if i >= bpp then a = r[row + i - bpp] as integer end
+        if y > 0 then b = r[up + i] as integer end
+        r[row + i] = (((r[row + i] as integer) + ((a + b) >> 1)) & 0xFF) as foreign unsigned char
       end
     elseif kind == 4 then
       for i = 0, stride - 1 do
         local a, b, c = 0, 0, 0
-        if i >= bpp then a = raw[row + i - bpp] as integer end
+        if i >= bpp then a = r[row + i - bpp] as integer end
         if y > 0 then
-          b = raw[up + i] as integer
-          if i >= bpp then c = raw[up + i - bpp] as integer end
+          b = r[up + i] as integer
+          if i >= bpp then c = r[up + i - bpp] as integer end
         end
-        raw[row + i] = (((raw[row + i] as integer) + paeth(a, b, c)) & 0xFF) as foreign unsigned char
+        r[row + i] = (((r[row + i] as integer) + paeth(a, b, c)) & 0xFF) as foreign unsigned char
       end
     elseif kind ~= 0 then
-      raise "isomap.png: unknown scanline filter " .. kind
+      fail("unknown scanline filter " .. kind)
     end
   end
 end
 
---- Decodes the PNG file in `data`. Raises `isomap.png: ...` on files it cannot read.
-function decode(data: string): Image
-  if #data < 33 or strings.sub(data, 1, 8) ~= "\x89PNG\r\n\x1a\n" then raise "isomap.png: not a PNG file" end
-  const d = inflate.bytes_of(data)
-  const n = #d
+-- Writes premultiplied (r, g, b, a) at byte `o` of `out`.
+local function put(out: inflate.Bytes, o: integer, r: integer, g: integer, b: integer, a: integer)
+  if a < 255 then
+    out[o] = ((r * a + 127) // 255) as foreign unsigned char
+    out[o + 1] = ((g * a + 127) // 255) as foreign unsigned char
+    out[o + 2] = ((b * a + 127) // 255) as foreign unsigned char
+  else
+    out[o] = r as foreign unsigned char
+    out[o + 1] = g as foreign unsigned char
+    out[o + 2] = b as foreign unsigned char
+  end
+  out[o + 3] = a as foreign unsigned char
+end
+
+-- The unfiltered scanlines to premultiplied RGBA. `pal` and `alpha` are the offsets in `d` of
+-- the palette and of the `tRNS` body (-1: none).
+local function convert(d: inflate.Bytes, width: integer, height: integer, color: integer, pal: integer,
+                       pal_size: integer, alpha: integer, alpha_size: integer, raw: inflate.Bytes,
+                       channels: integer): inflate.Bytes
+  const stride = width * channels
+  const out = inflate.bytes(width * height * 4)
+  local o = 0
+  if color == 6 then
+    for y = 0, height - 1 do
+      local i = y * (stride + 1) + 1
+      for _ = 1, width do
+        put(out, o, raw[i] as integer, raw[i + 1] as integer, raw[i + 2] as integer, raw[i + 3] as integer)
+        i = i + 4
+        o = o + 4
+      end
+    end
+  elseif color == 3 then
+    if pal < 0 then fail("a palette image without a palette") end
+    for y = 0, height - 1 do
+      local i = y * (stride + 1) + 1
+      for _ = 1, width do
+        const index = raw[i] as integer
+        if index >= pal_size then fail("palette index out of range") end
+        local a = 255
+        if alpha >= 0 and index < alpha_size then a = d[alpha + index] as integer end
+        const at = pal + index * 3
+        put(out, o, d[at] as integer, d[at + 1] as integer, d[at + 2] as integer, a)
+        i = i + 1
+        o = o + 4
+      end
+    end
+  elseif color == 2 then
+    -- A 16-bit key per channel; at 8 bits only keys up to 255 can match.
+    local kr, kg, kb = -1, -1, -1
+    if alpha >= 0 then kr, kg, kb = u16be(d, alpha), u16be(d, alpha + 2), u16be(d, alpha + 4) end
+    for y = 0, height - 1 do
+      local i = y * (stride + 1) + 1
+      for _ = 1, width do
+        const r, g, b = raw[i] as integer, raw[i + 1] as integer, raw[i + 2] as integer
+        local a = 255
+        if r == kr and g == kg and b == kb then a = 0 end
+        put(out, o, r, g, b, a)
+        i = i + 3
+        o = o + 4
+      end
+    end
+  elseif color == 4 then
+    for y = 0, height - 1 do
+      local i = y * (stride + 1) + 1
+      for _ = 1, width do
+        const v = raw[i] as integer
+        put(out, o, v, v, v, raw[i + 1] as integer)
+        i = i + 2
+        o = o + 4
+      end
+    end
+  else
+    local key = -1
+    if alpha >= 0 then key = u16be(d, alpha) end
+    for y = 0, height - 1 do
+      local i = y * (stride + 1) + 1
+      for _ = 1, width do
+        const v = raw[i] as integer
+        local a = 255
+        if v == key then a = 0 end
+        put(out, o, v, v, v, a)
+        i = i + 1
+        o = o + 4
+      end
+    end
+  end
+  return out
+end
+
+-- The channels per pixel of PNG color type `color`.
+local function channels_of(color: integer): integer
+  if color == 0 or color == 3 then return 1 end
+  if color == 2 then return 3 end
+  if color == 4 then return 2 end
+  if color == 6 then return 4 end
+  fail("unknown color type " .. color)
+  return 0
+end
+
+--- Decodes the PNG file in `data[offset .. offset + length - 1]`, reading the image data in place
+-- when it is one `IDAT` chunk (as most encoders write it). Raises `isomap.png: ...` on files it
+-- cannot read.
+function decode_bytes(d: inflate.Bytes, offset: integer, length: integer): Image
+  if offset < 0 or length < 0 or offset + length > #d then fail("byte range outside the buffer") end
+  const n = offset + length
+  if length < 33 or inflate.text_of(d, offset, 8) ~= "\x89PNG\r\n\x1a\n" then fail("not a PNG file") end
   local width, height, depth, color, interlace = 0, 0, 0, 0, 0
-  local palette: inflate.Bytes? = nil
-  local palette_size = 0
-  local alpha: inflate.Bytes? = nil
-  local alpha_size = 0
-  const idat = strings.writer()
+  -- Offsets in `d` of the palette and of the `tRNS` body (-1: none), and their sizes.
+  local palette, palette_size, alpha, alpha_size = -1, 0, -1, 0
+  -- The IDAT chunks: (offset, length) pairs.
+  const idat: {integer} = {}
+  local packed_size = 0
   const text: {string: string} = {}
-  local at = 8
+  local at = offset + 8
   local ended = false
+  local first = true
   while not ended do
-    if at + 12 > n then raise "isomap.png: the file ends inside a chunk" end
+    if at + 12 > n then fail("the file ends inside a chunk") end
     const len = u32be(d, at)
     const kind = inflate.text_of(d, at + 4, 4)
     const body = at + 8
-    if body + len + 4 > n then raise "isomap.png: the file ends inside a chunk" end
+    if body + len + 4 > n then fail("the file ends inside a chunk") end
+    if first and kind ~= "IHDR" then fail("the file does not start with an IHDR chunk") end
+    first = false
     if kind == "IHDR" then
+      if len ~= 13 then fail("the IHDR chunk has " .. len .. " bytes (13 expected)") end
       width, height = u32be(d, body), u32be(d, body + 4)
       depth, color, interlace = d[body + 8] as integer, d[body + 9] as integer, d[body + 12] as integer
     elseif kind == "PLTE" then
-      palette = inflate.bytes_of(data, body + 1, body + len)
-      palette_size = len // 3
+      if len % 3 ~= 0 or len > 768 then fail("the palette has " .. len .. " bytes") end
+      palette, palette_size = body, len // 3
     elseif kind == "tRNS" then
-      alpha = inflate.bytes_of(data, body + 1, body + len)
-      alpha_size = len
+      local need = 0
+      if color == 0 then need = 2 elseif color == 2 then need = 6 end
+      if need > 0 and len < need then fail("the tRNS chunk is too short") end
+      alpha, alpha_size = body, len
     elseif kind == "IDAT" then
-      idat:write(strings.sub(data, body + 1, body + len))
+      idat[#idat + 1] = body
+      idat[#idat + 1] = len
+      packed_size = packed_size + len
     elseif kind == "tEXt" then
-      const chunk = strings.sub(data, body + 1, body + len)
-      const zero? = strings.find(chunk, "\0", 1, true)
-      if zero ~= nil then text[strings.sub(chunk, 1, zero - 1)] = strings.sub(chunk, zero + 1) end
+      local zero = -1
+      for i = body, body + len - 1 do
+        if (d[i] as integer) == 0 then
+          zero = i
+          break
+        end
+      end
+      if zero >= 0 then text[inflate.text_of(d, body, zero - body)] = inflate.text_of(d, zero + 1, body + len - zero - 1) end
     elseif kind == "IEND" then
       ended = true
     end
     at = body + len + 4
   end
-  if width < 1 or height < 1 or width > 8192 or height > 8192 then raise "isomap.png: unsupported image size" end
-  if depth ~= 8 then raise "isomap.png: only 8-bit PNG images are supported (this one has " .. depth .. " bits)" end
-  if interlace ~= 0 then raise "isomap.png: interlaced PNG images are not supported" end
-  local channels = 0
-  if color == 0 then
-    channels = 1
-  elseif color == 2 then
-    channels = 3
-  elseif color == 3 then
-    channels = 1
-  elseif color == 4 then
-    channels = 2
-  elseif color == 6 then
-    channels = 4
-  else
-    raise "isomap.png: unknown color type " .. color
+  if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE or width * height > MAX_PIXELS then
+    fail("unsupported image size " .. width .. " x " .. height .. " (at most " .. MAX_SIDE .. " pixels a side, "
+         .. MAX_PIXELS .. " in all)")
   end
+  if depth ~= 8 then fail("only 8-bit PNG images are supported (this one has " .. depth .. " bits)") end
+  if interlace ~= 0 then fail("interlaced PNG images are not supported") end
+  const channels = channels_of(color)
   const stride = width * channels
-  const packed = idat:drain()
-  if #packed < 6 then raise "isomap.png: no image data" end
-  const z = inflate.bytes_of(packed)
-  -- A zlib stream: 2 header bytes, DEFLATE data, 4 checksum bytes.
-  const raw = inflate.inflate(z, 2, #z - 6, height * (stride + 1))
-  unfilter(raw, height, stride, channels)
-  const out = inflate.bytes(width * height * 4)
-  local o = 0
-  for y = 0, height - 1 do
-    local i = y * (stride + 1) + 1
-    for _ = 1, width do
-      local r, g, b, a = 0, 0, 0, 255
-      if color == 6 then
-        r, g, b, a = raw[i] as integer, raw[i + 1] as integer, raw[i + 2] as integer, raw[i + 3] as integer
-      elseif color == 2 then
-        r, g, b = raw[i] as integer, raw[i + 1] as integer, raw[i + 2] as integer
-      elseif color == 3 then
-        const index = raw[i] as integer
-        if palette == nil or index >= palette_size then raise "isomap.png: palette index out of range" end
-        r, g, b = palette[index * 3] as integer, palette[index * 3 + 1] as integer, palette[index * 3 + 2] as integer
-        if alpha ~= nil and index < alpha_size then a = alpha[index] as integer end
-      elseif color == 4 then
-        r = raw[i] as integer
-        g, b, a = r, r, raw[i + 1] as integer
-      else
-        r = raw[i] as integer
-        g, b = r, r
-      end
-      i = i + channels
-      if a < 255 then
-        r, g, b = (r * a + 127) // 255, (g * a + 127) // 255, (b * a + 127) // 255
-      end
-      out[o] = r as foreign unsigned char
-      out[o + 1] = g as foreign unsigned char
-      out[o + 2] = b as foreign unsigned char
-      out[o + 3] = a as foreign unsigned char
-      o = o + 4
+  if packed_size < 6 then fail("no image data") end
+  -- The zlib stream: one chunk's body read in place, or the chunks joined.
+  local z = d
+  local zat = idat[1]
+  if #idat > 2 then
+    z = inflate.bytes(packed_size)
+    zat = 0
+    const dst: foreign *unsigned char = z
+    const src: foreign *unsigned char = d
+    local w = 0
+    for k = 1, #idat, 2 do
+      const from: integer = idat[k]
+      const len: integer = idat[k + 1]
+      if len > 0 then ffi.memcpy(dst + w, src + from, len as foreign size_t) end
+      w = w + len
     end
   end
+  -- 2 header bytes, DEFLATE data, 4 checksum bytes.
+  const cmf, flg = z[zat] as integer, z[zat + 1] as integer
+  if cmf & 0x0F ~= 8 or cmf >> 4 > 7 or (cmf * 256 + flg) % 31 ~= 0 then fail("the image data is not a zlib stream") end
+  if flg & 0x20 ~= 0 then fail("the image data uses a preset dictionary") end
+  const raw = inflate.inflate(z, zat + 2, packed_size - 6, height * (stride + 1))
+  unfilter(raw, height, stride, channels)
+  const out = convert(d, width, height, color, palette, palette_size, alpha, alpha_size, raw, channels)
   return Image { width = width, height = height, pixels = inflate.text_of(out, 0, width * height * 4), text = text }
+end
+
+--- Decodes the PNG file in `data`. Raises `isomap.png: ...` on files it cannot read.
+function decode(data: string): Image
+  return decode_bytes(inflate.bytes_of(data), 0, #data)
 end

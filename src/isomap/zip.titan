@@ -4,6 +4,9 @@
 local strings = import "string"
 local inflate = import "isomap.inflate"
 
+--- The largest entry this reads, uncompressed: 64 MiB.
+const MAX_ENTRY: integer = 67108864
+
 --- One file in the archive.
 record Entry
   const name: string
@@ -30,25 +33,33 @@ local function u32(d: inflate.Bytes, at: integer): integer
   return u16(d, at) | (u16(d, at + 2) << 16)
 end
 
+-- The offset of the end-of-central-directory record: 22 bytes plus a comment of up to 65535
+-- that ends the archive exactly (so a signature inside the comment is not taken for it); or -1.
+local function find_end(d: inflate.Bytes): integer
+  const n = #d
+  local at = n - 22
+  const stop = (n - 22 - 65535 > 0) and (n - 22 - 65535) or 0
+  while at >= stop do
+    if u32(d, at) == 0x06054b50 and at + 22 + u16(d, at + 20) == n then return at end
+    at = at - 1
+  end
+  return -1
+end
+
 --- Opens the archive in `data`. Raises `isomap.zip: ...` when it is not a readable ZIP file.
 function open(data: string): Archive
   const d = inflate.bytes_of(data)
   const n = #d
-  -- The end-of-central-directory record: 22 bytes plus a comment of up to 65535.
-  local eocd = -1
-  local at = n - 22
-  const stop = (n - 22 - 65535 > 0) and (n - 22 - 65535) or 0
-  while at >= stop do
-    if u32(d, at) == 0x06054b50 then
-      eocd = at
-      break
-    end
-    at = at - 1
-  end
+  const eocd = find_end(d)
   if eocd < 0 then raise "isomap.zip: not a ZIP archive (no end-of-central-directory record)" end
+  if u16(d, eocd + 4) ~= 0 or u16(d, eocd + 6) ~= 0 or u16(d, eocd + 8) ~= u16(d, eocd + 10) then
+    raise "isomap.zip: multi-disk archives are not supported"
+  end
   const count = u16(d, eocd + 10)
   local p = u32(d, eocd + 16)
-  if count == 0xFFFF or p == 0xFFFFFFFF then raise "isomap.zip: ZIP64 archives are not supported" end
+  if count == 0xFFFF or p == 0xFFFFFFFF or u32(d, eocd + 12) == 0xFFFFFFFF then
+    raise "isomap.zip: ZIP64 archives are not supported"
+  end
   const entries: {string: Entry} = {}
   const names: {string} = {}
   for _ = 1, count do
@@ -62,6 +73,9 @@ function open(data: string): Archive
     if p + 46 + name_len > n then raise "isomap.zip: damaged central directory" end
     const name = inflate.text_of(d, p + 46, name_len)
     if flags & 1 ~= 0 then raise "isomap.zip: " .. name .. " is encrypted" end
+    if packed == 0xFFFFFFFF or size == 0xFFFFFFFF or header == 0xFFFFFFFF then
+      raise "isomap.zip: " .. name .. " is a ZIP64 entry, which is not supported"
+    end
     if strings.sub(name, -1) ~= "/" then
       entries[name] = Entry { name = name, size = size, method = method, packed = packed, header = header }
       names[#names + 1] = name
@@ -76,10 +90,15 @@ function Archive:entry(name: string): Entry?
   return self.entries[name]
 end
 
---- The contents of the entry named `name`. Raises when there is none or it cannot be decoded.
-function Archive:read(name: string): string
+--- The contents of the entry named `name` as a buffer, the offset where they start in it and
+-- their length: a stored entry is read in place in the archive's own buffer (do not change it),
+-- a deflated one is a new buffer. Raises when there is none or it cannot be decoded.
+function Archive:read_bytes(name: string): (inflate.Bytes, integer, integer)
   const e? = self.entries[name]
   if e == nil then raise "isomap.zip: no file named " .. name .. " in the archive" end
+  if e.size > MAX_ENTRY then
+    raise "isomap.zip: " .. name .. " is " .. e.size .. " bytes uncompressed; the limit is " .. MAX_ENTRY
+  end
   const d = self.data
   const h = e.header
   if h + 30 > #d or u32(d, h) ~= 0x04034b50 then raise "isomap.zip: damaged entry " .. name end
@@ -87,9 +106,15 @@ function Archive:read(name: string): string
   if start + e.packed > #d then raise "isomap.zip: damaged entry " .. name end
   if e.method == 0 then
     if e.packed ~= e.size then raise "isomap.zip: damaged entry " .. name end
-    return inflate.text_of(d, start, e.size)
+    return d, start, e.size
   elseif e.method == 8 then
-    return inflate.text_of(inflate.inflate(d, start, e.packed, e.size), 0, e.size)
+    return inflate.inflate(d, start, e.packed, e.size), 0, e.size
   end
   raise "isomap.zip: " .. name .. " uses compression method " .. e.method .. " (only stored and deflated are supported)"
+end
+
+--- The contents of the entry named `name`. Raises when there is none or it cannot be decoded.
+function Archive:read(name: string): string
+  const b, offset, length = self:read_bytes(name)
+  return inflate.text_of(b, offset, length)
 end

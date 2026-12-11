@@ -1,6 +1,7 @@
 --- Byte buffers and a raw DEFLATE (RFC 1951) decoder in Titan, for the ZIP map bundle and the
--- PNG images inside it. The decoder follows zlib's `puff.c`: canonical Huffman codes decoded a
--- bit at a time; the output buffer is its own sliding window.
+-- PNG images inside it. The decoder follows zlib's `puff.c` (canonical Huffman codes, the output
+-- buffer as its own sliding window), with a 9-bit lookup table for the short codes that make up
+-- nearly all symbols; longer codes fall back to puff's bit-at-a-time walk.
 -- @module isomap.inflate
 foreign import "string.h"
 
@@ -48,10 +49,17 @@ local record Inflater
   local written: integer
 end
 
--- A canonical Huffman code: `counts[len + 1]` codes of each length, symbols by code.
+-- Codes of up to `FAST_BITS` bits are decoded with one table lookup.
+local const FAST_BITS: integer = 9
+local const FAST_SIZE: integer = 512
+
+-- A canonical Huffman code: `counts[len + 1]` codes of each length, symbols by code; and `fast`,
+-- indexed by the next `FAST_BITS` input bits, holding `symbol << 4 | length` for codes of up to
+-- `FAST_BITS` bits (0 where a longer code starts).
 local record Huffman
   local const counts: {integer}
   local const symbols: {integer}
+  local const fast: {integer}
 end
 
 local const LENGTH_BASE: const {integer} = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
@@ -79,7 +87,7 @@ local function Inflater:bits(n: integer): integer
 end
 
 -- `lengths[first + 1 .. first + n]` are the code lengths of symbols 0 .. n - 1.
-local function build(lengths: {integer}, first: integer, n: integer): Huffman
+local function build(lengths: const? {integer}, first: integer, n: integer): Huffman
   const counts: {integer} = {}
   for i = 1, 16 do counts[i] = 0 end
   for s = 1, n do
@@ -97,10 +105,73 @@ local function build(lengths: {integer}, first: integer, n: integer): Huffman
       symbols[offsets[len]] = s - 1
     end
   end
-  return Huffman { counts = counts, symbols = symbols }
+  -- The lookup table: canonical codes in order, bit-reversed (DEFLATE packs codes from their
+  -- first bit), each repeated for every value of the bits after it.
+  const fast: {integer} = {}
+  for i = 1, FAST_SIZE do fast[i] = 0 end
+  local code, index = 0, 0
+  for len = 1, FAST_BITS do
+    const count = counts[len + 1]
+    for k = 1, count do
+      local reversed, c = 0, code
+      for _ = 1, len do
+        reversed = (reversed << 1) | (c & 1)
+        c = c >> 1
+      end
+      const entry = (symbols[index + k] << 4) | len
+      local j = reversed
+      while j < FAST_SIZE do
+        fast[j + 1] = entry
+        j = j + (1 << len)
+      end
+      code = code + 1
+    end
+    index = index + count
+    code = code << 1
+  end
+  return Huffman { counts = counts, symbols = symbols, fast = fast }
+end
+
+local function fixed_lengths(): {integer}
+  const lengths: {integer} = {}
+  for s = 0, 287 do
+    local len = 8
+    if s >= 144 and s < 256 then len = 9 elseif s >= 256 and s < 280 then len = 7 end
+    lengths[s + 1] = len
+  end
+  for s = 0, 29 do lengths[288 + s + 1] = 5 end
+  return lengths
+end
+
+-- The fixed codes of block type 1 (literal/length, distance), built on first use.
+local const FIXED: {Huffman} = {}
+
+local function fixed_codes(): (Huffman, Huffman)
+  if #FIXED == 0 then
+    const lengths = fixed_lengths()
+    FIXED[1] = build(lengths, 0, 288)
+    FIXED[2] = build(lengths, 288, 30)
+  end
+  return FIXED[1], FIXED[2]
 end
 
 local function Inflater:decode(h: Huffman): integer
+  -- Fast path: the next bits name a short code.
+  while self.bitcnt < FAST_BITS and self.pos < self.size do
+    self.bitbuf = self.bitbuf | ((self.data[self.pos] as integer) << self.bitcnt)
+    self.pos = self.pos + 1
+    self.bitcnt = self.bitcnt + 8
+  end
+  const entry = h.fast[(self.bitbuf & (FAST_SIZE - 1)) + 1]
+  if entry ~= 0 then
+    const len = entry & 15
+    if len <= self.bitcnt then
+      self.bitbuf = self.bitbuf >> len
+      self.bitcnt = self.bitcnt - len
+      return entry >> 4
+    end
+  end
+  -- A long code (or input running out): puff's walk, a bit at a time.
   local code, first, index = 0, 0, 0
   for len = 1, 15 do
     code = code | self:bits(1)
@@ -115,6 +186,7 @@ end
 
 local function Inflater:codes(lengths: Huffman, distances: Huffman)
   const out = self.out
+  const p: foreign *unsigned char = out
   while true do
     const sym = self:decode(lengths)
     if sym < 256 then
@@ -133,9 +205,15 @@ local function Inflater:codes(lengths: Huffman, distances: Huffman)
       local at = self.written
       if dist > at then raise "isomap.inflate: distance before the start" end
       if at + len > self.limit then raise "isomap.inflate: output larger than expected" end
-      for _ = 1, len do
-        out[at] = out[at - dist]
-        at = at + 1
+      if dist >= len then
+        -- No overlap: one copy.
+        ffi.memcpy(p + at, p + (at - dist), len as foreign size_t)
+        at = at + len
+      else
+        for _ = 1, len do
+          out[at] = out[at - dist]
+          at = at + 1
+        end
       end
       self.written = at
     end
@@ -143,6 +221,9 @@ local function Inflater:codes(lengths: Huffman, distances: Huffman)
 end
 
 local function Inflater:stored()
+  -- To the byte boundary: drop what is left of the current byte, and give back the whole bytes
+  -- the lookup read ahead.
+  self.pos = self.pos - self.bitcnt // 8
   self.bitbuf = 0
   self.bitcnt = 0
   if self.pos + 4 > self.size then raise "isomap.inflate: input ends early" end
@@ -153,20 +234,13 @@ local function Inflater:stored()
   if len ~= ((~inv) & 0xFFFF) then raise "isomap.inflate: stored block length mismatch" end
   if self.pos + len > self.size then raise "isomap.inflate: input ends early" end
   if self.written + len > self.limit then raise "isomap.inflate: output larger than expected" end
-  for i = 0, len - 1 do self.out[self.written + i] = d[self.pos + i] end
+  if len > 0 then
+    const dst: foreign *unsigned char = self.out
+    const src: foreign *unsigned char = d
+    ffi.memcpy(dst + self.written, src + self.pos, len as foreign size_t)
+  end
   self.pos = self.pos + len
   self.written = self.written + len
-end
-
-local function Inflater:fixed()
-  const lengths: {integer} = {}
-  for s = 0, 287 do
-    local len = 8
-    if s >= 144 and s < 256 then len = 9 elseif s >= 256 and s < 280 then len = 7 end
-    lengths[s + 1] = len
-  end
-  for s = 0, 29 do lengths[288 + s + 1] = 5 end
-  self:codes(build(lengths, 0, 288), build(lengths, 288, 30))
 end
 
 local function Inflater:dynamic()
@@ -222,7 +296,8 @@ function inflate(data: Bytes, offset: integer, length: integer, size: integer): 
     if kind == 0 then
       z:stored()
     elseif kind == 1 then
-      z:fixed()
+      const lengths, distances = fixed_codes()
+      z:codes(lengths, distances)
     elseif kind == 2 then
       z:dynamic()
     else

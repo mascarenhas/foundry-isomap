@@ -20,9 +20,11 @@ const DISPOSITIONS: integer = 4
 -- `CONFIG.Canvas.dispositionColors`: SECRET, HOSTILE, NEUTRAL, FRIENDLY.
 local const COLORS: const {float} = { 0.651, 0.071, 0.831, 0.906, 0.129, 0.141, 0.945, 0.847, 0.212, 0.263, 0.875, 0.875 }
 
+local const R2: float = 0.7071067811865476
+
 -- The unit ground vector of facing `f` (1 .. 8: nw, w, sw, s, se, e, ne, n on screen).
-local const DIR_X: const {float} = { -1.0, -0.7071, 0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071 }
-local const DIR_Y: const {float} = { 0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071 }
+local const DIR_X: const {float} = { -1.0, -R2, 0.0, R2, 1.0, R2, 0.0, -R2 }
+local const DIR_Y: const {float} = { 0.0, R2, 1.0, R2, 0.0, -R2, -1.0, -R2 }
 
 --- The unit ground vector facing `facing` (1 .. 8) looks along.
 function direction(facing: integer): (float, float)
@@ -32,38 +34,72 @@ end
 -- Half a cell's diamond in pixels: the pawn is drawn for 128 x 64 tiles and scaled otherwise.
 local const HALF_W: float = 64.0
 local const HALF_H: float = 32.0
+-- The disc: a ground circle of 0.33 cells, its rim the outer fifth. The head: 11.5 pixels.
+local const DISC2: float = 0.33 * 0.33
+local const RIM2: float = 0.33 * 0.8 * (0.33 * 0.8)
+local const HEAD: float = 11.5
+local const HEAD2: float = 11.5 * 11.5
+local const HEAD_RIM2: float = 0.86 * 11.5 * (0.86 * 11.5)
 
--- Composites premultiplied (r, g, b, a) over the accumulator.
-local record Pixel
-  r: float
-  g: float
-  b: float
+-- The pawn is a stack of layers whose shapes depend only on the facing, and whose colors are
+-- each a fixed function of the disposition color: so a facing is drawn once, as how much each
+-- layer shows in each pixel (`Layers`), and tinted per disposition afterwards.
+local const RIM: integer = 1
+local const SHADOW: integer = 2
+local const ARROW: integer = 3
+local const BODY: integer = 4
+local const HEAD_LIGHT: integer = 5
+local const VISOR: integer = 6
+local const LAYERS: integer = 6
+
+-- One sample: how much each layer shows (BODY and HEAD_LIGHT weighted by their shading), and the
+-- coverage.
+local record Mix
+  const w: {float}
   a: float
 end
 
-local function Pixel:over(r: float, g: float, b: float, a: float)
+-- Composites a layer of opacity `a` and shading `shade` over the mix.
+local function Mix:over(layer: integer, a: float, shade: float)
   const k = 1.0 - a
-  self.r = r * a + self.r * k
-  self.g = g * a + self.g * k
-  self.b = b * a + self.b * k
+  const w = self.w
+  for i = 1, LAYERS do w[i] = w[i] * k end
+  w[layer] = w[layer] + a * shade
   self.a = a + self.a * k
 end
 
+-- What a facing draws: its look direction, and the direction of its visor on screen.
+local record Facing
+  const dx: float
+  const dy: float
+  const sx: float
+  const sy: float
+end
+
+local function facing(f: integer): Facing
+  const dx, dy = DIR_X[f], DIR_Y[f]
+  local sx, sy = dx - dy, (dx + dy) * 0.5
+  const sl = math.sqrt(sx * sx + sy * sy)
+  return Facing { dx = dx, dy = dy, sx = sx / sl, sy = sy / sl }
+end
+
 -- One sample at (px, py) pixels from the anchor (y down).
-local function sample(p: Pixel, px: float, py: float, cr: float, cg: float, cb: float, dx: float, dy: float)
-  p.r, p.g, p.b, p.a = 0.0, 0.0, 0.0, 0.0
-  -- The disc: a ground circle of 0.33 cells.
+local function sample(m: Mix, px: float, py: float, f: Facing)
+  const w = m.w
+  for i = 1, LAYERS do w[i] = 0.0 end
+  m.a = 0.0
+  -- The disc.
   const gx = (px / HALF_W + py / HALF_H) * 0.5
   const gy = (py / HALF_H - px / HALF_W) * 0.5
-  const rr = math.sqrt(gx * gx + gy * gy) / 0.33
-  if rr <= 1.0 then
-    if rr >= 0.8 then p:over(cr, cg, cb, 1.0) else p:over(0.05, 0.05, 0.07, 0.6) end
+  const g2 = gx * gx + gy * gy
+  if g2 <= DISC2 then
+    if g2 >= RIM2 then m:over(RIM, 1.0, 1.0) else m:over(SHADOW, 0.6, 1.0) end
   end
   -- The arrow, along the facing.
-  const u = gx * dx + gy * dy
-  const v = gy * dx - gx * dy
-  if u >= 0.3 and u <= 0.53 and math.abs(v) <= (0.53 - u) * 0.8 then
-    p:over(math.min(1.0, cr * 1.15 + 0.1), math.min(1.0, cg * 1.15 + 0.1), math.min(1.0, cb * 1.15 + 0.1), 1.0)
+  const u = gx * f.dx + gy * f.dy
+  if u >= 0.3 and u <= 0.53 then
+    const v = gy * f.dx - gx * f.dy
+    if math.abs(v) <= (0.53 - u) * 0.8 then m:over(ARROW, 1.0, 1.0) end
   end
   -- The body: a tapered column with a rounded foot.
   local half = 0.0
@@ -76,23 +112,46 @@ local function sample(p: Pixel, px: float, py: float, cr: float, cg: float, cb: 
     const n = px / half
     const shade = (0.98 - 0.3 * n) * (1.0 - 0.3 * n * n)
     const edge = (math.abs(n) > 0.86) and 0.6 or 1.0
-    p:over((0.42 + 0.3 * cr) * shade * edge, (0.42 + 0.3 * cg) * shade * edge, (0.45 + 0.3 * cb) * shade * edge, 1.0)
+    m:over(BODY, 1.0, shade * edge)
   end
   -- The head, with a visor toward the facing when it faces the viewer.
   const hx, hy = px, py + 66.0
-  const hr = math.sqrt(hx * hx + hy * hy) / 11.5
-  if hr <= 1.0 then
-    const n = hx / 11.5
-    const shade = (1.0 - 0.28 * n - 0.12 * (hy / 11.5)) * ((hr > 0.86) and 0.62 or 1.0)
-    p:over((0.55 + 0.35 * cr) * shade, (0.55 + 0.35 * cg) * shade, (0.58 + 0.35 * cb) * shade, 1.0)
-    local sx, sy = dx - dy, (dx + dy) * 0.5
-    const sl = math.sqrt(sx * sx + sy * sy)
-    sx, sy = sx / sl, sy / sl
-    if sy > -0.25 then
-      const vx, vy = (hx - sx * 5.5) / 5.5, (hy - 0.5 - sy * 3.5) / 3.0
-      if vx * vx + vy * vy <= 1.0 then p:over(0.06, 0.06, 0.09, 1.0) end
+  const h2 = hx * hx + hy * hy
+  if h2 <= HEAD2 then
+    const n = hx / HEAD
+    const shade = (1.0 - 0.28 * n - 0.12 * (hy / HEAD)) * ((h2 > HEAD_RIM2) and 0.62 or 1.0)
+    m:over(HEAD_LIGHT, 1.0, shade)
+    if f.sy > -0.25 then
+      const vx, vy = (hx - f.sx * 5.5) / 5.5, (hy - 0.5 - f.sy * 3.5) / 3.0
+      if vx * vx + vy * vy <= 1.0 then m:over(VISOR, 1.0, 1.0) end
     end
   end
+end
+
+-- How much each layer shows in each pixel of a facing, summed over the pixel's 3 x 3 samples:
+-- `LAYERS` values then the coverage, per pixel.
+local function layers(f: integer): {float}
+  const fc = facing(f)
+  const out: {float} = {}
+  const m = Mix { w = {}, a = 0.0 }
+  for i = 1, LAYERS do m.w[i] = 0.0 end
+  const sum: {float} = {}
+  local o = 0
+  for y = 0, HEIGHT - 1 do
+    for x = 0, WIDTH - 1 do
+      for i = 1, LAYERS + 1 do sum[i] = 0.0 end
+      for sy = 0, 2 do
+        for sx = 0, 2 do
+          sample(m, x + (sx + 0.5) / 3.0 - ANCHOR_X, y + (sy + 0.5) / 3.0 - ANCHOR_Y, fc)
+          for i = 1, LAYERS do sum[i] = sum[i] + m.w[i] end
+          sum[LAYERS + 1] = sum[LAYERS + 1] + m.a
+        end
+      end
+      for i = 1, LAYERS + 1 do out[o + i] = sum[i] end
+      o = o + LAYERS + 1
+    end
+  end
+  return out
 end
 
 -- The byte of a channel summed over the nine samples of a pixel.
@@ -102,32 +161,49 @@ local function channel(sum: float): foreign unsigned char
   return v as foreign unsigned char
 end
 
---- The placeholder image of a token of `disposition` (1 .. 4: secret, hostile, neutral, friendly)
--- facing `facing` (1 .. 8).
-function image(disposition: integer, facing: integer): png.Image
+-- The pawn of disposition `disposition` from the layers of its facing.
+local function tint(l: const? {float}, disposition: integer): png.Image
   const c = (disposition - 1) * 3
   const cr, cg, cb = COLORS[c + 1], COLORS[c + 2], COLORS[c + 3]
-  const dx, dy = DIR_X[facing], DIR_Y[facing]
+  -- Each layer's color.
+  const red: {float} = { cr, 0.05, math.min(1.0, cr * 1.15 + 0.1), 0.42 + 0.3 * cr, 0.55 + 0.35 * cr, 0.06 }
+  const green: {float} = { cg, 0.05, math.min(1.0, cg * 1.15 + 0.1), 0.42 + 0.3 * cg, 0.55 + 0.35 * cg, 0.06 }
+  const blue: {float} = { cb, 0.07, math.min(1.0, cb * 1.15 + 0.1), 0.45 + 0.3 * cb, 0.58 + 0.35 * cb, 0.09 }
   const out = inflate.bytes(WIDTH * HEIGHT * 4)
-  const p = Pixel { r = 0.0, g = 0.0, b = 0.0, a = 0.0 }
-  local o = 0
-  for y = 0, HEIGHT - 1 do
-    for x = 0, WIDTH - 1 do
-      local r, g, b, a = 0.0, 0.0, 0.0, 0.0
-      for sy = 0, 2 do
-        for sx = 0, 2 do
-          sample(p, x + (sx + 0.5) / 3.0 - ANCHOR_X, y + (sy + 0.5) / 3.0 - ANCHOR_Y, cr, cg, cb, dx, dy)
-          r, g, b, a = r + p.r, g + p.g, b + p.b, a + p.a
-        end
+  local o, i = 0, 0
+  for _ = 1, WIDTH * HEIGHT do
+    local r, g, b = 0.0, 0.0, 0.0
+    for k = 1, LAYERS do
+      const v = l[i + k]
+      if v ~= 0.0 then
+        r, g, b = r + red[k] * v, g + green[k] * v, b + blue[k] * v
       end
-      out[o] = channel(r)
-      out[o + 1] = channel(g)
-      out[o + 2] = channel(b)
-      out[o + 3] = channel(a)
-      o = o + 4
     end
+    out[o] = channel(r)
+    out[o + 1] = channel(g)
+    out[o + 2] = channel(b)
+    out[o + 3] = channel(l[i + LAYERS + 1])
+    o = o + 4
+    i = i + LAYERS + 1
   end
   return png.Image { width = WIDTH, height = HEIGHT, pixels = inflate.text_of(out, 0, WIDTH * HEIGHT * 4), text = {} }
+end
+
+--- The placeholder image of a token of `disposition` (1 .. 4: secret, hostile, neutral, friendly)
+-- facing `facing` (1 .. 8).
+function image(disposition: integer, facing_index: integer): png.Image
+  return tint(layers(facing_index), disposition)
+end
+
+--- All the placeholder images: for each disposition (1 .. 4), its eight facings (1 .. 8).
+function images(): {png.Image}
+  const per_facing: {{float}} = {}
+  for f = 1, FACINGS do per_facing[f] = layers(f) end
+  const out: {png.Image} = {}
+  for d = 1, DISPOSITIONS do
+    for f = 1, FACINGS do out[#out + 1] = tint(per_facing[f], d) end
+  end
+  return out
 end
 
 --- The color (r, g, b) of disposition index `index` (1 .. 4).

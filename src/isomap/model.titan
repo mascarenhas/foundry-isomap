@@ -5,10 +5,10 @@
 -- Grid: `x` grows toward the lower right of the screen, `y` toward the lower left; a cell's
 -- ground point is its center (x, y), so walls run along half-integer lines.
 -- @module isomap.model
-local json = import "json"
 local math = import "math"
 local strings = import "string"
 local iteration = import "iteration"
+local jsonutil = import "isomap.jsonutil"
 
 --- The largest map side, in cells.
 const MAX_SIDE: integer = 200
@@ -118,15 +118,24 @@ record Map
   local const move_walls: {float}
   -- Per cell: 0 void, 1 floor, 2 floor nobody can stand on.
   local const cells: {integer}
-  -- Per cell, bit 1: the step to (x + 1, y) crosses a wall; bit 2: the step to (x, y + 1) does.
+  -- Per cell: the lift of its topmost ground tile, -1 for none; and the distinct lifts, highest
+  -- first.
+  local const lifts: {float}
+  local const lift_levels: {float}
+  -- Per cell, the steps from it that cross a wall or a closed door, as bits: 1 to (x + 1, y),
+  -- 2 to (x, y + 1), 4 to (x + 1, y + 1), 8 to (x + 1, y - 1).
   local const blocked: {integer}
   local blocked_revision: integer
   local sight_cache: {float}
   local sight_revision: integer
+  -- Whether a step may be diagonal (Foundry's square grid can forbid it).
+  local diagonals: boolean
   --- Changes whenever a door changes state.
   revision: integer
-  -- Route search scratch.
+  -- Route search scratch: a cell is reached in the current search when its `visit` is `stamp`.
   local const previous: {integer}
+  local const visit: {integer}
+  local stamp: integer
   local const queue: {integer}
 end
 
@@ -134,51 +143,37 @@ end
 local const STEP_X: const {integer} = { 1, -1, 0, 0, 1, 1, -1, -1 }
 local const STEP_Y: const {integer} = { 0, 0, 1, -1, 1, -1, 1, -1 }
 
+local const PREFIX: string = "isomap.model"
+
 local function fail(message: string)
   raise "isomap.model: " .. message
 end
 
--- Dynamic JSON access.
+-- Dynamic JSON access, strict (naming what is wrong) or with a default.
 
 local function object(v: value, what: string): {string: value}
-  if v is {string: value} then return v as {string: value} end
-  raise "isomap.model: " .. what .. " must be an object"
+  return jsonutil.object(v, PREFIX, what)
 end
 
 local function list(v: value, what: string): {value}
-  if v == nil then return {} end
-  if v is {value} then return v as {value} end
-  raise "isomap.model: " .. what .. " must be an array"
+  return jsonutil.list(v, PREFIX, what)
 end
 
 local function number(v: value, what: string): float
-  if v is integer then return (v as integer) * 1.0 end
-  if v is float then return v as float end
-  raise "isomap.model: " .. what .. " must be a number"
-end
-
-local function number_or(v: value, default: float): float
-  if v is integer then return (v as integer) * 1.0 end
-  if v is float then return v as float end
-  return default
+  return jsonutil.number(v, PREFIX, what)
 end
 
 local function whole(v: value, what: string): integer
-  if v is integer then return v as integer end
-  if v is float then
-    const i? = math.tointeger(v as float)
-    if i ~= nil then return i end
-  end
-  raise "isomap.model: " .. what .. " must be an integer"
+  return jsonutil.whole(v, PREFIX, what)
 end
 
 local function text(v: value, what: string): string
-  if v is string then return v as string end
-  raise "isomap.model: " .. what .. " must be a string"
+  return jsonutil.text(v, PREFIX, what)
 end
 
+-- (A missing value is `nil`, and `nil is boolean` holds: test for it first.)
 local function flag(v: value, default: boolean): boolean
-  if v is boolean then return v as boolean end
+  if v ~= nil and v is boolean then return v as boolean end
   return default
 end
 
@@ -196,59 +191,62 @@ local function push4(a: {float}, x1: float, y1: float, x2: float, y2: float)
   a[n + 4] = y2
 end
 
---- Parses `map.json`. Raises `isomap.model: ...` naming what is wrong.
-function parse(source: string): Map
-  local doc: {string: value} = {}
-  do
-    doc = object(json.decode(source), "map.json")
-  catch
-    if error is json.Error then
-      const e: json.Error = error
-      raise "isomap.model: map.json is not valid JSON: " .. e.message
-    end
-    raise
-  end
-  if doc["format"] ~= "foundry-isomap" then fail("map.json is not a foundry-isomap map (\"format\")") end
-  if whole(doc["version"], "version") ~= 1 then fail("unsupported map version (this module reads version 1)") end
-  const grid = object(doc["grid"], "grid")
-  const cols, rows = whole(grid["cols"], "grid.cols"), whole(grid["rows"], "grid.rows")
-  if cols < 1 or rows < 1 or cols > MAX_SIDE or rows > MAX_SIDE then
-    fail("the grid is " .. cols .. " x " .. rows .. " cells; the limit is " .. MAX_SIDE .. " x " .. MAX_SIDE)
-  end
-  const projection = object(doc["projection"], "projection")
-  const half_w = number(projection["tileWidth"], "projection.tileWidth") * 0.5
-  const half_h = number(projection["tileHeight"], "projection.tileHeight") * 0.5
-  if half_w < 4.0 or half_h < 2.0 then fail("projection: the tile size is too small") end
+-- Parsing -------------------------------------------------------------------------------------
 
-  -- Tiles, in name order so that indices are stable.
+-- What the sections parsed so far tell the later ones.
+local record Parser
+  const cols: integer
+  const rows: integer
+  const half_h: float
+  const tile_index: {string: integer}
+end
+
+-- The tile named by `v`.
+local function Parser:tile_of(v: value, what: string): integer
+  const name = text(v, what)
+  const i? = self.tile_index[name]
+  if i == nil then fail(what .. " names tile '" .. name .. "', which \"tiles\" does not define") end
+  return i or 0
+end
+
+-- The cell (x, y) of object `t`, inside the grid.
+local function Parser:cell(t: {string: value}, what: string): (integer, integer)
+  const xv, yv = t["x"], t["y"]
+  local x, y = 0, 0
+  if xv is integer then x = xv as integer else x = whole(xv, what .. ".x") end
+  if yv is integer then y = yv as integer else y = whole(yv, what .. ".y") end
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then fail(what .. " is outside the grid") end
+  return x, y
+end
+
+-- Tiles, in name order so that indices are stable.
+local function parse_tiles(doc: {string: value}): ({Tile}, {string: integer})
   const tile_defs = object(doc["tiles"], "tiles")
   const names: {string} = {}
-  for name, _ in iteration.pairs(tile_defs) do
-    -- Insertion sort by name.
-    local j = #names + 1
-    while j > 1 and names[j - 1] > name do
+  for name, _ in iteration.pairs(tile_defs) do names[#names + 1] = name end
+  -- Insertion sort by name (tile sets are small).
+  for i = 2, #names do
+    const v = names[i]
+    local j = i
+    while j > 1 and names[j - 1] > v do
       names[j] = names[j - 1]
       j = j - 1
     end
-    names[j] = name
+    names[j] = v
   end
   const tiles: {Tile} = {}
   const tile_index: {string: integer} = {}
   for i = 1, #names do
-    const def = object(tile_defs[names[i]], "tiles." .. names[i])
-    const ax, ay = point(def["anchor"], "tiles." .. names[i] .. ".anchor")
-    tiles[i] = Tile { name = names[i], image = text(def["image"], "tiles." .. names[i] .. ".image"), anchor_x = ax,
-                      anchor_y = ay }
+    const what = "tiles." .. names[i]
+    const def = object(tile_defs[names[i]], what)
+    const ax, ay = point(def["anchor"], what .. ".anchor")
+    tiles[i] = Tile { name = names[i], image = text(def["image"], what .. ".image"), anchor_x = ax, anchor_y = ay }
     tile_index[names[i]] = i
   end
-  const tile_of = function (v: value, what: string): integer
-    const name = text(v, what)
-    const i? = tile_index[name]
-    if i == nil then raise "isomap.model: " .. what .. " names tile '" .. name .. "', which \"tiles\" does not define" end
-    return i
-  end
+  return tiles, tile_index
+end
 
-  -- Cells.
+local function parse_cells(doc: {string: value}, cols: integer, rows: integer): {integer}
   const cells: {integer} = {}
   const row_list = list(doc["cells"], "cells")
   if #row_list ~= rows then fail("\"cells\" must have one string per row") end
@@ -262,108 +260,228 @@ function parse(source: string): Map
       cells[y * cols + x + 1] = kind
     end
   end
+  return cells
+end
 
-  -- Layers.
-  const flats: {Flat} = {}
-  const pieces: {Piece} = {}
-  const in_grid = function (x: integer, y: integer, what: string)
-    if x < 0 or y < 0 or x >= cols or y >= rows then raise "isomap.model: " .. what .. " is outside the grid" end
-  end
-  for li, lv in iteration.ipairs(list(doc["layers"], "layers")) do
-    const layer = object(lv, "layers[" .. li .. "]")
-    const kind = text(layer["kind"], "layer kind")
-    const lift = number_or(layer["elevation"], 0.0) * half_h * 2.0
-    for ti, tv in iteration.ipairs(list(layer["tiles"], "layer tiles")) do
-      const what = "layers[" .. li .. "].tiles[" .. ti .. "]"
-      const t = object(tv, what)
-      const x, y = whole(t["x"], what .. ".x"), whole(t["y"], what .. ".y")
-      in_grid(x, y, what)
-      if kind == "ground" then
-        flats[#flats + 1] = Flat { tile = tile_of(t["tile"], what), x = x, y = y, lift = lift }
-      elseif kind == "upright" then
-        const k? = KINDS[text(t["kind"], what .. ".kind")]
-        if k == nil then raise "isomap.model: " .. what .. " has an unknown kind" end
-        pieces[#pieces + 1] = Piece { tile = tile_of(t["tile"], what), kind = k, x = x, y = y,
-                                      depth = number_or(t["depth"], (x + y) * 1.0),
-                                      cutaway = flag(t["cutaway"], false), lift = lift, alpha = 1.0 }
+local function parse_layers(p: Parser, doc: {string: value}, flats: {Flat}, pieces: {Piece})
+  const layers = list(doc["layers"], "layers")
+  for li = 1, #layers do
+    const layer = object(layers[li], "layers[" .. li .. "]")
+    const kind = text(layer["kind"], "layers[" .. li .. "].kind")
+    const lift = jsonutil.number_or(layer["elevation"], 0.0) * p.half_h * 2.0
+    const ground = kind == "ground"
+    if not ground and kind ~= "upright" then fail("layers[" .. li .. "] has kind '" .. kind .. "' (ground or upright)") end
+    const tiles = list(layer["tiles"], "layers[" .. li .. "].tiles")
+    for ti = 1, #tiles do
+      const tv = tiles[ti]
+      local t: {string: value} = {}
+      if tv is {string: value} then t = tv as {string: value} else t = object(tv, "layers[" .. li .. "].tiles[" .. ti .. "]") end
+      const tile_v = t["tile"]
+      local tile = 0
+      if tile_v is string then
+        const i? = p.tile_index[tile_v as string]
+        if i ~= nil then tile = i end
+      end
+      local what = ""
+      if tile == 0 then
+        what = "layers[" .. li .. "].tiles[" .. ti .. "]"
+        tile = p:tile_of(tile_v, what .. ".tile")
+      end
+      const x, y = p:cell(t, "layers[" .. li .. "].tiles[" .. ti .. "]")
+      if ground then
+        flats[#flats + 1] = Flat { tile = tile, x = x, y = y, lift = lift }
       else
-        fail("layers[" .. li .. "] has kind '" .. kind .. "' (ground or upright)")
+        const kv = t["kind"]
+        local k: integer? = nil
+        if kv is string then k = KINDS[kv as string] end
+        if k == nil then fail("layers[" .. li .. "].tiles[" .. ti .. "] has an unknown kind") end
+        pieces[#pieces + 1] = Piece { tile = tile, kind = k or PROP, x = x, y = y,
+                                      depth = jsonutil.number_or(t["depth"], (x + y) * 1.0),
+                                      cutaway = flag(t["cutaway"], false), lift = lift, alpha = 1.0 }
       end
     end
   end
+end
 
-  -- Walls.
+local function parse_walls(doc: {string: value}): ({float}, {float})
   const sight_walls: {float} = {}
   const move_walls: {float} = {}
-  for wi, wv in iteration.ipairs(list(doc["walls"], "walls")) do
+  const walls = list(doc["walls"], "walls")
+  for wi = 1, #walls do
     const what = "walls[" .. wi .. "]"
-    const w = object(wv, what)
+    const w = object(walls[wi], what)
     const ax, ay = point(w["a"], what .. ".a")
     const bx, by = point(w["b"], what .. ".b")
     if flag(w["sight"], true) then push4(sight_walls, ax, ay, bx, by) end
     if flag(w["move"], true) then push4(move_walls, ax, ay, bx, by) end
   end
+  return sight_walls, move_walls
+end
 
-  -- Doors: each adds its leaf to the pieces.
+-- Doors: each adds its leaf to the pieces.
+local function parse_doors(p: Parser, doc: {string: value}, pieces: {Piece}): {Door}
   const doors: {Door} = {}
-  for di, dv in iteration.ipairs(list(doc["doors"], "doors")) do
+  const seen: {string: boolean} = {}
+  const list_v = list(doc["doors"], "doors")
+  for di = 1, #list_v do
     const what = "doors[" .. di .. "]"
-    const d = object(dv, what)
-    const x, y = whole(d["x"], what .. ".x"), whole(d["y"], what .. ".y")
-    in_grid(x, y, what)
+    const d = object(list_v[di], what)
+    const id = text(d["id"], what .. ".id")
+    if seen[id] == true then fail(what .. ".id: another door is already named '" .. id .. "'") end
+    seen[id] = true
+    const x, y = p:cell(d, what)
     const state = text(d["state"], what .. ".state")
     if state ~= OPEN and state ~= CLOSED and state ~= LOCKED then fail(what .. ".state must be open, closed or locked") end
     const door_tiles = object(d["tiles"], what .. ".tiles")
-    const open_tile = tile_of(door_tiles["open"], what .. ".tiles.open")
-    const closed_tile = tile_of(door_tiles["closed"], what .. ".tiles.closed")
+    const open_tile = p:tile_of(door_tiles["open"], what .. ".tiles.open")
+    const closed_tile = p:tile_of(door_tiles["closed"], what .. ".tiles.closed")
     const k? = KINDS[text(d["kind"], what .. ".kind")]
-    if k == nil then raise "isomap.model: " .. what .. " has an unknown kind" end
+    if k == nil then fail(what .. " has an unknown kind") end
     const ax, ay = point(d["a"], what .. ".a")
     const bx, by = point(d["b"], what .. ".b")
-    const leaf = Piece { tile = (state == OPEN) and open_tile or closed_tile, kind = k, x = x, y = y,
-                         depth = number_or(d["depth"], (x + y) * 1.0), cutaway = flag(d["cutaway"], true), lift = 0.0,
-                         alpha = 1.0 }
+    const leaf = Piece { tile = (state == OPEN) and open_tile or closed_tile, kind = k or PROP, x = x, y = y,
+                         depth = jsonutil.number_or(d["depth"], (x + y) * 1.0), cutaway = flag(d["cutaway"], true),
+                         lift = 0.0, alpha = 1.0 }
     pieces[#pieces + 1] = leaf
-    doors[#doors + 1] = Door { id = text(d["id"], what .. ".id"), x = x, y = y, initial = state, state = state, ax = ax,
-                               ay = ay, bx = bx, by = by, open_tile = open_tile, closed_tile = closed_tile,
-                               piece = leaf }
+    doors[#doors + 1] = Door { id = id, x = x, y = y, initial = state, state = state, ax = ax, ay = ay, bx = bx, by = by,
+                               open_tile = open_tile, closed_tile = closed_tile, piece = leaf }
   end
-  -- Depth order (stable insertion sort: the file is nearly sorted).
-  for i = 2, #pieces do
-    const v = pieces[i]
-    local j = i
-    while j > 1 and pieces[j - 1].depth > v.depth do
-      pieces[j] = pieces[j - 1]
-      j = j - 1
-    end
-    pieces[j] = v
-  end
+  return doors
+end
 
+local function parse_lights(doc: {string: value}): {Light}
   const lights: {Light} = {}
-  for i, lv in iteration.ipairs(list(doc["lights"], "lights")) do
+  const list_v = list(doc["lights"], "lights")
+  for i = 1, #list_v do
     const what = "lights[" .. i .. "]"
-    const l = object(lv, what)
+    const l = object(list_v[i], what)
     const color = list(l["color"], what .. ".color")
     if #color ~= 3 then fail(what .. ".color must be [r, g, b]") end
+    const radius = number(l["radius"], what .. ".radius")
+    if not (radius > 0.0) then fail(what .. ".radius must be more than 0") end
     lights[i] = Light { x = number(l["x"], what .. ".x"), y = number(l["y"], what .. ".y"),
-                        height = number_or(l["height"], 0.0), r = number(color[1], what .. ".color"),
+                        height = jsonutil.number_or(l["height"], 0.0), r = number(color[1], what .. ".color"),
                         g = number(color[2], what .. ".color"), b = number(color[3], what .. ".color"),
-                        radius = number(l["radius"], what .. ".radius"), phase = (i - 1) * 1.7 }
+                        radius = radius, phase = (i - 1) * 1.7 }
   end
+  return lights
+end
 
+-- Sorts `pieces` by depth, keeping the file's order among equal depths (bottom-up merge sort).
+local function sort_by_depth(pieces: {Piece})
+  const n = #pieces
+  if n < 2 then return end
+  local from: {Piece} = pieces
+  local into: {Piece} = {}
+  for i = 1, n do into[i] = pieces[i] end
+  local width = 1
+  while width < n do
+    local lo = 1
+    while lo <= n do
+      const mid = math.min(lo + width, n + 1)
+      const hi = math.min(lo + 2 * width, n + 1)
+      local i, j, k = lo, mid, lo
+      while i < mid and j < hi do
+        if from[j].depth < from[i].depth then
+          into[k] = from[j]
+          j = j + 1
+        else
+          into[k] = from[i]
+          i = i + 1
+        end
+        k = k + 1
+      end
+      while i < mid do
+        into[k] = from[i]
+        i = i + 1
+        k = k + 1
+      end
+      while j < hi do
+        into[k] = from[j]
+        j = j + 1
+        k = k + 1
+      end
+      lo = hi
+    end
+    from, into = into, from
+    width = width * 2
+  end
+  if from ~= pieces then
+    for i = 1, n do pieces[i] = from[i] end
+  end
+end
+
+--- Parses `map.json`. Raises `isomap.model: ...` naming what is wrong.
+function parse(source: string): Map
+  const doc = object(jsonutil.decode(source, PREFIX, "map.json"), "map.json")
+  if doc["format"] ~= "foundry-isomap" then fail("map.json is not a foundry-isomap map (\"format\")") end
+  if whole(doc["version"], "version") ~= 1 then fail("unsupported map version (this module reads version 1)") end
+  const grid = object(doc["grid"], "grid")
+  const cols, rows = whole(grid["cols"], "grid.cols"), whole(grid["rows"], "grid.rows")
+  if cols < 1 or rows < 1 or cols > MAX_SIDE or rows > MAX_SIDE then
+    fail("the grid is " .. cols .. " x " .. rows .. " cells; the limit is " .. MAX_SIDE .. " x " .. MAX_SIDE)
+  end
+  const projection = object(doc["projection"], "projection")
+  const half_w = number(projection["tileWidth"], "projection.tileWidth") * 0.5
+  const half_h = number(projection["tileHeight"], "projection.tileHeight") * 0.5
+  if half_w < 4.0 or half_h < 2.0 then fail("projection: the tile size is too small") end
+  const tiles, tile_index = parse_tiles(doc)
+  const p = Parser { cols = cols, rows = rows, half_h = half_h, tile_index = tile_index }
+  const cells = parse_cells(doc, cols, rows)
+  const flats: {Flat} = {}
+  const pieces: {Piece} = {}
+  parse_layers(p, doc, flats, pieces)
+  const sight_walls, move_walls = parse_walls(doc)
+  const doors = parse_doors(p, doc, pieces)
+  sort_by_depth(pieces)
+  const lights = parse_lights(doc)
+  const n = cols * rows
   const blocked: {integer} = {}
   const previous: {integer} = {}
-  for i = 1, cols * rows do
+  const visit: {integer} = {}
+  const lifts: {float} = {}
+  for i = 1, n do
     blocked[i] = 0
     previous[i] = 0
+    visit[i] = 0
+    lifts[i] = -1.0
+  end
+  const levels: {float} = {}
+  for i = 1, #flats do
+    const f = flats[i]
+    const c = f.y * cols + f.x + 1
+    if f.lift > lifts[c] then lifts[c] = f.lift end
+  end
+  for i = 1, n do
+    const l = lifts[i]
+    if l >= 0.0 then
+      local known = false
+      for k = 1, #levels do
+        if levels[k] == l then
+          known = true
+          break
+        end
+      end
+      if not known then
+        -- Highest first.
+        local j = #levels + 1
+        while j > 1 and levels[j - 1] < l do
+          levels[j] = levels[j - 1]
+          j = j - 1
+        end
+        levels[j] = l
+      end
+    end
   end
   local name = "Isometric map"
-  if doc["name"] is string then name = doc["name"] as string end
+  const nv = doc["name"]
+  if nv is string then name = nv as string end
   return Map { name = name, cols = cols, rows = rows, half_w = half_w, half_h = half_h,
                tiles = tiles as const {Tile}, flats = flats as const {Flat}, pieces = pieces as const {Piece},
                lights = lights as const {Light}, doors = doors as const {Door}, sight_walls = sight_walls,
-               move_walls = move_walls, cells = cells, blocked = blocked, blocked_revision = -1, sight_cache = {},
-               sight_revision = -1, revision = 0, previous = previous, queue = {} }
+               move_walls = move_walls, cells = cells, lifts = lifts, lift_levels = levels, blocked = blocked,
+               blocked_revision = -1, sight_cache = {}, sight_revision = -1, diagonals = true, revision = 0,
+               previous = previous, visit = visit, stamp = 0, queue = {} }
 end
 
 -- Projection ----------------------------------------------------------------------------------
@@ -382,6 +500,27 @@ end
 --- The cell holding ground point (`x`, `y`).
 function cell_of(x: float, y: float): (integer, integer)
   return math.tointeger(math.floor(x + 0.5)) or 0, math.tointeger(math.floor(y + 0.5)) or 0
+end
+
+--- The lift (iso pixels) of the topmost ground tile of cell (x, y); 0 where there is none.
+function Map:floor_lift(x: integer, y: integer): float
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return 0.0 end
+  return math.max(0.0, self.lifts[y * self.cols + x + 1])
+end
+
+--- The ground point of the floor drawn at iso-plane position (`px`, `py`): the topmost raised
+-- ground tile there, else the ground point at no lift.
+function Map:pick_ground(px: float, py: float): (float, float)
+  const levels = self.lift_levels
+  for k = 1, #levels do
+    const lift = levels[k]
+    const gx, gy = self:ground(px, py + lift)
+    const cx, cy = cell_of(gx, gy)
+    if cx >= 0 and cy >= 0 and cx < self.cols and cy < self.rows and self.lifts[cy * self.cols + cx + 1] == lift then
+      return gx, gy
+    end
+  end
+  return self:ground(px, py)
 end
 
 -- Doors ---------------------------------------------------------------------------------------
@@ -418,23 +557,6 @@ function Map:door_near(x: float, y: float, reach: float): Door?
   return best
 end
 
---- The segments (x1, y1, x2, y2) that block sight now: walls and the doors that are not open.
-function Map:sight_segments(): {float}
-  if self.sight_revision ~= self.revision then
-    const s: {float} = {}
-    for i = 1, #self.sight_walls do s[i] = self.sight_walls[i] end
-    for i = 1, #self.doors do
-      const d = self.doors[i]
-      if d.state ~= OPEN then push4(s, d.ax, d.ay, d.bx, d.by) end
-    end
-    self.sight_cache = s
-    self.sight_revision = self.revision
-  end
-  return self.sight_cache
-end
-
--- Movement ------------------------------------------------------------------------------------
-
 -- Whether the step from P to Q (strictly inside it) meets segment A-B (ends included).
 local function crosses(px: float, py: float, qx: float, qy: float, ax: float, ay: float, bx: float, by: float): boolean
   const rx, ry = qx - px, qy - py
@@ -446,18 +568,196 @@ local function crosses(px: float, py: float, qx: float, qy: float, ax: float, ay
   return t > 1.0e-9 and t < 1.0 - 1.0e-9 and u >= -1.0e-9 and u <= 1.0 + 1.0e-9
 end
 
+-- Sight ---------------------------------------------------------------------------------------
+
+local const SPLIT_EPSILON: float = 1.0e-9
+
+local function quantize(v: float): integer
+  return math.tointeger(math.floor(v * 1.0e7 + 0.5)) or 0
+end
+
+-- The cells (clamped to the grid) that the box (x0, y0)-(x1, y1) of ground points touches.
+local function Map:cell_box(x0: float, y0: float, x1: float, y1: float): (integer, integer, integer, integer)
+  const e = 1.0e-6
+  const cx0 = math.max(0, math.min(self.cols - 1, math.tointeger(math.floor(x0 + 0.5 - e)) or 0))
+  const cx1 = math.max(0, math.min(self.cols - 1, math.tointeger(math.floor(x1 + 0.5 + e)) or 0))
+  const cy0 = math.max(0, math.min(self.rows - 1, math.tointeger(math.floor(y0 + 0.5 - e)) or 0))
+  const cy1 = math.max(0, math.min(self.rows - 1, math.tointeger(math.floor(y1 + 0.5 + e)) or 0))
+  return cx0, cy0, cx1, cy1
+end
+
+-- Where along segment i (0 .. 1) segment j meets it, stored in `ts` after its first `n` values
+-- (returns the new count): where they cross, where an end of j lies inside i, and the ends of j
+-- where the two overlap on one line.
+local function split_points(s: const? {float}, i: integer, j: integer, ts: {float}, n: integer): integer
+  const ax, ay, bx, by = s[i], s[i + 1], s[i + 2], s[i + 3]
+  const cx, cy, dx, dy = s[j], s[j + 1], s[j + 2], s[j + 3]
+  const rx, ry = bx - ax, by - ay
+  const qx, qy = dx - cx, dy - cy
+  const rr = rx * rx + ry * ry
+  const denom = rx * qy - ry * qx
+  const scale = math.sqrt(rr * (qx * qx + qy * qy))
+  if math.abs(denom) <= 1.0e-12 * scale then
+    -- Parallel: only collinear overlaps split, at j's ends.
+    const cross = (cx - ax) * ry - (cy - ay) * rx
+    if math.abs(cross) > 1.0e-9 * math.sqrt(rr) then return n end
+    local m = n
+    for k = 0, 1 do
+      const px, py = (k == 0) and cx or dx, (k == 0) and cy or dy
+      const t = ((px - ax) * rx + (py - ay) * ry) / rr
+      if t > SPLIT_EPSILON and t < 1.0 - SPLIT_EPSILON then
+        m = m + 1
+        ts[m] = t
+      end
+    end
+    return m
+  end
+  const t = ((cx - ax) * qy - (cy - ay) * qx) / denom
+  const u = ((cx - ax) * ry - (cy - ay) * rx) / denom
+  if u >= -SPLIT_EPSILON and u <= 1.0 + SPLIT_EPSILON and t > SPLIT_EPSILON and t < 1.0 - SPLIT_EPSILON then
+    ts[n + 1] = t
+    return n + 1
+  end
+  return n
+end
+
+-- The segments of `s` split where they cross or touch each other, without zero-length pieces
+-- or repeats.
+local function Map:split_segments(s: {float}): {float}
+  const count = #s // 4
+  const cells = self.cols * self.rows
+  -- Which segments each cell's box holds (the only ones that can meet there), as one list:
+  -- cell c's are `items[first[c] .. first[c + 1] - 1]`.
+  const long: {boolean} = {}
+  const first: {integer} = {}
+  for c = 1, cells + 1 do first[c] = 0 end
+  const fill: {integer} = {}
+  const items: {integer} = {}
+  for pass = 1, 2 do
+    for k = 0, count - 1 do
+      const i = 4 * k + 1
+      if pass == 1 then
+        const dx, dy = s[i + 2] - s[i], s[i + 3] - s[i + 1]
+        -- Zero-length segments are dropped: they neither block nor split.
+        long[k + 1] = dx * dx + dy * dy > SPLIT_EPSILON * SPLIT_EPSILON
+      end
+      if long[k + 1] then
+        const x0, y0, x1, y1 = self:cell_box(math.min(s[i], s[i + 2]), math.min(s[i + 1], s[i + 3]),
+                                              math.max(s[i], s[i + 2]), math.max(s[i + 1], s[i + 3]))
+        for cy = y0, y1 do
+          for cx = x0, x1 do
+            const c = cy * self.cols + cx + 1
+            if pass == 1 then
+              first[c + 1] = first[c + 1] + 1
+            else
+              items[fill[c]] = i
+              fill[c] = fill[c] + 1
+            end
+          end
+        end
+      end
+    end
+    if pass == 1 then
+      first[1] = 1
+      for c = 1, cells do first[c + 1] = first[c + 1] + first[c] end
+      for c = 1, cells do fill[c] = first[c] end
+    end
+  end
+  const out: {float} = {}
+  const seen: {string: boolean} = {}
+  const tested: {integer} = {}
+  for c = 1, count do tested[c] = 0 end
+  const ts: {float} = {}
+  for k = 0, count - 1 do
+    const i = 4 * k + 1
+    const ax, ay, bx, by = s[i], s[i + 1], s[i + 2], s[i + 3]
+    if long[k + 1] then
+      ts[1] = 0.0
+      ts[2] = 1.0
+      local nts = 2
+      const x0, y0, x1, y1 = self:cell_box(math.min(ax, bx), math.min(ay, by), math.max(ax, bx), math.max(ay, by))
+      for cy = y0, y1 do
+        for cx = x0, x1 do
+          const c = cy * self.cols + cx + 1
+          for m = first[c], first[c + 1] - 1 do
+            const j = items[m]
+            const jk = (j - 1) // 4 + 1
+            if j ~= i and tested[jk] ~= i then
+              tested[jk] = i
+              nts = split_points(s, i, j, ts, nts)
+            end
+          end
+        end
+      end
+      -- In order along the segment (few points: insertion sort).
+      for a = 2, nts do
+        const v = ts[a]
+        local m = a
+        while m > 1 and ts[m - 1] > v do
+          ts[m] = ts[m - 1]
+          m = m - 1
+        end
+        ts[m] = v
+      end
+      for a = 1, nts - 1 do
+        const t0, t1 = ts[a], ts[a + 1]
+        if t1 - t0 > SPLIT_EPSILON then
+          local px, py = ax + (bx - ax) * t0, ay + (by - ay) * t0
+          local qx, qy = ax + (bx - ax) * t1, ay + (by - ay) * t1
+          if t0 == 0.0 then px, py = ax, ay end
+          if t1 == 1.0 then qx, qy = bx, by end
+          -- The same piece either way round is one piece (ends compared to 1e-7 cells).
+          local ix, iy = quantize(px), quantize(py)
+          local jx, jy = quantize(qx), quantize(qy)
+          if jx < ix or (jx == ix and jy < iy) then ix, iy, jx, jy = jx, jy, ix, iy end
+          const key = strings.pack("<i8i8i8i8", ix, iy, jx, jy)
+          if seen[key] ~= true then
+            seen[key] = true
+            push4(out, px, py, qx, qy)
+          end
+        end
+      end
+    end
+  end
+  return out
+end
+
+--- The segments (x1, y1, x2, y2) that block sight now: walls and the doors that are not open,
+-- split where they cross or touch each other (so every corner of the region a point sees is an
+-- end of some segment), without zero-length pieces or repeats.
+function Map:sight_segments(): {float}
+  if self.sight_revision ~= self.revision then
+    const s: {float} = {}
+    for i = 1, #self.sight_walls do s[i] = self.sight_walls[i] end
+    for i = 1, #self.doors do
+      const d = self.doors[i]
+      if d.state ~= OPEN then push4(s, d.ax, d.ay, d.bx, d.by) end
+    end
+    self.sight_cache = self:split_segments(s)
+    self.sight_revision = self.revision
+  end
+  return self.sight_cache
+end
+
+-- Movement ------------------------------------------------------------------------------------
+
 local function Map:block(ax: float, ay: float, bx: float, by: float)
   const cols, rows = self.cols, self.rows
   const x0 = math.max(0, (math.tointeger(math.floor(math.min(ax, bx))) or 0) - 1)
   const x1 = math.min(cols - 1, (math.tointeger(math.ceil(math.max(ax, bx))) or 0) + 1)
   const y0 = math.max(0, (math.tointeger(math.floor(math.min(ay, by))) or 0) - 1)
   const y1 = math.min(rows - 1, (math.tointeger(math.ceil(math.max(ay, by))) or 0) + 1)
+  const blocked = self.blocked
   for y = y0, y1 do
     for x = x0, x1 do
       const i = y * cols + x + 1
       const fx, fy = x * 1.0, y * 1.0
-      if crosses(fx, fy, fx + 1.0, fy, ax, ay, bx, by) then self.blocked[i] = self.blocked[i] | 1 end
-      if crosses(fx, fy, fx, fy + 1.0, ax, ay, bx, by) then self.blocked[i] = self.blocked[i] | 2 end
+      local bits = blocked[i]
+      if crosses(fx, fy, fx + 1.0, fy, ax, ay, bx, by) then bits = bits | 1 end
+      if crosses(fx, fy, fx, fy + 1.0, ax, ay, bx, by) then bits = bits | 2 end
+      if crosses(fx, fy, fx + 1.0, fy + 1.0, ax, ay, bx, by) then bits = bits | 4 end
+      if crosses(fx, fy, fx + 1.0, fy - 1.0, ax, ay, bx, by) then bits = bits | 8 end
+      blocked[i] = bits
     end
   end
 end
@@ -486,57 +786,108 @@ function Map:walkable(x: integer, y: integer): boolean
   return self.cells[y * self.cols + x + 1] == 1
 end
 
---- Whether a step from cell (x, y) to its neighbor (x + dx, y + dy), |dx|, |dy| <= 1, crosses no
--- wall or closed door and ends on walkable floor (a diagonal step needs both straight routes).
-function Map:step_open(x: integer, y: integer, dx: integer, dy: integer): boolean
-  const nx, ny = x + dx, y + dy
-  if not self:walkable(nx, ny) then return false end
-  if dx ~= 0 and dy ~= 0 then
-    return self:step_open(x, y, dx, 0) and self:step_open(x + dx, y, 0, dy)
-       and self:step_open(x, y, 0, dy) and self:step_open(x, y + dy, dx, 0)
+--- Whether a token can stand on every cell of the `w` x `h` footprint whose top-left cell is
+-- (x, y).
+function Map:area_open(x: integer, y: integer, w: integer, h: integer): boolean
+  if w < 1 or h < 1 or x < 0 or y < 0 or x + w > self.cols or y + h > self.rows then return false end
+  for cy = y, y + h - 1 do
+    for cx = x, x + w - 1 do
+      if self.cells[cy * self.cols + cx + 1] ~= 1 then return false end
+    end
   end
-  self:refresh_blocked()
+  return true
+end
+
+--- Allows or forbids diagonal steps (Foundry's square grid can forbid them).
+function Map:set_diagonals(allowed: boolean)
+  self.diagonals = allowed
+end
+
+-- `step_open` for an origin inside the grid, a step other than (0, 0), and `blocked` up to date.
+local function Map:open(x: integer, y: integer, dx: integer, dy: integer): boolean
   const w = self.cols
-  if dx == 1 then return self.blocked[y * w + x + 1] & 1 == 0 end
-  if dx == -1 then return self.blocked[ny * w + nx + 1] & 1 == 0 end
-  if dy == 1 then return self.blocked[y * w + x + 1] & 2 == 0 end
-  return self.blocked[ny * w + nx + 1] & 2 == 0
+  const nx, ny = x + dx, y + dy
+  if nx < 0 or ny < 0 or nx >= w or ny >= self.rows then return false end
+  const cells, b = self.cells, self.blocked
+  if cells[ny * w + nx + 1] ~= 1 then return false end
+  if dy == 0 then
+    if dx == 1 then return b[y * w + x + 1] & 1 == 0 end
+    return b[ny * w + nx + 1] & 1 == 0
+  end
+  if dx == 0 then
+    if dy == 1 then return b[y * w + x + 1] & 2 == 0 end
+    return b[ny * w + nx + 1] & 2 == 0
+  end
+  if not self.diagonals then return false end
+  -- Both cells beside the corner can be stood on, the four straight steps around it are clear
+  -- (two along each row, two along each column), and so is the diagonal itself.
+  if cells[y * w + nx + 1] ~= 1 or cells[ny * w + x + 1] ~= 1 then return false end
+  local lx, ty = x, y
+  if nx < x then lx = nx end
+  if ny < y then ty = ny end
+  if (b[y * w + lx + 1] | b[ny * w + lx + 1]) & 1 ~= 0 then return false end
+  if (b[ty * w + x + 1] | b[ty * w + nx + 1]) & 2 ~= 0 then return false end
+  if dx == dy then
+    -- Along (+1, +1), from the upper-left cell of the two.
+    return b[ty * w + lx + 1] & 4 == 0
+  end
+  -- Along (+1, -1), from the left cell of the two (the lower one).
+  if dx == 1 then return b[y * w + x + 1] & 8 == 0 end
+  return b[ny * w + nx + 1] & 8 == 0
+end
+
+--- Whether a step from cell (x, y) to its neighbor (x + dx, y + dy), |dx|, |dy| <= 1, crosses no
+-- wall or closed door and ends on walkable floor. A diagonal step needs both straight routes
+-- around the corner and its own line between the two cell centers to be clear, and diagonals to
+-- be allowed. A step of (0, 0) is open where a token can stand.
+function Map:step_open(x: integer, y: integer, dx: integer, dy: integer): boolean
+  if dx == 0 and dy == 0 then return self:walkable(x, y) end
+  if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return false end
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
+  self:refresh_blocked()
+  return self:open(x, y, dx, dy)
 end
 
 --- A route from cell (sx, sy) to cell (tx, ty) around walls and closed doors: cell centers as
--- x, y pairs (excluding the start), or nil when there is none. Breadth-first over 8 neighbors,
--- straight steps first, so routes do not zigzag.
+-- x, y pairs (excluding the start), or nil when there is none. Breadth-first over the 8
+-- neighbors (4 when diagonals are forbidden), straight steps first, so routes do not zigzag.
 function Map:route(sx: integer, sy: integer, tx: integer, ty: integer): {float}?
   if not self:walkable(tx, ty) or sx < 0 or sy < 0 or sx >= self.cols or sy >= self.rows then return nil end
   if sx == tx and sy == ty then return {} end
+  self:refresh_blocked()
   const w = self.cols
-  const n = w * self.rows
-  const prev = self.previous
-  for i = 1, n do prev[i] = 0 end
+  const prev, visit = self.previous, self.visit
+  self.stamp = self.stamp + 1
+  const stamp = self.stamp
   const start = sy * w + sx + 1
   const goal = ty * w + tx + 1
   prev[start] = start
+  visit[start] = stamp
   const queue = self.queue
   queue[1] = start
   local head, tail = 1, 1
+  const steps = self.diagonals and 8 or 4
+  local found = false
   while head <= tail do
     const c = queue[head]
     head = head + 1
-    if c == goal then break end
+    if c == goal then
+      found = true
+      break
+    end
     const cx, cy = (c - 1) % w, (c - 1) // w
-    for k = 1, 8 do
+    for k = 1, steps do
       const dx, dy = STEP_X[k], STEP_Y[k]
-      if self:step_open(cx, cy, dx, dy) then
-        const nc = (cy + dy) * w + cx + dx + 1
-        if prev[nc] == 0 then
-          prev[nc] = c
-          tail = tail + 1
-          queue[tail] = nc
-        end
+      const nc = (cy + dy) * w + cx + dx + 1
+      if self:open(cx, cy, dx, dy) and visit[nc] ~= stamp then
+        visit[nc] = stamp
+        prev[nc] = c
+        tail = tail + 1
+        queue[tail] = nc
       end
     end
   end
-  if prev[goal] == 0 then return nil end
+  if not found then return nil end
   const back: {integer} = {}
   local c = goal
   while c ~= start do
