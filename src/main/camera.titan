@@ -13,11 +13,55 @@ local function View:scene_point(x: float, y: float): (float, float)
   return s.origin_x + (x + 0.5) * s.grid_size, s.origin_y + (y + 0.5) * s.grid_size
 end
 
--- How far above the ground token `t` stands, in iso-plane pixels: its elevation in cells, at a
--- cell's height per cell (as the map's raised layers).
-local function View:lift_of(t: state.Token): float
-  return t.elevation / self.snap.grid_distance * self.map.half_h * 2.0
+-- Signed fly/swim pixel offset of token `t` above its support surface (v1 uses absolute
+-- `t.elevation`; v2 uses signed offset from Foundry `Level.elevation.base`).
+local function View:offset_lift(t: state.Token): float
+  const tile_h = self.map.half_h * 2.0
+  if self.map.version < 2 then
+    return t.elevation / self.snap.grid_distance * tile_h
+  end
+  return (t.elevation - self.snap.level_base) / self.snap.grid_distance * tile_h
 end
+
+-- Effective iso-plane pixel lift for token `t` standing on support height `support_lift`.
+local function View:token_lift(t: state.Token, support_lift: float): float
+  if self.map.version < 2 then return self:offset_lift(t) end
+  return support_lift + self:offset_lift(t)
+end
+
+-- Active signed vertical lift bounds `(min_lift, max_lift)` in iso pixels for v2 camera fitting
+-- and viewport culling (cached per `map.revision` so toggling uprights or `floor:false` flats
+-- updates bounds immediately; returns `0, 0` on v1 so v1 framing stays byte-identical).
+local function View:lift_bounds(): (float, float)
+  const m = self.map
+  if m.version < 2 then return 0.0, 0.0 end
+  if self.lift_bounds_rev == m.revision then return self.lift_lo, self.lift_hi end
+  local lo, hi = 0.0, 0.0
+  const levels = m.lift_levels
+  for i = 1, #levels do
+    const lv = levels[i]
+    if lv < lo then lo = lv end
+    if lv > hi then hi = lv end
+  end
+  for i = 1, #m.flats do
+    const fl = m.flats[i]
+    if fl.active then
+      if fl.lift < lo then lo = fl.lift end
+      if fl.lift > hi then hi = fl.lift end
+    end
+  end
+  for i = 1, #m.pieces do
+    const p = m.pieces[i]
+    if p.active then
+      if p.lift < lo then lo = p.lift end
+      if p.lift > hi then hi = p.lift end
+    end
+  end
+  self.lift_bounds_rev = m.revision
+  self.lift_lo, self.lift_hi = lo, hi
+  return lo, hi
+end
+
 
 -- The canvas point (points from its top-left corner) of iso-plane point (px, py).
 local function View:canvas_point(px: float, py: float): (float, float)
@@ -29,17 +73,31 @@ local function View:iso_point(cx: float, cy: float): (float, float)
   return self.cam_x + (cx - self.width * 0.5) / self.zoom, self.cam_y + (cy - self.height * 0.5) / self.zoom
 end
 
--- The ground point under canvas point (cx, cy): on the topmost floor drawn there.
-local function View:ground_at(cx: float, cy: float): (float, float)
+-- Picks the active surface under canvas point `(cx, cy)` within the effective view plane:
+-- returns `(gx, gy, band, lift, hit)`. On v1 preserves `pick_ground` on band 1.
+local function View:pick_at(cx: float, cy: float): (float, float, integer, float, boolean)
   const px, py = self:iso_point(cx, cy)
-  return self.map:pick_ground(px, py)
+  const m = self.map
+  if m.version < 2 then
+    const gx, gy = m:pick_ground(px, py)
+    const cx_i, cy_i = model.cell_of(gx, gy)
+    return gx, gy, 1, m:floor_lift(cx_i, cy_i), m:is_floor(cx_i, cy_i)
+  end
+  return m:pick_surface(px, py, self:effective_plane())
 end
 
--- The smallest zoom: the whole map fits in the canvas with a margin.
+-- The ground point under canvas point (cx, cy): on the topmost visible surface drawn there.
+local function View:ground_at(cx: float, cy: float): (float, float)
+  const gx, gy, _, _, _ = self:pick_at(cx, cy)
+  return gx, gy
+end
+
+-- The smallest zoom: the whole map fits in the canvas with a margin (including v2 signed lifts).
 local function View:min_zoom(): float
   const m = self.map
+  const lo, hi = self:lift_bounds()
   const span_x = (m.cols + m.rows) * m.half_w + 256.0
-  const span_y = (m.cols + m.rows) * m.half_h + 320.0
+  const span_y = (m.cols + m.rows) * m.half_h + 320.0 + (hi - lo)
   if self.width < 1.0 or self.height < 1.0 then return 0.1 end
   return math.min(1.0, math.min(self.width / span_x, self.height / span_y))
 end
@@ -63,7 +121,8 @@ local function View:fit(w: float, h: float)
   self.zoom = self:min_zoom()
   self.zoom_target = self.zoom
   self.cam_x, self.cam_y = self.map:iso((self.map.cols - 1) * 0.5, (self.map.rows - 1) * 0.5)
-  self.cam_y = self.cam_y - 40.0
+  const lo, hi = self:lift_bounds()
+  self.cam_y = self.cam_y - 40.0 - 0.5 * (lo + hi)
   const start = self.start_view
   self.start_view = ""
   const a? = strings.find(start, ",", 1, true)
@@ -106,11 +165,13 @@ local function View:camera(dt: float): boolean
   elseif self.gesture ~= PANNING then
     self.pan_vx, self.pan_vy = 0.0, 0.0
   end
-  -- The map's center stays within the map's own extent.
+  -- The map's center stays within the map's own extent (including signed v2 elevation extents).
   const m = self.map
+  const lo, hi = self:lift_bounds()
   const half_x = (m.cols + m.rows) * 0.5 * m.half_w
+  const half_y = (m.cols + m.rows) * 0.5 * m.half_h
   const mid_x, mid_y = m:iso((m.cols - 1) * 0.5, (m.rows - 1) * 0.5)
   self.cam_x = clamp(self.cam_x, mid_x - half_x, mid_x + half_x)
-  self.cam_y = clamp(self.cam_y, mid_y - (m.cols + m.rows) * 0.5 * m.half_h, mid_y + (m.cols + m.rows) * 0.5 * m.half_h)
+  self.cam_y = clamp(self.cam_y, mid_y - half_y - hi, mid_y + half_y - lo)
   return moving
 end

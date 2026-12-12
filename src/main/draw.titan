@@ -21,6 +21,8 @@ end
 local function View:viewers_of(): {lighting.Viewer}
   const snap = self.snap
   const viewers: {lighting.Viewer} = {}
+  const vbands = self.viewer_bands
+  for i = #vbands, 1, -1 do vbands[i] = nil end
   local owned_count, controlled_count = 0, 0
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
@@ -34,8 +36,11 @@ local function View:viewers_of(): {lighting.Viewer}
       local cone = -2.0
       if t.sight_angle < 360.0 then cone = math.cos(t.sight_angle * math.pi / 360.0) end
       const lr, lg, lb = vision_light(t.vision_mode)
-      viewers[#viewers + 1] = lighting.Viewer { x = gx, y = gy, range = range, attenuation = t.attenuation,
-                                                dir_x = dx, dir_y = dy, cone = cone, r = lr, g = lg, b = lb }
+      const idx = #viewers + 1
+      viewers[idx] = lighting.Viewer { x = gx, y = gy, range = range, attenuation = t.attenuation,
+                                       dir_x = dx, dir_y = dy, cone = cone, r = lr, g = lg, b = lb }
+      const va? = self.actors[t.id]
+      vbands[idx] = (va ~= nil) and va.tband or 1
     end
   end
   self.owned_count, self.controlled_count = owned_count, controlled_count
@@ -81,24 +86,35 @@ local function View:sheet_texture(sc: renderer.Renderer, t: state.Token): (integ
   if texture == 0 then
     if is_loss(e) then raise e end
     entry.failed = true
-    self:sheet_failed(t.name, self:text("SheetUpload"))
+    entry.fail_reason = self:text("SheetUpload")
     return 0, nil
   end
   return texture, entry
 end
 
--- Lazily generates and uploads the bloodsplat atlas for `tier` (`1 .. 3`) on renderer `sc`.
+-- Lazily generates (on uncached first-death miss) and uploads the bloodsplat atlas for `tier`
+-- (`1 .. 3`) on renderer `sc`. Never calls `fs`/suspends during drawing; already-cached tiers are
+-- hydrated into `self.blood_layouts` at startup, and uncached misses enqueue a deferred OPFS write.
 local function View:blood_texture(sc: renderer.Renderer, tier: integer): (integer, atlas.Layout?)
   local layout: atlas.Layout
   const cached? = self.blood_layouts[tier]
   if cached ~= nil then
     layout = cached
   else
-    local limit = 8192
-    const dev? = self.host:device()
-    if dev ~= nil then limit = math.min(limit, dev:limits().max_texture_size) end
-    layout = bloodsplat.layout(tier, limit)
-    self.blood_layouts[tier] = layout
+    const limit = self.atlas_limit
+    if self.store:is_persistent() then
+      const k = cache.key(cache.KIND_BLOOD, "", 0.0, limit, tier)
+      -- Guaranteed O(1) non-suspending miss counter increment when not indexed on OPFS.
+      if not self.store:has(cache.KIND_BLOOD, k) then
+        self.store:get(cache.KIND_BLOOD, k, limit)
+      end
+      layout = bloodsplat.layout(tier, limit)
+      self.blood_layouts[tier] = layout
+      self.store:put(cache.KIND_BLOOD, k, cache.Entry { layout = layout, meta = atlascodec.encode_blood_meta(tier) })
+    else
+      layout = bloodsplat.layout(tier, limit)
+      self.blood_layouts[tier] = layout
+    end
   end
   const texture, e = upload_sheet(sc, bloodsplat.texture_key(tier), layout)
   if texture == 0 then
@@ -180,7 +196,7 @@ local function View:figure_of(sc: renderer.Renderer, t: state.Token, a: Actor): 
       const bsp = bl.sprites[bsprite]
       const bscale = bloodsplat.draw_scale(tier, t.width, t.height, map.half_w)
       return renderer.Figure {
-        x = a.x, y = a.y, lift = self:lift_of(t), texture = btex, sprite = bsprite,
+        x = a.x, y = a.y, lift = self:token_lift(t, a.lift), band = a.band, texture = btex, sprite = bsprite,
         u0 = bsp.u0, v0 = bsp.v0, u1 = bsp.u1, v1 = bsp.v1,
         w = bsp.w * bscale, h = bsp.h * bscale, ox = bsp.ox * bscale, oy = bsp.oy * bscale,
         alpha = base_alpha, unlit = self.mode == renderer.MODE_BLANK,
@@ -191,6 +207,14 @@ local function View:figure_of(sc: renderer.Renderer, t: state.Token, a: Actor): 
 
   -- 2. Living token (spritesheet or placeholder pawn), with extended animations & teleport.
   const texture, entry? = self:sheet_texture(sc, t)
+  if texture ~= 0 then
+    self.last_frame_sheet_count = self.last_frame_sheet_count + 1
+  elseif t.sheet ~= "" then
+    const pending? = self.sheet_cache[t.sheet]
+    if pending == nil or (not pending.failed and (pending.sheet == nil or pending.layout == nil)) then
+      self.last_frame_pending_pawns = self.last_frame_pending_pawns + 1
+    end
+  end
   local sprite = self:pawn_sprite(t, a.facing)
   local l = self.layout
   local scale = math.max(t.width, t.height) * map.half_w / 64.0
@@ -250,14 +274,58 @@ local function View:figure_of(sc: renderer.Renderer, t: state.Token, a: Actor): 
   end
 
   return renderer.Figure {
-    x = a.x, y = a.y, lift = self:lift_of(t), texture = texture, sprite = sprite,
+    x = a.x, y = a.y, lift = self:token_lift(t, a.lift), band = a.band, texture = texture, sprite = sprite,
     u0 = sp.u0, v0 = sp.v0, u1 = sp.u1, v1 = sp.v1, w = w, h = h, ox = ox, oy = oy,
     alpha = alpha, unlit = self.mode == renderer.MODE_BLANK, selected = t.controlled,
     ring = t.controlled and math.max(t.width, t.height) or 0.0, r = cr, g = cg, b = cb, ground = false }
 end
 
--- Whether the user sees token `t` standing at ground point `(gx, gy)` now.
-local function View:shows_at(t: state.Token, gx: float, gy: float): boolean
+-- Whether an active upper deck band exists above `band` within the currently rendered plane.
+local function View:band_has_visible_upper(band: integer): boolean
+  const m = self.map
+  if m.version < 2 then return false end
+  const ep = self:effective_plane()
+  const max_b = (ep >= 1 and ep <= m.band_count) and ep or m.band_count
+  return band < max_b
+end
+
+-- Whether figure `fg` is occluded by opaque transformed upper-deck art above its support band.
+local function View:figure_covered(sc: renderer.Renderer, fg: renderer.Figure): boolean
+  if not self:band_has_visible_upper(fg.band) then return false end
+  const plane = self:effective_plane()
+  const px, py = self.map:iso(fg.x, fg.y)
+  const cx = px + fg.ox + fg.w * 0.5
+  const cy = py + fg.oy - fg.lift + fg.h * 0.5
+  return sc:deck_covers(cx, cy, fg.band, plane)
+end
+
+-- Whether every cell of footprint `(w, h)` at `(gx, gy)` on `band` is physically covered by an
+-- active non-hole upper surface (`band + 1 .. m.band_count`), independent of the local display
+-- plane cutoff (`effective_plane()` cannot grant sight through a solid deck).
+local function View:under_active_deck(w: float, h: float, gx: float, gy: float, band: integer): boolean
+  const m = self.map
+  if m.version < 2 or band >= m.band_count then return false end
+  const ox, oy, fw, fh = model.footprint(w, h, gx, gy)
+  for cy = oy, oy + fh - 1 do
+    for cx = ox, ox + fw - 1 do
+      local cell_covered = false
+      for b = band + 1, m.band_count do
+        const s? = m:surface_at(cx, cy, b)
+        if s ~= nil and s.terrain ~= model.CELL_VOID and s.terrain ~= model.CELL_PIT then
+          cell_covered = true
+          break
+        end
+      end
+      if not cell_covered then return false end
+    end
+  end
+  return true
+end
+
+-- Whether the user sees token `t` at rendered ground point `(gx, gy)` on `band` now.
+-- For occupants under an active deck, a single viewer must satisfy BOTH LOS and compatible band
+-- (`viewer_bands[i] <= band`), independent of the selected local rendering plane.
+local function View:shows_at(t: state.Token, gx: float, gy: float, band: integer): boolean
   const snap = self.snap
   if t.hidden and not snap.is_gm then return false end
   if t.controlled then return true end
@@ -266,7 +334,18 @@ local function View:shows_at(t: state.Token, gx: float, gy: float): boolean
     return t.owner
   end
   if self.mode == renderer.MODE_SIGHT then
-    return self.light:sees_area(self.map, gx, gy, t.width, t.height, snap.global_light)
+    const m = self.map
+    if self:under_active_deck(t.width, t.height, gx, gy, band) then
+      const vbands = self.viewer_bands
+      for i = 1, #vbands do
+        if vbands[i] <= band
+           and self.light:viewer_sees_area(m, i, gx, gy, t.width, t.height, snap.global_light) then
+          return true
+        end
+      end
+      return false
+    end
+    return self.light:sees_area(m, gx, gy, t.width, t.height, snap.global_light)
   end
   return true
 end
@@ -277,6 +356,7 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
   const map = self.map
   self.ambient_wakeup = 0.0
   const viewers = self:viewers_of()
+  self.light:configure(map, self.quality)
   self.light:update(map, viewers)
   local mode = renderer.MODE_FULL
   if snap.token_vision then
@@ -289,21 +369,35 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
   if mode ~= self.mode or #viewers ~= self.viewers then self.needs_redraw = true end
   self.mode = mode
   self.viewers = #viewers
+  const plane = self:effective_plane()
+  self.last_frame_sheet_count = 0
+  self.last_frame_pending_pawns = 0
   const figures, ids = self.figures, self.figure_ids
   for i = #figures, 1, -1 do figures[i], ids[i] = nil, nil end
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
     const a? = self.actors[t.id]
     if a ~= nil then
-      -- During teleport playback, test visibility at active visual (a.x, a.y) so fog boundaries
-      -- never leak origin or destination prematurely.
-      local vis_x, vis_y = self:token_ground(t)
-      if a.tp_phase ~= 0 then vis_x, vis_y = a.x, a.y end
-      if self:shows_at(t, vis_x, vis_y) then
+      -- Always gate visibility on the rendered position and band `(a.x, a.y, vis_band)` so animated
+      -- walks or teleports across fog/deck boundaries never expose hidden origins, routes, overlays,
+      -- picking, or `stats.shown`.
+      const vis_x, vis_y = a.x, a.y
+      const vis_band = (a.tp_phase == 1) and a.tp_from_band or a.band
+      const in_plane = map.version < 2 or plane == 0 or a.band <= plane
+      if in_plane and self:shows_at(t, vis_x, vis_y, vis_band) then
         figures[#figures + 1] = self:figure_of(sc, t, a)
         ids[#figures] = t.id
       end
     end
+  end
+  if self.hover_token ~= "" or self.hover_tally ~= "" then
+    local hover_vis, tally_vis = self.hover_token == "", self.hover_tally == ""
+    for k = 1, #ids do
+      if ids[k] == self.hover_token then hover_vis = true end
+      if ids[k] == self.hover_tally then tally_vis = true end
+    end
+    if not hover_vis then self.hover_token = "" end
+    if not tally_vis then self.hover_tally = "" end
   end
   -- The lightmap's base: the global light; else what the darkness level leaves (none where only
   -- sightlines show the map).
@@ -319,25 +413,28 @@ local function View:renderer_for(dev: gpu.Device): renderer.Renderer
   if current ~= nil and current:device() == dev then return current end
   if current ~= nil then current:close() end
   self.scene = nil
-  const made = renderer.Renderer(dev, self.map, self.layout, self.ring)
+  const made = renderer.Renderer(dev, self.map, self.layout, self.ring, self.quality)
   self.scene = made
   return made
 end
 
 local function View:draw_into(target: gpu.Target, dev: gpu.Device, dt: float)
   const sc = self:renderer_for(dev)
+  sc:configure(self.quality)
   const ar, ag, ab = self:compose(sc)
   local remembered: explored.Explored? = nil
   if self.snap.fog and self.mode == renderer.MODE_SIGHT then
     self.memory:reveal(self.map, self.light, self.snap.global_light)
     remembered = self.memory
   end
+  self:ensure_seen_cache()
   const flicker = self.snap.flicker and not self.still
+  const plane = (self.map.version >= 2) and self:effective_plane() or 0
   sc:render(target, renderer.Frame { cam_x = self.cam_x, cam_y = self.cam_y, zoom = self.zoom, width = self.width,
-                                     height = self.height, mode = self.mode, ambient_r = ar, ambient_g = ag,
-                                     ambient_b = ab, ghost = self.snap.is_gm and 0.07 or 0.0,
+                                     height = self.height, mode = self.mode, plane = plane, ambient_r = ar,
+                                     ambient_g = ag, ambient_b = ab, ghost = self.snap.is_gm and 0.07 or 0.0,
                                      cutaway = self.snap.cutaway, flicker = flicker,
-                                     time = self.still and 0.0 or self.time, dt = dt }, self.figures, self.light,
+                                     time = self.still and 0.0 or self.flame_time, dt = dt }, self.figures, self.light,
             remembered)
 end
 
@@ -355,14 +452,16 @@ end
 -- How long to wait for the page to report a lost context once drawing found it lost.
 local const LOSS_RETRY: float = 0.1
 
--- Draws the picture into the viewport's target, sized to the canvas in pixels (at most what the
--- device allows per side; the picture keeps the canvas's proportions in points).
+-- Draws the picture into the viewport's target, capping ONLY the 3D scene DPR by the active
+-- Graphics Quality profile (`self.scale`, logical points, CUI text, and overlays stay native).
 local function View:render_frame(w: float, h: float, dt: float): boolean
   const dev? = self.host:device()
   if dev == nil then return false end
   const side = dev:limits().max_texture_size
-  const pw = math.min(side, math.max(1, math.tointeger(math.floor(w * self.scale + 0.5)) or 1))
-  const ph = math.min(side, math.max(1, math.tointeger(math.floor(h * self.scale + 0.5)) or 1))
+  const max_dim = math.max(w, h)
+  const s = math.min(math.min(self.scale, self.quality.dpr), side / math.max(max_dim, 1.0))
+  const pw = math.min(side, math.max(1, math.tointeger(math.floor(w * s + 0.5)) or 1))
+  const ph = math.min(side, math.max(1, math.tointeger(math.floor(h * s + 0.5)) or 1))
   const drew, e = try_draw(self, dev, pw, ph, dt)
   if e ~= nil then
     if not is_loss(e) and dev:is_live() then raise e end
@@ -373,9 +472,15 @@ local function View:render_frame(w: float, h: float, dt: float): boolean
     if not ui:is_closed() then ui:request_wakeup(LOSS_RETRY) end
     return false
   end
+  if drew and not self.first_frame_recorded then
+    self.first_frame_recorded = true
+    self.first_frame_sheet_count = self.last_frame_sheet_count
+    self.first_frame_pending_pawns = self.last_frame_pending_pawns
+  end
   const sc? = self.scene
   return drew and sc ~= nil and sc.stats.animating
 end
+
 
 local const WHITE: cui.Color = cui.rgba(0xffffffff)
 local const INK: cui.Color = cui.rgba(0x0b0c10d8)
@@ -460,10 +565,10 @@ local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text
   label_box(ui, d, x, y, text, color, size)
 end
 
--- The outline of cell (x, y) on its floor.
-local function View:diamond(d: draw.DrawList, x: integer, y: integer, color: cui.Color, thickness: float)
+-- The outline of cell (x, y) drawn at explicit pixel `lift`.
+local function View:diamond_at_lift(d: draw.DrawList, x: integer, y: integer, lift: float, color: cui.Color,
+                                    thickness: float)
   const m = self.map
-  const lift = m:floor_lift(x, y)
   const ax, ay = m:iso(x - 0.5, y - 0.5)
   const bx, by = m:iso(x + 0.5, y - 0.5)
   const cx, cy = m:iso(x + 0.5, y + 0.5)
@@ -475,14 +580,15 @@ local function View:diamond(d: draw.DrawList, x: integer, y: integer, color: cui
   d:polyline({ p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }, thickness, color, true)
 end
 
--- Filled diamond of cell (x, y) on its floor.
-local function View:fill_diamond(d: draw.DrawList, x: integer, y: integer, color: cui.Color)
+-- Filled horizontal strip of contiguous cells `(x0..x1, y)` at constant pixel `lift` (1 convex
+-- parallelogram instead of `x1 - x0 + 1` individual CUI polygons).
+local function View:fill_cell_strip_at_lift(d: draw.DrawList, x0: integer, x1: integer, y: integer, lift: float,
+                                            color: cui.Color)
   const m = self.map
-  const lift = m:floor_lift(x, y)
-  const ax, ay = m:iso(x - 0.5, y - 0.5)
-  const bx, by = m:iso(x + 0.5, y - 0.5)
-  const cx, cy = m:iso(x + 0.5, y + 0.5)
-  const ex, ey = m:iso(x - 0.5, y + 0.5)
+  const ax, ay = m:iso(x0 - 0.5, y - 0.5)
+  const bx, by = m:iso(x1 + 0.5, y - 0.5)
+  const cx, cy = m:iso(x1 + 0.5, y + 0.5)
+  const ex, ey = m:iso(x0 - 0.5, y + 0.5)
   const p1x, p1y = self:canvas_point(ax, ay - lift)
   const p2x, p2y = self:canvas_point(bx, by - lift)
   const p3x, p3y = self:canvas_point(cx, cy - lift)
@@ -490,54 +596,79 @@ local function View:fill_diamond(d: draw.DrawList, x: integer, y: integer, color
   d:polygon({ p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }, color)
 end
 
+-- The canvas point of ground point (x, y) at explicit pixel `lift`.
+local function View:point_at_lift(x: float, y: float, lift: float): (float, float)
+  const px, py = self.map:iso(x, y)
+  return self:canvas_point(px, py - lift)
+end
+
 -- The canvas point of ground point (x, y) on its floor.
 local function View:floor_point(x: float, y: float): (float, float)
   const cx, cy = model.cell_of(x, y)
-  const px, py = self.map:iso(x, y)
-  return self:canvas_point(px, py - self.map:floor_lift(cx, cy))
+  return self:point_at_lift(x, y, self.map:floor_lift(cx, cy))
+end
+
+local const TPL_CIRCLE: integer = 1
+local const TPL_CONE: integer = 2
+local const TPL_LINE: integer = 3
+
+local function template_kind_id(kind: string): integer
+  if kind == "circle" then return TPL_CIRCLE end
+  if kind == "cone" then return TPL_CONE end
+  if kind == "line" then return TPL_LINE end
+  return 0
+end
+
+-- Hoisted inner-loop template coverage test (zero per-cell trig or string comparison).
+local function template_covers_fast(kind_id: integer, ox: float, oy: float, r_limit: float, r2: float,
+                                    angle: float, cos_half: float, half_w: float, ux: float, uy: float,
+                                    cx: integer, cy: integer): boolean
+  const dx = cx * 1.0 - ox
+  const dy = cy * 1.0 - oy
+  if kind_id == TPL_CIRCLE then return dx * dx + dy * dy <= r2 end
+  if kind_id == TPL_CONE then
+    const d2 = dx * dx + dy * dy
+    if d2 > r2 then return false end
+    if d2 < 1.0e-6 or angle >= 360.0 then return true end
+    return (dx * ux + dy * uy) / math.sqrt(d2) >= cos_half - 1.0e-5
+  end
+  if kind_id == TPL_LINE then
+    const along = dx * ux + dy * uy
+    const across = math.abs(dx * (-uy) + dy * ux)
+    return along >= -1.0e-5 and along <= r_limit and across <= half_w
+  end
+  return false
 end
 
 -- Whether cell `(cx, cy)` lies inside a spell area template (`circle`, `cone`, or `line`).
 -- Shared between `draw.titan` (overlay + fog clipping) and `input.titan` (right-click delete).
 local function template_covers_cell(kind: string, ox: float, oy: float, dist: float, angle: float, width: float,
                                     rot: float, cx: integer, cy: integer): boolean
-  const dx = cx * 1.0 - ox
-  const dy = cy * 1.0 - oy
-  if kind == "circle" then
-    const r = dist + 1.0e-5
-    return dx * dx + dy * dy <= r * r
-  end
-  if kind == "cone" then
-    const d2 = dx * dx + dy * dy
-    const r = dist + 1.0e-5
-    if d2 > r * r then return false end
-    if d2 < 1.0e-6 then return true end
-    if angle >= 360.0 then return true end
-    const ux, uy = direction_of(rot)
-    const cos_half = math.cos(angle * 0.5 * math.pi / 180.0)
-    return (dx * ux + dy * uy) / math.sqrt(d2) >= cos_half - 1.0e-5
-  end
-  if kind == "line" then
-    const ux, uy = direction_of(rot)
-    const px, py = -uy, ux
-    const along = dx * ux + dy * uy
-    const across = math.abs(dx * px + dy * py)
-    return along >= -1.0e-5 and along <= dist + 1.0e-5 and across <= width * 0.5 + 1.0e-5
-  end
-  return false
+  const kind_id = template_kind_id(kind)
+  if kind_id == 0 then return false end
+  const r_limit = dist + 1.0e-5
+  const ux, uy = (kind_id == TPL_CIRCLE) and 0.0 or -math.sin(rot * math.pi / 180.0),
+                 (kind_id == TPL_CIRCLE) and 0.0 or math.cos(rot * math.pi / 180.0)
+  const cos_half = (kind_id == TPL_CONE) and math.cos(angle * 0.5 * math.pi / 180.0) or 0.0
+  return template_covers_fast(kind_id, ox, oy, r_limit, r_limit * r_limit, angle, cos_half,
+                              width * 0.5 + 1.0e-5, ux, uy, cx, cy)
 end
 
 -- Viewport ground cell bounds `[x0 .. x1] x [y0 .. y1]`, clamped to `[0 .. cols - 1] x [0 .. rows - 1]`.
+-- Includes signed v2 vertical lift bounds so negative pits and high decks are never culled early.
 local function View:viewport_cell_bounds(w: float, h: float): (integer, integer, integer, integer)
   const m = self.map
+  const lo, hi = self:lift_bounds()
   const p1x, p1y = self:iso_point(0.0, 0.0)
-  const p2x, p2y = self:iso_point(w, 0.0)
+  const p2x, _ = self:iso_point(w, 0.0)
   const p3x, p3y = self:iso_point(w, h)
-  const p4x, p4y = self:iso_point(0.0, h)
-  const g1x, g1y = m:ground(p1x, p1y)
-  const g2x, g2y = m:ground(p2x, p2y)
-  const g3x, g3y = m:ground(p3x, p3y)
-  const g4x, g4y = m:ground(p4x, p4y)
+  const p4x, _ = self:iso_point(0.0, h)
+  const top_y = p1y + lo
+  const bot_y = p3y + hi
+  const g1x, g1y = m:ground(p1x, top_y)
+  const g2x, g2y = m:ground(p2x, top_y)
+  const g3x, g3y = m:ground(p3x, bot_y)
+  const g4x, g4y = m:ground(p4x, bot_y)
   const min_gx = math.min(math.min(g1x, g2x), math.min(g3x, g4x))
   const max_gx = math.max(math.max(g1x, g2x), math.max(g3x, g4x))
   const min_gy = math.min(math.min(g1y, g2y), math.min(g3y, g4y))
@@ -574,15 +705,12 @@ local function View:sight_fog_inset(): float
   return 2.5 / math.max(self:sight_perp_cell(), 1.0e-3)
 end
 
--- Computes the strictly convex inset quad `(c0..c3)` inside known cell `(cx, cy)` keeping at least
--- `fog_inset` cells (>= 2.5 screen points) away from every unknown orthogonal and diagonal neighbor.
--- Returns `ok = false` when the cell is too small at the current zoom to render without fog bleed.
-local function View:sight_cell_quad(cx: integer, cy: integer,
-                                    fog_inset: float): (boolean, float, float, float, float, float, float, float, float)
-  const kn_n = self:knows_cell(cx, cy - 1)
-  const kn_e = self:knows_cell(cx + 1, cy)
-  const kn_s = self:knows_cell(cx, cy + 1)
-  const kn_w = self:knows_cell(cx - 1, cy)
+-- Pure convex inset-quad builder given the 8 precomputed neighbor visibility flags (avoids
+-- re-querying neighbors between quad construction and outer border stroke emission).
+local function sight_cell_quad_flags(cx: integer, cy: integer, fog_inset: float,
+                                     kn_n: boolean, kn_e: boolean, kn_s: boolean, kn_w: boolean,
+                                     kn_nw: boolean, kn_ne: boolean, kn_se: boolean,
+                                     kn_sw: boolean): (boolean, float, float, float, float, float, float, float, float)
   const x_lo = cx - 0.5 + (kn_w and 0.0 or fog_inset)
   const x_hi = cx + 0.5 - (kn_e and 0.0 or fog_inset)
   const y_lo = cy - 0.5 + (kn_n and 0.0 or fog_inset)
@@ -591,13 +719,13 @@ local function View:sight_cell_quad(cx: integer, cy: integer,
     return false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
   end
   local c0x, c0y = x_lo, y_lo
-  if kn_w and kn_n and not self:knows_cell(cx - 1, cy - 1) then c0x, c0y = c0x + fog_inset, c0y + fog_inset end
+  if kn_w and kn_n and not kn_nw then c0x, c0y = c0x + fog_inset, c0y + fog_inset end
   local c1x, c1y = x_hi, y_lo
-  if kn_e and kn_n and not self:knows_cell(cx + 1, cy - 1) then c1x, c1y = c1x - fog_inset, c1y + fog_inset end
+  if kn_e and kn_n and not kn_ne then c1x, c1y = c1x - fog_inset, c1y + fog_inset end
   local c2x, c2y = x_hi, y_hi
-  if kn_e and kn_s and not self:knows_cell(cx + 1, cy + 1) then c2x, c2y = c2x - fog_inset, c2y - fog_inset end
+  if kn_e and kn_s and not kn_se then c2x, c2y = c2x - fog_inset, c2y - fog_inset end
   local c3x, c3y = x_lo, y_hi
-  if kn_w and kn_s and not self:knows_cell(cx - 1, cy + 1) then c3x, c3y = c3x + fog_inset, c3y - fog_inset end
+  if kn_w and kn_s and not kn_sw then c3x, c3y = c3x + fog_inset, c3y - fog_inset end
   if c0x > x_hi or c0y > y_hi or c1x < x_lo or c1y > y_hi or c2x < x_lo or c2y < y_lo or c3x > x_hi or c3y < y_lo then
     return false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
   end
@@ -606,6 +734,76 @@ local function View:sight_cell_quad(cx: integer, cy: integer,
     return false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
   end
   return true, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y
+end
+
+-- Whether projected iso-plane line segment `(ax, ay) -> (bx, by)` (padded by `pad` iso pixels)
+-- overlaps opaque upper-band deck art above `band` within `plane`. Subdivides diagonal strokes
+-- into tight boxes so distant neighboring cells never cause false occlusion.
+local function View:segment_deck_occluded(sc: renderer.Renderer?, ax: float, ay: float, bx: float, by: float,
+                                          band: integer, plane: integer, pad: float): boolean
+  if sc == nil or not self:band_has_visible_upper(band) then return false end
+  const ox0, ox1 = math.min(ax, bx) - pad, math.max(ax, bx) + pad
+  const oy0, oy1 = math.min(ay, by) - pad, math.max(ay, by) + pad
+  if not sc:deck_overlaps(ox0, oy0, ox1, oy1, band, plane) then return false end
+  const segs = 8
+  for i = 0, segs - 1 do
+    const t0 = i / segs
+    const t1 = (i + 1) / segs
+    const x0 = ax + (bx - ax) * t0
+    const y0 = ay + (by - ay) * t0
+    const x1 = ax + (bx - ax) * t1
+    const y1 = ay + (by - ay) * t1
+    if sc:deck_overlaps(math.min(x0, x1) - pad, math.min(y0, y1) - pad,
+                        math.max(x0, x1) + pad, math.max(y0, y1) + pad, band, plane) then
+      return true
+    end
+  end
+  return false
+end
+
+-- Whether cell `(cx, cy)`'s projected diamond at `lift` on `band` overlaps opaque upper-band deck
+-- art within `plane` via exact per-row transformed diamond texel scanning (catches partial
+-- overhangs, near-tip tabs, and thin beams without bleeding into adjacent cell diamonds).
+local function View:cell_deck_occluded(sc: renderer.Renderer?, cx: integer, cy: integer, band: integer,
+                                       lift: float, plane: integer): boolean
+  if sc == nil or not self:band_has_visible_upper(band) then return false end
+  const m = self.map
+  const ipx, ipy = m:iso(cx * 1.0, cy * 1.0)
+  return sc:deck_overlaps_diamond(ipx, ipy - lift, m.half_w, m.half_h, band, plane)
+end
+
+-- Whether neighbor `(nx, ny)` is known, visible (not deck-occluded), and compatible with `(band, lift)`.
+-- On v1 delegates directly to `knows_cell`; on v2 treats cliffs and occluded decks as boundaries.
+local function View:template_neighbor_ok(nx: integer, ny: integer, band: integer, lift: float, plane: integer): boolean
+  const m = self.map
+  if m.version < 2 then return self:knows_cell(nx, ny) end
+  if not self:knows_cell_on_band(nx, ny, band) then return false end
+  const s? = m:surface_at(nx, ny, band)
+  if s == nil or s.lift ~= lift then return false end
+  if self:cell_deck_occluded(self.scene, nx, ny, band, s.lift, plane) then return false end
+  return true
+end
+
+-- Shared exact inset-quad builder used identically by both `draw_template` and `template_at`.
+local function View:sight_cell_quad_for(cx: integer, cy: integer, band: integer, lift: float, plane: integer,
+                                        fog_inset: float): (boolean, float, float, float, float, float, float, float, float)
+  const kn_n = self:template_neighbor_ok(cx, cy - 1, band, lift, plane)
+  const kn_e = self:template_neighbor_ok(cx + 1, cy, band, lift, plane)
+  const kn_s = self:template_neighbor_ok(cx, cy + 1, band, lift, plane)
+  const kn_w = self:template_neighbor_ok(cx - 1, cy, band, lift, plane)
+  const kn_nw = kn_w and kn_n and self:template_neighbor_ok(cx - 1, cy - 1, band, lift, plane)
+  const kn_ne = kn_e and kn_n and self:template_neighbor_ok(cx + 1, cy - 1, band, lift, plane)
+  const kn_se = kn_e and kn_s and self:template_neighbor_ok(cx + 1, cy + 1, band, lift, plane)
+  const kn_sw = kn_w and kn_s and self:template_neighbor_ok(cx - 1, cy + 1, band, lift, plane)
+  return sight_cell_quad_flags(cx, cy, fog_inset, kn_n, kn_e, kn_s, kn_w, kn_nw, kn_ne, kn_se, kn_sw)
+end
+
+local function append_stroke(segs: {float}, seg_n: integer, q0x: float, q0y: float, q1x: float, q1y: float): integer
+  segs[seg_n + 1] = q0x
+  segs[seg_n + 2] = q0y
+  segs[seg_n + 3] = q1x
+  segs[seg_n + 4] = q1y
+  return seg_n + 4
 end
 
 -- Exact 2D SAT check: whether every cell diamond intersecting iso-plane rect `[ix0, ix1] x [iy0 + lift, iy1 + lift]`
@@ -623,7 +821,7 @@ local function View:iso_rect_known_at_lift(ix0: float, iy0: float, ix1: float, i
   const cx1 = math.tointeger(math.floor(gmax_x + 0.5)) or -1
   const cy0 = math.tointeger(math.ceil(gmin_y - 0.5)) or 0
   const cy1 = math.tointeger(math.floor(gmax_y + 0.5)) or -1
-  if cx1 < cx0 or cy1 < cy0 then return not only_lift and false or true end
+  if cx1 < cx0 or cy1 < cy0 then return only_lift end
   if cx1 - cx0 >= 64 or cy1 - cy0 >= 64 then return false end
   for cy = cy0, cy1 do
     for cx = cx0, cx1 do
@@ -642,42 +840,194 @@ local function View:iso_rect_known_at_lift(ix0: float, iy0: float, ix1: float, i
 end
 
 -- Conservatively tests ALL ground cells intersecting screen rect `[x0, x1] x [y0, y1]` (padded 2 px
--- outward for AA/border safety) so pills at any zoom can never bridge an unseen hole or fog edge.
+-- outward for AA/border safety) on v1 maps (100% preserved).
 local function View:screen_rect_known(x0: float, y0: float, x1: float, y1: float): boolean
   const ix0, iy0 = self:iso_point(x0 - 2.0, y0 - 2.0)
   const ix1, iy1 = self:iso_point(x1 + 2.0, y1 + 2.0)
   if not self:iso_rect_known_at_lift(ix0, iy0, ix1, iy1, 0.0, false) then return false end
   const levels = self.floor_lifts
   for k = 1, #levels do
-    if not self:iso_rect_known_at_lift(ix0, iy0, ix1, iy1, levels[k], true) then return false end
+    if levels[k] > 0.0 and not self:iso_rect_known_at_lift(ix0, iy0, ix1, iy1, levels[k], true) then return false end
   end
   return true
 end
 
--- Draws a smooth ground-plane template shape in `MODE_FULL` (never called in `MODE_SIGHT`).
+-- Whether horizontal iso-plane segment `[ix0, ix1]` at `y = iy` is 100% covered with zero gaps by
+-- the union of the `nd` active known support diamonds centered at `(sat_cx[i], sat_cy[i])`.
+local function sat_row_covered(iy: float, ix0: float, ix1: float, hw: float, hh: float, nd: integer,
+                               sat_cx: {float}, sat_cy: {float}, sat_lx: {float}, sat_rx: {float}): boolean
+  local k = 0
+  for i = 1, nd do
+    const dy = math.abs(iy - sat_cy[i])
+    if dy <= hh + 1.0e-5 then
+      const half = hw * math.max(0.0, 1.0 - dy / hh)
+      const lx = math.max(ix0, sat_cx[i] - half)
+      const rx = math.min(ix1, sat_cx[i] + half)
+      if rx >= lx - 1.0e-5 then
+        k = k + 1
+        local j = k
+        while j > 1 and sat_lx[j - 1] > lx do
+          sat_lx[j] = sat_lx[j - 1]
+          sat_rx[j] = sat_rx[j - 1]
+          j = j - 1
+        end
+        sat_lx[j] = lx
+        sat_rx[j] = rx
+      end
+    end
+  end
+  if k == 0 or sat_lx[1] > ix0 + 1.0e-3 then return false end
+  local reach = sat_rx[1]
+  for i = 2, k do
+    if sat_lx[i] > reach + 1.0e-3 then return false end
+    if sat_rx[i] > reach then reach = sat_rx[i] end
+  end
+  return reach >= ix1 - 1.0e-3
+end
+
+-- V2 band- and signed-lift-aware conservative whole-rectangle containment:
+-- 1. Rejects if any opaque upper-band deck overlaps the padded rect (`deck_overlaps`).
+-- 2. Rejects if any active non-void/non-pit support intersecting the padded rect is unknown.
+-- 3. Guarantees 100% coverage of the ENTIRE padded rect by active known supports (fast exact
+--    single-lift check, else exact horizontal interval union across rows & diamond vertices) so
+--    no interior void/pit/cliff gap or low-zoom overhang can leak through.
+local function View:screen_rect_known_v2(x0: float, y0: float, x1: float, y1: float, band: integer,
+                                         plane: integer): boolean
+  const m = self.map
+  const ix0, iy0 = self:iso_point(x0 - 2.0, y0 - 2.0)
+  const ix1, iy1 = self:iso_point(x1 + 2.0, y1 + 2.0)
+  const sc? = self.scene
+  if sc ~= nil and band >= 1 and self:band_has_visible_upper(band)
+     and sc:deck_overlaps(ix0, iy0, ix1, iy1, band, plane) then
+    return false
+  end
+  const hw, hh = m.half_w, m.half_h
+  const max_b = (plane >= 1 and plane <= m.band_count) and plane or m.band_count
+  const levels = m.lift_levels
+  const sat_cx, sat_cy = self.sat_cx, self.sat_cy
+  local nd = 0
+  local full_single_lift = false
+  for k = 1, #levels do
+    const lv = levels[k]
+    const jy0, jy1 = iy0 + lv, iy1 + lv
+    const gmin_x = (ix0 / hw + jy0 / hh) * 0.5
+    const gmax_x = (ix1 / hw + jy1 / hh) * 0.5
+    const gmin_y = (jy0 / hh - ix1 / hw) * 0.5
+    const gmax_y = (jy1 / hh - ix0 / hw) * 0.5
+    const cx0 = math.tointeger(math.ceil(gmin_x - 0.5)) or 0
+    const cx1 = math.tointeger(math.floor(gmax_x + 0.5)) or -1
+    const cy0 = math.tointeger(math.ceil(gmin_y - 0.5)) or 0
+    const cy1 = math.tointeger(math.floor(gmax_y + 0.5)) or -1
+    if cx1 >= cx0 and cy1 >= cy0 then
+      if cx1 - cx0 >= 64 or cy1 - cy0 >= 64 then return false end
+      local level_cells = 0
+      local level_supported = 0
+      for cy = cy0, cy1 do
+        for cx = cx0, cx1 do
+          const dcx = (cx - cy) * hw
+          const dcy = (cx + cy) * hh
+          if ix0 <= dcx + hw and ix1 >= dcx - hw and jy0 <= dcy + hh and jy1 >= dcy - hh then
+            level_cells = level_cells + 1
+            local cell_has = false
+            for b = 1, max_b do
+              const s? = m:surface_at(cx, cy, b)
+              if s ~= nil and s.lift == lv and s.terrain ~= model.CELL_VOID and s.terrain ~= model.CELL_PIT then
+                if not self:sees_or_remembers(cx, cy) then return false end
+                cell_has = true
+              end
+            end
+            if cell_has then
+              level_supported = level_supported + 1
+              nd = nd + 1
+              sat_cx[nd] = dcx
+              sat_cy[nd] = dcy - lv
+            end
+          end
+        end
+      end
+      if level_cells > 0 and level_supported == level_cells then full_single_lift = true end
+    end
+  end
+  if nd == 0 then return false end
+  if full_single_lift then return true end
+  const sat_lx, sat_rx = self.sat_lx, self.sat_rx
+  const step = math.max(0.5, math.min(1.0 / math.max(self.zoom, 0.05), hh * 0.25))
+  const rows = math.tointeger(math.ceil((iy1 - iy0) / step)) or 0
+  if rows > 128 then return false end
+  for r = 0, rows do
+    const iy = (r == rows) and iy1 or (iy0 + r * step)
+    if not sat_row_covered(iy, ix0, ix1, hw, hh, nd, sat_cx, sat_cy, sat_lx, sat_rx) then return false end
+  end
+  for i = 1, nd do
+    const vy0 = sat_cy[i] - hh
+    const vy1 = sat_cy[i]
+    const vy2 = sat_cy[i] + hh
+    if vy0 > iy0 and vy0 < iy1 and not sat_row_covered(vy0, ix0, ix1, hw, hh, nd, sat_cx, sat_cy, sat_lx, sat_rx) then
+      return false
+    end
+    if vy1 > iy0 and vy1 < iy1 and not sat_row_covered(vy1, ix0, ix1, hw, hh, nd, sat_cx, sat_cy, sat_lx, sat_rx) then
+      return false
+    end
+    if vy2 > iy0 and vy2 < iy1 and not sat_row_covered(vy2, ix0, ix1, hw, hh, nd, sat_cx, sat_cy, sat_lx, sat_rx) then
+      return false
+    end
+  end
+  return true
+end
+
+-- Resolves the active support `(band, lift, ok)` at cell `(cx, cy)` for a template on `tpl_band`
+-- (`0` = top active visible support within `max_b`, `1..band_count` = pinned band).
+local function View:template_cell_support(cx: integer, cy: integer, tpl_band: integer,
+                                          max_b: integer): (integer, float, boolean)
+  const m = self.map
+  if m.version < 2 then
+    if not m:is_floor(cx, cy) then return 1, 0.0, false end
+    return 1, m:floor_lift(cx, cy), true
+  end
+  if tpl_band >= 1 then
+    const s? = m:surface_at(cx, cy, tpl_band)
+    if s == nil or s.terrain == model.CELL_VOID or s.terrain == model.CELL_PIT then return tpl_band, 0.0, false end
+    return tpl_band, s.lift, true
+  end
+  for b = max_b, 1, -1 do
+    const s? = m:surface_at(cx, cy, b)
+    if s ~= nil and s.terrain ~= model.CELL_VOID and s.terrain ~= model.CELL_PIT then return b, s.lift, true end
+  end
+  return 1, 0.0, false
+end
+
+local function View:template_point(gx: float, gy: float, use_fixed: boolean, fixed_lift: float): (float, float)
+  if use_fixed then return self:point_at_lift(gx, gy, fixed_lift) end
+  return self:floor_point(gx, gy)
+end
+
+-- Draws a smooth ground-plane template shape in `MODE_FULL` (never called in `MODE_SIGHT`),
+-- at explicit `fixed_lift` when `use_fixed` is true (v2 single-plane templates) or `floor_point` (v1).
 local function View:draw_template_full_shape(d: draw.DrawList, kind: string, ox: float, oy: float, dist: float,
                                              angle: float, width: float, rot: float, fill: cui.Color,
-                                             stroke: cui.Color)
+                                             stroke: cui.Color, use_fixed: boolean, fixed_lift: float)
   if kind == "circle" then
     const pts: {float} = {}
     const segs = 48
     for i = 0, segs - 1 do
       const a = (i * 2.0 * math.pi) / segs
-      const sx, sy = self:floor_point(ox + dist * math.cos(a), oy + dist * math.sin(a))
+      const gx, gy = ox + dist * math.cos(a), oy + dist * math.sin(a)
+      const sx, sy = self:template_point(gx, gy, use_fixed, fixed_lift)
       pts[2 * i + 1], pts[2 * i + 2] = sx, sy
     end
     d:polygon(pts, fill)
     d:polyline(pts, 2.0, stroke, true)
   elseif kind == "cone" then
     const segs = 24
-    const ax, ay = self:floor_point(ox, oy)
+    const ax, ay = self:template_point(ox, oy, use_fixed, fixed_lift)
     const half = angle * 0.5
     const arc_x: {float} = {}
     const arc_y: {float} = {}
     for i = 0, segs do
       const deg = rot - half + (angle * i) / segs
       const ux, uy = direction_of(deg)
-      const sx, sy = self:floor_point(ox + ux * dist, oy + uy * dist)
+      const gx, gy = ox + ux * dist, oy + uy * dist
+      const sx, sy = self:template_point(gx, gy, use_fixed, fixed_lift)
       arc_x[i + 1], arc_y[i + 1] = sx, sy
     end
     const outline: {float} = { ax, ay }
@@ -697,10 +1047,10 @@ local function View:draw_template_full_shape(d: draw.DrawList, kind: string, ox:
   elseif kind == "line" then
     const ux, uy = direction_of(rot)
     const px, py = -uy * width * 0.5, ux * width * 0.5
-    const p1x, p1y = self:floor_point(ox - px, oy - py)
-    const p2x, p2y = self:floor_point(ox + ux * dist - px, oy + uy * dist - py)
-    const p3x, p3y = self:floor_point(ox + ux * dist + px, oy + uy * dist + py)
-    const p4x, p4y = self:floor_point(ox + px, oy + py)
+    const p1x, p1y = self:template_point(ox - px, oy - py, use_fixed, fixed_lift)
+    const p2x, p2y = self:template_point(ox + ux * dist - px, oy + uy * dist - py, use_fixed, fixed_lift)
+    const p3x, p3y = self:template_point(ox + ux * dist + px, oy + uy * dist + py, use_fixed, fixed_lift)
+    const p4x, p4y = self:template_point(ox + px, oy + py, use_fixed, fixed_lift)
     const pts: {float} = { p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }
     d:polygon(pts, fill)
     d:polyline(pts, 2.0, stroke, true)
@@ -708,11 +1058,27 @@ local function View:draw_template_full_shape(d: draw.DrawList, kind: string, ox:
 end
 
 -- Draws one spell template (placed or live preview), honoring `MODE_FULL` vs strict pixel-exact
--- `MODE_SIGHT` fog clipping (never drawing unclipped polygons or leaking AA strokes over fog).
+-- `MODE_SIGHT` fog clipping, v2 support bands/lifts, view plane, and upper-deck occlusion.
 local function View:draw_template(ui: cui.Context, d: draw.DrawList, id: string, kind: string, ox: float, oy: float,
                                   dist: float, angle: float, width: float, rot: float, rgba: integer,
-                                  removable: boolean, label_text: string, vx0: integer, vy0: integer, vx1: integer,
-                                  vy1: integer)
+                                  removable: boolean, label_text: string, surface: string, vx0: integer, vy0: integer,
+                                  vx1: integer, vy1: integer)
+  const m = self.map
+  const plane = self:effective_plane()
+  const max_b = (plane >= 1 and plane <= m.band_count) and plane or m.band_count
+  const tpl_band = (m.version >= 2 and surface ~= "") and m:band_of(surface) or 0
+  if tpl_band < 0 then return end
+  if m.version >= 2 and plane >= 1 and tpl_band > plane then return end
+
+  const kind_id = template_kind_id(kind)
+  if kind_id == 0 then return end
+  const r_limit = dist + 1.0e-5
+  const r2 = r_limit * r_limit
+  const half_w = width * 0.5 + 1.0e-5
+  const ux, uy = (kind_id == TPL_CIRCLE) and 0.0 or -math.sin(rot * math.pi / 180.0),
+                 (kind_id == TPL_CIRCLE) and 0.0 or math.cos(rot * math.pi / 180.0)
+  const cos_half = (kind_id == TPL_CONE) and math.cos(angle * 0.5 * math.pi / 180.0) or 0.0
+
   const pad = dist + width * 0.5 + 1.0
   const x0 = math.max(vx0, math.tointeger(math.floor(ox - pad)) or vx0)
   const x1 = math.min(vx1, math.tointeger(math.ceil(ox + pad)) or vx1)
@@ -721,147 +1087,320 @@ local function View:draw_template(ui: cui.Context, d: draw.DrawList, id: string,
   const stroke = color_with_alpha(rgba, 0xd8)
   const pill_col = pill_text_color(rgba, id ~= "" and self.hover_template == id)
   const text = removable and (label_text .. " ×") or label_text
+  const sc? = self.scene
+  const o_cx, o_cy = model.cell_of(ox, oy)
+
+  const stroke_pad = 1.0 / math.max(self.zoom, 0.05)
 
   if self.mode == renderer.MODE_FULL then
     const cell_fill = color_with_alpha(rgba, 0x28)
     const shape_fill = color_with_alpha(rgba, 0x38)
+    const orig_band, orig_lift, orig_ok = self:template_cell_support(o_cx, o_cy, tpl_band, max_b)
+    const under_upper = m.version >= 2 and self:band_has_visible_upper((tpl_band >= 1) and tpl_band or orig_band)
+    local any_under_upper = under_upper
+    local drawn_any = false
     for cy = y0, y1 do
+      local run_start = -1
+      local run_end = -1
+      local run_band = -1
+      local run_lift = 0.0
       for cx = x0, x1 do
-        if self.map:is_floor(cx, cy) and template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy) then
-          self:fill_diamond(d, cx, cy, cell_fill)
+        local emit = false
+        local cband = 0
+        local clift = 0.0
+        if template_covers_fast(kind_id, ox, oy, r_limit, r2, angle, cos_half, half_w, ux, uy, cx, cy) then
+          const cb, lift, cok = self:template_cell_support(cx, cy, tpl_band, max_b)
+          if cok then
+            if m.version >= 2 and self:band_has_visible_upper(cb) then any_under_upper = true end
+            if not self:cell_deck_occluded(sc, cx, cy, cb, lift, plane) then
+              emit = true
+              cband = cb
+              clift = lift
+            end
+          end
+        end
+        if emit then
+          drawn_any = true
+          if run_start >= 0 and cband == run_band and clift == run_lift then
+            run_end = cx
+          else
+            if run_start >= 0 then self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill) end
+            run_start, run_end, run_band, run_lift = cx, cx, cband, clift
+          end
+        elseif run_start >= 0 then
+          self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill)
+          run_start = -1
         end
       end
+      if run_start >= 0 then self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill) end
     end
-    self:draw_template_full_shape(d, kind, ox, oy, dist, angle, width, rot, shape_fill, stroke)
-    if text ~= "" then
-      const lx, ly = self:floor_point(ox, oy)
-      const px0, py0, px1, py1 = label_box(ui, d, lx, ly, text, pill_col, 13.0)
-      if removable and id ~= "" then
-        self.template_pills[#self.template_pills + 1] = PillBox { id = id, x0 = px0, y0 = py0, x1 = px1, y1 = py1 }
+    if not any_under_upper then
+      self:draw_template_full_shape(d, kind, ox, oy, dist, angle, width, rot, shape_fill, stroke,
+                                    m.version >= 2 and orig_ok, orig_lift)
+    end
+    if text ~= "" and (not under_upper or drawn_any) then
+      const lx, ly = self:template_point(ox, oy, m.version >= 2 and orig_ok, orig_lift)
+      const tm = theme.measure_text(ui, text, 13.0)
+      const pw, ph = tm.width + 2.0 * PILL_PAD, tm.height + 10.0
+      const px0, py0 = lx - pw * 0.5, ly - ph * 0.5
+      const px1, py1 = px0 + pw, py0 + ph
+      local pill_occluded = false
+      if sc ~= nil and under_upper then
+        const ix0, iy0 = self:iso_point(px0 - 2.0, py0 - 2.0)
+        const ix1, iy1 = self:iso_point(px1 + 2.0, py1 + 2.0)
+        const pb = (tpl_band >= 1) and tpl_band or orig_band
+        if sc:deck_overlaps(ix0, iy0, ix1, iy1, pb, plane) then pill_occluded = true end
+      end
+      if not pill_occluded then
+        d:rect(px0, py0, pw, ph, INK, ph * 0.5)
+        d:text(lx - tm.width * 0.5, ly - tm.height * 0.5, text, pill_col, 13.0)
+        if removable and id ~= "" then
+          self.template_pills[#self.template_pills + 1] = PillBox { id = id, x0 = px0, y0 = py0, x1 = px1, y1 = py1 }
+        end
       end
     end
     return
   end
 
   -- MODE_SIGHT: strictly render ONLY clipped known-cell geometry keeping true pixel margins
-  -- (`>= 2.5` px for fills, `>= 4.0` px for stroke endpoints/caps) away from every unknown
-  -- orthogonal/diagonal neighbor, omitting unsafe fills/strokes at low zoom (zero pixel bleed).
-  const m = self.map
+  -- (`>= 2.5` px for fills, `>= 4.0` px for stroke endpoints/caps) away from every unknown,
+  -- occluded, or different-lift neighbor, reusing View scratch arrays and coalescing collinear
+  -- contiguous strokes without ever bridging omitted edges or cliffs.
   const cell_fill = color_with_alpha(rgba, 0x48)
   const perp = math.max(self:sight_perp_cell(), 1.0e-3)
   const fog_inset = 2.5 / perp
   const stroke_inset = 1.5 / perp
   const stroke_margin = 4.0 / perp
 
-  const known_x: {integer} = {}
-  const known_y: {integer} = {}
+  const known_x, known_y, known_b, known_l = self.tpl_known_x, self.tpl_known_y, self.tpl_known_b, self.tpl_known_l
+  const stroke_segs = self.tpl_stroke_segs
+  local count = 0
+  local seg_n = 0
   local sum_x, sum_y = 0.0, 0.0
-  const o_cx, o_cy = model.cell_of(ox, oy)
-  local origin_known = false
+  local origin_idx = 0
 
   for cy = y0, y1 do
+    local run_start = -1
+    local run_end = -1
+    local run_band = -1
+    local run_lift = 0.0
+    -- Collinear horizontal border coalescers (North and South edges along row `cy`).
+    local n_act, n_band = false, -1
+    local n_lift, n_sx0, n_sx1, n_sy = 0.0, 0.0, 0.0, 0.0
+    local s_act, s_band = false, -1
+    local s_lift, s_sx0, s_sx1, s_sy = 0.0, 0.0, 0.0, 0.0
     for cx = x0, x1 do
-      if self:knows_cell(cx, cy) and template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy) then
-        const ok, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y = self:sight_cell_quad(cx, cy, fog_inset)
-        if ok then
-          const n = #known_x + 1
-          known_x[n], known_y[n] = cx, cy
-          sum_x = sum_x + cx * 1.0
-          sum_y = sum_y + cy * 1.0
-          if cx == o_cx and cy == o_cy then origin_known = true end
+      local batch_interior = false
+      local batch_band = 0
+      local batch_lift = 0.0
+      local has_n_seg = false
+      local cur_nsx0, cur_nsx1, cur_nsy = 0.0, 0.0, 0.0
+      local has_s_seg = false
+      local cur_ssx0, cur_ssx1, cur_ssy = 0.0, 0.0, 0.0
+      local cur_band = 0
+      local cur_lift = 0.0
+      if template_covers_fast(kind_id, ox, oy, r_limit, r2, angle, cos_half, half_w, ux, uy, cx, cy) then
+        const cb, lift, cok = self:template_cell_support(cx, cy, tpl_band, max_b)
+        const qband = (m.version >= 2) and cb or 1
+        if cok and self:knows_cell_on_band(cx, cy, qband)
+           and not self:cell_deck_occluded(sc, cx, cy, qband, lift, plane) then
+          const kn_n = self:template_neighbor_ok(cx, cy - 1, qband, lift, plane)
+            const kn_e = self:template_neighbor_ok(cx + 1, cy, qband, lift, plane)
+            const kn_s = self:template_neighbor_ok(cx, cy + 1, qband, lift, plane)
+            const kn_w = self:template_neighbor_ok(cx - 1, cy, qband, lift, plane)
+            const kn_nw = kn_w and kn_n and self:template_neighbor_ok(cx - 1, cy - 1, qband, lift, plane)
+            const kn_ne = kn_e and kn_n and self:template_neighbor_ok(cx + 1, cy - 1, qband, lift, plane)
+            const kn_se = kn_e and kn_s and self:template_neighbor_ok(cx + 1, cy + 1, qband, lift, plane)
+            const kn_sw = kn_w and kn_s and self:template_neighbor_ok(cx - 1, cy + 1, qband, lift, plane)
+            const all_known = kn_n and kn_e and kn_s and kn_w and kn_nw and kn_ne and kn_se and kn_sw
+            local ok = all_known
+            local c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            if not all_known then
+              ok, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y =
+                sight_cell_quad_flags(cx, cy, fog_inset, kn_n, kn_e, kn_s, kn_w, kn_nw, kn_ne, kn_se, kn_sw)
+            end
+            if ok then
+              count = count + 1
+              known_x[count], known_y[count], known_b[count], known_l[count] = cx, cy, qband, lift
+              sum_x = sum_x + cx * 1.0
+              sum_y = sum_y + cy * 1.0
+              if cx == o_cx and cy == o_cy then origin_idx = count end
+              cur_band, cur_lift = qband, lift
 
-          const lift = m:floor_lift(cx, cy)
-          const a0x, a0y = m:iso(c0x, c0y)
-          const a1x, a1y = m:iso(c1x, c1y)
-          const a2x, a2y = m:iso(c2x, c2y)
-          const a3x, a3y = m:iso(c3x, c3y)
-          const p0x, p0y = self:canvas_point(a0x, a0y - lift)
-          const p1x, p1y = self:canvas_point(a1x, a1y - lift)
-          const p2x, p2y = self:canvas_point(a2x, a2y - lift)
-          const p3x, p3y = self:canvas_point(a3x, a3y - lift)
-          d:polygon({ p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y }, cell_fill)
+              if all_known then
+                batch_interior = true
+                batch_band = qband
+                batch_lift = lift
+              else
+                if run_start >= 0 then
+                  self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill)
+                  run_start = -1
+                end
+                const a0x, a0y = m:iso(c0x, c0y)
+                const a1x, a1y = m:iso(c1x, c1y)
+                const a2x, a2y = m:iso(c2x, c2y)
+                const a3x, a3y = m:iso(c3x, c3y)
+                const p0x, p0y = self:canvas_point(a0x, a0y - lift)
+                const p1x, p1y = self:canvas_point(a1x, a1y - lift)
+                const p2x, p2y = self:canvas_point(a2x, a2y - lift)
+                const p3x, p3y = self:canvas_point(a3x, a3y - lift)
+                d:polygon({ p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y }, cell_fill)
+              end
 
-          -- Exposed outer strokes: draw ONLY along edges whose neighbor is KNOWN (and outside the
-          -- template), trimmed >= 4 px away from any unknown orthogonal/diagonal neighbor so stroke
-          -- width, endcaps, and AA never bleed across fog borders at any zoom.
-          if stroke_inset < 0.45 then
-            const kn_n = self:knows_cell(cx, cy - 1)
-            const kn_e = self:knows_cell(cx + 1, cy)
-            const kn_s = self:knows_cell(cx, cy + 1)
-            const kn_w = self:knows_cell(cx - 1, cy)
-            const kn_nw = self:knows_cell(cx - 1, cy - 1)
-            const kn_ne = self:knows_cell(cx + 1, cy - 1)
-            const kn_se = self:knows_cell(cx + 1, cy + 1)
-            const kn_sw = self:knows_cell(cx - 1, cy + 1)
-            if kn_n and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy - 1) then
-              const sy = cy - 0.5 + stroke_inset
-              if kn_s or sy <= cy + 0.5 - stroke_margin then
-                const sx0 = cx - 0.5 + ((not kn_w or not kn_nw or (not kn_sw and cy + 0.5 - sy < stroke_margin)) and stroke_margin or 0.0)
-                const sx1 = cx + 0.5 - ((not kn_e or not kn_ne or (not kn_se and cy + 0.5 - sy < stroke_margin)) and stroke_margin or 0.0)
-                if sx1 > sx0 + 1.0e-3 then
-                  const iax, iay = m:iso(sx0, sy)
-                  const ibx, iby = m:iso(sx1, sy)
-                  const q0x, q0y = self:canvas_point(iax, iay - lift)
-                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
-                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
+              if stroke_inset < 0.45 then
+                if kn_n and not template_covers_fast(kind_id, ox, oy, r_limit, r2, angle, cos_half, half_w, ux, uy, cx, cy - 1) then
+                  const sy = cy - 0.5 + stroke_inset
+                  if kn_s or sy <= cy + 0.5 - stroke_margin then
+                    const sx0 = cx - 0.5 + ((not kn_w or not kn_nw or (not kn_sw and cy + 0.5 - sy < stroke_margin)) and stroke_margin or 0.0)
+                    const sx1 = cx + 0.5 - ((not kn_e or not kn_ne or (not kn_se and cy + 0.5 - sy < stroke_margin)) and stroke_margin or 0.0)
+                    if sx1 > sx0 + 1.0e-3 then
+                      const iax, iay = m:iso(sx0, sy)
+                      const ibx, iby = m:iso(sx1, sy)
+                      if not self:segment_deck_occluded(sc, iax, iay - lift, ibx, iby - lift,
+                                                        qband, plane, stroke_pad) then
+                        has_n_seg = true
+                        cur_nsx0, cur_nsx1, cur_nsy = sx0, sx1, sy
+                      end
+                    end
+                  end
+                end
+                if kn_e and not template_covers_fast(kind_id, ox, oy, r_limit, r2, angle, cos_half, half_w, ux, uy, cx + 1, cy) then
+                  const sx = cx + 0.5 - stroke_inset
+                  if kn_w or sx >= cx - 0.5 + stroke_margin then
+                    const sy0 = cy - 0.5 + ((not kn_n or not kn_ne or (not kn_nw and sx - (cx - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                    const sy1 = cy + 0.5 - ((not kn_s or not kn_se or (not kn_sw and sx - (cx - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                    if sy1 > sy0 + 1.0e-3 then
+                      const iax, iay = m:iso(sx, sy0)
+                      const ibx, iby = m:iso(sx, sy1)
+                      if not self:segment_deck_occluded(sc, iax, iay - lift, ibx, iby - lift,
+                                                        qband, plane, stroke_pad) then
+                        const q0x, q0y = self:canvas_point(iax, iay - lift)
+                        const q1x, q1y = self:canvas_point(ibx, iby - lift)
+                        seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+                      end
+                    end
+                  end
+                end
+                if kn_s and not template_covers_fast(kind_id, ox, oy, r_limit, r2, angle, cos_half, half_w, ux, uy, cx, cy + 1) then
+                  const sy = cy + 0.5 - stroke_inset
+                  if kn_n or sy >= cy - 0.5 + stroke_margin then
+                    const sx0 = cx - 0.5 + ((not kn_w or not kn_sw or (not kn_nw and sy - (cy - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                    const sx1 = cx + 0.5 - ((not kn_e or not kn_se or (not kn_ne and sy - (cy - 0.5) < stroke_margin)) and stroke_margin or 0.0)
+                    if sx1 > sx0 + 1.0e-3 then
+                      const iax, iay = m:iso(sx0, sy)
+                      const ibx, iby = m:iso(sx1, sy)
+                      if not self:segment_deck_occluded(sc, iax, iay - lift, ibx, iby - lift,
+                                                        qband, plane, stroke_pad) then
+                        has_s_seg = true
+                        cur_ssx0, cur_ssx1, cur_ssy = sx0, sx1, sy
+                      end
+                    end
+                  end
+                end
+                if kn_w and not template_covers_fast(kind_id, ox, oy, r_limit, r2, angle, cos_half, half_w, ux, uy, cx - 1, cy) then
+                  const sx = cx - 0.5 + stroke_inset
+                  if kn_e or sx <= cx + 0.5 - stroke_margin then
+                    const sy0 = cy - 0.5 + ((not kn_n or not kn_nw or (not kn_ne and cx + 0.5 - sx < stroke_margin)) and stroke_margin or 0.0)
+                    const sy1 = cy + 0.5 - ((not kn_s or not kn_sw or (not kn_se and cx + 0.5 - sx < stroke_margin)) and stroke_margin or 0.0)
+                    if sy1 > sy0 + 1.0e-3 then
+                      const iax, iay = m:iso(sx, sy0)
+                      const ibx, iby = m:iso(sx, sy1)
+                      if not self:segment_deck_occluded(sc, iax, iay - lift, ibx, iby - lift,
+                                                        qband, plane, stroke_pad) then
+                        const q0x, q0y = self:canvas_point(iax, iay - lift)
+                        const q1x, q1y = self:canvas_point(ibx, iby - lift)
+                        seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+                      end
+
+                    end
+                  end
                 end
               end
             end
-            if kn_e and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx + 1, cy) then
-              const sx = cx + 0.5 - stroke_inset
-              if kn_w or sx >= cx - 0.5 + stroke_margin then
-                const sy0 = cy - 0.5 + ((not kn_n or not kn_ne or (not kn_nw and sx - (cx - 0.5) < stroke_margin)) and stroke_margin or 0.0)
-                const sy1 = cy + 0.5 - ((not kn_s or not kn_se or (not kn_sw and sx - (cx - 0.5) < stroke_margin)) and stroke_margin or 0.0)
-                if sy1 > sy0 + 1.0e-3 then
-                  const iax, iay = m:iso(sx, sy0)
-                  const ibx, iby = m:iso(sx, sy1)
-                  const q0x, q0y = self:canvas_point(iax, iay - lift)
-                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
-                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
-                end
-              end
-            end
-            if kn_s and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx, cy + 1) then
-              const sy = cy + 0.5 - stroke_inset
-              if kn_n or sy >= cy - 0.5 + stroke_margin then
-                const sx0 = cx - 0.5 + ((not kn_w or not kn_sw or (not kn_nw and sy - (cy - 0.5) < stroke_margin)) and stroke_margin or 0.0)
-                const sx1 = cx + 0.5 - ((not kn_e or not kn_se or (not kn_ne and sy - (cy - 0.5) < stroke_margin)) and stroke_margin or 0.0)
-                if sx1 > sx0 + 1.0e-3 then
-                  const iax, iay = m:iso(sx0, sy)
-                  const ibx, iby = m:iso(sx1, sy)
-                  const q0x, q0y = self:canvas_point(iax, iay - lift)
-                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
-                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
-                end
-              end
-            end
-            if kn_w and not template_covers_cell(kind, ox, oy, dist, angle, width, rot, cx - 1, cy) then
-              const sx = cx - 0.5 + stroke_inset
-              if kn_e or sx <= cx + 0.5 - stroke_margin then
-                const sy0 = cy - 0.5 + ((not kn_n or not kn_nw or (not kn_ne and cx + 0.5 - sx < stroke_margin)) and stroke_margin or 0.0)
-                const sy1 = cy + 0.5 - ((not kn_s or not kn_sw or (not kn_se and cx + 0.5 - sx < stroke_margin)) and stroke_margin or 0.0)
-                if sy1 > sy0 + 1.0e-3 then
-                  const iax, iay = m:iso(sx, sy0)
-                  const ibx, iby = m:iso(sx, sy1)
-                  const q0x, q0y = self:canvas_point(iax, iay - lift)
-                  const q1x, q1y = self:canvas_point(ibx, iby - lift)
-                  d:line(q0x, q0y, q1x, q1y, 2.0, stroke)
-                end
-              end
-            end
-          end
         end
       end
+      if has_n_seg then
+        if n_act and cur_band == n_band and cur_lift == n_lift and cur_nsy == n_sy
+           and math.abs(cur_nsx0 - n_sx1) <= 1.0e-5 then
+          n_sx1 = cur_nsx1
+        else
+          if n_act then
+            const iax, iay = m:iso(n_sx0, n_sy)
+            const ibx, iby = m:iso(n_sx1, n_sy)
+            const q0x, q0y = self:canvas_point(iax, iay - n_lift)
+            const q1x, q1y = self:canvas_point(ibx, iby - n_lift)
+            seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+          end
+          n_act, n_band, n_lift, n_sx0, n_sx1, n_sy = true, cur_band, cur_lift, cur_nsx0, cur_nsx1, cur_nsy
+        end
+      elseif n_act then
+        const iax, iay = m:iso(n_sx0, n_sy)
+        const ibx, iby = m:iso(n_sx1, n_sy)
+        const q0x, q0y = self:canvas_point(iax, iay - n_lift)
+        const q1x, q1y = self:canvas_point(ibx, iby - n_lift)
+        seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+        n_act = false
+      end
+      if has_s_seg then
+        if s_act and cur_band == s_band and cur_lift == s_lift and cur_ssy == s_sy
+           and math.abs(cur_ssx0 - s_sx1) <= 1.0e-5 then
+          s_sx1 = cur_ssx1
+        else
+          if s_act then
+            const iax, iay = m:iso(s_sx0, s_sy)
+            const ibx, iby = m:iso(s_sx1, s_sy)
+            const q0x, q0y = self:canvas_point(iax, iay - s_lift)
+            const q1x, q1y = self:canvas_point(ibx, iby - s_lift)
+            seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+          end
+          s_act, s_band, s_lift, s_sx0, s_sx1, s_sy = true, cur_band, cur_lift, cur_ssx0, cur_ssx1, cur_ssy
+        end
+      elseif s_act then
+        const iax, iay = m:iso(s_sx0, s_sy)
+        const ibx, iby = m:iso(s_sx1, s_sy)
+        const q0x, q0y = self:canvas_point(iax, iay - s_lift)
+        const q1x, q1y = self:canvas_point(ibx, iby - s_lift)
+        seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+        s_act = false
+      end
+      if batch_interior then
+        if run_start >= 0 and batch_band == run_band and batch_lift == run_lift then
+          run_end = cx
+        else
+          if run_start >= 0 then self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill) end
+          run_start, run_end, run_band, run_lift = cx, cx, batch_band, batch_lift
+        end
+      elseif run_start >= 0 then
+        self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill)
+        run_start = -1
+      end
     end
+    if n_act then
+      const iax, iay = m:iso(n_sx0, n_sy)
+      const ibx, iby = m:iso(n_sx1, n_sy)
+      const q0x, q0y = self:canvas_point(iax, iay - n_lift)
+      const q1x, q1y = self:canvas_point(ibx, iby - n_lift)
+      seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+    end
+    if s_act then
+      const iax, iay = m:iso(s_sx0, s_sy)
+      const ibx, iby = m:iso(s_sx1, s_sy)
+      const q0x, q0y = self:canvas_point(iax, iay - s_lift)
+      const q1x, q1y = self:canvas_point(ibx, iby - s_lift)
+      seg_n = append_stroke(stroke_segs, seg_n, q0x, q0y, q1x, q1y)
+    end
+    if run_start >= 0 then self:fill_cell_strip_at_lift(d, run_start, run_end, cy, run_lift, cell_fill) end
+  end
+  for i = 1, seg_n, 4 do
+    d:line(stroke_segs[i], stroke_segs[i + 1], stroke_segs[i + 2], stroke_segs[i + 3], 2.0, stroke)
   end
 
-  const count = #known_x
   if count == 0 or text == "" then return end
 
   -- Choose an actual safely drawn known covered cell as pill anchor (origin if drawn, else the
   -- drawn known covered cell closest to the visible set's centroid).
-  local ax, ay = o_cx, o_cy
-  if not origin_known then
+  local pick = origin_idx
+  if pick == 0 then
     const mean_x, mean_y = sum_x / count, sum_y / count
     local best_d2 = 1.0e18
     for i = 1, count do
@@ -869,20 +1408,25 @@ local function View:draw_template(ui: cui.Context, d: draw.DrawList, id: string,
       const d2 = ddx * ddx + ddy * ddy
       if d2 < best_d2 then
         best_d2 = d2
-        ax, ay = known_x[i], known_y[i]
+        pick = i
       end
     end
   end
+  const ax, ay, aband, alift = known_x[pick], known_y[pick], known_b[pick], known_l[pick]
 
-  const lx, ly = self:floor_point(ax * 1.0, ay * 1.0)
+  const lx, ly = self:point_at_lift(ax * 1.0, ay * 1.0, alift)
   const tm = theme.measure_text(ui, text, 13.0)
   const pw, ph = tm.width + 2.0 * PILL_PAD, tm.height + 10.0
   const px0, py0 = lx - pw * 0.5, ly - ph * 0.5
   const px1, py1 = px0 + pw, py0 + ph
   -- Conservatively suppress pill & hitbox unless EVERY intersected ground cell (padded 2 px) is known.
-  if not self:screen_rect_known(px0, py0, px1, py1) then
-    return
+  local safe = false
+  if m.version >= 2 then
+    safe = self:screen_rect_known_v2(px0, py0, px1, py1, aband, plane)
+  else
+    safe = self:screen_rect_known(px0, py0, px1, py1)
   end
+  if not safe then return end
   d:rect(px0, py0, pw, ph, INK, ph * 0.5)
   d:text(lx - tm.width * 0.5, ly - tm.height * 0.5, text, pill_col, 13.0)
   if removable and id ~= "" then
@@ -952,17 +1496,38 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
       const tpl = templates[i]
       const lbl = self:format_template_label(tpl.kind, tpl.distance, tpl.width)
       self:draw_template(ui, d, tpl.id, tpl.kind, tpl.x, tpl.y, tpl.distance, tpl.angle, tpl.width, tpl.rotation,
-                         tpl.color, tpl.owner, lbl, vx0, vy0, vx1, vy1)
+                         tpl.color, tpl.owner, lbl, tpl.surface, vx0, vy0, vx1, vy1)
     end
     if self.tpl_active then
       self:draw_template(ui, d, "", self.tpl_kind, self.tpl_x, self.tpl_y, self.tpl_distance, self.tpl_angle,
                          self.tpl_width, self.tpl_rotation, self.snap.user_color, false, self.tpl_label,
-                         vx0, vy0, vx1, vy1)
+                         self.tpl_surface, vx0, vy0, vx1, vy1)
     end
   end
 
-  -- 2. Token condition icons (top-left) and movement-tally pills (top-center).
+  -- 1b. GM-only discreet reveal markers on active unrevealed secret doors (never shown to players).
   const sc? = self.scene
+  const plane = self:effective_plane()
+  if self.snap.is_gm and map.version >= 2 then
+    const mr = clamp(map.half_h * 0.22 * self.zoom, 5.0, 11.0)
+    for i = 1, #map.doors do
+      const door = map.doors[i]
+      if door.state == model.SECRET and self:door_eligible(door) then
+        const dmx, dmy = (door.ax + door.bx) * 0.5, (door.ay + door.by) * 0.5
+        const ipx, ipy = map:iso(dmx, dmy)
+        const occluded = sc ~= nil and self:band_has_visible_upper(door.band)
+          and sc:deck_covers(ipx, ipy - door.lift, door.band, plane)
+        if not occluded then
+          const sx, sy = self:canvas_point(ipx, ipy - door.lift - map.half_h * 0.75)
+          const pts: {float} = { sx, sy - mr, sx + mr, sy, sx, sy + mr, sx - mr, sy }
+          d:polygon(pts, INK)
+          d:polyline(pts, 1.5, DOOR_COLOR, true)
+        end
+      end
+    end
+  end
+
+  -- 2. Token condition icons (top-left) and movement-tally pills (top-center), gated behind upper decks.
   if sc ~= nil then
     const drawn = sc.drawn
     for n = 1, #drawn do
@@ -970,7 +1535,7 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
       const id = self.figure_ids[k]
       const t? = self:token(id)
       const fg = self.figures[k]
-      if t ~= nil and fg.alpha > 0.0 then
+      if t ~= nil and fg.alpha > 0.0 and not self:figure_covered(sc, fg) then
         -- PO #3: hide status icons on dead bloodsplats unless hovered or selected.
         if #t.effects > 0 and (not t.dead or t.controlled or self.hover_token == id) then
           self:draw_effect_icons(ui, d, t, fg)
@@ -980,27 +1545,48 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
           const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
           const text = format_distance(t.moved, self.snap.grid_units) .. " ×"
           const col = (self.hover_tally == id) and TALLY_HOVER or TALLY_COLOR
-          const x0, y0, x1, y1 = label_box(ui, d, x, y - 14.0, text, col, 13.0)
-          pills[#pills + 1] = PillBox { id = id, x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+          const tm = theme.measure_text(ui, text, 13.0)
+          const pw, ph = tm.width + 2.0 * PILL_PAD, tm.height + 10.0
+          const x0, y0 = x - pw * 0.5, (y - 14.0) - ph * 0.5
+          const x1, y1 = x0 + pw, y0 + ph
+          local tally_occluded = false
+          if self:band_has_visible_upper(fg.band) then
+            const ix0, iy0 = self:iso_point(x0 - 2.0, y0 - 2.0)
+            const ix1, iy1 = self:iso_point(x1 + 2.0, y1 + 2.0)
+            if sc:deck_overlaps(ix0, iy0, ix1, iy1, fg.band, plane) then tally_occluded = true end
+          end
+          if not tally_occluded then
+            d:rect(x0, y0, pw, ph, INK, ph * 0.5)
+            d:text(x - tm.width * 0.5, (y - 14.0) - tm.height * 0.5, text, col, 13.0)
+            pills[#pills + 1] = PillBox { id = id, x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+          end
         end
       end
     end
   end
 
-  -- 3. Active drag / ruler / teleport path preview.
+  -- 3. Active drag / ruler / teleport path preview (preserving each waypoint's support + offset lift).
   if #self.path >= 4 then
     const color = (not self.path_ok) and BAD or (self.path_teleport and TELEPORT_COLOR or GOOD)
     const points: {float} = {}
-    for i = 1, #self.path, 2 do
-      const x, y = self:floor_point(self.path[i], self.path[i + 1])
-      points[i], points[i + 1] = x, y
+    const npts = #self.path // 2
+    for k = 1, npts do
+      const gx, gy = self.path[2 * k - 1], self.path[2 * k]
+      const lift = (k <= #self.path_lifts) and (self.path_lifts[k] + self.path_offset_lift)
+        or map:floor_lift(model.cell_of(gx, gy))
+      const x, y = self:point_at_lift(gx, gy, lift)
+      points[2 * k - 1], points[2 * k] = x, y
     end
     d:polyline(points, 3.0, color, false)
     const n = #self.path
     const ex, ey = model.cell_of(self.path[n - 1], self.path[n])
-    self:diamond(d, ex, ey, color, 2.0)
+    const dest_floor_lift = (npts <= #self.path_lifts) and self.path_lifts[npts] or map:floor_lift(ex, ey)
+    self:diamond_at_lift(d, ex, ey, dest_floor_lift, color, 2.0)
     const text = self.path_ok and self.path_label or self:text("PathBlocked")
-    if text ~= "" then label(ui, d, points[n - 1], points[n] - 26.0, text, color, 14.0) end
+    if text ~= "" then
+      const lx, ly = points[n - 1], points[n] - 26.0
+      label(ui, d, lx, ly, text, color, 14.0)
+    end
     return
   end
 
@@ -1009,9 +1595,18 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
   if self.hover_tally ~= "" or self.hover_template ~= "" then return end
   if self.hover_door ~= "" then
     const door? = self:door(self.hover_door)
-    if door ~= nil then
-      const x, y = self:floor_point((door.ax + door.bx) * 0.5, (door.ay + door.by) * 0.5)
-      label(ui, d, x, y - 52.0 * self.zoom, self:text("Door." .. door.state), DOOR_COLOR, 13.0)
+    if door ~= nil and self:door_eligible(door) then
+      const dmx, dmy = (door.ax + door.bx) * 0.5, (door.ay + door.by) * 0.5
+      local x, y = 0.0, 0.0
+      if map.version >= 2 then
+        const ipx, ipy = map:iso(dmx, dmy)
+        x, y = self:canvas_point(ipx, ipy - door.lift - map.half_h * 1.65)
+      else
+        x, y = self:floor_point(dmx, dmy)
+        y = y - 52.0 * self.zoom
+      end
+      const door_text = (door.state == model.SECRET) and self:text("DoorReveal") or self:text("Door." .. door.state)
+      label(ui, d, x, y, door_text, DOOR_COLOR, 13.0)
     end
   elseif self.hover_token ~= "" then
     const t? = self:token(self.hover_token)
@@ -1019,14 +1614,16 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
       for k = 1, #self.figure_ids do
         if self.figure_ids[k] == t.id then
           const fg = self.figures[k]
-          const px, py = map:iso(fg.x, fg.y)
-          const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
-          const dy = t.moved > 0.0 and 40.0 or 14.0
-          label(ui, d, x, y - dy, t.name, WHITE, 13.0)
+          if not self:figure_covered(sc, fg) then
+            const px, py = map:iso(fg.x, fg.y)
+            const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
+            const dy = t.moved > 0.0 and 40.0 or 14.0
+            label(ui, d, x, y - dy, t.name, WHITE, 13.0)
+          end
         end
       end
     end
   elseif self.hover_x >= 0 then
-    self:diamond(d, self.hover_x, self.hover_y, HOVER, 1.5)
+    self:diamond_at_lift(d, self.hover_x, self.hover_y, self.hover_lift, HOVER, 1.5)
   end
 end

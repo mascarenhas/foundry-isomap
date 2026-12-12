@@ -1,6 +1,7 @@
---- The map bundle's `map.json` as data: grid, tiles, ground and upright layers, walls, doors and
--- lights, with the queries movement needs (walkable cells, open steps, routes around walls and
--- closed doors). The format is described in doc/map-format.md.
+--- The map bundle's `map.json` as data: grid, tiles, ground and upright layers, walls, doors,
+-- lights, toggleable features, stacked walkable surfaces, and links, with the queries movement
+-- and lighting need (walkable cells, open steps, routes around walls, doors, terrain, and
+-- elevation bands). Supports schema version 1 (unchanged) and opt-in version 2.
 --
 -- Grid: `x` grows toward the lower right of the screen, `y` toward the lower left; a cell's
 -- ground point is its center (x, y), so walls run along half-integer lines.
@@ -9,9 +10,23 @@ local math = import "math"
 local strings = import "string"
 local iteration = import "iteration"
 local jsonutil = import "isomap.jsonutil"
+local geom = import "isomap.geometry"
+local terrain = import "isomap.terrain"
 
 --- The largest map side, in cells.
 const MAX_SIDE: integer = 200
+--- Maximum tile projection dimension (`tileWidth` / `tileHeight`), in pixels.
+const MAX_TILE_SIDE: integer = 4096
+--- Maximum tile projection area (`tileWidth * tileHeight`), in pixels (16 MiB RGBA max for the ring).
+const MAX_TILE_AREA: integer = 4194304
+--- Maximum stacked surface bands in v2 (band 1 = "base", bands 2..4 = passUnder decks).
+const MAX_BANDS: integer = 4
+--- Default v2 automatic ground step-height limit, in cells.
+const DEFAULT_MAX_STEP: float = 0.5
+--- Phase sentinel for non-flickering lights (`phase > -100.0` flickers in shaders).
+const STEADY_PHASE: float = -1000.0
+--- Conservative light-disc guard radius (`1.25 * LIGHT_SIZE`, where `LIGHT_SIZE = 0.28`).
+const LIGHT_GUARD: float = 0.35
 
 --- Piece kinds: what an upright tile is, for depth order, lighting and cutaway.
 const WALL_S: integer = 1
@@ -25,67 +40,140 @@ const COLUMN_LEFT: integer = 8
 const COLUMN_RIGHT: integer = 9
 const PROP: integer = 10
 const PILLAR: integer = 11
+-- v2 bevel and custom wall kinds:
+const WALL_NE: integer = 12
+const WALL_NW: integer = 13
+const WALL_SE: integer = 14
+const WALL_SW: integer = 15
+const WALL_CUSTOM: integer = 16
 
-local const KINDS: {string: integer} = {
+local const V1_KINDS: {string: integer} = {
   ["wall-s"] = WALL_S, ["wall-e"] = WALL_E, ["wall-n"] = WALL_N, ["wall-w"] = WALL_W, ["corner-s"] = CORNER_S,
   ["corner-n"] = CORNER_N, ["column-top"] = COLUMN_TOP, ["column-left"] = COLUMN_LEFT,
   ["column-right"] = COLUMN_RIGHT, ["prop"] = PROP, ["pillar"] = PILLAR }
+
+local const V2_KINDS: {string: integer} = {
+  ["wall-s"] = WALL_S, ["wall-e"] = WALL_E, ["wall-n"] = WALL_N, ["wall-w"] = WALL_W, ["corner-s"] = CORNER_S,
+  ["corner-n"] = CORNER_N, ["column-top"] = COLUMN_TOP, ["column-left"] = COLUMN_LEFT,
+  ["column-right"] = COLUMN_RIGHT, ["prop"] = PROP, ["pillar"] = PILLAR, ["wall-ne"] = WALL_NE,
+  ["wall-nw"] = WALL_NW, ["wall-se"] = WALL_SE, ["wall-sw"] = WALL_SW, ["wall-custom"] = WALL_CUSTOM }
 
 --- Door states.
 const OPEN: string = "open"
 const CLOSED: string = "closed"
 const LOCKED: string = "locked"
+const SECRET: string = "secret"
+
+--- Terrain cell kinds (re-exported from `isomap.terrain`).
+const CELL_VOID: integer = terrain.CELL_VOID
+const CELL_FLOOR: integer = terrain.CELL_FLOOR
+const CELL_PROP: integer = terrain.CELL_PROP
+const CELL_WATER: integer = terrain.CELL_WATER
+const CELL_PIT: integer = terrain.CELL_PIT
 
 --- Movement modes: shared policy for landing, stepping, routing, and animation.
-const MOVE_NORMAL: integer = 0
-const MOVE_SEMI_GHOST: integer = 1
-const MOVE_FLY: integer = 2
-const MOVE_JUMP: integer = 3
-const MOVE_BLINK: integer = 4
-const MOVE_UNCONSTRAINED: integer = 5
+const MOVE_NORMAL: integer = terrain.MOVE_NORMAL
+const MOVE_SEMI_GHOST: integer = terrain.MOVE_SEMI_GHOST
+const MOVE_FLY: integer = terrain.MOVE_FLY
+const MOVE_JUMP: integer = terrain.MOVE_JUMP
+const MOVE_BLINK: integer = terrain.MOVE_BLINK
+const MOVE_UNCONSTRAINED: integer = terrain.MOVE_UNCONSTRAINED
+const MOVE_SWIM: integer = terrain.MOVE_SWIM
 
 --- Foundry V14 `CONST.GRID_DIAGONALS` rules.
-const DIAG_EQUIDISTANT: integer = 0
-const DIAG_EXACT: integer = 1
-const DIAG_APPROXIMATE: integer = 2
-const DIAG_RECTILINEAR: integer = 3
-const DIAG_ALTERNATING_1: integer = 4
-const DIAG_ALTERNATING_2: integer = 5
-const DIAG_ILLEGAL: integer = 6
+const DIAG_EQUIDISTANT: integer = terrain.DIAG_EQUIDISTANT
+const DIAG_EXACT: integer = terrain.DIAG_EXACT
+const DIAG_APPROXIMATE: integer = terrain.DIAG_APPROXIMATE
+const DIAG_RECTILINEAR: integer = terrain.DIAG_RECTILINEAR
+const DIAG_ALTERNATING_1: integer = terrain.DIAG_ALTERNATING_1
+const DIAG_ALTERNATING_2: integer = terrain.DIAG_ALTERNATING_2
+const DIAG_ILLEGAL: integer = terrain.DIAG_ILLEGAL
+
+--- Shared immutable visual material for ground flats, upright pieces, and door leaves.
+record Material
+  const alpha: float
+  const r: float
+  const g: float
+  const b: float
+  const emissive: float
+  const additive: boolean
+end
+
+--- Neutral shared material (opaque, untinted, lit, normal blend).
+const DEFAULT_MATERIAL: Material = Material { alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, emissive = 0.0,
+                                              additive = false }
 
 --- A tile image of the bundle: `anchor` is the image pixel on the cell's ground point.
+-- In v2, optional `rect` is `[x, y, w, h]` in source PNG pixels and `flip_x` mirrors the tile;
+-- `slot` is the physical atlas sprite index (initialized to logical index, updated by `tilesheet`).
 record Tile
   const name: string
   const image: string
   const anchor_x: float
   const anchor_y: float
+  const rect: {integer}?
+  const flip_x: boolean
+  slot: integer
 end
 
---- A ground tile (floor, rug): tile index, cell, and how many pixels its layer is raised.
+--- A ground tile (floor, rug, decal, or deck tile): tile index, cell, signed pixel lift, support
+-- band (`1..4`), whether it defines floor support, deck terrain kind, shared material, placement
+-- offset/flip, feature gates, and current active flag.
 record Flat
   const tile: integer
   const x: integer
   const y: integer
   const lift: float
+  const band: integer
+  const floor: boolean
+  const terrain: integer
+  const material: Material
+  const dx: float
+  const dy: float
+  const flip_x: boolean
+  const layer_gate: integer
+  const layer_invert: boolean
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
 end
 
---- An upright tile: a wall piece, a column, a prop or a door leaf.
+--- An upright tile: a wall piece, bevel, column, prop, pillar, or door leaf.
+-- `span` and `sort_line`, when non-nil, hold 4 floats `[ax, ay, bx, by]` in final ground-space
+-- coordinates with `(dx, dy)` already applied. `light_offset`, when non-nil, holds `[ox, oy]`
+-- in cells (`[0, 0]` is distinct from `nil`). `alpha` is reserved for cutaway animation.
 record Piece
   --- Tile index now (a door's changes with its state).
   tile: integer
   const kind: integer
   const x: integer
   const y: integer
-  --- Depth order: pieces draw in increasing depth (x + y of what they stand on).
+  --- Depth order: pieces draw in increasing depth within their band.
   const depth: float
   --- Fades when it hides a controlled token.
   const cutaway: boolean
   const lift: float
   --- Cutaway opacity now (animated).
   alpha: float
+  const band: integer
+  const material: Material
+  const dx: float
+  const dy: float
+  const flip_x: boolean
+  const span: {float}?
+  const sort_line: {float}?
+  const light_offset: {float}?
+  const two_sided: boolean
+  const foot_w: integer
+  const foot_h: integer
+  const layer_gate: integer
+  const layer_invert: boolean
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
 end
 
---- A light source: a flame `height` pixels above ground point (x, y).
+--- A light source: a flame `height` pixels above `(x, y)` on `band` at signed pixel `lift`.
 record Light
   const x: float
   const y: float
@@ -96,62 +184,194 @@ record Light
   --- Reach in cells.
   const radius: float
   const phase: float
+  const lift: float
+  const band: integer
+  const flicker: boolean
+  const halo: boolean
+  const halo_radius: float
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
+  --- Map `light_revision` at which this light was last dirtied (initialized to 1).
+  dirty_revision: integer
 end
 
---- A door: the wall segment (ax, ay)-(bx, by) it closes, and its piece.
+--- A door: the wall segment `(ax, ay)-(bx, by)` it closes, its blockers, and its leaf piece.
 record Door
   const id: string
   const x: integer
   const y: integer
-  --- State in the bundle, and now.
+  --- State in the bundle, and now (`OPEN`, `CLOSED`, `LOCKED`, or v2 `SECRET`).
   const initial: string
   state: string
   const ax: float
   const ay: float
   const bx: float
   const by: float
-  local const open_tile: integer
-  local const closed_tile: integer
-  local const piece: Piece
+  const lift: float
+  const band: integer
+  const block_move: boolean
+  const block_sight: boolean
+  const open_tile: integer
+  const closed_tile: integer
+  const piece: Piece
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
+end
+
+--- Whether this door currently blocks movement: inactive or open never blocks; unrevealed active
+-- `SECRET` always blocks regardless of authored `block_move`; revealed closed/locked uses `block_move`.
+function Door:blocks_move(): boolean
+  if not self.active or self.state == OPEN then return false end
+  if self.state == SECRET then return true end
+  return self.block_move
+end
+
+--- Whether this door currently blocks sight: inactive or open never blocks; unrevealed active
+-- `SECRET` always blocks regardless of authored `block_sight`; revealed closed/locked uses `block_sight`.
+function Door:blocks_sight(): boolean
+  if not self.active or self.state == OPEN then return false end
+  if self.state == SECRET then return true end
+  return self.block_sight
+end
+
+--- A toggleable v2 map feature.
+record Feature
+  const id: string
+  const label: string
+  const initial: boolean
+  const gm_only: boolean
+  active: boolean
+end
+
+--- An explicit bidirectional v2 vertical/stair link between same-XY or cardinal-neighbor supports.
+record Link
+  const fx: integer
+  const fy: integer
+  const fband: integer
+  const tx: integer
+  const ty: integer
+  const tband: integer
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
+end
+
+--- An active support at cell `(cx, cy)` on `band`.
+record Surface
+  const band: integer
+  const lift: float
+  const terrain: integer
+end
+
+--- A band-aware route returned by `Map:route_surface`.
+-- `xy` holds `2 * n` floats (ground centers excluding start), `bands` holds `n` band indices
+-- (`1..band_count`), `lifts` holds `n` signed lifts in iso pixels, and `cost` is internal A* cost.
+record Route
+  const xy: {float}
+  const bands: {integer}
+  const lifts: {float}
+  const cost: integer
+end
+
+local record Wall
+  const ax: float
+  const ay: float
+  const bx: float
+  const by: float
+  const sight: boolean
+  const move: integer
+  const band: integer
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
+end
+
+local record CellOverride
+  const x: integer
+  const y: integer
+  const band: integer
+  const terrain: integer
+  const gate: integer
+  const gate_invert: boolean
+  active: boolean
 end
 
 --- The whole map.
 record Map
+  const version: integer
   const name: string
   const cols: integer
   const rows: integer
   --- Half the size of a cell's diamond, in tile image pixels.
   const half_w: float
   const half_h: float
+  --- Automatic step-height limit in cells (ignored in v1).
+  const max_step: float
+  --- Number of authored bands (`1` for v1/unstacked maps, `2..4` with passUnder decks).
+  const band_count: integer
+  --- Band names in authored vertical order (`band_names[1] == "base"`).
+  const band_names: const {string}
   const tiles: const {Tile}
-  --- Ground tiles in drawing order.
+  --- Ground tiles in drawing order (v1: file order; v2: band, structural-then-decal, ascending z).
   const flats: const {Flat}
-  --- Upright tiles in depth order (door leaves included).
+  --- Upright tiles in drawing order (v1: depth order; v2: band, depth order).
   const pieces: const {Piece}
   const lights: const {Light}
   const doors: const {Door}
-  -- Walls as x1, y1, x2, y2 quadruples: those that block sight, those that block movement.
-  local const sight_walls: {float}
-  local const move_walls: {float}
-  -- Per cell: 0 void, 1 floor, 2 floor nobody can stand on.
+  const features: const {Feature}
+  const links: const {Link}
+  --- Distinct signed active lifts across all active supports, highest first (updated in place).
+  const lift_levels: {float}
+  --- Precomputed inclusive ranges in `flats` and `pieces` per band (`first > last` if empty).
+  const flat_band_first: const {integer}
+  const flat_band_last: const {integer}
+  const piece_band_first: const {integer}
+  const piece_band_last: const {integer}
+  --- Changes whenever doors, features, active tiles, or lights change.
+  revision: integer
+  --- Changes whenever active supports, lifts, terrain, or active links change.
+  support_revision: integer
+  --- Changes whenever actual sight-blocking geometry (active sight walls/doors) changes.
+  sight_revision: integer
+  --- Changes whenever any light toggles active or intersects a changed sight blocker.
+  light_revision: integer
+  --- Whether at least one active light flickers.
+  has_flicker: boolean
+  -- Internal source definitions and indexes.
+  local const band_index: {string: integer}
+  local const walls: {Wall}
+  local const base_cells: {integer}
+  local const cell_overrides: {CellOverride}
+  -- Per `(band, cell)` active support tables (size `band_count * cols * rows`).
+  local const surf_present: {boolean}
+  local const surf_terrain: {integer}
+  local const surf_lift: {float}
+  local const base_has_tile: {boolean}
+  local const band_lifts: {{float}}
+  local const band_active_flags: {boolean}
+  -- Active base cell terrain & v1 top-lift cache (size `cols * rows`).
   local const cells: {integer}
-  -- Per cell: the lift of its topmost ground tile, -1 for none; and the distinct lifts, highest
-  -- first.
   local const lifts: {float}
-  local const lift_levels: {float}
-  -- Per cell, the steps from it that cross a wall or a closed door, as bits: 1 to (x + 1, y),
-  -- 2 to (x, y + 1), 4 to (x + 1, y + 1), 8 to (x + 1, y - 1).
-  local const blocked: {integer}
+  -- Per `(band, cell)` step blocker bitsets: 1 E, 2 S, 4 SE, 8 NE.
+  local const blocked_full: {integer}
+  local const blocked_walk: {integer}
+  local move_revision: integer
   local blocked_revision: integer
   local sight_cache: {float}
-  local sight_revision: integer
+  local sight_cache_revision: integer
+  -- Active link adjacency CSR (only allocated when `#links > 0`).
+  local const link_first: {integer}
+  local const link_dst_cell: {integer}
+  local const link_dst_band: {integer}
+  local has_active_links: boolean
+  -- Reusable scratch for changed sight segments during `apply_state`.
+  local const dirty_segs: {float}
   -- Whether a step may be diagonal and the active Foundry V14 `GRID_DIAGONALS` rule.
   local diagonals: boolean
   local diagonal_rule: integer
-  --- Changes whenever a door changes state.
-  revision: integer
-  -- Route search scratch (sized lazily to `2 * cols * rows` for 2-parity A*): a state is open
-  -- when `visit[s] == stamp` and settled when `closed[s] == stamp`.
+  -- Route search scratch (sized lazily to `band_count * cols * rows * 2`).
   local const previous: {integer}
   local const visit: {integer}
   local const closed: {integer}
@@ -159,6 +379,17 @@ record Map
   local stamp: integer
   local const heap_state: {integer}
   local const heap_pri: {integer}
+  -- Scalar last-exhaustion memo for unreachable A* searches (invalidated when `stamp` advances
+  -- or any key component changes; zero extra O(grid) storage).
+  local exhaust_stamp: integer
+  local exhaust_start: integer
+  local exhaust_w: integer
+  local exhaust_h: integer
+  local exhaust_mode: integer
+  local exhaust_swim: boolean
+  local exhaust_diag: boolean
+  local exhaust_rule: integer
+  local exhaust_rev: integer
 end
 
 -- The eight neighbor steps: straight ones first.
@@ -166,6 +397,9 @@ local const STEP_X: const {integer} = { 1, -1, 0, 0, 1, 1, -1, -1 }
 local const STEP_Y: const {integer} = { 0, 0, 1, -1, 1, -1, 1, -1 }
 
 local const PREFIX: string = "isomap.model"
+local const MAX_COORD: float = 1.0e6
+local const MAX_RECT_DIM: integer = 1000000
+local const ELEV_EPS: float = 1.0e-4
 
 local function fail(message: string)
   raise "isomap.model: " .. message
@@ -193,16 +427,66 @@ local function text(v: value, what: string): string
   return jsonutil.text(v, PREFIX, what)
 end
 
--- (A missing value is `nil`, and `nil is boolean` holds: test for it first.)
+-- (In Titan, `v is boolean` holds for any `value` via truthiness; test exact `== true` / `== false`.)
 local function flag(v: value, default: boolean): boolean
-  if v ~= nil and v is boolean then return v as boolean end
+  if v == true then return true end
+  if v == false then return false end
   return default
+end
+
+local function strict_bool(v: value, what: string): boolean
+  if v == true then return true end
+  if v == false then return false end
+  fail(what .. " must be a boolean")
+  return false
+end
+
+local function opt_bool(v: value, default: boolean, what: string): boolean
+  if v == nil then return default end
+  return strict_bool(v, what)
+end
+
+local function strict_finite(v: value, what: string): float
+  const n = number(v, what)
+  if not geom.is_finite(n) or math.abs(n) > MAX_COORD then fail(what .. " must be a finite number in range") end
+  return n
+end
+
+local function opt_finite(v: value, default: float, what: string): float
+  if v == nil then return default end
+  return strict_finite(v, what)
+end
+
+local function strict_unit(v: value, what: string): float
+  const n = strict_finite(v, what)
+  if n < 0.0 or n > 1.0 then fail(what .. " must be between 0 and 1") end
+  return n
 end
 
 local function point(v: value, what: string): (float, float)
   const p = list(v, what)
   if #p ~= 2 then fail(what .. " must be [x, y]") end
   return number(p[1], what), number(p[2], what)
+end
+
+local function strict_point(v: value, what: string): (float, float)
+  const p = list(v, what)
+  if #p ~= 2 then fail(what .. " must be [x, y]") end
+  return strict_finite(p[1], what .. "[1]"), strict_finite(p[2], what .. "[2]")
+end
+
+local function opt_offset(v: value, what: string): (float, float)
+  if v == nil then return 0.0, 0.0 end
+  return strict_point(v, what)
+end
+
+local function strict_segment(v: value, what: string): (float, float, float, float)
+  const seg = list(v, what)
+  if #seg ~= 2 then fail(what .. " must be [[ax, ay], [bx, by]]") end
+  const ax, ay = strict_point(seg[1], what .. "[1]")
+  const bx, by = strict_point(seg[2], what .. "[2]")
+  if geom.is_degenerate(ax, ay, bx, by) then fail(what .. " endpoints must not coincide") end
+  return ax, ay, bx, by
 end
 
 local function push4(a: {float}, x1: float, y1: float, x2: float, y2: float)
@@ -213,17 +497,72 @@ local function push4(a: {float}, x1: float, y1: float, x2: float, y2: float)
   a[n + 4] = y2
 end
 
+local function gate_active(features: const {Feature}, gate: integer, invert: boolean): boolean
+  if gate == 0 then return true end
+  return features[gate].active ~= invert
+end
+
+local function material_matches(a: Material, alpha: float, r: float, g: float, b: float, emissive: float,
+                                additive: boolean): boolean
+  return a.alpha == alpha and a.r == r and a.g == g and a.b == b and a.emissive == emissive
+     and a.additive == additive
+end
+
+-- Parses optional v2 material fields on `obj`, inheriting from `base`. Rejects `unlit` + `emissive`
+-- on the same JSON object, and shares `base` or `DEFAULT_MATERIAL` whenever possible.
+local function parse_material(obj: {string: value}, base: Material, what: string): Material
+  const uv = obj["unlit"]
+  const ev = obj["emissive"]
+  const bv = obj["blend"]
+  const av = obj["alpha"]
+  const tv = obj["tint"]
+  if uv == nil and ev == nil and bv == nil and av == nil and tv == nil then return base end
+  if uv ~= nil and ev ~= nil then fail(what .. " cannot specify both \"unlit\" and \"emissive\"") end
+  local emissive = base.emissive
+  if uv ~= nil then
+    emissive = strict_bool(uv, what .. ".unlit") and 1.0 or 0.0
+  elseif ev ~= nil then
+    emissive = strict_unit(ev, what .. ".emissive")
+  end
+  local additive = base.additive
+  if bv ~= nil then
+    const bs = text(bv, what .. ".blend")
+    if bs == "normal" then
+      additive = false
+    elseif bs == "additive" then
+      additive = true
+    else
+      fail(what .. ".blend must be \"normal\" or \"additive\"")
+    end
+  end
+  local alpha = base.alpha
+  if av ~= nil then alpha = strict_unit(av, what .. ".alpha") end
+  local r, g, b = base.r, base.g, base.b
+  if tv ~= nil then
+    const t = list(tv, what .. ".tint")
+    if #t ~= 3 then fail(what .. ".tint must be [r, g, b]") end
+    r = strict_unit(t[1], what .. ".tint[1]")
+    g = strict_unit(t[2], what .. ".tint[2]")
+    b = strict_unit(t[3], what .. ".tint[3]")
+  end
+  if material_matches(base, alpha, r, g, b, emissive, additive) then return base end
+  if material_matches(DEFAULT_MATERIAL, alpha, r, g, b, emissive, additive) then return DEFAULT_MATERIAL end
+  return Material { alpha = alpha, r = r, g = g, b = b, emissive = emissive, additive = additive }
+end
+
 -- Parsing -------------------------------------------------------------------------------------
 
--- What the sections parsed so far tell the later ones.
 local record Parser
+  const version: integer
   const cols: integer
   const rows: integer
   const half_h: float
   const tile_index: {string: integer}
+  const feature_index: {string: integer}
+  const band_names: {string}
+  const band_index: {string: integer}
 end
 
--- The tile named by `v`.
 local function Parser:tile_of(v: value, what: string): integer
   const name = text(v, what)
   const i? = self.tile_index[name]
@@ -231,7 +570,6 @@ local function Parser:tile_of(v: value, what: string): integer
   return i or 0
 end
 
--- The cell (x, y) of object `t`, inside the grid.
 local function Parser:cell(t: {string: value}, what: string): (integer, integer)
   const xv, yv = t["x"], t["y"]
   local x, y = 0, 0
@@ -241,12 +579,34 @@ local function Parser:cell(t: {string: value}, what: string): (integer, integer)
   return x, y
 end
 
--- Tiles, in name order so that indices are stable.
-local function parse_tiles(doc: {string: value}): ({Tile}, {string: integer})
-  const tile_defs = object(doc["tiles"], "tiles")
-  const names: {string} = {}
-  for name, _ in iteration.pairs(tile_defs) do names[#names + 1] = name end
-  -- Insertion sort by name (tile sets are small).
+local function Parser:parse_gate(obj: {string: value}, what: string): (integer, boolean)
+  const fv = obj["feature"]
+  const iv = obj["invertFeature"]
+  if fv == nil then
+    if iv ~= nil then fail(what .. ".invertFeature requires \"feature\"") end
+    return 0, false
+  end
+  const fname = text(fv, what .. ".feature")
+  const idx? = self.feature_index[fname]
+  if idx == nil then fail(what .. ".feature references unknown feature '" .. fname .. "'") end
+  const inv = opt_bool(iv, false, what .. ".invertFeature")
+  return idx or 0, inv
+end
+
+local function Parser:band_req(v: value, what: string): integer
+  const name = text(v, what)
+  const b? = self.band_index[name]
+  if b == nil then fail(what .. " references unknown surface '" .. name .. "'") end
+  return b or 1
+end
+
+local function Parser:opt_band(v: value, default: integer, what: string): integer
+  if v == nil then return default end
+  return self:band_req(v, what)
+end
+
+-- Sorts strings in place (insertion sort; tile and feature catalogs are small).
+local function sort_strings(names: {string})
   for i = 2, #names do
     const v = names[i]
     local j = i
@@ -256,19 +616,81 @@ local function parse_tiles(doc: {string: value}): ({Tile}, {string: integer})
     end
     names[j] = v
   end
+end
+
+local function parse_features(doc: {string: value}, v2: boolean): ({Feature}, {string: integer})
+  const features: {Feature} = {}
+  const feature_index: {string: integer} = {}
+  if not v2 or doc["features"] == nil then return features, feature_index end
+  const defs = object(doc["features"], "features")
+  const names: {string} = {}
+  for id, _ in iteration.pairs(defs) do names[#names + 1] = id end
+  sort_strings(names)
+  for i = 1, #names do
+    const id = names[i]
+    const what = "features." .. id
+    if not geom.is_safe_id(id) then fail(what .. ": invalid feature id") end
+    const def = object(defs[id], what)
+    const active = opt_bool(def["active"], true, what .. ".active")
+    const gm_only = opt_bool(def["gmOnly"], true, what .. ".gmOnly")
+    local label = id
+    const lv = def["label"]
+    if lv ~= nil then
+      const s = text(lv, what .. ".label")
+      if #s > 0 then label = s end
+    end
+    features[i] = Feature { id = id, label = label, initial = active, gm_only = gm_only, active = active }
+    feature_index[id] = i
+  end
+  return features, feature_index
+end
+
+-- Tiles, in name order so that indices are stable.
+local function parse_tiles(doc: {string: value}, v2: boolean): ({Tile}, {string: integer})
+  const tile_defs = object(doc["tiles"], "tiles")
+  const names: {string} = {}
+  for name, _ in iteration.pairs(tile_defs) do names[#names + 1] = name end
+  sort_strings(names)
   const tiles: {Tile} = {}
   const tile_index: {string: integer} = {}
   for i = 1, #names do
     const what = "tiles." .. names[i]
     const def = object(tile_defs[names[i]], what)
-    const ax, ay = point(def["anchor"], what .. ".anchor")
-    tiles[i] = Tile { name = names[i], image = text(def["image"], what .. ".image"), anchor_x = ax, anchor_y = ay }
+    const img = text(def["image"], what .. ".image")
+    if v2 and #img == 0 then fail(what .. ".image must not be empty") end
+    local ax, ay = 0.0, 0.0
+    if v2 then
+      ax, ay = strict_point(def["anchor"], what .. ".anchor")
+    else
+      ax, ay = point(def["anchor"], what .. ".anchor")
+    end
+    local rect: {integer}? = nil
+    local flip_x = false
+    if v2 then
+      const rv = def["rect"]
+      if rv ~= nil then
+        const rl = list(rv, what .. ".rect")
+        if #rl ~= 4 then fail(what .. ".rect must be [x, y, w, h]") end
+        const rx = whole(rl[1], what .. ".rect[1]")
+        const ry = whole(rl[2], what .. ".rect[2]")
+        const rw = whole(rl[3], what .. ".rect[3]")
+        const rh = whole(rl[4], what .. ".rect[4]")
+        if rx < 0 or ry < 0 or rw < 1 or rh < 1
+           or rx > MAX_RECT_DIM or ry > MAX_RECT_DIM or rw > MAX_RECT_DIM or rh > MAX_RECT_DIM then
+          fail(what .. ".rect has invalid coordinates or size")
+        end
+        rect = { rx, ry, rw, rh }
+      end
+      flip_x = opt_bool(def["flipX"], false, what .. ".flipX")
+    end
+    tiles[i] = Tile { name = names[i], image = img, anchor_x = ax, anchor_y = ay, rect = rect, flip_x = flip_x,
+                      slot = i }
     tile_index[names[i]] = i
   end
   return tiles, tile_index
 end
 
-local function parse_cells(doc: {string: value}, cols: integer, rows: integer): {integer}
+local function parse_cells(doc: {string: value}, cols: integer, rows: integer, v2: boolean): {integer}
   const cells: {integer} = {}
   const row_list = list(doc["cells"], "cells")
   if #row_list ~= rows then fail("\"cells\" must have one string per row") end
@@ -276,121 +698,908 @@ local function parse_cells(doc: {string: value}, cols: integer, rows: integer): 
     const row = text(row_list[y + 1], "cells[" .. y .. "]")
     if #row ~= cols then fail("cells[" .. y .. "] must have one character per column") end
     for x = 0, cols - 1 do
-      const c = strings.byte(row, x + 1) or 46
-      local kind = 0
-      if c == 35 then kind = 1 elseif c == 120 then kind = 2 end -- '#', 'x'
+      const b = strings.byte(row, x + 1) or 46
+      const kind, ok = terrain.parse_cell_byte(b, v2)
+      if not ok then
+        fail("cells[" .. y .. "][" .. x .. "] has unsupported terrain character '" .. strings.sub(row, x + 1, x + 1)
+             .. "'")
+      end
       cells[y * cols + x + 1] = kind
     end
   end
   return cells
 end
 
-local function parse_layers(p: Parser, doc: {string: value}, flats: {Flat}, pieces: {Piece})
+-- Pre-scans v2 layers to register named passUnder deck bands in authored vertical order (lower
+-- deck first, never by name or feature state). Band 1 is always "base".
+local function collect_bands(doc: {string: value}, v2: boolean): ({string}, {string: integer})
+  const band_names: {string} = { "base" }
+  const band_index: {string: integer} = { ["base"] = 1 }
+  if not v2 then return band_names, band_index end
+  const layers = list(doc["layers"], "layers")
+  for li = 1, #layers do
+    const what = "layers[" .. li .. "]"
+    const layer = object(layers[li], what)
+    const kind = text(layer["kind"], what .. ".kind")
+    if kind == "ground" then
+      const pass_under = opt_bool(layer["passUnder"], false, what .. ".passUnder")
+      if pass_under then
+        const layer_floor = opt_bool(layer["floor"], true, what .. ".floor")
+        const sname = (layer["surface"] ~= nil) and text(layer["surface"], what .. ".surface") or "deck"
+        if not geom.is_safe_id(sname) then fail(what .. ".surface: invalid surface name '" .. sname .. "'") end
+        if sname == "base" then fail(what .. ".surface: passUnder ground layer cannot use reserved surface 'base'") end
+        local defines_any = layer_floor
+        if not defines_any then
+          const tlist = list(layer["tiles"], what .. ".tiles")
+          for ti = 1, #tlist do
+            const t = object(tlist[ti], what .. ".tiles[" .. ti .. "]")
+            if opt_bool(t["floor"], false, what .. ".tiles[" .. ti .. "].floor") then
+              defines_any = true
+              break
+            end
+          end
+        end
+        if defines_any and band_index[sname] == nil then
+          if #band_names >= MAX_BANDS then
+            fail(what .. ": at most " .. MAX_BANDS .. " surface bands (including 'base') are supported")
+          end
+          const idx = #band_names + 1
+          band_names[idx] = sname
+          band_index[sname] = idx
+        end
+      end
+    end
+  end
+  return band_names, band_index
+end
+
+local function parse_layers_v1(p: Parser, doc: {string: value}, flats: {Flat}, pieces: {Piece})
   const layers = list(doc["layers"], "layers")
   for li = 1, #layers do
     const layer = object(layers[li], "layers[" .. li .. "]")
     const kind = text(layer["kind"], "layers[" .. li .. "].kind")
     const lift = jsonutil.number_or(layer["elevation"], 0.0) * p.half_h * 2.0
     const ground = kind == "ground"
-    if not ground and kind ~= "upright" then fail("layers[" .. li .. "] has kind '" .. kind .. "' (ground or upright)") end
+    if not ground and kind ~= "upright" then
+      fail("layers[" .. li .. "] has kind '" .. kind .. "' (ground or upright)")
+    end
     const tiles = list(layer["tiles"], "layers[" .. li .. "].tiles")
     for ti = 1, #tiles do
       const tv = tiles[ti]
       local t: {string: value} = {}
-      if tv is {string: value} then t = tv as {string: value} else t = object(tv, "layers[" .. li .. "].tiles[" .. ti .. "]") end
+      if tv is {string: value} then
+        t = tv as {string: value}
+      else
+        t = object(tv, "layers[" .. li .. "].tiles[" .. ti .. "]")
+      end
       const tile_v = t["tile"]
       local tile = 0
       if tile_v is string then
         const i? = p.tile_index[tile_v as string]
         if i ~= nil then tile = i end
       end
-      local what = ""
       if tile == 0 then
-        what = "layers[" .. li .. "].tiles[" .. ti .. "]"
+        const what = "layers[" .. li .. "].tiles[" .. ti .. "]"
         tile = p:tile_of(tile_v, what .. ".tile")
       end
       const x, y = p:cell(t, "layers[" .. li .. "].tiles[" .. ti .. "]")
       if ground then
-        flats[#flats + 1] = Flat { tile = tile, x = x, y = y, lift = lift }
+        flats[#flats + 1] = Flat { tile = tile, x = x, y = y, lift = lift, band = 1, floor = true, terrain = 0,
+                                   material = DEFAULT_MATERIAL, dx = 0.0, dy = 0.0, flip_x = false, layer_gate = 0,
+                                   layer_invert = false, gate = 0, gate_invert = false, active = true }
       else
         const kv = t["kind"]
         local k: integer? = nil
-        if kv is string then k = KINDS[kv as string] end
+        if kv is string then k = V1_KINDS[kv as string] end
         if k == nil then fail("layers[" .. li .. "].tiles[" .. ti .. "] has an unknown kind") end
         pieces[#pieces + 1] = Piece { tile = tile, kind = k or PROP, x = x, y = y,
                                       depth = jsonutil.number_or(t["depth"], (x + y) * 1.0),
-                                      cutaway = flag(t["cutaway"], false), lift = lift, alpha = 1.0 }
+                                      cutaway = flag(t["cutaway"], false), lift = lift, alpha = 1.0, band = 1,
+                                      material = DEFAULT_MATERIAL, dx = 0.0, dy = 0.0, flip_x = false, span = nil,
+                                      sort_line = nil, light_offset = nil, two_sided = false, foot_w = 1, foot_h = 1,
+                                      layer_gate = 0, layer_invert = false, gate = 0, gate_invert = false,
+                                      active = true }
       end
     end
   end
 end
 
-local function parse_walls(doc: {string: value}): ({float}, {float})
-  const sight_walls: {float} = {}
-  const move_walls: {float} = {}
+local function parse_ground_layer_v2(p: Parser, layer: {string: value}, what: string, flats: {Flat})
+  const layer_lift = opt_finite(layer["elevation"], 0.0, what .. ".elevation") * p.half_h * 2.0
+  const pass_under = opt_bool(layer["passUnder"], false, what .. ".passUnder")
+  const layer_floor = opt_bool(layer["floor"], true, what .. ".floor")
+  const layer_mat = parse_material(layer, DEFAULT_MATERIAL, what)
+  const layer_gate, layer_invert = p:parse_gate(layer, what)
+  local band = 1
+  if pass_under then
+    const sname = (layer["surface"] ~= nil) and text(layer["surface"], what .. ".surface") or "deck"
+    const b? = p.band_index[sname]
+    if b == nil then fail(what .. ".surface references unknown surface '" .. sname .. "'") end
+    band = b or 1
+  elseif layer["surface"] ~= nil then
+    const sname = text(layer["surface"], what .. ".surface")
+    if sname == "base" then
+      band = 1
+    else
+      if layer_floor then
+        fail(what .. ": non-passUnder floor layer cannot target deck surface '" .. sname
+             .. "' (set passUnder: true or floor: false)")
+      end
+      const b? = p.band_index[sname]
+      if b == nil then fail(what .. ".surface references unknown surface '" .. sname .. "'") end
+      band = b or 1
+    end
+  end
+  local layer_terrain = (band >= 2) and CELL_FLOOR or 0
+  if layer["terrain"] ~= nil then
+    if band == 1 then fail(what .. ".terrain is only valid on passUnder deck layers") end
+    const tk, ok = terrain.parse_terrain_string(text(layer["terrain"], what .. ".terrain"), false)
+    if not ok then fail(what .. ".terrain must be '#', 'x', '~', or '_'") end
+    layer_terrain = tk
+  end
+  const tiles = list(layer["tiles"], what .. ".tiles")
+  for ti = 1, #tiles do
+    const t_what = what .. ".tiles[" .. ti .. "]"
+    const t = object(tiles[ti], t_what)
+    const tile = p:tile_of(t["tile"], t_what .. ".tile")
+    const x, y = p:cell(t, t_what)
+    const t_lift = (t["elevation"] ~= nil) and (strict_finite(t["elevation"], t_what .. ".elevation") * p.half_h * 2.0)
+                   or layer_lift
+    const t_floor = opt_bool(t["floor"], layer_floor, t_what .. ".floor")
+    if not pass_under and band >= 2 and t_floor then
+      fail(t_what .. ": floor: true on deck surface requires passUnder: true on the layer")
+    end
+    local t_terrain = (band >= 2 and t_floor) and layer_terrain or 0
+    if t["terrain"] ~= nil then
+      if band == 1 or not t_floor then
+        fail(t_what .. ".terrain is only valid on deck support placements")
+      end
+      const tk, ok = terrain.parse_terrain_string(text(t["terrain"], t_what .. ".terrain"), false)
+      if not ok then fail(t_what .. ".terrain must be '#', 'x', '~', or '_'") end
+      t_terrain = tk
+    end
+    const t_dx, t_dy = opt_offset(t["offset"], t_what .. ".offset")
+    const t_flip = opt_bool(t["flipX"], false, t_what .. ".flipX")
+    const t_mat = parse_material(t, layer_mat, t_what)
+    const t_gate, t_invert = p:parse_gate(t, t_what)
+    flats[#flats + 1] = Flat { tile = tile, x = x, y = y, lift = t_lift, band = band, floor = t_floor,
+                               terrain = t_terrain, material = t_mat, dx = t_dx, dy = t_dy, flip_x = t_flip,
+                               layer_gate = layer_gate, layer_invert = layer_invert, gate = t_gate,
+                               gate_invert = t_invert, active = true }
+  end
+end
+
+local function parse_upright_layer_v2(p: Parser, layer: {string: value}, what: string, pieces: {Piece})
+  const layer_lift = opt_finite(layer["elevation"], 0.0, what .. ".elevation") * p.half_h * 2.0
+  const layer_band = p:opt_band(layer["surface"], 1, what .. ".surface")
+  const layer_mat = parse_material(layer, DEFAULT_MATERIAL, what)
+  const layer_gate, layer_invert = p:parse_gate(layer, what)
+  const tiles = list(layer["tiles"], what .. ".tiles")
+  for ti = 1, #tiles do
+    const t_what = what .. ".tiles[" .. ti .. "]"
+    const t = object(tiles[ti], t_what)
+    const tile = p:tile_of(t["tile"], t_what .. ".tile")
+    const x, y = p:cell(t, t_what)
+    const k? = V2_KINDS[text(t["kind"], t_what .. ".kind")]
+    if k == nil then fail(t_what .. " has an unknown kind") end
+    const kind = k or PROP
+    const t_lift = (t["elevation"] ~= nil) and (strict_finite(t["elevation"], t_what .. ".elevation") * p.half_h * 2.0)
+                   or layer_lift
+    const t_band = p:opt_band(t["surface"], layer_band, t_what .. ".surface")
+    const t_dx, t_dy = opt_offset(t["offset"], t_what .. ".offset")
+    const t_flip = opt_bool(t["flipX"], false, t_what .. ".flipX")
+    const t_mat = parse_material(t, layer_mat, t_what)
+    const t_gate, t_invert = p:parse_gate(t, t_what)
+    const t_cutaway = opt_bool(t["cutaway"], false, t_what .. ".cutaway")
+    const t_two_sided = opt_bool(t["twoSided"], false, t_what .. ".twoSided")
+    local span: {float}? = nil
+    if t["span"] ~= nil then
+      const ax, ay, bx, by = strict_segment(t["span"], t_what .. ".span")
+      span = { ax + t_dx, ay + t_dy, bx + t_dx, by + t_dy }
+    elseif kind == WALL_CUSTOM then
+      fail(t_what .. " with kind 'wall-custom' requires \"span\"")
+    elseif kind == WALL_NE or kind == WALL_NW or kind == WALL_SE or kind == WALL_SW then
+      const ax, ay, bx, by = geom.bevel_span(kind, x * 1.0 + t_dx, y * 1.0 + t_dy)
+      span = { ax, ay, bx, by }
+    end
+    local sort_line: {float}? = nil
+    if t["sortLine"] ~= nil then
+      const ax, ay, bx, by = strict_segment(t["sortLine"], t_what .. ".sortLine")
+      sort_line = { ax + t_dx, ay + t_dy, bx + t_dx, by + t_dy }
+    end
+    local light_offset: {float}? = nil
+    if t["lightOffset"] ~= nil then
+      const ox, oy = strict_point(t["lightOffset"], t_what .. ".lightOffset")
+      light_offset = { ox, oy }
+    end
+    local foot_w, foot_h = 1, 1
+    if t["footprint"] ~= nil then
+      if kind ~= PROP and kind ~= PILLAR then
+        fail(t_what .. ".footprint is only valid on 'prop' or 'pillar'")
+      end
+      const fp = list(t["footprint"], t_what .. ".footprint")
+      if #fp ~= 2 then fail(t_what .. ".footprint must be [w, h]") end
+      foot_w = whole(fp[1], t_what .. ".footprint[1]")
+      foot_h = whole(fp[2], t_what .. ".footprint[2]")
+      if foot_w < 1 or foot_h < 1 or foot_w > p.cols - x or foot_h > p.rows - y then
+        fail(t_what .. ".footprint exceeds map grid bounds")
+      end
+    end
+    local depth = (x + y) * 1.0 + t_dx + t_dy
+    if t["depth"] ~= nil then
+      depth = strict_finite(t["depth"], t_what .. ".depth")
+    elseif span ~= nil then
+      depth = (span[1] + span[3] + span[2] + span[4]) * 0.5
+    elseif foot_w > 1 or foot_h > 1 then
+      depth = (x + (foot_w - 1) * 0.5) + (y + (foot_h - 1) * 0.5) + t_dx + t_dy
+    end
+    pieces[#pieces + 1] = Piece { tile = tile, kind = kind, x = x, y = y, depth = depth, cutaway = t_cutaway,
+                                  lift = t_lift, alpha = 1.0, band = t_band, material = t_mat, dx = t_dx, dy = t_dy,
+                                  flip_x = t_flip, span = span, sort_line = sort_line, light_offset = light_offset,
+                                  two_sided = t_two_sided, foot_w = foot_w, foot_h = foot_h, layer_gate = layer_gate,
+                                  layer_invert = layer_invert, gate = t_gate, gate_invert = t_invert, active = true }
+  end
+end
+
+local function parse_layers_v2(p: Parser, doc: {string: value}, flats: {Flat}, pieces: {Piece})
+  const layers = list(doc["layers"], "layers")
+  for li = 1, #layers do
+    const what = "layers[" .. li .. "]"
+    const layer = object(layers[li], what)
+    const kind = text(layer["kind"], what .. ".kind")
+    if kind == "ground" then
+      parse_ground_layer_v2(p, layer, what, flats)
+    elseif kind == "upright" then
+      parse_upright_layer_v2(p, layer, what, pieces)
+    else
+      fail(what .. " has kind '" .. kind .. "' (ground or upright)")
+    end
+  end
+end
+
+local function parse_walls(p: Parser, doc: {string: value}): {Wall}
+  const walls_out: {Wall} = {}
   const walls = list(doc["walls"], "walls")
+  const v2 = p.version >= 2
   for wi = 1, #walls do
     const what = "walls[" .. wi .. "]"
     const w = object(walls[wi], what)
-    const ax, ay = point(w["a"], what .. ".a")
-    const bx, by = point(w["b"], what .. ".b")
-    if flag(w["sight"], true) then push4(sight_walls, ax, ay, bx, by) end
-    if flag(w["move"], true) then push4(move_walls, ax, ay, bx, by) end
+    local ax, ay, bx, by = 0.0, 0.0, 0.0, 0.0
+    if v2 then
+      ax, ay = strict_point(w["a"], what .. ".a")
+      bx, by = strict_point(w["b"], what .. ".b")
+      if geom.is_degenerate(ax, ay, bx, by) then fail(what .. " endpoints must not coincide") end
+    else
+      ax, ay = point(w["a"], what .. ".a")
+      bx, by = point(w["b"], what .. ".b")
+    end
+    local sight = true
+    if v2 then
+      sight = opt_bool(w["sight"], true, what .. ".sight")
+    else
+      sight = flag(w["sight"], true)
+    end
+    local move = terrain.WALL_MOVE_ALL
+    if v2 then
+      const mv = w["move"]
+      if mv == nil then
+        move = terrain.WALL_MOVE_ALL
+      elseif mv == true then
+        move = terrain.WALL_MOVE_ALL
+      elseif mv == false then
+        move = terrain.WALL_MOVE_NONE
+      elseif mv == "walk" then
+        move = terrain.WALL_MOVE_WALK
+      else
+        fail(what .. ".move must be a boolean or \"walk\"")
+      end
+    else
+      move = flag(w["move"], true) and terrain.WALL_MOVE_ALL or terrain.WALL_MOVE_NONE
+    end
+    const band = v2 and p:opt_band(w["surface"], 0, what .. ".surface") or 0
+    local gate, inv = 0, false
+    if v2 then gate, inv = p:parse_gate(w, what) end
+    walls_out[wi] = Wall { ax = ax, ay = ay, bx = bx, by = by, sight = sight, move = move, band = band, gate = gate,
+                           gate_invert = inv, active = true }
   end
-  return sight_walls, move_walls
+  return walls_out
 end
 
--- Doors: each adds its leaf to the pieces.
+-- Doors: each adds its leaf to `pieces`.
 local function parse_doors(p: Parser, doc: {string: value}, pieces: {Piece}): {Door}
   const doors: {Door} = {}
   const seen: {string: boolean} = {}
   const list_v = list(doc["doors"], "doors")
+  const v2 = p.version >= 2
   for di = 1, #list_v do
     const what = "doors[" .. di .. "]"
     const d = object(list_v[di], what)
     const id = text(d["id"], what .. ".id")
+    if v2 and not geom.is_safe_id(id) then fail(what .. ".id: invalid door id '" .. id .. "'") end
     if seen[id] == true then fail(what .. ".id: another door is already named '" .. id .. "'") end
     seen[id] = true
     const x, y = p:cell(d, what)
     const state = text(d["state"], what .. ".state")
-    if state ~= OPEN and state ~= CLOSED and state ~= LOCKED then fail(what .. ".state must be open, closed or locked") end
+    if state ~= OPEN and state ~= CLOSED and state ~= LOCKED and (not v2 or state ~= SECRET) then
+      if v2 then
+        fail(what .. ".state must be open, closed, locked or secret")
+      else
+        fail(what .. ".state must be open, closed or locked")
+      end
+    end
     const door_tiles = object(d["tiles"], what .. ".tiles")
     const open_tile = p:tile_of(door_tiles["open"], what .. ".tiles.open")
     const closed_tile = p:tile_of(door_tiles["closed"], what .. ".tiles.closed")
-    const k? = KINDS[text(d["kind"], what .. ".kind")]
+    const kname = text(d["kind"], what .. ".kind")
+    const k? = v2 and V2_KINDS[kname] or V1_KINDS[kname]
     if k == nil then fail(what .. " has an unknown kind") end
-    const ax, ay = point(d["a"], what .. ".a")
-    const bx, by = point(d["b"], what .. ".b")
-    const leaf = Piece { tile = (state == OPEN) and open_tile or closed_tile, kind = k or PROP, x = x, y = y,
-                         depth = jsonutil.number_or(d["depth"], (x + y) * 1.0), cutaway = flag(d["cutaway"], true),
-                         lift = 0.0, alpha = 1.0 }
+    const kind = k or PROP
+    local ax, ay, bx, by = 0.0, 0.0, 0.0, 0.0
+    if v2 then
+      ax, ay = strict_point(d["a"], what .. ".a")
+      bx, by = strict_point(d["b"], what .. ".b")
+      if geom.is_degenerate(ax, ay, bx, by) then fail(what .. " endpoints must not coincide") end
+    else
+      ax, ay = point(d["a"], what .. ".a")
+      bx, by = point(d["b"], what .. ".b")
+    end
+    local lift, band = 0.0, 1
+    local block_move, block_sight = true, true
+    local dx, dy, flip_x, two_sided = 0.0, 0.0, false, false
+    local mat = DEFAULT_MATERIAL
+    local span: {float}? = nil
+    local sort_line: {float}? = nil
+    local light_offset: {float}? = nil
+    local gate, inv = 0, false
+    local cutaway = true
+    local depth = (x + y) * 1.0
+    if v2 then
+      lift = opt_finite(d["elevation"], 0.0, what .. ".elevation") * p.half_h * 2.0
+      band = p:opt_band(d["surface"], 1, what .. ".surface")
+      block_move = opt_bool(d["blockMove"], true, what .. ".blockMove")
+      block_sight = opt_bool(d["blockSight"], true, what .. ".blockSight")
+      dx, dy = opt_offset(d["offset"], what .. ".offset")
+      flip_x = opt_bool(d["flipX"], false, what .. ".flipX")
+      two_sided = opt_bool(d["twoSided"], false, what .. ".twoSided")
+      mat = parse_material(d, DEFAULT_MATERIAL, what)
+      cutaway = opt_bool(d["cutaway"], true, what .. ".cutaway")
+      gate, inv = p:parse_gate(d, what)
+      if d["span"] ~= nil then
+        const sax, say, sbx, sby = strict_segment(d["span"], what .. ".span")
+        span = { sax + dx, say + dy, sbx + dx, sby + dy }
+      elseif kind == WALL_CUSTOM then
+        span = { ax + dx, ay + dy, bx + dx, by + dy }
+      elseif kind == WALL_NE or kind == WALL_NW or kind == WALL_SE or kind == WALL_SW then
+        const sax, say, sbx, sby = geom.bevel_span(kind, x * 1.0 + dx, y * 1.0 + dy)
+        span = { sax, say, sbx, sby }
+      end
+      if d["sortLine"] ~= nil then
+        const sax, say, sbx, sby = strict_segment(d["sortLine"], what .. ".sortLine")
+        sort_line = { sax + dx, say + dy, sbx + dx, sby + dy }
+      end
+      if d["lightOffset"] ~= nil then
+        const ox, oy = strict_point(d["lightOffset"], what .. ".lightOffset")
+        light_offset = { ox, oy }
+      end
+      if d["depth"] ~= nil then
+        depth = strict_finite(d["depth"], what .. ".depth")
+      elseif span ~= nil then
+        depth = (span[1] + span[3] + span[2] + span[4]) * 0.5
+      else
+        depth = (x + y) * 1.0 + dx + dy
+      end
+    else
+      depth = jsonutil.number_or(d["depth"], (x + y) * 1.0)
+      cutaway = flag(d["cutaway"], true)
+    end
+    const leaf = Piece { tile = (state == OPEN) and open_tile or closed_tile, kind = kind, x = x, y = y,
+                         depth = depth, cutaway = cutaway, lift = lift, alpha = 1.0, band = band, material = mat,
+                         dx = dx, dy = dy, flip_x = flip_x, span = span, sort_line = sort_line,
+                         light_offset = light_offset, two_sided = two_sided, foot_w = 1, foot_h = 1, layer_gate = 0,
+                         layer_invert = false, gate = gate, gate_invert = inv, active = true }
     pieces[#pieces + 1] = leaf
-    doors[#doors + 1] = Door { id = id, x = x, y = y, initial = state, state = state, ax = ax, ay = ay, bx = bx, by = by,
-                               open_tile = open_tile, closed_tile = closed_tile, piece = leaf }
+    doors[#doors + 1] = Door { id = id, x = x, y = y, initial = state, state = state, ax = ax, ay = ay, bx = bx,
+                               by = by, lift = lift, band = band, block_move = block_move, block_sight = block_sight,
+                               open_tile = open_tile, closed_tile = closed_tile, piece = leaf, gate = gate,
+                               gate_invert = inv, active = true }
   end
   return doors
 end
 
-local function parse_lights(doc: {string: value}): {Light}
+local function parse_lights(p: Parser, doc: {string: value}): {Light}
   const lights: {Light} = {}
   const list_v = list(doc["lights"], "lights")
+  const v2 = p.version >= 2
   for i = 1, #list_v do
     const what = "lights[" .. i .. "]"
     const l = object(list_v[i], what)
+    if v2 and l["shape"] ~= nil then
+      const sh = text(l["shape"], what .. ".shape")
+      if sh ~= "point" then fail(what .. ".shape '" .. sh .. "' is not supported (only \"point\" lights)") end
+    end
     const color = list(l["color"], what .. ".color")
     if #color ~= 3 then fail(what .. ".color must be [r, g, b]") end
-    const radius = number(l["radius"], what .. ".radius")
+    const radius = v2 and strict_finite(l["radius"], what .. ".radius") or number(l["radius"], what .. ".radius")
     if not (radius > 0.0) then fail(what .. ".radius must be more than 0") end
-    lights[i] = Light { x = number(l["x"], what .. ".x"), y = number(l["y"], what .. ".y"),
-                        height = jsonutil.number_or(l["height"], 0.0), r = number(color[1], what .. ".color"),
-                        g = number(color[2], what .. ".color"), b = number(color[3], what .. ".color"),
-                        radius = radius, phase = (i - 1) * 1.7 }
+    const lx = v2 and strict_finite(l["x"], what .. ".x") or number(l["x"], what .. ".x")
+    const ly = v2 and strict_finite(l["y"], what .. ".y") or number(l["y"], what .. ".y")
+    const height = v2 and opt_finite(l["height"], 0.0, what .. ".height") or jsonutil.number_or(l["height"], 0.0)
+    const cr = v2 and strict_finite(color[1], what .. ".color[1]") or number(color[1], what .. ".color")
+    const cg = v2 and strict_finite(color[2], what .. ".color[2]") or number(color[2], what .. ".color")
+    const cb = v2 and strict_finite(color[3], what .. ".color[3]") or number(color[3], what .. ".color")
+    if v2 and (cr < 0.0 or cg < 0.0 or cb < 0.0) then fail(what .. ".color channels must be non-negative") end
+    local lift, band = 0.0, 1
+    local flicker, halo, halo_radius = true, true, 1.0
+    local gate, inv = 0, false
+    if v2 then
+      lift = opt_finite(l["elevation"], 0.0, what .. ".elevation") * p.half_h * 2.0
+      band = p:opt_band(l["surface"], 1, what .. ".surface")
+      flicker = opt_bool(l["flicker"], true, what .. ".flicker")
+      halo = opt_bool(l["halo"], true, what .. ".halo")
+      halo_radius = opt_finite(l["haloRadius"], 1.0, what .. ".haloRadius")
+      if not (halo_radius > 0.0) then fail(what .. ".haloRadius must be more than 0") end
+      gate, inv = p:parse_gate(l, what)
+    end
+    const phase = flicker and ((i - 1) * 1.7) or STEADY_PHASE
+    lights[i] = Light { x = lx, y = ly, height = height, r = cr, g = cg, b = cb, radius = radius, phase = phase,
+                        lift = lift, band = band, flicker = flicker, halo = halo, halo_radius = halo_radius,
+                        gate = gate, gate_invert = inv, active = true, dirty_revision = 1 }
   end
   return lights
 end
 
--- Sorts `pieces` by depth, keeping the file's order among equal depths (bottom-up merge sort).
-local function sort_by_depth(pieces: {Piece})
+local function parse_link_end(p: Parser, v: value, what: string): (integer, integer, integer)
+  const arr = list(v, what)
+  if #arr ~= 2 and #arr ~= 3 then fail(what .. " must be [x, y] or [x, y, surface]") end
+  const x = whole(arr[1], what .. "[1]")
+  const y = whole(arr[2], what .. "[2]")
+  if x < 0 or y < 0 or x >= p.cols or y >= p.rows then fail(what .. " is outside the grid") end
+  const band = (#arr == 3) and p:band_req(arr[3], what .. "[3]") or 1
+  return x, y, band
+end
+
+local function parse_links(p: Parser, doc: {string: value}): {Link}
+  const out: {Link} = {}
+  if p.version < 2 or doc["links"] == nil then return out end
+  const items = list(doc["links"], "links")
+  for i = 1, #items do
+    const what = "links[" .. i .. "]"
+    const lk = object(items[i], what)
+    const fx, fy, fb = parse_link_end(p, lk["from"], what .. ".from")
+    const tx, ty, tb = parse_link_end(p, lk["to"], what .. ".to")
+    if fx == tx and fy == ty and fb == tb then fail(what .. " endpoints must not coincide") end
+    const dx = fx < tx and (tx - fx) or (fx - tx)
+    const dy = fy < ty and (ty - fy) or (fy - ty)
+    if dx + dy > 1 then fail(what .. " must connect the same cell or cardinal neighbors") end
+    const gate, inv = p:parse_gate(lk, what)
+    out[i] = Link { fx = fx, fy = fy, fband = fb, tx = tx, ty = ty, tband = tb, gate = gate, gate_invert = inv,
+                    active = true }
+  end
+  return out
+end
+
+local function parse_cell_overrides(p: Parser, doc: {string: value}): {CellOverride}
+  const out: {CellOverride} = {}
+  if p.version < 2 or doc["cellOverrides"] == nil then return out end
+  const items = list(doc["cellOverrides"], "cellOverrides")
+  for i = 1, #items do
+    const what = "cellOverrides[" .. i .. "]"
+    const co = object(items[i], what)
+    const x, y = p:cell(co, what)
+    const band = p:opt_band(co["surface"], 1, what .. ".surface")
+    const ts = text(co["terrain"], what .. ".terrain")
+    const tk, ok = terrain.parse_terrain_string(ts, band == 1)
+    if not ok then
+      if band == 1 then
+        fail(what .. ".terrain must be '#', 'x', '~', '_', or '.'")
+      else
+        fail(what .. ".terrain on a deck surface must be '#', 'x', '~', or '_'")
+      end
+    end
+    const gate, inv = p:parse_gate(co, what)
+    out[i] = CellOverride { x = x, y = y, band = band, terrain = tk, gate = gate, gate_invert = inv, active = true }
+  end
+  return out
+end
+
+-- Surface conflict validation (v2) ------------------------------------------------------------
+
+local function add_local_feat(feat_slot: {integer: integer}, count: integer, g: integer): integer
+  if g == 0 or feat_slot[g] ~= nil then return count end
+  const next_id = count + 1
+  feat_slot[g] = next_id
+  return next_id
+end
+
+local function gate_satisfiable(lg: integer, li: boolean, g: integer, inv: boolean): boolean
+  return not (lg ~= 0 and g == lg and li ~= inv)
+end
+
+-- Checks whether two 2-literal feature conjunctions can be simultaneously satisfied.
+local function gates_compatible(lg1: integer, li1: boolean, g1: integer, i1: boolean, lg2: integer, li2: boolean,
+                                g2: integer, i2: boolean): boolean
+  if lg1 ~= 0 and g1 == lg1 and li1 ~= i1 then return false end
+  if lg2 ~= 0 and g2 == lg2 and li2 ~= i2 then return false end
+  if lg1 ~= 0 and lg2 == lg1 and li1 ~= li2 then return false end
+  if lg1 ~= 0 and g2 == lg1 and li1 ~= i2 then return false end
+  if g1 ~= 0 and lg2 == g1 and i1 ~= li2 then return false end
+  if g1 ~= 0 and g2 == g1 and i1 ~= i2 then return false end
+  return true
+end
+
+local function gate_lit(feat_slot: {integer: integer}, g: integer, inv: boolean): integer
+  if g == 0 then return 0 end
+  const v = feat_slot[g] or 0
+  if v == 0 then return 0 end
+  return inv and (2 * v) or (2 * v - 1)
+end
+
+local function neg_lit(lit: integer): integer
+  return ((lit & 1) == 1) and (lit + 1) or (lit - 1)
+end
+
+local function force_gate_val(val: {integer}, feat_slot: {integer: integer}, g: integer, inv: boolean): boolean
+  if g == 0 then return true end
+  const v = feat_slot[g] or 0
+  if v == 0 then return true end
+  const want = inv and -1 or 1
+  if val[v] == -want then return false end
+  val[v] = want
+  return true
+end
+
+-- Whether `base_terrain ~= CELL_VOID` is satisfiable under fixed partial assignment `val`
+-- (`1` = true, `-1` = false, `0` = free). Mutates `val` in place while scanning `ovs` top-down.
+local function base_non_void_under(base_cell: integer, ovs: {CellOverride}, val: {integer},
+                                   feat_slot: {integer: integer}): boolean
+  for j = #ovs, 1, -1 do
+    const co = ovs[j]
+    if co.terrain ~= CELL_VOID then
+      if co.gate == 0 then
+        return true
+      else
+        const v = feat_slot[co.gate] or 0
+        const want = co.gate_invert and -1 or 1
+        if v == 0 or val[v] ~= -want then return true end
+      end
+    end
+    if co.gate == 0 then return false end
+    if not force_gate_val(val, feat_slot, co.gate, not co.gate_invert) then return false end
+  end
+  return base_cell ~= CELL_VOID
+end
+
+local function add_impl(adj: {{integer}}, radj: {{integer}}, u: integer, v: integer)
+  const au = adj[u]
+  au[#au + 1] = v
+  const rv = radj[v]
+  rv[#rv + 1] = u
+end
+
+-- Exact O(V + E) 2-SAT check (iterative Kosaraju SCC) for whether there exists a feature truth
+-- assignment satisfying all forced unit literals (`unit_val` + optional `extra_lit`) while making
+-- EVERY band-1 floor flat in `base_flats` inactive (so base falls back to default lift 0.0).
+local function twosat_all_base_inactive(nf: integer, unit_val: {integer}, extra_lit: integer,
+                                        base_flats: {Flat}, feat_slot: {integer: integer}): boolean
+  if nf == 0 then
+    for i = 1, #base_flats do
+      const f = base_flats[i]
+      if f.layer_gate == 0 and f.gate == 0 then return false end
+    end
+    return true
+  end
+  const num_nodes = 2 * nf
+  const adj: {{integer}} = {}
+  const radj: {{integer}} = {}
+  for u = 1, num_nodes do
+    adj[u] = {}
+    radj[u] = {}
+  end
+  for v = 1, nf do
+    if unit_val[v] == 1 then
+      add_impl(adj, radj, 2 * v, 2 * v - 1)
+    elseif unit_val[v] == -1 then
+      add_impl(adj, radj, 2 * v - 1, 2 * v)
+    end
+  end
+  if extra_lit ~= 0 then add_impl(adj, radj, neg_lit(extra_lit), extra_lit) end
+  for i = 1, #base_flats do
+    const f = base_flats[i]
+    const a = gate_lit(feat_slot, f.layer_gate, f.layer_invert)
+    const b = gate_lit(feat_slot, f.gate, f.gate_invert)
+    if a == 0 and b == 0 then
+      return false
+    elseif a == 0 then
+      add_impl(adj, radj, b, neg_lit(b))
+    elseif b == 0 or a == b then
+      add_impl(adj, radj, a, neg_lit(a))
+    elseif a ~= neg_lit(b) then
+      add_impl(adj, radj, a, neg_lit(b))
+      add_impl(adj, radj, b, neg_lit(a))
+    end
+  end
+  const vis: {boolean} = {}
+  const order: {integer} = {}
+  const stk: {integer} = {}
+  const ptr: {integer} = {}
+  for u = 1, num_nodes do vis[u] = false end
+  for start = 1, num_nodes do
+    if not vis[start] then
+      vis[start] = true
+      local top = 1
+      stk[1] = start
+      ptr[1] = 1
+      while top > 0 do
+        const u = stk[top]
+        const edges = adj[u]
+        const ei = ptr[top]
+        if ei <= #edges then
+          ptr[top] = ei + 1
+          const w = edges[ei]
+          if not vis[w] then
+            vis[w] = true
+            top = top + 1
+            stk[top] = w
+            ptr[top] = 1
+          end
+        else
+          order[#order + 1] = u
+          top = top - 1
+        end
+      end
+    end
+  end
+  const comp: {integer} = {}
+  for u = 1, num_nodes do comp[u] = 0 end
+  local cid = 0
+  for oi = #order, 1, -1 do
+    const start = order[oi]
+    if comp[start] == 0 then
+      cid = cid + 1
+      comp[start] = cid
+      local top = 1
+      stk[1] = start
+      while top > 0 do
+        const u = stk[top]
+        top = top - 1
+        const redges = radj[u]
+        for ei = 1, #redges do
+          const w = redges[ei]
+          if comp[w] == 0 then
+            comp[w] = cid
+            top = top + 1
+            stk[top] = w
+          end
+        end
+      end
+    end
+  end
+  for v = 1, nf do
+    if comp[2 * v - 1] == comp[2 * v] then return false end
+  end
+  return true
+end
+
+-- Whether `base_terrain ~= CELL_VOID` AND all band-1 floor flats are inactive (default base lift 0.0)
+-- is satisfiable under fixed partial assignment `val`. Mutates `val` in place while scanning `ovs`.
+local function base_default_conflict(nf: integer, base_cell: integer, ovs: {CellOverride}, val: {integer},
+                                     base_flats: {Flat}, feat_slot: {integer: integer}): boolean
+  for j = #ovs, 1, -1 do
+    const co = ovs[j]
+    if co.terrain ~= CELL_VOID then
+      if co.gate == 0 then
+        if twosat_all_base_inactive(nf, val, 0, base_flats, feat_slot) then return true end
+      else
+        const v = feat_slot[co.gate] or 0
+        const want = co.gate_invert and -1 or 1
+        if v == 0 or val[v] ~= -want then
+          const lit = gate_lit(feat_slot, co.gate, co.gate_invert)
+          if twosat_all_base_inactive(nf, val, lit, base_flats, feat_slot) then return true end
+        end
+      end
+    end
+    if co.gate == 0 then return false end
+    if not force_gate_val(val, feat_slot, co.gate, not co.gate_invert) then return false end
+  end
+  if base_cell ~= CELL_VOID then
+    return twosat_all_base_inactive(nf, val, 0, base_flats, feat_slot)
+  end
+  return false
+end
+
+-- Validates v2 surface uniqueness per `(deck, cell)` and strictly increasing band elevation at
+-- every overlapping cell across ALL reachable feature truth assignments in exact polynomial time
+-- regardless of feature count (allowing mutually exclusive `feature` / `invertFeature` alternatives
+-- without false parse errors or exponential blowup).
+local function validate_v2_surfaces(cols: integer, rows: integer, band_names: {string}, base_cells: {integer},
+                                    flats: {Flat}, overrides: {CellOverride})
+  const bc = #band_names
+  if bc <= 1 then return end
+  const n = cols * rows
+  const has_deck: {boolean} = {}
+  for c = 1, n do has_deck[c] = false end
+  local any_deck = false
+  for i = 1, #flats do
+    const fl = flats[i]
+    if fl.floor and fl.band >= 2 then
+      has_deck[fl.y * cols + fl.x + 1] = true
+      any_deck = true
+    end
+  end
+  if not any_deck then return end
+  -- Bucket relevant flats and overrides for cells that touch a deck band.
+  const cell_flats: {integer: {Flat}} = {}
+  const cell_ovs: {integer: {CellOverride}} = {}
+  for i = 1, #flats do
+    const fl = flats[i]
+    if fl.floor then
+      const c = fl.y * cols + fl.x + 1
+      if has_deck[c] then
+        local bucket? = cell_flats[c]
+        if bucket == nil then
+          bucket = {}
+          cell_flats[c] = bucket
+        end
+        bucket[#bucket + 1] = fl
+      end
+    end
+  end
+  for i = 1, #overrides do
+    const co = overrides[i]
+    if co.band == 1 then
+      const c = co.y * cols + co.x + 1
+      if has_deck[c] then
+        local bucket? = cell_ovs[c]
+        if bucket == nil then
+          bucket = {}
+          cell_ovs[c] = bucket
+        end
+        bucket[#bucket + 1] = co
+      end
+    end
+  end
+  const empty_fls: {Flat} = {}
+  const empty_ovs: {CellOverride} = {}
+  const val: {integer} = {}
+  for c = 1, n do
+    if has_deck[c] then
+      const cx, cy = (c - 1) % cols, (c - 1) // cols
+      const fls = cell_flats[c] or empty_fls
+      const ovs = cell_ovs[c] or empty_ovs
+      const feat_slot: {integer: integer} = {}
+      local nf = 0
+      const base_flats: {Flat} = {}
+      const deck_flats: {Flat} = {}
+      local has_uncond_base = false
+      for i = 1, #fls do
+        const fl = fls[i]
+        nf = add_local_feat(feat_slot, nf, fl.layer_gate)
+        nf = add_local_feat(feat_slot, nf, fl.gate)
+        if fl.band == 1 then
+          base_flats[#base_flats + 1] = fl
+          if fl.layer_gate == 0 and fl.gate == 0 then has_uncond_base = true end
+        elseif gate_satisfiable(fl.layer_gate, fl.layer_invert, fl.gate, fl.gate_invert) then
+          deck_flats[#deck_flats + 1] = fl
+        end
+      end
+      for i = 1, #ovs do nf = add_local_feat(feat_slot, nf, ovs[i].gate) end
+
+      -- 1. Deck-vs-deck uniqueness and strictly increasing elevation across all compatible pairs.
+      for i = 1, #deck_flats do
+        const a = deck_flats[i]
+        for j = i + 1, #deck_flats do
+          const b = deck_flats[j]
+          if gates_compatible(a.layer_gate, a.layer_invert, a.gate, a.gate_invert, b.layer_gate, b.layer_invert,
+                              b.gate, b.gate_invert) then
+            if a.band == b.band then
+              fail("conflicting support definitions for surface '" .. band_names[a.band] .. "' at (" .. cx .. ", "
+                   .. cy .. ")")
+            elseif a.band < b.band and b.lift <= a.lift + ELEV_EPS then
+              fail("overlapping surfaces '" .. band_names[a.band] .. "' and '" .. band_names[b.band] .. "' at ("
+                   .. cx .. ", " .. cy .. ") must have strictly increasing elevation")
+            elseif b.band < a.band and a.lift <= b.lift + ELEV_EPS then
+              fail("overlapping surfaces '" .. band_names[b.band] .. "' and '" .. band_names[a.band] .. "' at ("
+                   .. cx .. ", " .. cy .. ") must have strictly increasing elevation")
+            end
+          end
+        end
+      end
+
+      -- 2. Base-vs-deck strictly increasing elevation across all reachable feature assignments.
+      const base_cell = base_cells[c]
+      for i = 1, #deck_flats do
+        const d = deck_flats[i]
+        -- 2a. Active band-1 floor flat `f` with `d.lift <= f.lift + ELEV_EPS` and non-void base.
+        for j = 1, #base_flats do
+          const f = base_flats[j]
+          if d.lift <= f.lift + ELEV_EPS
+             and gates_compatible(d.layer_gate, d.layer_invert, d.gate, d.gate_invert, f.layer_gate, f.layer_invert,
+                                  f.gate, f.gate_invert) then
+            for v = 1, nf do val[v] = 0 end
+            force_gate_val(val, feat_slot, d.layer_gate, d.layer_invert)
+            force_gate_val(val, feat_slot, d.gate, d.gate_invert)
+            force_gate_val(val, feat_slot, f.layer_gate, f.layer_invert)
+            force_gate_val(val, feat_slot, f.gate, f.gate_invert)
+            if base_non_void_under(base_cell, ovs, val, feat_slot) then
+              fail("overlapping surfaces '" .. band_names[1] .. "' and '" .. band_names[d.band] .. "' at ("
+                   .. cx .. ", " .. cy .. ") must have strictly increasing elevation")
+            end
+          end
+        end
+        -- 2b. Default base lift `0.0` (non-void base with every band-1 floor flat inactive).
+        if not has_uncond_base and d.lift <= ELEV_EPS then
+          for v = 1, nf do val[v] = 0 end
+          force_gate_val(val, feat_slot, d.layer_gate, d.layer_invert)
+          force_gate_val(val, feat_slot, d.gate, d.gate_invert)
+          if base_default_conflict(nf, base_cell, ovs, val, base_flats, feat_slot) then
+            fail("overlapping surfaces '" .. band_names[1] .. "' and '" .. band_names[d.band] .. "' at ("
+                 .. cx .. ", " .. cy .. ") must have strictly increasing elevation")
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Stable merge sorts --------------------------------------------------------------------------
+
+-- Sorts v2 flats stably by `(band, floor ? 0 : 1, lift)` keeping file order on ties.
+local function flat_less(a: Flat, b: Flat): boolean
+  if a.band ~= b.band then return a.band < b.band end
+  if a.floor ~= b.floor then return a.floor end
+  return a.lift < b.lift
+end
+
+local function sort_flats_v2(flats: {Flat})
+  const n = #flats
+  if n < 2 then return end
+  local from: {Flat} = flats
+  local into: {Flat} = {}
+  for i = 1, n do into[i] = flats[i] end
+  local width = 1
+  while width < n do
+    local lo = 1
+    while lo <= n do
+      const mid = geom.imin(lo + width, n + 1)
+      const hi = geom.imin(lo + 2 * width, n + 1)
+      local i, j, k = lo, mid, lo
+      while i < mid and j < hi do
+        if flat_less(from[j], from[i]) then
+          into[k] = from[j]
+          j = j + 1
+        else
+          into[k] = from[i]
+          i = i + 1
+        end
+        k = k + 1
+      end
+      while i < mid do
+        into[k] = from[i]
+        i = i + 1
+        k = k + 1
+      end
+      while j < hi do
+        into[k] = from[j]
+        j = j + 1
+        k = k + 1
+      end
+      lo = hi
+    end
+    from, into = into, from
+    width = width * 2
+  end
+  if from ~= flats then
+    for i = 1, n do flats[i] = from[i] end
+  end
+end
+
+-- Sorts pieces stably by `(band, depth)` (for v1 all bands are 1, identical to sorting by depth).
+local function piece_less(a: Piece, b: Piece): boolean
+  if a.band ~= b.band then return a.band < b.band end
+  return a.depth < b.depth
+end
+
+local function sort_pieces(pieces: {Piece})
   const n = #pieces
   if n < 2 then return end
   local from: {Piece} = pieces
@@ -400,11 +1609,11 @@ local function sort_by_depth(pieces: {Piece})
   while width < n do
     local lo = 1
     while lo <= n do
-      const mid = math.min(lo + width, n + 1)
-      const hi = math.min(lo + 2 * width, n + 1)
+      const mid = geom.imin(lo + width, n + 1)
+      const hi = geom.imin(lo + 2 * width, n + 1)
       local i, j, k = lo, mid, lo
       while i < mid and j < hi do
-        if from[j].depth < from[i].depth then
+        if piece_less(from[j], from[i]) then
           into[k] = from[j]
           j = j + 1
         else
@@ -433,77 +1642,346 @@ local function sort_by_depth(pieces: {Piece})
   end
 end
 
---- Parses `map.json`. Raises `isomap.model: ...` naming what is wrong.
+-- Inserts `l` into descending-sorted unique list `dst` (small set of distinct elevations).
+local function insert_lift_desc(dst: {float}, l: float)
+  for k = 1, #dst do
+    if dst[k] == l then return end
+  end
+  local j = #dst + 1
+  while j > 1 and dst[j - 1] < l do
+    dst[j] = dst[j - 1]
+    j = j - 1
+  end
+  dst[j] = l
+end
+
+-- Active support & link table rebuild ---------------------------------------------------------
+
+local function Map:rebuild_links()
+  if #self.links == 0 then
+    self.has_active_links = false
+    return
+  end
+  const total = self.band_count * self.cols * self.rows
+  const n = self.cols * self.rows
+  const cols = self.cols
+  const first, dst_cell, dst_band = self.link_first, self.link_dst_cell, self.link_dst_band
+  for i = 1, total + 1 do first[i] = 0 end
+  local active_count = 0
+  for i = 1, #self.links do
+    const lk = self.links[i]
+    if lk.active then
+      const s1 = (lk.fband - 1) * n + lk.fy * cols + lk.fx + 1
+      const s2 = (lk.tband - 1) * n + lk.ty * cols + lk.tx + 1
+      first[s1 + 1] = first[s1 + 1] + 1
+      first[s2 + 1] = first[s2 + 1] + 1
+      active_count = active_count + 1
+    end
+  end
+  self.has_active_links = active_count > 0
+  first[1] = 1
+  for i = 1, total do first[i + 1] = first[i + 1] + first[i] end
+  if active_count == 0 then return end
+  const fill: {integer} = {}
+  for i = 1, total do fill[i] = first[i] end
+  for i = 1, #self.links do
+    const lk = self.links[i]
+    if lk.active then
+      const c1 = lk.fy * cols + lk.fx + 1
+      const c2 = lk.ty * cols + lk.tx + 1
+      const s1 = (lk.fband - 1) * n + c1
+      const s2 = (lk.tband - 1) * n + c2
+      const p1 = fill[s1]
+      dst_cell[p1] = c2
+      dst_band[p1] = lk.tband
+      fill[s1] = p1 + 1
+      const p2 = fill[s2]
+      dst_cell[p2] = c1
+      dst_band[p2] = lk.fband
+      fill[s2] = p2 + 1
+    end
+  end
+end
+
+local function Map:rebuild_supports()
+  const cols, rows = self.cols, self.rows
+  const n = cols * rows
+  const bc = self.band_count
+  const total = bc * n
+  const present, terr, slift = self.surf_present, self.surf_terrain, self.surf_lift
+  const has_tile = self.base_has_tile
+  const base_cells, cells, lifts = self.base_cells, self.cells, self.lifts
+  for i = 1, total do
+    present[i] = false
+    terr[i] = CELL_VOID
+    slift[i] = 0.0
+  end
+  for c = 1, n do
+    terr[c] = base_cells[c]
+    has_tile[c] = false
+    lifts[c] = -1.0
+  end
+  -- Apply active band-1 cell overrides in declaration order (last wins).
+  for i = 1, #self.cell_overrides do
+    const co = self.cell_overrides[i]
+    if co.active and co.band == 1 then
+      terr[co.y * cols + co.x + 1] = co.terrain
+    end
+  end
+  for c = 1, n do
+    present[c] = terr[c] ~= CELL_VOID
+    cells[c] = terr[c]
+  end
+  -- Populate ground lifts (v1 preserves legacy >= 0 lifts; v2 uses explicit presence bit & signed lifts).
+  for i = 1, #self.flats do
+    const fl = self.flats[i]
+    if fl.active and fl.floor then
+      const c = fl.y * cols + fl.x + 1
+      if fl.band == 1 then
+        if self.version == 1 then
+          if fl.lift > lifts[c] then lifts[c] = fl.lift end
+        else
+          if not has_tile[c] or fl.lift >= slift[c] then
+            slift[c] = fl.lift
+            has_tile[c] = true
+          end
+        end
+      else
+        const idx = (fl.band - 1) * n + c
+        present[idx] = true
+        terr[idx] = fl.terrain
+        slift[idx] = fl.lift
+      end
+    end
+  end
+  if self.version == 1 then
+    for c = 1, n do
+      slift[c] = math.max(0.0, lifts[c])
+    end
+  end
+  -- Apply active deck cell overrides ONLY onto existing deck supports (never creates existence).
+  for i = 1, #self.cell_overrides do
+    const co = self.cell_overrides[i]
+    if co.active and co.band >= 2 then
+      const idx = (co.band - 1) * n + co.y * cols + co.x + 1
+      if present[idx] then terr[idx] = co.terrain end
+    end
+  end
+  -- Rebuild `lift_levels`, per-band descending lifts, `band_active_flags`, and top `lifts` cache.
+  const levels = self.lift_levels
+  for i = #levels, 1, -1 do levels[i] = nil end
+  for b = 1, bc do
+    const bl = self.band_lifts[b]
+    for i = #bl, 1, -1 do bl[i] = nil end
+    self.band_active_flags[b] = false
+  end
+  if self.version == 1 then
+    for c = 1, n do
+      if present[c] then self.band_active_flags[1] = true end
+      const l = lifts[c]
+      if l >= 0.0 then
+        insert_lift_desc(levels, l)
+        insert_lift_desc(self.band_lifts[1], l)
+      end
+    end
+  else
+    for b = 1, bc do
+      const off = (b - 1) * n
+      const bl = self.band_lifts[b]
+      local any = false
+      for c = 1, n do
+        if present[off + c] then
+          any = true
+          const l = slift[off + c]
+          insert_lift_desc(bl, l)
+          insert_lift_desc(levels, l)
+          lifts[c] = l
+        end
+      end
+      self.band_active_flags[b] = any
+    end
+  end
+  self:rebuild_links()
+end
+
+local function Map:recompute_flicker()
+  local flick = false
+  for i = 1, #self.lights do
+    const l = self.lights[i]
+    if l.active and l.flicker then
+      flick = true
+      break
+    end
+  end
+  self.has_flicker = flick
+end
+
+--- Parses `map.json` (version 1 or version 2). Raises `isomap.model: ...` naming what is wrong.
 function parse(source: string): Map
   const doc = object(jsonutil.decode(source, PREFIX, "map.json"), "map.json")
   if doc["format"] ~= "foundry-isomap" then fail("map.json is not a foundry-isomap map (\"format\")") end
-  if whole(doc["version"], "version") ~= 1 then fail("unsupported map version (this module reads version 1)") end
+  const version = whole(doc["version"], "version")
+  if version ~= 1 and version ~= 2 then
+    fail("unsupported map version " .. version .. " (this module reads versions 1 and 2)")
+  end
+  const v2 = version >= 2
   const grid = object(doc["grid"], "grid")
   const cols, rows = whole(grid["cols"], "grid.cols"), whole(grid["rows"], "grid.rows")
   if cols < 1 or rows < 1 or cols > MAX_SIDE or rows > MAX_SIDE then
     fail("the grid is " .. cols .. " x " .. rows .. " cells; the limit is " .. MAX_SIDE .. " x " .. MAX_SIDE)
   end
   const projection = object(doc["projection"], "projection")
-  const half_w = number(projection["tileWidth"], "projection.tileWidth") * 0.5
-  const half_h = number(projection["tileHeight"], "projection.tileHeight") * 0.5
+  const tw = v2 and strict_finite(projection["tileWidth"], "projection.tileWidth")
+             or number(projection["tileWidth"], "projection.tileWidth")
+  const th = v2 and strict_finite(projection["tileHeight"], "projection.tileHeight")
+             or number(projection["tileHeight"], "projection.tileHeight")
+  if not geom.is_finite(tw) or not geom.is_finite(th) then
+    fail("projection: tileWidth and tileHeight must be finite")
+  end
+  const half_w = tw * 0.5
+  const half_h = th * 0.5
   if half_w < 4.0 or half_h < 2.0 then fail("projection: the tile size is too small") end
-  const tiles, tile_index = parse_tiles(doc)
-  const p = Parser { cols = cols, rows = rows, half_h = half_h, tile_index = tile_index }
-  const cells = parse_cells(doc, cols, rows)
+  if tw > MAX_TILE_SIDE * 1.0 or th > MAX_TILE_SIDE * 1.0 or tw * th > MAX_TILE_AREA * 1.0 then
+    fail("projection: the tile size exceeds the limit (" .. MAX_TILE_SIDE .. " px side, " .. MAX_TILE_AREA
+         .. " px area)")
+  end
+  local max_step = DEFAULT_MAX_STEP
+  if v2 then
+    max_step = opt_finite(doc["maxStep"], DEFAULT_MAX_STEP, "maxStep")
+    if max_step < 0.0 then fail("maxStep must be non-negative") end
+  end
+  const features, feature_index = parse_features(doc, v2)
+  const tiles, tile_index = parse_tiles(doc, v2)
+  const base_cells = parse_cells(doc, cols, rows, v2)
+  const band_names, band_index = collect_bands(doc, v2)
+  const p = Parser { version = version, cols = cols, rows = rows, half_h = half_h, tile_index = tile_index,
+                     feature_index = feature_index, band_names = band_names, band_index = band_index }
   const flats: {Flat} = {}
   const pieces: {Piece} = {}
-  parse_layers(p, doc, flats, pieces)
-  const sight_walls, move_walls = parse_walls(doc)
+  if v2 then
+    parse_layers_v2(p, doc, flats, pieces)
+  else
+    parse_layers_v1(p, doc, flats, pieces)
+  end
+  const walls = parse_walls(p, doc)
   const doors = parse_doors(p, doc, pieces)
-  sort_by_depth(pieces)
-  const lights = parse_lights(doc)
+  const lights = parse_lights(p, doc)
+  const links = parse_links(p, doc)
+  const cell_overrides = parse_cell_overrides(p, doc)
+  if v2 then
+    validate_v2_surfaces(cols, rows, band_names, base_cells, flats, cell_overrides)
+    sort_flats_v2(flats)
+  end
+  sort_pieces(pieces)
+  const bc = #band_names
+  const flat_first: {integer} = {}
+  const flat_last: {integer} = {}
+  const piece_first: {integer} = {}
+  const piece_last: {integer} = {}
+  for b = 1, bc do
+    flat_first[b] = 1
+    flat_last[b] = 0
+    piece_first[b] = 1
+    piece_last[b] = 0
+  end
+  for i = 1, #flats do
+    const b = flats[i].band
+    if flat_last[b] < flat_first[b] then flat_first[b] = i end
+    flat_last[b] = i
+  end
+  for i = 1, #pieces do
+    const b = pieces[i].band
+    if piece_last[b] < piece_first[b] then piece_first[b] = i end
+    piece_last[b] = i
+  end
+  -- Apply authored feature defaults to initial active flags.
+  if v2 and #features > 0 then
+    const cf = features as const {Feature}
+    for i = 1, #flats do
+      const fl = flats[i]
+      fl.active = gate_active(cf, fl.layer_gate, fl.layer_invert) and gate_active(cf, fl.gate, fl.gate_invert)
+    end
+    for i = 1, #pieces do
+      const pc = pieces[i]
+      pc.active = gate_active(cf, pc.layer_gate, pc.layer_invert) and gate_active(cf, pc.gate, pc.gate_invert)
+    end
+    for i = 1, #walls do
+      const w = walls[i]
+      w.active = gate_active(cf, w.gate, w.gate_invert)
+    end
+    for i = 1, #doors do
+      const d = doors[i]
+      d.active = gate_active(cf, d.gate, d.gate_invert)
+      d.piece.active = d.active
+    end
+    for i = 1, #lights do
+      const l = lights[i]
+      l.active = gate_active(cf, l.gate, l.gate_invert)
+    end
+    for i = 1, #links do
+      const lk = links[i]
+      lk.active = gate_active(cf, lk.gate, lk.gate_invert)
+    end
+    for i = 1, #cell_overrides do
+      const co = cell_overrides[i]
+      co.active = gate_active(cf, co.gate, co.gate_invert)
+    end
+  end
   const n = cols * rows
-  const blocked: {integer} = {}
+  const total = bc * n
+  const surf_present: {boolean} = {}
+  const surf_terrain: {integer} = {}
+  const surf_lift: {float} = {}
+  const blocked_full: {integer} = {}
+  const blocked_walk: {integer} = {}
+  for i = 1, total do
+    surf_present[i] = false
+    surf_terrain[i] = 0
+    surf_lift[i] = 0.0
+    blocked_full[i] = 0
+    blocked_walk[i] = 0
+  end
+  const base_has_tile: {boolean} = {}
+  const cells: {integer} = {}
   const lifts: {float} = {}
   for i = 1, n do
-    blocked[i] = 0
+    base_has_tile[i] = false
+    cells[i] = base_cells[i]
     lifts[i] = -1.0
   end
-  const levels: {float} = {}
-  for i = 1, #flats do
-    const f = flats[i]
-    const c = f.y * cols + f.x + 1
-    if f.lift > lifts[c] then lifts[c] = f.lift end
-  end
-  for i = 1, n do
-    const l = lifts[i]
-    if l >= 0.0 then
-      local known = false
-      for k = 1, #levels do
-        if levels[k] == l then
-          known = true
-          break
-        end
-      end
-      if not known then
-        -- Highest first.
-        local j = #levels + 1
-        while j > 1 and levels[j - 1] < l do
-          levels[j] = levels[j - 1]
-          j = j - 1
-        end
-        levels[j] = l
-      end
-    end
+  const band_lifts: {{float}} = {}
+  const band_active_flags: {boolean} = {}
+  for b = 1, bc do
+    band_lifts[b] = {}
+    band_active_flags[b] = false
   end
   local name = "Isometric map"
   const nv = doc["name"]
-  if nv is string then name = nv as string end
-  return Map { name = name, cols = cols, rows = rows, half_w = half_w, half_h = half_h,
-               tiles = tiles as const {Tile}, flats = flats as const {Flat}, pieces = pieces as const {Piece},
-               lights = lights as const {Light}, doors = doors as const {Door}, sight_walls = sight_walls,
-               move_walls = move_walls, cells = cells, lifts = lifts, lift_levels = levels, blocked = blocked,
-               blocked_revision = -1, sight_cache = {}, sight_revision = -1, diagonals = true,
-               diagonal_rule = DIAG_EQUIDISTANT, revision = 0, previous = {}, visit = {}, closed = {}, g_cost = {},
-               stamp = 0, heap_state = {}, heap_pri = {} }
+  if nv ~= nil and nv is string then name = nv as string end
+  const m = Map {
+    version = version, name = name, cols = cols, rows = rows, half_w = half_w, half_h = half_h,
+    max_step = max_step, band_count = bc, band_names = band_names as const {string},
+    tiles = tiles as const {Tile}, flats = flats as const {Flat}, pieces = pieces as const {Piece},
+    lights = lights as const {Light}, doors = doors as const {Door}, features = features as const {Feature},
+    links = links as const {Link}, lift_levels = {}, flat_band_first = flat_first as const {integer},
+    flat_band_last = flat_last as const {integer}, piece_band_first = piece_first as const {integer},
+    piece_band_last = piece_last as const {integer}, revision = 0, support_revision = 1, sight_revision = 1,
+    light_revision = 1, has_flicker = false, band_index = band_index, walls = walls, base_cells = base_cells,
+    cell_overrides = cell_overrides, surf_present = surf_present, surf_terrain = surf_terrain,
+    surf_lift = surf_lift, base_has_tile = base_has_tile, band_lifts = band_lifts,
+    band_active_flags = band_active_flags, cells = cells, lifts = lifts, blocked_full = blocked_full,
+    blocked_walk = blocked_walk, move_revision = 1, blocked_revision = -1, sight_cache = {},
+    sight_cache_revision = -1, link_first = {}, link_dst_cell = {}, link_dst_band = {}, has_active_links = false,
+    dirty_segs = {}, diagonals = true, diagonal_rule = DIAG_EQUIDISTANT, previous = {}, visit = {}, closed = {},
+    g_cost = {}, stamp = 0, heap_state = {}, heap_pri = {}, exhaust_stamp = 0, exhaust_start = 0, exhaust_w = 0,
+    exhaust_h = 0, exhaust_mode = -1, exhaust_swim = false, exhaust_diag = false, exhaust_rule = -1,
+    exhaust_rev = -1 }
+  m:rebuild_supports()
+  m:recompute_flicker()
+  return m
 end
 
--- Projection ----------------------------------------------------------------------------------
+-- Projection & Surfaces -----------------------------------------------------------------------
 
 --- The iso-plane position (tile image pixels) of ground point (`x`, `y`).
 function Map:iso(x: float, y: float): (float, float)
@@ -521,15 +1999,76 @@ function cell_of(x: float, y: float): (integer, integer)
   return math.tointeger(math.floor(x + 0.5)) or 0, math.tointeger(math.floor(y + 0.5)) or 0
 end
 
---- The lift (iso pixels) of the topmost ground tile of cell (x, y); 0 where there is none.
-function Map:floor_lift(x: integer, y: integer): float
-  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return 0.0 end
-  return math.max(0.0, self.lifts[y * self.cols + x + 1])
+--- Band ordinal for `name`: `0` for `""` (automatic Top), `1..band_count` for a defined surface
+-- (`"base"` or a named deck), or `-1` for an unknown surface name.
+function Map:band_of(name: string): integer
+  if name == "" then return 0 end
+  const b? = self.band_index[name]
+  if b == nil then return -1 end
+  return b
 end
 
---- The ground point of the floor drawn at iso-plane position (`px`, `py`): the topmost raised
--- ground tile there, else the ground point at no lift.
+--- Name of band `index`: `""` for `0` (automatic Top) or out-of-range, else `band_names[index]`.
+function Map:band_name(index: integer): string
+  if index < 1 or index > self.band_count then return "" end
+  return self.band_names[index]
+end
+
+--- Whether band `band` currently has at least one active support cell.
+function Map:band_active(band: integer): boolean
+  if band < 1 or band > self.band_count then return false end
+  return self.band_active_flags[band]
+end
+
+--- Whether any passUnder deck band (`2..band_count`) currently has an active support cell.
+function Map:has_active_decks(): boolean
+  for b = 2, self.band_count do
+    if self.band_active_flags[b] then return true end
+  end
+  return false
+end
+
+--- Active support at cell `(cx, cy)` on `band` (`1..band_count`), or highest active support when
+-- `band == 0`; `nil` if absent or out of bounds.
+function Map:surface_at(cx: integer, cy: integer, band: integer): Surface?
+  if cx < 0 or cy < 0 or cx >= self.cols or cy >= self.rows then return nil end
+  const n = self.cols * self.rows
+  const c = cy * self.cols + cx + 1
+  if band == 0 then
+    for b = self.band_count, 1, -1 do
+      const idx = (b - 1) * n + c
+      if self.surf_present[idx] then
+        return Surface { band = b, lift = self.surf_lift[idx], terrain = self.surf_terrain[idx] }
+      end
+    end
+    return nil
+  end
+  if band < 1 or band > self.band_count then return nil end
+  const idx = (band - 1) * n + c
+  if not self.surf_present[idx] then return nil end
+  return Surface { band = band, lift = self.surf_lift[idx], terrain = self.surf_terrain[idx] }
+end
+
+--- The lift (iso pixels) of the topmost active support at cell `(x, y)` (signed in v2; nonnegative
+-- legacy lift in v1); returns `0.0` only when no active support exists there.
+function Map:floor_lift(x: integer, y: integer): float
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return 0.0 end
+  const c = y * self.cols + x + 1
+  if self.version == 1 then return math.max(0.0, self.lifts[c]) end
+  const n = self.cols * self.rows
+  for b = self.band_count, 1, -1 do
+    const idx = (b - 1) * n + c
+    if self.surf_present[idx] then return self.surf_lift[idx] end
+  end
+  return 0.0
+end
+
+--- The ground point of the floor drawn at iso-plane position (`px`, `py`) (v1 entry point).
 function Map:pick_ground(px: float, py: float): (float, float)
+  if self.version >= 2 then
+    const gx, gy, _, _, _ = self:pick_surface(px, py, 0)
+    return gx, gy
+  end
   const levels = self.lift_levels
   for k = 1, #levels do
     const lift = levels[k]
@@ -542,17 +2081,269 @@ function Map:pick_ground(px: float, py: float): (float, float)
   return self:ground(px, py)
 end
 
--- Doors ---------------------------------------------------------------------------------------
+--- Picks the frontmost active surface at iso-plane pixel (`px`, `py`) visible within `plane`
+-- (`0` = automatic Top across all bands; `1..band_count` = up through that band).
+-- Returns `(gx, gy, band, lift, hit)`. On miss (`hit == false`), returns raw ground `(gx, gy)`
+-- at zero lift with `band = 0, lift = 0.0` (never fabricates a support).
+function Map:pick_surface(px: float, py: float, plane: integer): (float, float, integer, float, boolean)
+  const cols, rows = self.cols, self.rows
+  const n = cols * rows
+  const max_band = (plane >= 1 and plane <= self.band_count) and plane or self.band_count
+  const present, slift = self.surf_present, self.surf_lift
+  for b = max_band, 1, -1 do
+    const bl = self.band_lifts[b]
+    const off = (b - 1) * n
+    for k = 1, #bl do
+      const lift = bl[k]
+      const gx, gy = self:ground(px, py + lift)
+      const cx, cy = cell_of(gx, gy)
+      if cx >= 0 and cy >= 0 and cx < cols and cy < rows then
+        const idx = off + cy * cols + cx + 1
+        if present[idx] and slift[idx] == lift then
+          return gx, gy, b, lift, true
+        end
+      end
+    end
+  end
+  const gx0, gy0 = self:ground(px, py)
+  return gx0, gy0, 0, 0.0, false
+end
 
---- Sets door `id` to `state`; unknown ids and states are ignored. Returns whether it changed.
+--- Resolves a token's effective support at cell `(cx, cy)` given `requested_band` (`0` = untagged,
+-- `1..band_count` = pinned band, negative/out-of-range = stale/untagged) and `swimming`:
+-- - Pinned band: uses that band if present, else highest active support strictly below it, else `nil`
+--   (never silently jumps upward to another deck).
+-- - Untagged: prefers lower water when `swimming`, else top walkable/landable band, else sole support.
+function Map:resolve_surface(cx: integer, cy: integer, requested_band: integer, swimming: boolean): Surface?
+  if cx < 0 or cy < 0 or cx >= self.cols or cy >= self.rows then return nil end
+  const n = self.cols * self.rows
+  const c = cy * self.cols + cx + 1
+  const present, terr, slift = self.surf_present, self.surf_terrain, self.surf_lift
+  if requested_band >= 1 and requested_band <= self.band_count then
+    for b = requested_band, 1, -1 do
+      const idx = (b - 1) * n + c
+      if present[idx] then
+        return Surface { band = b, lift = slift[idx], terrain = terr[idx] }
+      end
+    end
+    return nil
+  end
+  if swimming then
+    for b = 1, self.band_count do
+      const idx = (b - 1) * n + c
+      if present[idx] and terr[idx] == CELL_WATER then
+        return Surface { band = b, lift = slift[idx], terrain = terr[idx] }
+      end
+    end
+  end
+  for b = self.band_count, 1, -1 do
+    const idx = (b - 1) * n + c
+    if present[idx] and (terr[idx] == CELL_FLOOR or terr[idx] == CELL_WATER) then
+      return Surface { band = b, lift = slift[idx], terrain = terr[idx] }
+    end
+  end
+  for b = self.band_count, 1, -1 do
+    const idx = (b - 1) * n + c
+    if present[idx] and terr[idx] == CELL_PROP then
+      return Surface { band = b, lift = slift[idx], terrain = terr[idx] }
+    end
+  end
+  for b = self.band_count, 1, -1 do
+    const idx = (b - 1) * n + c
+    if present[idx] then
+      return Surface { band = b, lift = slift[idx], terrain = terr[idx] }
+    end
+  end
+  return nil
+end
+
+-- State updates (doors, features, incremental light dirty stamps) -----------------------------
+
+local function Map:mark_lights_for_segments(segs: {float}): boolean
+  if #segs == 0 then return false end
+  const next_rev = self.light_revision + 1
+  local dirtied = false
+  for i = 1, #self.lights do
+    const l = self.lights[i]
+    if l.active and l.dirty_revision ~= next_rev then
+      const r = l.radius + LIGHT_GUARD
+      for k = 1, #segs, 4 do
+        if geom.segment_disc_overlaps(l.x, l.y, r, segs[k], segs[k + 1], segs[k + 2], segs[k + 3]) then
+          l.dirty_revision = next_rev
+          dirtied = true
+          break
+        end
+      end
+    end
+  end
+  return dirtied
+end
+
+--- Applies authoritative door and feature override tables (missing keys revert to authored defaults)
+-- in one pass. Updates `revision`, `support_revision`, `sight_revision`, `light_revision`,
+-- `has_flicker`, active flags, and per-light `dirty_revision`. Returns whether any state changed.
+function Map:apply_state(door_overrides: {string: string}, feature_overrides: {string: boolean}): boolean
+  local any_changed = false
+  local features_changed = false
+  local move_changed = false
+  local sight_changed = false
+  local support_changed = false
+  local lights_toggled = false
+
+  const dirty_segs = self.dirty_segs
+  for i = #dirty_segs, 1, -1 do dirty_segs[i] = nil end
+
+  -- 1. Features (v2).
+  if self.version >= 2 and #self.features > 0 then
+    for i = 1, #self.features do
+      const f = self.features[i]
+      local want = f.initial
+      const ov? = feature_overrides[f.id]
+      if ov ~= nil then want = ov end
+      if f.active ~= want then
+        f.active = want
+        features_changed = true
+        any_changed = true
+      end
+    end
+  end
+
+  -- 2. Doors (v1 & v2).
+  const feats = self.features
+  for i = 1, #self.doors do
+    const d = self.doors[i]
+    const old_active = d.active
+    const old_state = d.state
+    const old_bm = d:blocks_move()
+    const old_bs = d:blocks_sight()
+    const new_active = gate_active(feats, d.gate, d.gate_invert)
+    local new_state = d.initial
+    const ov? = door_overrides[d.id]
+    if ov ~= nil then
+      if ov == OPEN or ov == CLOSED or ov == LOCKED or (self.version >= 2 and ov == SECRET and d.initial == SECRET) then
+        new_state = ov
+      end
+    end
+    if new_active ~= old_active or new_state ~= old_state then
+      d.active = new_active
+      d.state = new_state
+      d.piece.active = new_active
+      d.piece.tile = (new_state == OPEN) and d.open_tile or d.closed_tile
+      any_changed = true
+      if d:blocks_move() ~= old_bm then move_changed = true end
+      if d:blocks_sight() ~= old_bs then
+        sight_changed = true
+        push4(dirty_segs, d.ax, d.ay, d.bx, d.by)
+      end
+    end
+  end
+
+  -- 3. Gated walls, flats, pieces, overrides, links, and lights (v2).
+  if features_changed then
+    for i = 1, #self.walls do
+      const w = self.walls[i]
+      const na = gate_active(feats, w.gate, w.gate_invert)
+      if na ~= w.active then
+        w.active = na
+        any_changed = true
+        if w.move ~= terrain.WALL_MOVE_NONE then move_changed = true end
+        if w.sight then
+          sight_changed = true
+          push4(dirty_segs, w.ax, w.ay, w.bx, w.by)
+        end
+      end
+    end
+    for i = 1, #self.flats do
+      const fl = self.flats[i]
+      const na = gate_active(feats, fl.layer_gate, fl.layer_invert) and gate_active(feats, fl.gate, fl.gate_invert)
+      if na ~= fl.active then
+        fl.active = na
+        any_changed = true
+        if fl.floor then support_changed = true end
+      end
+    end
+    for i = 1, #self.pieces do
+      const pc = self.pieces[i]
+      const na = gate_active(feats, pc.layer_gate, pc.layer_invert) and gate_active(feats, pc.gate, pc.gate_invert)
+      if na ~= pc.active then
+        pc.active = na
+        any_changed = true
+      end
+    end
+    for i = 1, #self.cell_overrides do
+      const co = self.cell_overrides[i]
+      const na = gate_active(feats, co.gate, co.gate_invert)
+      if na ~= co.active then
+        co.active = na
+        support_changed = true
+        any_changed = true
+      end
+    end
+    for i = 1, #self.links do
+      const lk = self.links[i]
+      const na = gate_active(feats, lk.gate, lk.gate_invert)
+      if na ~= lk.active then
+        lk.active = na
+        support_changed = true
+        any_changed = true
+      end
+    end
+    const next_lrev = self.light_revision + 1
+    for i = 1, #self.lights do
+      const l = self.lights[i]
+      const na = gate_active(feats, l.gate, l.gate_invert)
+      if na ~= l.active then
+        l.active = na
+        l.dirty_revision = next_lrev
+        lights_toggled = true
+        any_changed = true
+      end
+    end
+  end
+
+  if support_changed then
+    self:rebuild_supports()
+    self.support_revision = self.support_revision + 1
+    move_changed = true
+  end
+
+  if sight_changed then
+    self.sight_revision = self.sight_revision + 1
+    if self:mark_lights_for_segments(dirty_segs) then lights_toggled = true end
+  end
+
+  if lights_toggled then
+    self.light_revision = self.light_revision + 1
+    self:recompute_flicker()
+  end
+
+  if move_changed then self.move_revision = self.move_revision + 1 end
+  if any_changed then self.revision = self.revision + 1 end
+  return any_changed
+end
+
+--- Sets door `id` to `state`; unknown ids and invalid states are ignored. Returns whether it changed.
 function Map:set_door(id: string, state: string): boolean
-  if state ~= OPEN and state ~= CLOSED and state ~= LOCKED then return false end
+  if state ~= OPEN and state ~= CLOSED and state ~= LOCKED and state ~= SECRET then return false end
   for i = 1, #self.doors do
     const d = self.doors[i]
     if d.id == id then
+      if state == SECRET and (self.version < 2 or d.initial ~= SECRET) then return false end
       if d.state == state then return false end
+      const old_bm = d:blocks_move()
+      const old_bs = d:blocks_sight()
       d.state = state
       d.piece.tile = (state == OPEN) and d.open_tile or d.closed_tile
+      if d:blocks_move() ~= old_bm then self.move_revision = self.move_revision + 1 end
+      if d:blocks_sight() ~= old_bs then
+        self.sight_revision = self.sight_revision + 1
+        const dirty = self.dirty_segs
+        for k = #dirty, 1, -1 do dirty[k] = nil end
+        push4(dirty, d.ax, d.ay, d.bx, d.by)
+        if self:mark_lights_for_segments(dirty) then
+          self.light_revision = self.light_revision + 1
+        end
+      end
       self.revision = self.revision + 1
       return true
     end
@@ -560,306 +2351,123 @@ function Map:set_door(id: string, state: string): boolean
   return false
 end
 
---- The door whose leaf is closest to ground point (`x`, `y`), within `reach` cells; or nil.
+--- The active door whose leaf is closest to ground point (`x`, `y`), within `reach` cells; or nil.
 function Map:door_near(x: float, y: float, reach: float): Door?
   local best: Door? = nil
   local best_d = reach * reach
   for i = 1, #self.doors do
     const d = self.doors[i]
-    const mx, my = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
-    const dd = (mx - x) * (mx - x) + (my - y) * (my - y)
-    if dd <= best_d then
-      best = d
-      best_d = dd
+    if d.active then
+      const mx, my = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
+      const dd = (mx - x) * (mx - x) + (my - y) * (my - y)
+      if dd <= best_d then
+        best = d
+        best_d = dd
+      end
     end
   end
   return best
 end
 
--- Whether the step from P to Q (strictly inside it) meets segment A-B (ends included).
-local function crosses(px: float, py: float, qx: float, qy: float, ax: float, ay: float, bx: float, by: float): boolean
-  const rx, ry = qx - px, qy - py
-  const sx, sy = bx - ax, by - ay
-  const denom = rx * sy - ry * sx
-  if denom > -1.0e-12 and denom < 1.0e-12 then return false end
-  const t = ((ax - px) * sy - (ay - py) * sx) / denom
-  const u = ((ax - px) * ry - (ay - py) * rx) / denom
-  return t > 1.0e-9 and t < 1.0 - 1.0e-9 and u >= -1.0e-9 and u <= 1.0 + 1.0e-9
-end
-
 -- Sight ---------------------------------------------------------------------------------------
 
-local const SPLIT_EPSILON: float = 1.0e-9
-
-local function quantize(v: float): integer
-  return math.tointeger(math.floor(v * 1.0e7 + 0.5)) or 0
-end
-
--- The cells (clamped to the grid) that the box (x0, y0)-(x1, y1) of ground points touches.
-local function Map:cell_box(x0: float, y0: float, x1: float, y1: float): (integer, integer, integer, integer)
-  const e = 1.0e-6
-  const cx0 = math.max(0, math.min(self.cols - 1, math.tointeger(math.floor(x0 + 0.5 - e)) or 0))
-  const cx1 = math.max(0, math.min(self.cols - 1, math.tointeger(math.floor(x1 + 0.5 + e)) or 0))
-  const cy0 = math.max(0, math.min(self.rows - 1, math.tointeger(math.floor(y0 + 0.5 - e)) or 0))
-  const cy1 = math.max(0, math.min(self.rows - 1, math.tointeger(math.floor(y1 + 0.5 + e)) or 0))
-  return cx0, cy0, cx1, cy1
-end
-
--- Where along segment i (0 .. 1) segment j meets it, stored in `ts` after its first `n` values
--- (returns the new count): where they cross, where an end of j lies inside i, and the ends of j
--- where the two overlap on one line.
-local function split_points(s: const? {float}, i: integer, j: integer, ts: {float}, n: integer): integer
-  const ax, ay, bx, by = s[i], s[i + 1], s[i + 2], s[i + 3]
-  const cx, cy, dx, dy = s[j], s[j + 1], s[j + 2], s[j + 3]
-  const rx, ry = bx - ax, by - ay
-  const qx, qy = dx - cx, dy - cy
-  const rr = rx * rx + ry * ry
-  const denom = rx * qy - ry * qx
-  const scale = math.sqrt(rr * (qx * qx + qy * qy))
-  if math.abs(denom) <= 1.0e-12 * scale then
-    -- Parallel: only collinear overlaps split, at j's ends.
-    const cross = (cx - ax) * ry - (cy - ay) * rx
-    if math.abs(cross) > 1.0e-9 * math.sqrt(rr) then return n end
-    local m = n
-    for k = 0, 1 do
-      const px, py = (k == 0) and cx or dx, (k == 0) and cy or dy
-      const t = ((px - ax) * rx + (py - ay) * ry) / rr
-      if t > SPLIT_EPSILON and t < 1.0 - SPLIT_EPSILON then
-        m = m + 1
-        ts[m] = t
-      end
-    end
-    return m
-  end
-  const t = ((cx - ax) * qy - (cy - ay) * qx) / denom
-  const u = ((cx - ax) * ry - (cy - ay) * rx) / denom
-  if u >= -SPLIT_EPSILON and u <= 1.0 + SPLIT_EPSILON and t > SPLIT_EPSILON and t < 1.0 - SPLIT_EPSILON then
-    ts[n + 1] = t
-    return n + 1
-  end
-  return n
-end
-
--- The segments of `s` split where they cross or touch each other, without zero-length pieces
--- or repeats.
-local function Map:split_segments(s: {float}): {float}
-  const count = #s // 4
-  const cells = self.cols * self.rows
-  -- Which segments each cell's box holds (the only ones that can meet there), as one list:
-  -- cell c's are `items[first[c] .. first[c + 1] - 1]`.
-  const long: {boolean} = {}
-  const first: {integer} = {}
-  for c = 1, cells + 1 do first[c] = 0 end
-  const fill: {integer} = {}
-  const items: {integer} = {}
-  for pass = 1, 2 do
-    for k = 0, count - 1 do
-      const i = 4 * k + 1
-      if pass == 1 then
-        const dx, dy = s[i + 2] - s[i], s[i + 3] - s[i + 1]
-        -- Zero-length segments are dropped: they neither block nor split.
-        long[k + 1] = dx * dx + dy * dy > SPLIT_EPSILON * SPLIT_EPSILON
-      end
-      if long[k + 1] then
-        const x0, y0, x1, y1 = self:cell_box(math.min(s[i], s[i + 2]), math.min(s[i + 1], s[i + 3]),
-                                              math.max(s[i], s[i + 2]), math.max(s[i + 1], s[i + 3]))
-        for cy = y0, y1 do
-          for cx = x0, x1 do
-            const c = cy * self.cols + cx + 1
-            if pass == 1 then
-              first[c + 1] = first[c + 1] + 1
-            else
-              items[fill[c]] = i
-              fill[c] = fill[c] + 1
-            end
-          end
-        end
-      end
-    end
-    if pass == 1 then
-      first[1] = 1
-      for c = 1, cells do first[c + 1] = first[c + 1] + first[c] end
-      for c = 1, cells do fill[c] = first[c] end
-    end
-  end
-  const out: {float} = {}
-  const seen: {string: boolean} = {}
-  const tested: {integer} = {}
-  for c = 1, count do tested[c] = 0 end
-  const ts: {float} = {}
-  for k = 0, count - 1 do
-    const i = 4 * k + 1
-    const ax, ay, bx, by = s[i], s[i + 1], s[i + 2], s[i + 3]
-    if long[k + 1] then
-      ts[1] = 0.0
-      ts[2] = 1.0
-      local nts = 2
-      const x0, y0, x1, y1 = self:cell_box(math.min(ax, bx), math.min(ay, by), math.max(ax, bx), math.max(ay, by))
-      for cy = y0, y1 do
-        for cx = x0, x1 do
-          const c = cy * self.cols + cx + 1
-          for m = first[c], first[c + 1] - 1 do
-            const j = items[m]
-            const jk = (j - 1) // 4 + 1
-            if j ~= i and tested[jk] ~= i then
-              tested[jk] = i
-              nts = split_points(s, i, j, ts, nts)
-            end
-          end
-        end
-      end
-      -- In order along the segment (few points: insertion sort).
-      for a = 2, nts do
-        const v = ts[a]
-        local m = a
-        while m > 1 and ts[m - 1] > v do
-          ts[m] = ts[m - 1]
-          m = m - 1
-        end
-        ts[m] = v
-      end
-      for a = 1, nts - 1 do
-        const t0, t1 = ts[a], ts[a + 1]
-        if t1 - t0 > SPLIT_EPSILON then
-          local px, py = ax + (bx - ax) * t0, ay + (by - ay) * t0
-          local qx, qy = ax + (bx - ax) * t1, ay + (by - ay) * t1
-          if t0 == 0.0 then px, py = ax, ay end
-          if t1 == 1.0 then qx, qy = bx, by end
-          -- The same piece either way round is one piece (ends compared to 1e-7 cells).
-          local ix, iy = quantize(px), quantize(py)
-          local jx, jy = quantize(qx), quantize(qy)
-          if jx < ix or (jx == ix and jy < iy) then ix, iy, jx, jy = jx, jy, ix, iy end
-          const key = strings.pack("<i8i8i8i8", ix, iy, jx, jy)
-          if seen[key] ~= true then
-            seen[key] = true
-            push4(out, px, py, qx, qy)
-          end
-        end
-      end
-    end
-  end
-  return out
-end
-
---- The segments (x1, y1, x2, y2) that block sight now: walls and the doors that are not open,
--- split where they cross or touch each other (so every corner of the region a point sees is an
--- end of some segment), without zero-length pieces or repeats.
+--- The segments (x1, y1, x2, y2) that block sight now: active sight walls and active doors with
+-- `blocks_sight()`, split where they cross or touch each other. Rebuilt only on `sight_revision`.
 function Map:sight_segments(): {float}
-  if self.sight_revision ~= self.revision then
+  if self.sight_cache_revision ~= self.sight_revision then
     const s: {float} = {}
-    for i = 1, #self.sight_walls do s[i] = self.sight_walls[i] end
+    for i = 1, #self.walls do
+      const w = self.walls[i]
+      if w.active and w.sight then push4(s, w.ax, w.ay, w.bx, w.by) end
+    end
     for i = 1, #self.doors do
       const d = self.doors[i]
-      if d.state ~= OPEN then push4(s, d.ax, d.ay, d.bx, d.by) end
+      if d:blocks_sight() then push4(s, d.ax, d.ay, d.bx, d.by) end
     end
-    self.sight_cache = self:split_segments(s)
-    self.sight_revision = self.revision
+    self.sight_cache = geom.split_segments(self.cols, self.rows, s)
+    self.sight_cache_revision = self.sight_revision
   end
   return self.sight_cache
 end
 
--- Movement ------------------------------------------------------------------------------------
+-- Movement blockers (band-scoped full-height & walk-only bitsets) -----------------------------
 
-local function Map:block(ax: float, ay: float, bx: float, by: float)
+local function Map:block_band_bits(band: integer, ax: float, ay: float, bx: float, by: float, full: boolean)
   const cols, rows = self.cols, self.rows
-  const x0 = math.max(0, (math.tointeger(math.floor(math.min(ax, bx))) or 0) - 1)
-  const x1 = math.min(cols - 1, (math.tointeger(math.ceil(math.max(ax, bx))) or 0) + 1)
-  const y0 = math.max(0, (math.tointeger(math.floor(math.min(ay, by))) or 0) - 1)
-  const y1 = math.min(rows - 1, (math.tointeger(math.ceil(math.max(ay, by))) or 0) + 1)
-  const blocked = self.blocked
+  const n = cols * rows
+  const off = (band - 1) * n
+  const x0 = geom.imax(0, (math.tointeger(math.floor(math.min(ax, bx))) or 0) - 1)
+  const x1 = geom.imin(cols - 1, (math.tointeger(math.ceil(math.max(ax, bx))) or 0) + 1)
+  const y0 = geom.imax(0, (math.tointeger(math.floor(math.min(ay, by))) or 0) - 1)
+  const y1 = geom.imin(rows - 1, (math.tointeger(math.ceil(math.max(ay, by))) or 0) + 1)
+  const bfull, bwalk = self.blocked_full, self.blocked_walk
   for y = y0, y1 do
     for x = x0, x1 do
-      const i = y * cols + x + 1
       const fx, fy = x * 1.0, y * 1.0
-      local bits = blocked[i]
-      if crosses(fx, fy, fx + 1.0, fy, ax, ay, bx, by) then bits = bits | 1 end
-      if crosses(fx, fy, fx, fy + 1.0, ax, ay, bx, by) then bits = bits | 2 end
-      if crosses(fx, fy, fx + 1.0, fy + 1.0, ax, ay, bx, by) then bits = bits | 4 end
-      if crosses(fx, fy, fx + 1.0, fy - 1.0, ax, ay, bx, by) then bits = bits | 8 end
-      blocked[i] = bits
+      local bits = 0
+      if geom.crosses(fx, fy, fx + 1.0, fy, ax, ay, bx, by) then bits = bits | 1 end
+      if geom.crosses(fx, fy, fx, fy + 1.0, ax, ay, bx, by) then bits = bits | 2 end
+      if geom.crosses(fx, fy, fx + 1.0, fy + 1.0, ax, ay, bx, by) then bits = bits | 4 end
+      if geom.crosses(fx, fy, fx + 1.0, fy - 1.0, ax, ay, bx, by) then bits = bits | 8 end
+      if bits ~= 0 then
+        const idx = off + y * cols + x + 1
+        bwalk[idx] = bwalk[idx] | bits
+        if full then bfull[idx] = bfull[idx] | bits end
+      end
     end
   end
 end
 
 local function Map:refresh_blocked()
-  if self.blocked_revision == self.revision then return end
-  for i = 1, self.cols * self.rows do self.blocked[i] = 0 end
-  const w = self.move_walls
-  for i = 1, #w, 4 do self:block(w[i], w[i + 1], w[i + 2], w[i + 3]) end
+  if self.blocked_revision == self.move_revision then return end
+  const total = self.band_count * self.cols * self.rows
+  const bfull, bwalk = self.blocked_full, self.blocked_walk
+  for i = 1, total do
+    bfull[i] = 0
+    bwalk[i] = 0
+  end
+  for i = 1, #self.walls do
+    const w = self.walls[i]
+    if w.active and w.move ~= terrain.WALL_MOVE_NONE then
+      const full = w.move == terrain.WALL_MOVE_ALL
+      if w.band == 0 then
+        for b = 1, self.band_count do self:block_band_bits(b, w.ax, w.ay, w.bx, w.by, full) end
+      else
+        self:block_band_bits(w.band, w.ax, w.ay, w.bx, w.by, full)
+      end
+    end
+  end
   for i = 1, #self.doors do
     const d = self.doors[i]
-    if d.state ~= OPEN then self:block(d.ax, d.ay, d.bx, d.by) end
+    if d:blocks_move() then
+      self:block_band_bits(d.band, d.ax, d.ay, d.bx, d.by, true)
+    end
   end
-  self.blocked_revision = self.revision
+  self.blocked_revision = self.move_revision
 end
 
---- Whether cell (x, y) is inside the map grid.
+local function Map:step_height_ok(lift_a: float, lift_b: float): boolean
+  if self.version == 1 then return true end
+  return math.abs(lift_b - lift_a) <= self.max_step * self.half_h * 2.0 + ELEV_EPS
+end
+
+--- Whether cell `(x, y)` is inside the map grid.
 function Map:in_bounds(x: integer, y: integer): boolean
   return x >= 0 and y >= 0 and x < self.cols and y < self.rows
 end
 
---- Whether cell (x, y) is floor.
+--- Whether cell `(x, y)` on band 1 is landable floor for semi-ghost/blink (`#`, `x`, or `~`).
 function Map:is_floor(x: integer, y: integer): boolean
   if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
-  return self.cells[y * self.cols + x + 1] ~= 0
+  const t = self.cells[y * self.cols + x + 1]
+  return t == CELL_FLOOR or t == CELL_PROP or t == CELL_WATER
 end
 
---- Whether a token can stand on cell (x, y).
+--- Whether a normal walking token can stand on cell `(x, y)` on band 1 (`#` or `~`).
 function Map:walkable(x: integer, y: integer): boolean
   if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
-  return self.cells[y * self.cols + x + 1] == 1
-end
-
--- Whether no movement wall or closed door cuts internally across the `w` x `h` footprint whose
--- top-left cell is (x, y). Assumes the box is inside the grid and `blocked` is up to date.
-local function Map:area_wall_free(x: integer, y: integer, w: integer, h: integer): boolean
-  if w <= 1 and h <= 1 then return true end
-  const cols, b = self.cols, self.blocked
-  for cy = y, y + h - 1 do
-    for cx = x, x + w - 2 do
-      if b[cy * cols + cx + 1] & 1 ~= 0 then return false end
-    end
-  end
-  for cy = y, y + h - 2 do
-    for cx = x, x + w - 1 do
-      if b[cy * cols + cx + 1] & 2 ~= 0 then return false end
-    end
-  end
-  for cy = y, y + h - 2 do
-    for cx = x, x + w - 2 do
-      if b[cy * cols + cx + 1] & 4 ~= 0 then return false end
-      if b[(cy + 1) * cols + cx + 1] & 8 ~= 0 then return false end
-    end
-  end
-  return true
-end
-
--- Whether every cell of the `w` x `h` footprint at (x, y) satisfies `require_walkable` (walkable
--- vs floor) and has no internal movement wall or closed door. Assumes `blocked` is up to date.
-local function Map:area_stand(x: integer, y: integer, w: integer, h: integer, require_walkable: boolean): boolean
-  if w < 1 or h < 1 or x < 0 or y < 0 or x + w > self.cols or y + h > self.rows then return false end
-  const cols, cells = self.cols, self.cells
-  if require_walkable then
-    for cy = y, y + h - 1 do
-      for cx = x, x + w - 1 do
-        if cells[cy * cols + cx + 1] ~= 1 then return false end
-      end
-    end
-  else
-    for cy = y, y + h - 1 do
-      for cx = x, x + w - 1 do
-        if cells[cy * cols + cx + 1] == 0 then return false end
-      end
-    end
-  end
-  return self:area_wall_free(x, y, w, h)
-end
-
---- Whether a token can stand on every cell of the `w` x `h` footprint whose top-left cell is
--- (x, y) with no wall or closed door cutting through it.
-function Map:area_open(x: integer, y: integer, w: integer, h: integer): boolean
-  self:refresh_blocked()
-  return self:area_stand(x, y, w, h, true)
+  const t = self.cells[y * self.cols + x + 1]
+  return t == CELL_FLOOR or t == CELL_WATER
 end
 
 --- Allows or forbids diagonal steps (Foundry's square grid can forbid them).
@@ -872,7 +2480,6 @@ function Map:set_diagonal_rule(rule: integer)
   self.diagonal_rule = rule
 end
 
--- Whether diagonal steps and diagonal smoothing/jumps are permitted under the active grid rule.
 -- Both `DIAG_ILLEGAL` and `DIAG_RECTILINEAR` enforce strictly 4-way orthogonal movement across
 -- stepping, preview, jumping, and animation (only `MOVE_UNCONSTRAINED` and `MOVE_BLINK` bypass).
 local function Map:diagonals_allowed(): boolean
@@ -880,20 +2487,17 @@ local function Map:diagonals_allowed(): boolean
 end
 
 --- The integer cell footprint (top-left cell `ox, oy` and size `w, h` in whole cells, at least 1)
--- of a token of size (`width`, `height`) centered at ground point (`gx`, `gy`). Handles integer,
--- rectangular, and fractional token sizes consistently.
+-- of a token of size (`width`, `height`) centered at ground point (`gx`, `gy`).
 function footprint(width: float, height: float, gx: float, gy: float): (integer, integer, integer, integer)
-  const w = math.max(1, math.tointeger(math.ceil(width - 1.0e-6)) or 1)
-  const h = math.max(1, math.tointeger(math.ceil(height - 1.0e-6)) or 1)
+  const w = geom.imax(1, math.tointeger(math.ceil(width - 1.0e-6)) or 1)
+  const h = geom.imax(1, math.tointeger(math.ceil(height - 1.0e-6)) or 1)
   const ox = math.tointeger(math.floor(gx - w * 0.5 + 1.0)) or 0
   const oy = math.tointeger(math.floor(gy - h * 0.5 + 1.0)) or 0
   return ox, oy, w, h
 end
 
 --- The single anchor cell (`ax`, `ay`) and sub-cell ground offset (`off_x`, `off_y`) of a token of
--- size (`width`, `height`) centered at (`gx`, `gy`). Preserves Foundry grid alignment for even
--- sizes (`+0.5` offset for 2 x 2) and centers odd sizes (3 x 3 -> middle cell) so semi-ghost and
--- blink tokens stay on-grid while squeezing through 1-cell doorways.
+-- size (`width`, `height`) centered at (`gx`, `gy`).
 function anchor_of(width: float, height: float, gx: float, gy: float): (integer, integer, float, float)
   const ox, oy, w, h = footprint(width, height, gx, gy)
   const ax = ox + (w - 1) // 2
@@ -902,15 +2506,19 @@ function anchor_of(width: float, height: float, gx: float, gy: float): (integer,
 end
 
 --- The grid-snapped ground center of a token of size (`width`, `height`) placed where the pointer
--- is at (`gx`, `gy`) under movement mode `mode`.
-function Map:destination(width: float, height: float, gx: float, gy: float, mode: integer): (float, float)
+-- is at (`gx`, `gy`) on `band` under movement mode `mode`.
+function Map:destination_surface(width: float, height: float, gx: float, gy: float, band: integer,
+                                 mode: integer): (float, float)
   const ox, oy, w, h = footprint(width, height, gx, gy)
   if mode == MOVE_SEMI_GHOST then
+    const b = (band >= 1 and band <= self.band_count) and band or 1
     const ax = ox + (w - 1) // 2
     const ay = oy + (h - 1) // 2
-    if not self:is_floor(ax, ay) then
+    const s1? = self:surface_at(ax, ay, b)
+    if s1 == nil or not terrain.can_land_cell(s1.terrain, MOVE_SEMI_GHOST) then
       const cx, cy = cell_of(gx, gy)
-      if self:is_floor(cx, cy) then
+      const s2? = self:surface_at(cx, cy, b)
+      if s2 ~= nil and terrain.can_land_cell(s2.terrain, MOVE_SEMI_GHOST) then
         const fx = cx - (w - 1) // 2
         const fy = cy - (h - 1) // 2
         return fx - 0.5 + width * 0.5, fy - 0.5 + height * 0.5
@@ -920,97 +2528,309 @@ function Map:destination(width: float, height: float, gx: float, gy: float, mode
   return ox - 0.5 + width * 0.5, oy - 0.5 + height * 0.5
 end
 
--- Single-cell step predicate for an origin inside the grid, a step other than (0, 0), and
--- `blocked` up to date. Wall, closed-door, and void corners are always blocked; for
--- `require_walkable`, a diagonal step past a single interior `'x'` prop is allowed when the
--- opposite orthogonal neighbor is walkable (blocked if both orthogonal neighbors are `'x'`).
-local function Map:cell_step_open(x: integer, y: integer, dx: integer, dy: integer, require_walkable: boolean): boolean
-  const w = self.cols
-  const nx, ny = x + dx, y + dy
-  if x < 0 or y < 0 or x >= w or y >= self.rows or nx < 0 or ny < 0 or nx >= w or ny >= self.rows then
-    return false
-  end
-  const cells, b = self.cells, self.blocked
-  const dest = cells[ny * w + nx + 1]
-  if require_walkable then
-    if dest ~= 1 then return false end
-  else
-    if dest == 0 then return false end
-  end
-  if dy == 0 then
-    if dx == 1 then return b[y * w + x + 1] & 1 == 0 end
-    return b[ny * w + nx + 1] & 1 == 0
-  end
-  if dx == 0 then
-    if dy == 1 then return b[y * w + x + 1] & 2 == 0 end
-    return b[ny * w + nx + 1] & 2 == 0
-  end
-  if not self:diagonals_allowed() then return false end
-  const c1, c2 = cells[y * w + nx + 1], cells[ny * w + x + 1]
-  if c1 == 0 or c2 == 0 then return false end
-  if require_walkable and c1 ~= 1 and c2 ~= 1 then return false end
-  local lx, ty = x, y
-  if nx < x then lx = nx end
-  if ny < y then ty = ny end
-  if (b[y * w + lx + 1] | b[ny * w + lx + 1]) & 1 ~= 0 then return false end
-  if (b[ty * w + x + 1] | b[ty * w + nx + 1]) & 2 ~= 0 then return false end
-  if dx == dy then return b[ty * w + lx + 1] & 4 == 0 end
-  if dx == 1 then return b[y * w + x + 1] & 8 == 0 end
-  return b[ny * w + nx + 1] & 8 == 0
+--- The grid-snapped ground center on band 1 (v1 entry point).
+function Map:destination(width: float, height: float, gx: float, gy: float, mode: integer): (float, float)
+  return self:destination_surface(width, height, gx, gy, 1, mode)
 end
 
--- Footprint step predicate for a `w` x `h` box starting at (ox, oy) stepping by (dx, dy). Assumes
--- `blocked` is up to date and (dx, dy) ~= (0, 0).
-local function Map:footprint_step_open(ox: integer, oy: integer, w: integer, h: integer, dx: integer, dy: integer,
-                                       require_walkable: boolean): boolean
-  const nx, ny = ox + dx, oy + dy
-  if ox < 0 or oy < 0 or ox + w > self.cols or oy + h > self.rows
-     or nx < 0 or ny < 0 or nx + w > self.cols or ny + h > self.rows then
-    return false
-  end
-  for j = 0, h - 1 do
-    for i = 0, w - 1 do
-      if not self:cell_step_open(ox + i, oy + j, dx, dy, require_walkable) then return false end
+-- Internal band-aware wall/step/landing predicates --------------------------------------------
+
+-- Whether no movement wall or closed door on `band` cuts internally across `w x h` at `(x, y)`.
+local function Map:area_wall_free_band(x: integer, y: integer, band: integer, w: integer, h: integer,
+                                       low_blocks: boolean): boolean
+  if w <= 1 and h <= 1 then return true end
+  const cols = self.cols
+  const off = (band - 1) * cols * self.rows
+  const b = low_blocks and self.blocked_walk or self.blocked_full
+  for cy = y, y + h - 1 do
+    for cx = x, x + w - 2 do
+      if b[off + cy * cols + cx + 1] & 1 ~= 0 then return false end
     end
   end
-  if w > 1 or h > 1 then
-    return self:area_wall_free(nx, ny, w, h)
+  for cy = y, y + h - 2 do
+    for cx = x, x + w - 1 do
+      if b[off + cy * cols + cx + 1] & 2 ~= 0 then return false end
+    end
+  end
+  for cy = y, y + h - 2 do
+    for cx = x, x + w - 2 do
+      if b[off + cy * cols + cx + 1] & 4 ~= 0 then return false end
+      if b[off + (cy + 1) * cols + cx + 1] & 8 ~= 0 then return false end
+    end
   end
   return true
 end
 
---- Whether a step from cell (x, y) to its neighbor (x + dx, y + dy), |dx|, |dy| <= 1, crosses no
--- wall or closed door and ends on walkable floor. Wall/closed-door/void corners are always
--- blocked; a diagonal step past a single interior `'x'` prop is allowed when diagonals are
--- enabled and the opposite orthogonal cell is walkable. A step of (0, 0) checks `walkable`.
-function Map:step_open(x: integer, y: integer, dx: integer, dy: integer): boolean
-  if dx == 0 and dy == 0 then return self:walkable(x, y) end
-  if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return false end
-  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
-  self:refresh_blocked()
-  return self:cell_step_open(x, y, dx, dy, true)
+-- Whether every cell of the `w x h` footprint at `(ox, oy)` on `band` has an active support.
+local function Map:footprint_has_support(ox: integer, oy: integer, band: integer, w: integer, h: integer): boolean
+  const cols, rows = self.cols, self.rows
+  if w < 1 or h < 1 or ox < 0 or oy < 0 or ox >= cols or oy >= rows or w > cols - ox or h > rows - oy then
+    return false
+  end
+  if band < 1 or band > self.band_count then return false end
+  const off = (band - 1) * cols * rows
+  const present = self.surf_present
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if not present[off + (oy + j) * cols + (ox + i) + 1] then return false end
+    end
+  end
+  return true
 end
 
--- Whether segment (px, py)-(qx, qy) crosses no movement wall or closed door.
-local function Map:segment_wall_clear(px: float, py: float, qx: float, qy: float): boolean
+-- Whether a `w x h` footprint at `(x, y)` on `band` can legally stand under `mode` (assumes
+-- `blocked` is up to date).
+local function Map:area_stand_band(x: integer, y: integer, band: integer, w: integer, h: integer,
+                                   mode: integer): boolean
+  if w < 1 or h < 1 or x < 0 or y < 0 or x >= self.cols or y >= self.rows or w > self.cols - x or h > self.rows - y then
+    return false
+  end
+  if mode == MOVE_UNCONSTRAINED then return true end
+  if band < 1 or band > self.band_count then return false end
+  const cols = self.cols
+  const off = (band - 1) * cols * self.rows
+  const present, terr, slift = self.surf_present, self.surf_terrain, self.surf_lift
+  const check_step = self.version >= 2 and mode ~= MOVE_FLY and mode ~= MOVE_BLINK
+  for cy = y, y + h - 1 do
+    for cx = x, x + w - 1 do
+      const idx = off + cy * cols + cx + 1
+      if not present[idx] or not terrain.can_land_cell(terr[idx], mode) then return false end
+      if check_step then
+        if cx > x and not self:step_height_ok(slift[idx - 1], slift[idx]) then return false end
+        if cy > y and not self:step_height_ok(slift[idx - cols], slift[idx]) then return false end
+      end
+    end
+  end
+  if mode == MOVE_BLINK then return true end
+  -- Low railings cut through a standing footprint for ground modes (including jump landing).
+  const low_blocks = mode ~= MOVE_FLY
+  return self:area_wall_free_band(x, y, band, w, h, low_blocks)
+end
+
+-- Whether an edge from `(x, y)` to `(x + dx, y + dy)` (`|dx|, |dy| <= 1`) is clear of blockers on `band`.
+local function Map:edge_clear_band(x: integer, y: integer, dx: integer, dy: integer, band: integer,
+                                   low_blocks: boolean): boolean
+  const cols = self.cols
+  const off = (band - 1) * cols * self.rows
+  const b = low_blocks and self.blocked_walk or self.blocked_full
+  const nx, ny = x + dx, y + dy
+  if dy == 0 then
+    if dx == 1 then return b[off + y * cols + x + 1] & 1 == 0 end
+    return b[off + ny * cols + nx + 1] & 1 == 0
+  end
+  if dx == 0 then
+    if dy == 1 then return b[off + y * cols + x + 1] & 2 == 0 end
+    return b[off + ny * cols + nx + 1] & 2 == 0
+  end
+  const lx = (nx < x) and nx or x
+  const ty = (ny < y) and ny or y
+  if (b[off + y * cols + lx + 1] | b[off + ny * cols + lx + 1]) & 1 ~= 0 then return false end
+  if (b[off + ty * cols + x + 1] | b[off + ty * cols + nx + 1]) & 2 ~= 0 then return false end
+  if dx == dy then return b[off + ty * cols + lx + 1] & 4 == 0 end
+  if dx == 1 then return b[off + y * cols + x + 1] & 8 == 0 end
+  return b[off + ny * cols + nx + 1] & 8 == 0
+end
+
+-- Same-band single-cell step predicate (`dx, dy` in -1..1, not both 0). Assumes `blocked` up to date.
+-- When `allow_missing_src` is true (first step from an unsupported starting cell only), permits
+-- exiting a missing/switched-to-void source cell onto a legally standable destination without
+-- allowing void-to-void transit.
+local function Map:cell_step_same_band(x: integer, y: integer, band: integer, dx: integer, dy: integer, mode: integer,
+                                       check_height: boolean, allow_missing_src: boolean): boolean
+  const cols, rows = self.cols, self.rows
+  const nx, ny = x + dx, y + dy
+  if x < 0 or y < 0 or x >= cols or y >= rows or nx < 0 or ny < 0 or nx >= cols or ny >= rows then return false end
+  if band < 1 or band > self.band_count then return false end
+  const off = (band - 1) * cols * rows
+  const present, terr, slift = self.surf_present, self.surf_terrain, self.surf_lift
+  const src_idx = off + y * cols + x + 1
+  const dst_idx = off + ny * cols + nx + 1
+  if not present[dst_idx] then return false end
+  const has_src: boolean = present[src_idx] == true
+  if not has_src and not allow_missing_src then return false end
+  if not terrain.can_land_cell(terr[dst_idx], mode) then return false end
+  if check_height and has_src and not self:step_height_ok(slift[src_idx], slift[dst_idx]) then return false end
+  const low_blocks = terrain.low_barrier_blocks(mode)
+  if dx ~= 0 and dy ~= 0 then
+    if not self:diagonals_allowed() then return false end
+    const idx1 = off + y * cols + nx + 1
+    const idx2 = off + ny * cols + x + 1
+    if not present[idx1] or not present[idx2] then return false end
+    const c1, c2 = terr[idx1], terr[idx2]
+    if mode == MOVE_FLY then
+      if c1 == CELL_VOID or c2 == CELL_VOID then return false end
+    elseif mode == MOVE_SEMI_GHOST then
+      if not terrain.can_land_cell(c1, MOVE_SEMI_GHOST) or not terrain.can_land_cell(c2, MOVE_SEMI_GHOST) then
+        return false
+      end
+    else
+      -- NORMAL / SWIM / JUMP 1-step: pit/void corners blocked; single 'x' prop corner allowed if
+      -- the opposite orthogonal neighbor is walkable (# or ~).
+      if c1 == CELL_VOID or c1 == CELL_PIT or c2 == CELL_VOID or c2 == CELL_PIT then return false end
+      const w1 = c1 == CELL_FLOOR or c1 == CELL_WATER
+      const w2 = c2 == CELL_FLOOR or c2 == CELL_WATER
+      if not w1 and not w2 then return false end
+      if check_height then
+        const ld = slift[dst_idx]
+        local ok1, ok2 = false, false
+        if has_src then
+          const ls = slift[src_idx]
+          ok1 = w1 and self:step_height_ok(ls, slift[idx1]) and self:step_height_ok(slift[idx1], ld)
+          ok2 = w2 and self:step_height_ok(ls, slift[idx2]) and self:step_height_ok(slift[idx2], ld)
+        else
+          ok1 = w1 and self:step_height_ok(slift[idx1], ld)
+          ok2 = w2 and self:step_height_ok(slift[idx2], ld)
+        end
+        if not ok1 and not ok2 then return false end
+      end
+    end
+  end
+  return self:edge_clear_band(x, y, dx, dy, band, low_blocks)
+end
+
+-- Same-band `w x h` footprint step predicate. Assumes `blocked` is up to date.
+local function Map:footprint_step_same_band(ox: integer, oy: integer, band: integer, w: integer, h: integer,
+                                            dx: integer, dy: integer, mode: integer,
+                                            allow_missing_src: boolean): boolean
+  const cols, rows = self.cols, self.rows
+  if w < 1 or h < 1 or ox < 0 or oy < 0 or ox >= cols or oy >= rows or w > cols - ox or h > rows - oy then
+    return false
+  end
+  const nx, ny = ox + dx, oy + dy
+  if nx < 0 or ny < 0 or nx >= cols or ny >= rows or w > cols - nx or h > rows - ny then return false end
+  const check_height = self.version >= 2 and mode ~= MOVE_FLY
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if not self:cell_step_same_band(ox + i, oy + j, band, dx, dy, mode, check_height, allow_missing_src) then
+        return false
+      end
+    end
+  end
+  if w > 1 or h > 1 then
+    const low_blocks = mode ~= MOVE_FLY
+    if not self:area_wall_free_band(nx, ny, band, w, h, low_blocks) then return false end
+    if check_height then
+      const off = (band - 1) * cols * rows
+      const slift = self.surf_lift
+      for j = 0, h - 1 do
+        for i = 0, w - 1 do
+          const idx = off + (ny + j) * cols + (nx + i) + 1
+          if i > 0 and not self:step_height_ok(slift[idx - 1], slift[idx]) then return false end
+          if j > 0 and not self:step_height_ok(slift[idx - cols], slift[idx]) then return false end
+        end
+      end
+    end
+  end
+  return true
+end
+
+-- Cardinal cross-band automatic boundary step `(ox, oy, b1) -> (ox + dx, oy + dy, b2)` (`b1 ~= b2`,
+-- `|dx| + |dy| == 1`). Allowed ONLY where the old band ends or the new band starts, with compatible
+-- heights (for ground modes) and wall clearance on BOTH bands. Assumes `blocked` is up to date.
+-- When `allow_missing_src` is true (first step from an unsupported start only), permits escaping a
+-- vanished upper band to an adjacent lower band (or height-compatible / flying band) without
+-- allowing void-to-void transit or climbing up onto a high deck from void base.
+local function Map:footprint_step_cross_band(ox: integer, oy: integer, b1: integer, b2: integer, w: integer, h: integer,
+                                             dx: integer, dy: integer, mode: integer, ignore_height: boolean,
+                                             allow_missing_src: boolean): boolean
+  if b1 == b2 or (dx ~= 0 and dy ~= 0) or (dx == 0 and dy == 0) then return false end
+  const cols, rows = self.cols, self.rows
+  if w < 1 or h < 1 or ox < 0 or oy < 0 or ox >= cols or oy >= rows or w > cols - ox or h > rows - oy then
+    return false
+  end
+  const nx, ny = ox + dx, oy + dy
+  if nx < 0 or ny < 0 or nx >= cols or ny >= rows or w > cols - nx or h > rows - ny then return false end
+  if b1 < 1 or b1 > self.band_count or b2 < 1 or b2 > self.band_count then return false end
+  const n = cols * rows
+  const off1, off2 = (b1 - 1) * n, (b2 - 1) * n
+  const present, terr, slift = self.surf_present, self.surf_terrain, self.surf_lift
+  const check_height = self.version >= 2 and not ignore_height and mode ~= MOVE_FLY
+  const low_blocks = terrain.low_barrier_blocks(mode)
+  local saw_boundary = ignore_height
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      const cx, cy = ox + i, oy + j
+      const tx, ty = nx + i, ny + j
+      const idx1 = off1 + cy * cols + cx + 1
+      const idx2 = off2 + ty * cols + tx + 1
+      if not present[idx2] then return false end
+      const has_src: boolean = present[idx1] == true
+      if not has_src and not allow_missing_src then return false end
+      if not terrain.can_land_cell(terr[idx2], mode) then return false end
+      if check_height then
+        if has_src then
+          if not self:step_height_ok(slift[idx1], slift[idx2]) then return false end
+        elseif b2 > b1 then
+          -- Never climb up onto an elevated deck beyond `max_step` from a missing lower surface.
+          if not self:step_height_ok(slift[idx1], slift[idx2]) then return false end
+        end
+      end
+      if not self:edge_clear_band(cx, cy, dx, dy, b1, low_blocks) then return false end
+      if not self:edge_clear_band(cx, cy, dx, dy, b2, low_blocks) then return false end
+      if not saw_boundary then
+        const old_at_dst = off1 + ty * cols + tx + 1
+        const new_at_src = off2 + cy * cols + cx + 1
+        const old_ends = (not present[old_at_dst]) or (not terrain.can_land_cell(terr[old_at_dst], mode))
+        const new_starts = (not present[new_at_src]) or (not terrain.can_land_cell(terr[new_at_src], mode))
+        if old_ends or new_starts then saw_boundary = true end
+      end
+    end
+  end
+  if not saw_boundary then return false end
+  return self:area_stand_band(nx, ny, b2, w, h, mode)
+end
+
+-- Checks whether an explicit active link from `(ox, oy, b1)` to `(tx, ty, b2)` (`|dx|+|dy| <= 1`)
+-- is legal for `w x h` under `mode`: overrides step-height ONLY; still requires active standable
+-- source support on `b1`, active standable destination support on `b2`, and clear walls on both.
+local function Map:footprint_link_open(ox: integer, oy: integer, b1: integer, dx: integer, dy: integer, b2: integer,
+                                       w: integer, h: integer, mode: integer): boolean
+  const cols, rows = self.cols, self.rows
+  if w < 1 or h < 1 or ox < 0 or oy < 0 or ox >= cols or oy >= rows or w > cols - ox or h > rows - oy then
+    return false
+  end
+  const nx, ny = ox + dx, oy + dy
+  if nx < 0 or ny < 0 or nx >= cols or ny >= rows or w > cols - nx or h > rows - ny then return false end
+  if b1 < 1 or b1 > self.band_count or b2 < 1 or b2 > self.band_count then return false end
+  if not self:footprint_has_support(ox, oy, b1, w, h) then return false end
+  if not self:area_stand_band(ox, oy, b1, w, h, mode) then return false end
+  if not self:area_stand_band(nx, ny, b2, w, h, mode) then return false end
+  if dx == 0 and dy == 0 then return true end
+  const low_blocks = terrain.low_barrier_blocks(mode)
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      const cx, cy = ox + i, oy + j
+      if not self:edge_clear_band(cx, cy, dx, dy, b1, low_blocks) then return false end
+      if b2 ~= b1 and not self:edge_clear_band(cx, cy, dx, dy, b2, low_blocks) then return false end
+    end
+  end
+  return true
+end
+
+-- Whether segment `(px, py)-(qx, qy)` crosses no active movement wall or closed door on `band`.
+local function Map:segment_wall_clear_band(px: float, py: float, qx: float, qy: float, band: integer,
+                                           low_blocks: boolean): boolean
   const min_x, max_x = math.min(px, qx) - 1.0e-6, math.max(px, qx) + 1.0e-6
   const min_y, max_y = math.min(py, qy) - 1.0e-6, math.max(py, qy) + 1.0e-6
-  const walls = self.move_walls
-  for i = 1, #walls, 4 do
-    const ax, ay, bx, by = walls[i], walls[i + 1], walls[i + 2], walls[i + 3]
-    if math.max(ax, bx) >= min_x and math.min(ax, bx) <= max_x
-       and math.max(ay, by) >= min_y and math.min(ay, by) <= max_y
-       and crosses(px, py, qx, qy, ax, ay, bx, by) then
-      return false
+  for i = 1, #self.walls do
+    const w = self.walls[i]
+    if w.active and (w.band == 0 or w.band == band)
+       and (w.move == terrain.WALL_MOVE_ALL or (low_blocks and w.move == terrain.WALL_MOVE_WALK)) then
+      const ax, ay, bx, by = w.ax, w.ay, w.bx, w.by
+      if math.max(ax, bx) >= min_x and math.min(ax, bx) <= max_x
+         and math.max(ay, by) >= min_y and math.min(ay, by) <= max_y
+         and geom.crosses(px, py, qx, qy, ax, ay, bx, by) then
+        return false
+      end
     end
   end
   for i = 1, #self.doors do
     const d = self.doors[i]
-    if d.state ~= OPEN then
+    if d:blocks_move() and d.band == band then
       const ax, ay, bx, by = d.ax, d.ay, d.bx, d.by
       if math.max(ax, bx) >= min_x and math.min(ax, bx) <= max_x
          and math.max(ay, by) >= min_y and math.min(ay, by) <= max_y
-         and crosses(px, py, qx, qy, ax, ay, bx, by) then
+         and geom.crosses(px, py, qx, qy, ax, ay, bx, by) then
         return false
       end
     end
@@ -1018,21 +2838,56 @@ local function Map:segment_wall_clear(px: float, py: float, qx: float, qy: float
   return true
 end
 
--- Whether a straight footprint corridor from (x0, y0) to (x1, y1) (top-left of `w` x `h` box) is
--- completely unobstructed: exact integer DDA checking `footprint_step_open` on every cell/corner
--- crossed, optional lift-level continuity (`check_lift`), plus exact wall/door-post intersection
--- checks for every cell of the footprint. Assumes `blocked` is up to date.
-local function Map:line_clear(x0: integer, y0: integer, x1: integer, y1: integer, w: integer, h: integer,
-                              require_walkable: boolean, check_lift: boolean): boolean
-  if x0 == x1 and y0 == y1 then return true end
+-- Whether any cell of `w x h` at `(ox, oy)` on `band` is `CELL_WATER`.
+local function Map:footprint_has_water(ox: integer, oy: integer, band: integer, w: integer, h: integer): boolean
+  const cols = self.cols
+  const off = (band - 1) * cols * self.rows
+  const terr = self.surf_terrain
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if terr[off + (oy + j) * cols + (ox + i) + 1] == CELL_WATER then return true end
+    end
+  end
+  return false
+end
+
+-- Whether a cell `(cx, cy)` on `band` can be crossed mid-air during a `MOVE_JUMP` direct leap:
+-- any non-void support on `band` (`#`, `x`, `~`, `_`), OR for an upper deck `band >= 2` with a
+-- gap (no deck tile), any active non-void lower band `< band` (so jumping a bridge gap over a pit
+-- or water works while `.` void still blocks).
+local function Map:jump_cell_crossable(cx: integer, cy: integer, band: integer): boolean
+  if cx < 0 or cy < 0 or cx >= self.cols or cy >= self.rows then return false end
+  const n = self.cols * self.rows
+  const c = cy * self.cols + cx + 1
+  const present, terr = self.surf_present, self.surf_terrain
+  const idx = (band - 1) * n + c
+  if present[idx] then return terr[idx] ~= CELL_VOID end
+  for b = band - 1, 1, -1 do
+    const bidx = (b - 1) * n + c
+    if present[bidx] and terr[bidx] ~= CELL_VOID then return true end
+  end
+  return false
+end
+
+-- Direct `MOVE_JUMP` leap check across `(x0, y0, sb) -> (x1, y1, tb)` for `w x h` footprint:
+-- respects full-height walls/doors (`low_blocks = false`), allows crossing `x`, `_`, `~`, and
+-- `move: "walk"` railings, blocks on `.` void and diagonal leaps under `ILLEGAL`/`RECTILINEAR`.
+local function Map:jump_leap_clear(x0: integer, y0: integer, sb: integer, x1: integer, y1: integer, tb: integer,
+                                   w: integer, h: integer): boolean
+  if x0 == x1 and y0 == y1 then return sb == tb end
   const dx, dy = x1 - x0, y1 - y0
   if dx ~= 0 and dy ~= 0 and not self:diagonals_allowed() then return false end
+  if w < 1 or h < 1 or x0 < 0 or y0 < 0 or x0 >= self.cols or y0 >= self.rows or w > self.cols - x0 or h > self.rows - y0 then
+    return false
+  end
+  if x1 < 0 or y1 < 0 or x1 >= self.cols or y1 >= self.rows or w > self.cols - x1 or h > self.rows - y1 then
+    return false
+  end
   const sx = dx > 0 and 1 or (dx < 0 and -1 or 0)
   const sy = dy > 0 and 1 or (dy < 0 and -1 or 0)
   const adx = dx < 0 and -dx or dx
   const ady = dy < 0 and -dy or dy
-  const cols, lifts = self.cols, self.lifts
-  const base_lift = check_lift and lifts[y0 * cols + x0 + 1] or 0.0
+  const check_band = (sb > tb) and sb or tb
   local cx, cy = x0, y0
   local steps_x, steps_y = 0, 0
   while cx ~= x1 or cy ~= y1 do
@@ -1058,14 +2913,29 @@ local function Map:line_clear(x0: integer, y0: integer, x1: integer, y1: integer
         steps_y = steps_y + 1
       end
     end
-    if not self:footprint_step_open(cx, cy, w, h, step_x, step_y, require_walkable) then return false end
+    for j = 0, h - 1 do
+      for i = 0, w - 1 do
+        const fx, fy = cx + i, cy + j
+        const nx, ny = fx + step_x, fy + step_y
+        if not self:jump_cell_crossable(nx, ny, check_band) then return false end
+        if step_x ~= 0 and step_y ~= 0 then
+          if not self:jump_cell_crossable(nx, fy, check_band) or not self:jump_cell_crossable(fx, ny, check_band) then
+            return false
+          end
+        end
+        if not self:edge_clear_band(fx, fy, step_x, step_y, sb, false) then return false end
+        if tb ~= sb and not self:edge_clear_band(fx, fy, step_x, step_y, tb, false) then return false end
+      end
+    end
     cx, cy = cx + step_x, cy + step_y
-    if check_lift and lifts[cy * cols + cx + 1] ~= base_lift then return false end
   end
-  -- Exact segment intersection against walls & door posts (catches partial segments like jambs).
   for j = 0, h - 1 do
     for i = 0, w - 1 do
-      if not self:segment_wall_clear((x0 + i) * 1.0, (y0 + j) * 1.0, (x1 + i) * 1.0, (y1 + j) * 1.0) then
+      if not self:segment_wall_clear_band((x0 + i) * 1.0, (y0 + j) * 1.0, (x1 + i) * 1.0, (y1 + j) * 1.0, sb, false) then
+        return false
+      end
+      if tb ~= sb and not self:segment_wall_clear_band((x0 + i) * 1.0, (y0 + j) * 1.0, (x1 + i) * 1.0, (y1 + j) * 1.0,
+                                                       tb, false) then
         return false
       end
     end
@@ -1073,57 +2943,258 @@ local function Map:line_clear(x0: integer, y0: integer, x1: integer, y1: integer
   return true
 end
 
---- Whether a token of size (`width`, `height`) centered at (`gx`, `gy`) may legally stand there
--- under movement mode `mode` (`MOVE_*`).
-function Map:can_stand(gx: float, gy: float, width: float, height: float, mode: integer): boolean
+-- Straight same-band, same-lift corridor check for obstacle-safe line-of-sight smoothing.
+-- Never crosses height changes, walls/railings, or (when `avoid_water`) any water cell.
+local function Map:line_clear_band(x0: integer, y0: integer, x1: integer, y1: integer, band: integer, w: integer,
+                                   h: integer, mode: integer, avoid_water: boolean): boolean
+  if x0 == x1 and y0 == y1 then return true end
+  const dx, dy = x1 - x0, y1 - y0
+  if dx ~= 0 and dy ~= 0 and not self:diagonals_allowed() then return false end
+  const sx = dx > 0 and 1 or (dx < 0 and -1 or 0)
+  const sy = dy > 0 and 1 or (dy < 0 and -1 or 0)
+  const adx = dx < 0 and -dx or dx
+  const ady = dy < 0 and -dy or dy
+  const cols = self.cols
+  const off = (band - 1) * cols * self.rows
+  const slift = self.surf_lift
+  const v1_lifts = self.lifts
+  const base_lift = (self.version == 1) and v1_lifts[y0 * cols + x0 + 1] or slift[off + y0 * cols + x0 + 1]
+  const low_blocks = terrain.low_barrier_blocks(mode)
+  local cx, cy = x0, y0
+  local steps_x, steps_y = 0, 0
+  while cx ~= x1 or cy ~= y1 do
+    local step_x, step_y = 0, 0
+    if ady == 0 then
+      step_x = sx
+      steps_x = steps_x + 1
+    elseif adx == 0 then
+      step_y = sy
+      steps_y = steps_y + 1
+    else
+      const nx_num = (2 * steps_x + 1) * ady
+      const ny_num = (2 * steps_y + 1) * adx
+      if nx_num < ny_num then
+        step_x = sx
+        steps_x = steps_x + 1
+      elseif ny_num < nx_num then
+        step_y = sy
+        steps_y = steps_y + 1
+      else
+        step_x, step_y = sx, sy
+        steps_x = steps_x + 1
+        steps_y = steps_y + 1
+      end
+    end
+    if not self:footprint_step_same_band(cx, cy, band, w, h, step_x, step_y, mode, false) then return false end
+    cx, cy = cx + step_x, cy + step_y
+    if self.version == 1 then
+      if v1_lifts[cy * cols + cx + 1] ~= base_lift then return false end
+    else
+      if slift[off + cy * cols + cx + 1] ~= base_lift then return false end
+      if avoid_water and self:footprint_has_water(cx, cy, band, w, h) then return false end
+    end
+  end
+  for j = 0, h - 1 do
+    for i = 0, w - 1 do
+      if not self:segment_wall_clear_band((x0 + i) * 1.0, (y0 + j) * 1.0, (x1 + i) * 1.0, (y1 + j) * 1.0, band,
+                                          low_blocks) then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+-- Public movement queries (v1 + v2 band-aware) ------------------------------------------------
+
+--- Whether a token can stand on every cell of the `w x h` footprint at `(x, y)` on band 1.
+function Map:area_open(x: integer, y: integer, w: integer, h: integer): boolean
+  self:refresh_blocked()
+  return self:area_stand_band(x, y, 1, w, h, MOVE_NORMAL)
+end
+
+--- Whether a single-cell normal step from `(x, y)` to `(x + dx, y + dy)` on band 1 is open.
+function Map:step_open(x: integer, y: integer, dx: integer, dy: integer): boolean
+  if dx == 0 and dy == 0 then return self:walkable(x, y) end
+  if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return false end
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return false end
+  self:refresh_blocked()
+  return self:cell_step_same_band(x, y, 1, dx, dy, MOVE_NORMAL, self.version >= 2, true)
+end
+
+--- Whether a token of size (`width`, `height`) centered at (`gx`, `gy`) may legally stand on
+-- `band` (`0` = resolve automatic surface) under movement mode `mode` (`MOVE_*`).
+function Map:can_stand_surface(gx: float, gy: float, band: integer, width: float, height: float,
+                               mode: integer): boolean
   if mode == MOVE_UNCONSTRAINED then
     const ox, oy, w, h = footprint(width, height, gx, gy)
-    return ox >= 0 and oy >= 0 and ox + w <= self.cols and oy + h <= self.rows
+    if w < 1 or h < 1 or ox < 0 or oy < 0 or ox >= self.cols or oy >= self.rows or w > self.cols - ox
+       or h > self.rows - oy then
+      return false
+    end
+    return band >= 0 and band <= self.band_count
   end
   if mode == MOVE_SEMI_GHOST or mode == MOVE_BLINK then
     const ax, ay, _, _ = anchor_of(width, height, gx, gy)
-    return self:is_floor(ax, ay)
+    local surf: Surface? = nil
+    if band == 0 then
+      surf = self:resolve_surface(ax, ay, 0, false)
+    else
+      surf = self:surface_at(ax, ay, band)
+    end
+    if surf == nil then return false end
+    return terrain.can_land_cell(surf.terrain, mode)
   end
   self:refresh_blocked()
   const ox, oy, w, h = footprint(width, height, gx, gy)
-  if mode == MOVE_FLY then return self:area_stand(ox, oy, w, h, false) end
-  return self:area_stand(ox, oy, w, h, true)
+  local b = band
+  if b == 0 then
+    const ax, ay, _, _ = anchor_of(width, height, gx, gy)
+    const surf? = self:resolve_surface(ax, ay, 0, mode == MOVE_SWIM)
+    if surf == nil then return false end
+    b = surf.band
+  end
+  return self:area_stand_band(ox, oy, b, w, h, mode)
+end
+
+--- Whether a token of size (`width`, `height`) centered at (`gx`, `gy`) may legally stand on band 1.
+function Map:can_stand(gx: float, gy: float, width: float, height: float, mode: integer): boolean
+  return self:can_stand_surface(gx, gy, 1, width, height, mode)
+end
+
+--- Actionable destination band indices reachable via an active same-cell link from `(gx, gy, band)`
+-- where the token of size (`width`, `height`) can legally stand under `mode`.
+function Map:same_cell_link_bands(gx: float, gy: float, band: integer, width: float, height: float,
+                                  mode: integer): {integer}
+  const out: {integer} = {}
+  if not self.has_active_links or band < 1 or band > self.band_count then return out end
+  self:refresh_blocked()
+  const ax, ay, _, _ = anchor_of(width, height, gx, gy)
+  if ax < 0 or ay < 0 or ax >= self.cols or ay >= self.rows then return out end
+  const n = self.cols * self.rows
+  const ac = ay * self.cols + ax + 1
+  const node = (band - 1) * n + ac
+  if not self.surf_present[node] then return out end
+  const first, dst_cell, dst_band = self.link_first, self.link_dst_cell, self.link_dst_band
+  const ox, oy, w, h = footprint(width, height, gx, gy)
+  const src_anchor_ok = (mode == MOVE_SEMI_GHOST or mode == MOVE_BLINK)
+                        and self:can_stand_surface(gx, gy, band, width, height, mode)
+  for k = first[node], first[node + 1] - 1 do
+    if dst_cell[k] == ac then
+      const nb = dst_band[k]
+      local ok = false
+      if mode == MOVE_SEMI_GHOST or mode == MOVE_BLINK then
+        ok = src_anchor_ok and self:can_stand_surface(gx, gy, nb, width, height, mode)
+      elseif mode == MOVE_UNCONSTRAINED then
+        ok = self:surface_at(ax, ay, nb) ~= nil
+      else
+        ok = self:footprint_link_open(ox, oy, band, 0, 0, nb, w, h, mode)
+      end
+      if ok then
+        local dup = false
+        for i = 1, #out do
+          if out[i] == nb then
+            dup = true
+            break
+          end
+        end
+        if not dup then out[#out + 1] = nb end
+      end
+    end
+  end
+  return out
+end
+
+--- Single-cell step query returning destination band (`1..band_count`) or `0` if blocked.
+-- Uses the same neighbor rules as `route_surface` (same band preferred, then active cardinal
+-- links, then compatible boundary cross-band transitions).
+function Map:step_surface(gx: float, gy: float, band: integer, width: float, height: float, dx: integer, dy: integer,
+                          mode: integer, swimming: boolean): integer
+  if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return 0 end
+  const is_swim = swimming or mode == MOVE_SWIM
+  const ax, ay, _, _ = anchor_of(width, height, gx, gy)
+  local sb = band
+  if sb == 0 then
+    const s? = self:resolve_surface(ax, ay, 0, is_swim)
+    if s ~= nil then
+      sb = s.band
+    else
+      sb = 1
+    end
+  elseif sb < 1 or sb > self.band_count then
+    return 0
+  end
+  if dx == 0 and dy == 0 then
+    return self:can_stand_surface(gx, gy, sb, width, height, mode) and sb or 0
+  end
+  if mode == MOVE_UNCONSTRAINED then
+    const nx, ny = gx + dx * 1.0, gy + dy * 1.0
+    return self:can_stand_surface(nx, ny, sb, width, height, mode) and sb or 0
+  end
+  if mode == MOVE_BLINK then
+    const nx, ny = gx + dx * 1.0, gy + dy * 1.0
+    if self:can_stand_surface(nx, ny, sb, width, height, MOVE_BLINK) then return sb end
+    const nax, nay, _, _ = anchor_of(width, height, nx, ny)
+    const ns? = self:resolve_surface(nax, nay, 0, is_swim)
+    if ns ~= nil and terrain.can_land_cell(ns.terrain, MOVE_BLINK) then return ns.band end
+    return 0
+  end
+  self:refresh_blocked()
+  const ox, oy, w, h = footprint(width, height, gx, gy)
+  const ux, uy = (mode == MOVE_SEMI_GHOST) and ax or ox, (mode == MOVE_SEMI_GHOST) and ay or oy
+  const uw, uh = (mode == MOVE_SEMI_GHOST) and 1 or w, (mode == MOVE_SEMI_GHOST) and 1 or h
+
+  -- 1. Same-band step preferred.
+  if mode == MOVE_JUMP then
+    if dx ~= 0 and dy ~= 0 and not self:diagonals_allowed() then return 0 end
+    if self:area_stand_band(ux + dx, uy + dy, sb, uw, uh, MOVE_JUMP)
+       and self:jump_leap_clear(ux, uy, sb, ux + dx, uy + dy, sb, uw, uh) then
+      return sb
+    end
+  elseif self:footprint_step_same_band(ux, uy, sb, uw, uh, dx, dy, mode, true) then
+    return sb
+  end
+
+  -- 2. Cardinal explicit links and boundary cross-band transitions (no diagonal layer switches).
+  if dx == 0 or dy == 0 then
+    const n = self.cols * self.rows
+    const nax, nay = ax + dx, ay + dy
+    if self.has_active_links and ax >= 0 and ay >= 0 and ax < self.cols and ay < self.rows
+       and nax >= 0 and nay >= 0 and nax < self.cols and nay < self.rows then
+      const tc = nay * self.cols + nax + 1
+      const node = (sb - 1) * n + ay * self.cols + ax + 1
+      const first, dst_cell, dst_band = self.link_first, self.link_dst_cell, self.link_dst_band
+      for k = first[node], first[node + 1] - 1 do
+        if dst_cell[k] == tc then
+          const nb = dst_band[k]
+          const eff_mode = (mode == MOVE_JUMP) and MOVE_NORMAL or mode
+          if self:footprint_link_open(ux, uy, sb, dx, dy, nb, uw, uh, eff_mode) then return nb end
+        end
+      end
+    end
+    if self.band_count > 1 then
+      const eff_mode = (mode == MOVE_JUMP) and MOVE_NORMAL or mode
+      for nb = 1, self.band_count do
+        if nb ~= sb and self:footprint_step_cross_band(ux, uy, sb, nb, uw, uh, dx, dy, eff_mode, false, true) then
+          return nb
+        end
+      end
+    end
+  end
+  return 0
 end
 
 --- Whether a token of size (`width`, `height`) centered at (`gx`, `gy`) may take a single-cell
--- step by (`dx`, `dy`), |dx|, |dy| <= 1, under movement mode `mode` (`MOVE_*`).
+-- step by (`dx`, `dy`) on band 1 under `mode` (v1 entry point).
 function Map:can_step(gx: float, gy: float, width: float, height: float, dx: integer, dy: integer,
                       mode: integer): boolean
-  if dx < -1 or dx > 1 or dy < -1 or dy > 1 then return false end
-  if dx == 0 and dy == 0 then return self:can_stand(gx, gy, width, height, mode) end
-  if mode == MOVE_UNCONSTRAINED or mode == MOVE_BLINK then
-    return self:can_stand(gx + dx * 1.0, gy + dy * 1.0, width, height, mode)
-  end
-  self:refresh_blocked()
-  if mode == MOVE_SEMI_GHOST then
-    const ax, ay, _, _ = anchor_of(width, height, gx, gy)
-    return self:cell_step_open(ax, ay, dx, dy, false)
-  end
-  const ox, oy, w, h = footprint(width, height, gx, gy)
-  if mode == MOVE_FLY then return self:footprint_step_open(ox, oy, w, h, dx, dy, false) end
-  if mode == MOVE_JUMP then
-    if dx ~= 0 and dy ~= 0 and not self:diagonals_allowed() then return false end
-    return self:area_stand(ox + dx, oy + dy, w, h, true)
-       and self:footprint_step_open(ox, oy, w, h, dx, dy, false)
-  end
-  return self:footprint_step_open(ox, oy, w, h, dx, dy, true)
+  return self:step_surface(gx, gy, 1, width, height, dx, dy, mode, mode == MOVE_SWIM) ~= 0
 end
 
 -- Search scratch allocation and binary min-heap helpers ---------------------------------------
 
-local const STRAIGHT_COST: integer = 1000
-local const EXACT_DIAG_COST: integer = 1414
-local const APPROX_DIAG_COST: integer = 1500
-local const ALT_LOW_COST: integer = 1000
-local const ALT_HIGH_COST: integer = 2000
-
 local function Map:ensure_search_scratch()
-  const need = self.cols * self.rows * 2
+  const need = self.band_count * self.cols * self.rows * 2
   const visit = self.visit
   if #visit >= need then return end
   const prev, closed, g_cost = self.previous, self.closed, self.g_cost
@@ -1171,41 +3242,84 @@ local function heap_pop(states: {integer}, pris: {integer}, len: integer): (inte
   return top, n
 end
 
--- Admissible and consistent A* heuristic for Foundry V14 `GRID_DIAGONALS` rules.
-local function astar_heuristic(cx: integer, cy: integer, tx: integer, ty: integer, parity: integer, rule: integer,
-                               allow_diag: boolean): integer
-  const adx = cx < tx and (tx - cx) or (cx - tx)
-  const ady = cy < ty and (ty - cy) or (cy - ty)
-  if not allow_diag or rule == DIAG_RECTILINEAR or rule == DIAG_ILLEGAL then
-    return STRAIGHT_COST * (adx + ady)
+-- Computes the standing lift in iso pixels for footprint `(ox, oy, w, h)` on `band` using the
+-- anchor cell (matching `resolve_surface` at resting position for zero arrival pop).
+local function Map:footprint_lift(ox: integer, oy: integer, band: integer, w: integer, h: integer): float
+  const ax = ox + (w - 1) // 2
+  const ay = oy + (h - 1) // 2
+  if ax < 0 or ay < 0 or ax >= self.cols or ay >= self.rows or band < 1 or band > self.band_count then
+    return 0.0
   end
-  const hi = adx > ady and adx or ady
-  const lo = adx < ady and adx or ady
-  if rule == DIAG_EXACT then return STRAIGHT_COST * (hi - lo) + EXACT_DIAG_COST * lo end
-  if rule == DIAG_APPROXIMATE then return STRAIGHT_COST * (hi - lo) + APPROX_DIAG_COST * lo end
-  if rule == DIAG_ALTERNATING_1 or rule == DIAG_ALTERNATING_2 then
-    return STRAIGHT_COST * hi + STRAIGHT_COST * ((lo + parity) // 2)
-  end
-  return STRAIGHT_COST * hi
+  const idx = (band - 1) * self.cols * self.rows + ay * self.cols + ax + 1
+  if not self.surf_present[idx] then return 0.0 end
+  return self.surf_lift[idx]
 end
 
--- Weighted 8-way (or 4-way) A* over footprint top-left cells (`w` x `h`), with exact 2-parity
--- state for `ALTERNATING_1` and `ALTERNATING_2`, strict secondary straight-line tie-breaking,
--- and obstacle-safe line-of-sight smoothing (disabled in `ILLEGAL` and `RECTILINEAR`). Returns
--- ground waypoints `(x + off_x, y + off_y)` excluding start, or nil when unreachable.
-local function Map:astar_route(sx: integer, sy: integer, tx: integer, ty: integer, w: integer, h: integer,
-                               require_walkable: boolean, off_x: float, off_y: float): {float}?
-  const cols, rows = self.cols, self.rows
-  if sx < 0 or sy < 0 or sx + w > cols or sy + h > rows then return nil end
-  if not self:area_stand(tx, ty, w, h, require_walkable) then return nil end
-  if sx == tx and sy == ty then return {} end
+-- Relaxes one candidate neighbor transition `(nx, ny, nb, np)` in A*.
+local function Map:relax_neighbor(s: integer, g: integer, step_cost: integer, used_link: boolean, sx: integer,
+                                  sy: integer, gdx: integer, gdy: integer, tx: integer, ty: integer, nx: integer,
+                                  ny: integer, nb: integer, np: integer, switched_band: boolean, rule: integer,
+                                  allow_diag: boolean, stamp: integer, heap_len: integer): integer
+  const n = self.cols * self.rows
+  const nnode = (nb - 1) * n + ny * self.cols + nx + 1
+  const ns = (nnode - 1) * 2 + np + 1
+  const closed = self.closed
+  if closed[ns] == stamp then return heap_len end
+  const visit, g_cost, prev = self.visit, self.g_cost, self.previous
+  const ng = g + step_cost
+  if visit[ns] ~= stamp or ng < g_cost[ns] then
+    visit[ns] = stamp
+    g_cost[ns] = ng
+    prev[ns] = used_link and -s or s
+    const nh = terrain.heuristic(nx, ny, tx, ty, np, rule, allow_diag)
+    local dev = (nx - sx) * gdy - (ny - sy) * gdx
+    if dev < 0 then dev = -dev end
+    if switched_band then dev = dev + 1 end
+    if dev > 511 then dev = 511 end
+    return heap_push(self.heap_state, self.heap_pri, heap_len, ns, (ng + nh) * 1024 + dev)
+  end
+  return heap_len
+end
 
+-- Weighted 8-way (or 4-way) band-aware A* over `(cell, band, diagonalParity)`.
+local function Map:astar_surface(sx: integer, sy: integer, sb: integer, tx: integer, ty: integer, tb: integer,
+                                 w: integer, h: integer, mode: integer, swimming: boolean, off_x: float,
+                                 off_y: float): Route?
+  if w < 1 or h < 1 or sx < 0 or sy < 0 or sx >= self.cols or sy >= self.rows or w > self.cols - sx
+     or h > self.rows - sy then
+    return nil
+  end
+  if tx < 0 or ty < 0 or tx >= self.cols or ty >= self.rows or w > self.cols - tx or h > self.rows - ty then
+    return nil
+  end
+  if sb < 1 or sb > self.band_count or tb < 1 or tb > self.band_count then return nil end
+  if not self:area_stand_band(tx, ty, tb, w, h, mode) then return nil end
+  if sx == tx and sy == ty and sb == tb then return Route { xy = {}, bands = {}, lifts = {}, cost = 0 } end
+
+  const cols, rows = self.cols, self.rows
+  const n = cols * rows
+  const rule = self.diagonal_rule
   const allow_diag = self:diagonals_allowed()
-  const rule = allow_diag and self.diagonal_rule or DIAG_ILLEGAL
-  const use_4way = (not allow_diag) or rule == DIAG_RECTILINEAR or rule == DIAG_ILLEGAL
+  const use_4way = not allow_diag
   const use_parity = allow_diag and (rule == DIAG_ALTERNATING_1 or rule == DIAG_ALTERNATING_2)
-  const start_parity = (rule == DIAG_ALTERNATING_2) and 1 or 0
+  const start_parity = (use_parity and rule == DIAG_ALTERNATING_2) and 1 or 0
   const steps = use_4way and 4 or 8
+  const target_is_water = self:footprint_has_water(tx, ty, tb, w, h)
+  const penalize_water = self.version >= 2 and terrain.water_penalized(mode, swimming) and not target_is_water
+  const tile_h = self.half_h * 2.0
+  const start_node = (sb - 1) * n + sy * cols + sx + 1
+  const goal_node = (tb - 1) * n + ty * cols + tx + 1
+
+  -- O(1) negative reachability hit: if the previous search from the exact same start/key
+  -- exhausted the heap (and `stamp` has not advanced), any destination unvisited in both parities
+  -- is provably unreachable without modifying `visit` or re-running A*.
+  const goal_s0 = (goal_node - 1) * 2 + 1
+  if self.exhaust_stamp > 0 and self.exhaust_stamp == self.stamp and self.exhaust_start == start_node
+     and self.exhaust_w == w and self.exhaust_h == h and self.exhaust_mode == mode and self.exhaust_swim == swimming
+     and self.exhaust_diag == allow_diag and self.exhaust_rule == rule and self.exhaust_rev == self.revision
+     and self.visit[goal_s0] ~= self.stamp and self.visit[goal_s0 + 1] ~= self.stamp then
+    return nil
+  end
 
   self:ensure_search_scratch()
   self.stamp = self.stamp + 1
@@ -1213,199 +3327,323 @@ local function Map:astar_route(sx: integer, sy: integer, tx: integer, ty: intege
   const prev, visit, closed, g_cost = self.previous, self.visit, self.closed, self.g_cost
   const h_state, h_pri = self.heap_state, self.heap_pri
 
-  const start_cell = sy * cols + sx + 1
-  const goal_cell = ty * cols + tx + 1
-  const start_s = (start_cell - 1) * 2 + start_parity + 1
-  prev[start_s] = start_s
+  const start_s = (start_node - 1) * 2 + start_parity + 1
   visit[start_s] = stamp
   g_cost[start_s] = 0
-  const h0 = astar_heuristic(sx, sy, tx, ty, start_parity, rule, allow_diag)
+  prev[start_s] = start_s
+  const h0 = terrain.heuristic(sx, sy, tx, ty, start_parity, rule, allow_diag)
   local heap_len = heap_push(h_state, h_pri, 0, start_s, h0 * 1024)
-
   const gdx, gdy = tx - sx, ty - sy
+  const ax_off, ay_off = (w - 1) // 2, (h - 1) // 2
+  const slift = self.surf_lift
+  const lfirst, ldst_c, ldst_b = self.link_first, self.link_dst_cell, self.link_dst_band
   local goal_s = 0
+  local goal_cost = 0
 
   while heap_len > 0 do
     const s, next_len = heap_pop(h_state, h_pri, heap_len)
     heap_len = next_len
     if closed[s] ~= stamp then
       closed[s] = stamp
-      const cell = (s - 1) // 2 + 1
-      if cell == goal_cell then
+      const node0 = (s - 1) >> 1
+      const node = node0 + 1
+      if node == goal_node then
         goal_s = s
+        goal_cost = g_cost[s]
         break
       end
-      const cx, cy = (cell - 1) % cols, (cell - 1) // cols
       const parity = (s - 1) & 1
+      const band = node0 // n + 1
+      const c0 = node0 % n
+      const cx, cy = c0 % cols, c0 // cols
       const g = g_cost[s]
+      const allow_missing_src = s == start_s
+
+      -- 1. Same-band neighbors (straight + optional diagonal).
       for k = 1, steps do
         const dx, dy = STEP_X[k], STEP_Y[k]
-        if self:footprint_step_open(cx, cy, w, h, dx, dy, require_walkable) then
+        if self:footprint_step_same_band(cx, cy, band, w, h, dx, dy, mode, allow_missing_src) then
           const nx, ny = cx + dx, cy + dy
-          const is_diag = k > 4
-          local step_cost = STRAIGHT_COST
-          local np = parity
-          if is_diag then
-            if use_parity then
-              step_cost = (parity == 0) and ALT_LOW_COST or ALT_HIGH_COST
-              np = 1 - parity
-            elseif rule == DIAG_EXACT then
-              step_cost = EXACT_DIAG_COST
-            elseif rule == DIAG_APPROXIMATE then
-              step_cost = APPROX_DIAG_COST
+          const base_cost, np = terrain.step_cost(k > 4, parity, rule)
+          const wpen = (penalize_water and self:footprint_has_water(nx, ny, band, w, h)) and terrain.WATER_PENALTY or 0
+          heap_len = self:relax_neighbor(s, g, base_cost + wpen, false, sx, sy, gdx, gdy, tx, ty, nx, ny, band, np,
+                                         false, rule, allow_diag, stamp, heap_len)
+        end
+      end
+
+      -- 2. Cardinal automatic boundary cross-band transitions (v2 multi-band maps).
+      if self.band_count > 1 then
+        for k = 1, 4 do
+          const dx, dy = STEP_X[k], STEP_Y[k]
+          const nx, ny = cx + dx, cy + dy
+          for nb = 1, self.band_count do
+            if nb ~= band
+               and self:footprint_step_cross_band(cx, cy, band, nb, w, h, dx, dy, mode, false, allow_missing_src) then
+              const wpen = (penalize_water and self:footprint_has_water(nx, ny, nb, w, h)) and terrain.WATER_PENALTY
+                           or 0
+              heap_len = self:relax_neighbor(s, g, terrain.STRAIGHT_COST + wpen, false, sx, sy, gdx, gdy, tx, ty, nx,
+                                             ny, nb, parity, true, rule, allow_diag, stamp, heap_len)
             end
           end
-          const ncell = ny * cols + nx + 1
-          const ns = (ncell - 1) * 2 + np + 1
-          if closed[ns] ~= stamp then
-            const ng = g + step_cost
-            if visit[ns] ~= stamp or ng < g_cost[ns] then
-              visit[ns] = stamp
-              g_cost[ns] = ng
-              prev[ns] = s
-              const nh = astar_heuristic(nx, ny, tx, ty, np, rule, allow_diag)
-              local dev = (nx - sx) * gdy - (ny - sy) * gdx
-              if dev < 0 then dev = -dev end
-              if dev > 511 then dev = 511 end
-              heap_len = heap_push(h_state, h_pri, heap_len, ns, (ng + nh) * 1024 + dev)
-            end
+        end
+      end
+
+      -- 3. Explicit active bidirectional links from anchor cell `(cx + ax_off, cy + ay_off, band)`.
+      if self.has_active_links then
+        const acx, acy = cx + ax_off, cy + ay_off
+        const ac = acy * cols + acx + 1
+        const anode = (band - 1) * n + ac
+        const src_lift = slift[anode]
+        for li = lfirst[anode], lfirst[anode + 1] - 1 do
+          const tc = ldst_c[li]
+          const nb = ldst_b[li]
+          const tcx, tcy = (tc - 1) % cols, (tc - 1) // cols
+          const dx, dy = tcx - acx, tcy - acy
+          const nx, ny = cx + dx, cy + dy
+          if self:footprint_link_open(cx, cy, band, dx, dy, nb, w, h, mode) then
+            const dst_lift = slift[(nb - 1) * n + tc]
+            const dz = math.abs(dst_lift - src_lift) / tile_h
+            const vcost = geom.imax(terrain.STRAIGHT_COST,
+                                    math.tointeger(math.floor(dz * terrain.STRAIGHT_COST + 0.5))
+                                    or terrain.STRAIGHT_COST)
+            const wpen = (penalize_water and self:footprint_has_water(nx, ny, nb, w, h)) and terrain.WATER_PENALTY or 0
+            heap_len = self:relax_neighbor(s, g, vcost + wpen, true, sx, sy, gdx, gdy, tx, ty, nx, ny, nb, parity,
+                                           nb ~= band, rule, allow_diag, stamp, heap_len)
           end
         end
       end
     end
   end
 
-  if goal_s == 0 then return nil end
+  if goal_s == 0 then
+    -- Heap genuinely exhausted: memoize this unreachable frontier under current `stamp`.
+    self.exhaust_stamp = stamp
+    self.exhaust_start = start_node
+    self.exhaust_w = w
+    self.exhaust_h = h
+    self.exhaust_mode = mode
+    self.exhaust_swim = swimming
+    self.exhaust_diag = allow_diag
+    self.exhaust_rule = rule
+    self.exhaust_rev = self.revision
+    return nil
+  end
 
-  -- Reconstruct full cell sequence [1 .. m] from start (1) to goal (m).
-  const back: {integer} = {}
+  -- Reconstruct full `(x, y, band, lift, is_link)` sequence [1 .. m] from start (1) to goal (m).
+  const back_node: {integer} = {}
+  const back_link: {boolean} = {}
   local cur = goal_s
   while cur ~= start_s do
-    back[#back + 1] = (cur - 1) // 2 + 1
-    cur = prev[cur]
+    const p = prev[cur]
+    back_node[#back_node + 1] = (cur - 1) >> 1
+    back_link[#back_link + 1] = p < 0
+    cur = (p < 0) and -p or p
   end
-  const path_x: {integer} = { sx }
-  const path_y: {integer} = { sy }
-  for i = #back, 1, -1 do
-    const c = back[i]
-    path_x[#path_x + 1] = (c - 1) % cols
-    path_y[#path_y + 1] = (c - 1) // cols
+  const px: {integer} = { sx }
+  const py: {integer} = { sy }
+  const pb: {integer} = { sb }
+  const pl: {float} = { self:footprint_lift(sx, sy, sb, w, h) }
+  const plink: {boolean} = { false }
+  const pwater: {boolean} = { penalize_water and self:footprint_has_water(sx, sy, sb, w, h) }
+  for i = #back_node, 1, -1 do
+    const node0 = back_node[i]
+    const b = node0 // n + 1
+    const c0 = node0 % n
+    const x, y = c0 % cols, c0 // cols
+    px[#px + 1] = x
+    py[#py + 1] = y
+    pb[#pb + 1] = b
+    pl[#pl + 1] = self:footprint_lift(x, y, b, w, h)
+    plink[#plink + 1] = back_link[i]
+    pwater[#pwater + 1] = penalize_water and self:footprint_has_water(x, y, b, w, h)
   end
-  const m = #path_x
-  const out: {float} = {}
+
+  const m = #px
+  const start_supported = self:footprint_has_support(sx, sy, sb, w, h)
+  const out_xy: {float} = {}
+  const out_bands: {integer} = {}
+  const out_lifts: {float} = {}
 
   if use_4way then
     -- Strictly disable diagonal smoothing under ILLEGAL and RECTILINEAR; collapse collinear
-    -- orthogonal runs only.
+    -- orthogonal runs only when band, lift, water-penalty, and non-link edges stay identical.
     for i = 2, m do
-      if i == m then
-        out[#out + 1] = path_x[i] * 1.0 + off_x
-        out[#out + 1] = path_y[i] * 1.0 + off_y
-      else
-        const dx1, dy1 = path_x[i] - path_x[i - 1], path_y[i] - path_y[i - 1]
-        const dx2, dy2 = path_x[i + 1] - path_x[i], path_y[i + 1] - path_y[i]
-        if dx1 ~= dx2 or dy1 ~= dy2 then
-          out[#out + 1] = path_x[i] * 1.0 + off_x
-          out[#out + 1] = path_y[i] * 1.0 + off_y
-        end
+      local keep = i == m or (i == 2 and not start_supported) or plink[i] or plink[i + 1] or pb[i] ~= pb[i - 1]
+                   or pb[i + 1] ~= pb[i] or pl[i] ~= pl[i - 1] or pl[i + 1] ~= pl[i] or pwater[i] ~= pwater[i - 1]
+                   or pwater[i + 1] ~= pwater[i]
+      if not keep then
+        const dx1, dy1 = px[i] - px[i - 1], py[i] - py[i - 1]
+        const dx2, dy2 = px[i + 1] - px[i], py[i + 1] - py[i]
+        if dx1 ~= dx2 or dy1 ~= dy2 then keep = true end
+      end
+      if keep then
+        out_xy[#out_xy + 1] = px[i] * 1.0 + off_x
+        out_xy[#out_xy + 1] = py[i] * 1.0 + off_y
+        out_bands[#out_bands + 1] = pb[i]
+        out_lifts[#out_lifts + 1] = pl[i]
       end
     end
-    return out
+    return Route { xy = out_xy, bands = out_bands, lifts = out_lifts, cost = goal_cost }
   end
 
-  -- Obstacle-safe line-of-sight string-pulling (checks farthest direct chord first, then a
-  -- bounded lookahead window so long winding labyrinths stay O(m)).
+  -- Obstacle-safe line-of-sight string-pulling, split at band, height, link, and water-penalty
+  -- transitions so smoothing never skips a link, height change, band switch, or penalized water.
   local anchor = 1
   while anchor < m do
+    -- Find end `seg_end` of contiguous smoothable dry/same-band/same-lift/non-link segment.
     local best = anchor + 1
-    if m >= anchor + 2 and self:line_clear(path_x[anchor], path_y[anchor], path_x[m], path_y[m], w, h,
-                                           require_walkable, true) then
-      best = m
-    else
-      const hi = (m - 1 < anchor + 32) and (m - 1) or (anchor + 32)
-      for j = hi, anchor + 2, -1 do
-        if self:line_clear(path_x[anchor], path_y[anchor], path_x[j], path_y[j], w, h, require_walkable, true) then
-          best = j
-          break
+    if (anchor > 1 or start_supported) and not plink[anchor + 1] and not pwater[anchor] and not pwater[anchor + 1]
+       and pb[anchor + 1] == pb[anchor] and pl[anchor + 1] == pl[anchor] then
+      local seg_end = anchor + 1
+      while seg_end < m and not plink[seg_end + 1] and not pwater[seg_end + 1] and pb[seg_end + 1] == pb[anchor]
+            and pl[seg_end + 1] == pl[anchor] do
+        seg_end = seg_end + 1
+      end
+      if seg_end >= anchor + 2 then
+        if self:line_clear_band(px[anchor], py[anchor], px[seg_end], py[seg_end], pb[anchor], w, h, mode,
+                                penalize_water) then
+          best = seg_end
+        else
+          const hi = geom.imin(seg_end - 1, anchor + 32)
+          for j = hi, anchor + 2, -1 do
+            if self:line_clear_band(px[anchor], py[anchor], px[j], py[j], pb[anchor], w, h, mode, penalize_water) then
+              best = j
+              break
+            end
+          end
         end
       end
     end
-    out[#out + 1] = path_x[best] * 1.0 + off_x
-    out[#out + 1] = path_y[best] * 1.0 + off_y
+    out_xy[#out_xy + 1] = px[best] * 1.0 + off_x
+    out_xy[#out_xy + 1] = py[best] * 1.0 + off_y
+    out_bands[#out_bands + 1] = pb[best]
+    out_lifts[#out_lifts + 1] = pl[best]
     anchor = best
   end
-  return out
+  return Route { xy = out_xy, bands = out_bands, lifts = out_lifts, cost = goal_cost }
 end
 
---- Routes a token of size (`width`, `height`) from ground center (`sx`, `sy`) to (`ex`, `ey`)
--- under movement mode `mode` (`MOVE_*`). Returns ground waypoints (x, y pairs, excluding start,
--- ending at exact `(ex, ey)`), `{}` when already at `(ex, ey)`, or `nil` when unreachable/illegal.
--- Shared single source of truth for drag preview, right-click move, and walk animation.
-function Map:route_token(sx: float, sy: float, ex: float, ey: float, width: float, height: float,
-                         mode: integer): {float}?
-  if mode == MOVE_UNCONSTRAINED or mode == MOVE_BLINK then
-    if not self:can_stand(ex, ey, width, height, mode) then return nil end
-    if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then return {} end
-    return { ex, ey }
+--- Routes a token of size (`width`, `height`) from (`sx`, `sy`, `start_band`) to
+-- (`ex`, `ey`, `target_band`) under movement mode `mode` (`MOVE_*`) and `swimming` flag.
+-- Passing `0` for `start_band`/`target_band` resolves the support automatically.
+-- Returns `Route { xy, bands, lifts, cost }` (empty arrays when already there) or `nil` if blocked.
+function Map:route_surface(sx: float, sy: float, start_band: integer, ex: float, ey: float, target_band: integer,
+                           width: float, height: float, mode: integer, swimming: boolean): Route?
+  const is_swim = swimming or mode == MOVE_SWIM
+  const sax, say, _, _ = anchor_of(width, height, sx, sy)
+  const tax, tay, toff_x, toff_y = anchor_of(width, height, ex, ey)
+  local sb = start_band
+  if sb == 0 then
+    const s? = self:resolve_surface(sax, say, 0, is_swim)
+    if s ~= nil then
+      sb = s.band
+    else
+      sb = 1
+    end
+  elseif sb < 1 or sb > self.band_count then
+    return nil
   end
+  local tb = target_band
+  if tb == 0 then
+    const s? = self:resolve_surface(tax, tay, 0, is_swim)
+    if s ~= nil then
+      tb = s.band
+    elseif mode == MOVE_UNCONSTRAINED then
+      tb = sb
+    else
+      return nil
+    end
+  elseif tb < 1 or tb > self.band_count then
+    return nil
+  end
+
+  if mode == MOVE_UNCONSTRAINED or mode == MOVE_BLINK then
+    if not self:can_stand_surface(ex, ey, tb, width, height, mode) then return nil end
+    if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 and sb == tb then
+      return Route { xy = {}, bands = {}, lifts = {}, cost = 0 }
+    end
+    const s? = self:surface_at(tax, tay, tb)
+    const dest_lift = (s ~= nil) and s.lift or 0.0
+    return Route { xy = { ex, ey }, bands = { tb }, lifts = { dest_lift }, cost = terrain.STRAIGHT_COST }
+  end
+
   self:refresh_blocked()
 
   if mode == MOVE_SEMI_GHOST then
-    const ax, ay, _, _ = anchor_of(width, height, sx, sy)
-    const tx, ty, off_x, off_y = anchor_of(width, height, ex, ey)
-    if not self:is_floor(tx, ty) then return nil end
-    if ax == tx and ay == ty then
-      if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then return {} end
-      return { ex, ey }
+    const ts? = self:surface_at(tax, tay, tb)
+    if ts == nil or not terrain.can_land_cell(ts.terrain, MOVE_SEMI_GHOST) then return nil end
+    if sax == tax and say == tay and sb == tb then
+      if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then
+        return Route { xy = {}, bands = {}, lifts = {}, cost = 0 }
+      end
+      return Route { xy = { ex, ey }, bands = { tb }, lifts = { ts.lift }, cost = terrain.STRAIGHT_COST }
     end
-    const found? = self:astar_route(ax, ay, tx, ty, 1, 1, false, off_x, off_y)
+    const found? = self:astar_surface(sax, say, sb, tax, tay, tb, 1, 1, MOVE_SEMI_GHOST, is_swim, toff_x, toff_y)
     if found == nil then return nil end
-    if #found >= 2 then found[#found - 1], found[#found] = ex, ey end
+    if #found.xy >= 2 then found.xy[#found.xy - 1], found.xy[#found.xy] = ex, ey end
     return found
   end
 
   const ox, oy, w, h = footprint(width, height, sx, sy)
   const tx, ty, _, _ = footprint(width, height, ex, ey)
   const off_x, off_y = ex - tx * 1.0, ey - ty * 1.0
-  const require_walkable = mode ~= MOVE_FLY
-
-  if not self:area_stand(tx, ty, w, h, require_walkable) then return nil end
-  if ox == tx and oy == ty then
-    if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then return {} end
-    return { ex, ey }
+  if not self:area_stand_band(tx, ty, tb, w, h, mode) then return nil end
+  const dest_lift = self:footprint_lift(tx, ty, tb, w, h)
+  if ox == tx and oy == ty and sb == tb then
+    if math.abs(sx - ex) < 1.0e-6 and math.abs(sy - ey) < 1.0e-6 then
+      return Route { xy = {}, bands = {}, lifts = {}, cost = 0 }
+    end
+    return Route { xy = { ex, ey }, bands = { tb }, lifts = { dest_lift }, cost = terrain.STRAIGHT_COST }
   end
 
   if mode == MOVE_JUMP then
-    const allow_leap = (ox == tx or oy == ty or self:diagonals_allowed())
-      and ox >= 0 and oy >= 0 and ox + w <= self.cols and oy + h <= self.rows
-      and self:line_clear(ox, oy, tx, ty, w, h, false, false)
-    if allow_leap then return { ex, ey } end
-    -- Blocked by wall/door/void or diagonal leap forbidden under ILLEGAL/RECTILINEAR: fall back to NORMAL.
+    if self:jump_leap_clear(ox, oy, sb, tx, ty, tb, w, h) then
+      return Route { xy = { ex, ey }, bands = { tb }, lifts = { dest_lift }, cost = terrain.STRAIGHT_COST }
+    end
+    -- Direct jump blocked (wall, void, or diagonal forbidden): fall back to normal ground routing.
+    const found? = self:astar_surface(ox, oy, sb, tx, ty, tb, w, h, MOVE_NORMAL, is_swim, off_x, off_y)
+    if found == nil then return nil end
+    if #found.xy >= 2 then found.xy[#found.xy - 1], found.xy[#found.xy] = ex, ey end
+    return found
   end
 
-  const found? = self:astar_route(ox, oy, tx, ty, w, h, require_walkable, off_x, off_y)
+  const found? = self:astar_surface(ox, oy, sb, tx, ty, tb, w, h, mode, is_swim, off_x, off_y)
   if found == nil then return nil end
-  if #found >= 2 then found[#found - 1], found[#found] = ex, ey end
+  if #found.xy >= 2 then found.xy[#found.xy - 1], found.xy[#found.xy] = ex, ey end
   return found
 end
 
---- A route for a 1 x 1 normal token from cell (`sx`, `sy`) to cell (`tx`, `ty`): cell centers as
--- x, y pairs (excluding start), `{}` if already there, or `nil` when unreachable.
-function Map:route(sx: integer, sy: integer, tx: integer, ty: integer): {float}?
-  self:refresh_blocked()
-  return self:astar_route(sx, sy, tx, ty, 1, 1, true, 0.0, 0.0)
+--- Routes a token of size (`width`, `height`) from (`sx`, `sy`) to (`ex`, `ey`) under `mode`
+-- (v1 entry point; returns ground waypoints as x, y pairs or `nil`).
+function Map:route_token(sx: float, sy: float, ex: float, ey: float, width: float, height: float,
+                         mode: integer): {float}?
+  const b = (self.version == 1) and 1 or 0
+  const r? = self:route_surface(sx, sy, b, ex, ey, b, width, height, mode, mode == MOVE_SWIM)
+  if r == nil then return nil end
+  return r.xy
 end
 
---- Computes one rigid integer cell translation `(dx, dy)` for a group of tokens (`xs, ys, ws, hs`)
--- moved from (`anchor_x`, `anchor_y`) toward (`target_x`, `target_y`), clamping the combined group
--- bounding box rigidly inside `[0 .. cols - 1] x [0 .. rows - 1]` so formation and relative sizes
--- stay intact, and prevalidating every token's landing under `MOVE_UNCONSTRAINED` (`allow_void`)
--- or `MOVE_BLINK` (`not allow_void`). Returns `(true, dx, dy)` if all pass, else `(false, 0, 0)`.
-function Map:shift_group(xs: const? {float}, ys: const? {float}, ws: const? {float}, hs: const? {float},
-                         anchor_x: float, anchor_y: float, target_x: float, target_y: float,
-                         allow_void: boolean): (boolean, integer, integer)
+--- A route for a 1 x 1 normal token from cell (`sx`, `sy`) to cell (`tx`, `ty`) on band 1.
+function Map:route(sx: integer, sy: integer, tx: integer, ty: integer): {float}?
+  self:refresh_blocked()
+  const r? = self:astar_surface(sx, sy, 1, tx, ty, 1, 1, 1, MOVE_NORMAL, false, 0.0, 0.0)
+  if r == nil then return nil end
+  return r.xy
+end
+
+--- Band-aware rigid integer cell translation `(ok, dx, dy, dest_bands)` for multi-token Cut/Paste:
+-- clamps the combined bounding box rigidly inside `[0..cols-1] x [0..rows-1]`, targets `target_band`
+-- when `> 0` (else preserves each member's band if valid at the shifted destination, falling back to
+-- `resolve_surface`), and prevalidates every member atomically.
+function Map:shift_group_surface(xs: const? {float}, ys: const? {float}, bands: const? {integer}, ws: const? {float},
+                                 hs: const? {float}, anchor_x: float, anchor_y: float, target_x: float,
+                                 target_y: float, target_band: integer, allow_void: boolean): (boolean, integer,
+                                                                                               integer, {integer})
+  const empty: {integer} = {}
   const count = #xs
-  if count < 1 or #ys ~= count or #ws ~= count or #hs ~= count then return false, 0, 0 end
+  if count < 1 or #ys ~= count or #bands ~= count or #ws ~= count or #hs ~= count then
+    return false, 0, 0, empty
+  end
   local dx = math.tointeger(math.floor(target_x - anchor_x + 0.5)) or 0
   local dy = math.tointeger(math.floor(target_y - anchor_y + 0.5)) or 0
   local min_x, min_y = 1000000, 1000000
@@ -1419,7 +3657,7 @@ function Map:shift_group(xs: const? {float}, ys: const? {float}, ws: const? {flo
     if sx1 > max_x then max_x = sx1 end
     if sy1 > max_y then max_y = sy1 end
   end
-  if max_x - min_x + 1 > self.cols or max_y - min_y + 1 > self.rows then return false, 0, 0 end
+  if max_x - min_x + 1 > self.cols or max_y - min_y + 1 > self.rows then return false, 0, 0, empty end
   if min_x < 0 then
     dx = dx - min_x
   elseif max_x >= self.cols then
@@ -1431,10 +3669,39 @@ function Map:shift_group(xs: const? {float}, ys: const? {float}, ws: const? {flo
     dy = dy - (max_y - self.rows + 1)
   end
   const mode = allow_void and MOVE_UNCONSTRAINED or MOVE_BLINK
+  const dest_bands: {integer} = {}
   for i = 1, count do
-    if not self:can_stand(xs[i] + dx * 1.0, ys[i] + dy * 1.0, ws[i], hs[i], mode) then
-      return false, 0, 0
+    const nx, ny = xs[i] + dx * 1.0, ys[i] + dy * 1.0
+    local db = target_band
+    if db <= 0 then
+      const orig_b = bands[i]
+      if orig_b >= 1 and orig_b <= self.band_count and self:can_stand_surface(nx, ny, orig_b, ws[i], hs[i], mode) then
+        db = orig_b
+      else
+        const ax, ay, _, _ = anchor_of(ws[i], hs[i], nx, ny)
+        const s? = self:resolve_surface(ax, ay, 0, false)
+        if s ~= nil then
+          db = s.band
+        elseif allow_void then
+          db = (orig_b >= 1 and orig_b <= self.band_count) and orig_b or 1
+        else
+          return false, 0, 0, empty
+        end
+      end
     end
+    if not self:can_stand_surface(nx, ny, db, ws[i], hs[i], mode) then return false, 0, 0, empty end
+    dest_bands[i] = db
   end
-  return true, dx, dy
+  return true, dx, dy, dest_bands
+end
+
+--- Rigid integer cell translation `(ok, dx, dy)` on band 1 (v1 entry point).
+function Map:shift_group(xs: const? {float}, ys: const? {float}, ws: const? {float}, hs: const? {float},
+                         anchor_x: float, anchor_y: float, target_x: float, target_y: float,
+                         allow_void: boolean): (boolean, integer, integer)
+  const bands: {integer} = {}
+  for i = 1, #xs do bands[i] = 1 end
+  const ok, dx, dy, _ = self:shift_group_surface(xs, ys, bands, ws, hs, anchor_x, anchor_y, target_x, target_y, 1,
+                                                 allow_void)
+  return ok, dx, dy
 end

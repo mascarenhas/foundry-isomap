@@ -4,6 +4,8 @@
 -- nearly all symbols; longer codes fall back to puff's bit-at-a-time walk.
 -- @module isomap.inflate
 foreign import "string.h"
+local async = import "async"
+local timer = import "timer"
 
 --- A fixed-size byte buffer (zero-based indices).
 type Bytes = owned unsigned char[]
@@ -38,6 +40,8 @@ function text_of(b: Bytes, offset: integer, count: integer): string
   return q as string(count)
 end
 
+local const YIELD_STRIDE: integer = 65536
+
 local record Inflater
   local const data: Bytes
   local const size: integer
@@ -47,6 +51,9 @@ local record Inflater
   local const out: Bytes
   local const limit: integer
   local written: integer
+  local const yield_ns: integer
+  local next_yield_at: integer
+  local last_yield_ns: integer
 end
 
 -- Codes of up to `FAST_BITS` bits are decoded with one table lookup.
@@ -184,9 +191,30 @@ local function Inflater:decode(h: Huffman): integer
   raise "isomap.inflate: invalid Huffman code"
 end
 
+-- Isolated raw-pointer helpers so zero `foreign *` pointers exist across `async.yield()`.
+local function copy_window(out: Bytes, at: integer, dist: integer, len: integer)
+  const p: foreign *unsigned char = out
+  ffi.memcpy(p + at, p + (at - dist), len as foreign size_t)
+end
+
+local function copy_stored(out: Bytes, written: integer, d: Bytes, pos: integer, len: integer)
+  const dst: foreign *unsigned char = out
+  const src: foreign *unsigned char = d
+  ffi.memcpy(dst + written, src + pos, len as foreign size_t)
+end
+
+local function Inflater:maybe_yield()
+  if self.yield_ns <= 0 or self.written < self.next_yield_at then return end
+  self.next_yield_at = self.written + YIELD_STRIDE
+  const now = timer.monotonic_ns()
+  if now - self.last_yield_ns >= self.yield_ns then
+    async.yield()
+    self.last_yield_ns = timer.monotonic_ns()
+  end
+end
+
 local function Inflater:codes(lengths: Huffman, distances: Huffman)
   const out = self.out
-  const p: foreign *unsigned char = out
   while true do
     const sym = self:decode(lengths)
     if sym < 256 then
@@ -206,8 +234,8 @@ local function Inflater:codes(lengths: Huffman, distances: Huffman)
       if dist > at then raise "isomap.inflate: distance before the start" end
       if at + len > self.limit then raise "isomap.inflate: output larger than expected" end
       if dist >= len then
-        -- No overlap: one copy.
-        ffi.memcpy(p + at, p + (at - dist), len as foreign size_t)
+        -- No overlap: one copy (raw pointer scoped inside leaf helper).
+        copy_window(out, at, dist, len)
         at = at + len
       else
         for _ = 1, len do
@@ -217,6 +245,7 @@ local function Inflater:codes(lengths: Huffman, distances: Huffman)
       end
       self.written = at
     end
+    if self.yield_ns > 0 and self.written >= self.next_yield_at then self:maybe_yield() end
   end
 end
 
@@ -234,13 +263,10 @@ local function Inflater:stored()
   if len ~= ((~inv) & 0xFFFF) then raise "isomap.inflate: stored block length mismatch" end
   if self.pos + len > self.size then raise "isomap.inflate: input ends early" end
   if self.written + len > self.limit then raise "isomap.inflate: output larger than expected" end
-  if len > 0 then
-    const dst: foreign *unsigned char = self.out
-    const src: foreign *unsigned char = d
-    ffi.memcpy(dst + self.written, src + self.pos, len as foreign size_t)
-  end
+  if len > 0 then copy_stored(self.out, self.written, d, self.pos, len) end
   self.pos = self.pos + len
   self.written = self.written + len
+  if self.yield_ns > 0 and self.written >= self.next_yield_at then self:maybe_yield() end
 end
 
 local function Inflater:dynamic()
@@ -282,13 +308,17 @@ local function Inflater:dynamic()
 end
 
 --- Inflates the raw DEFLATE stream in `data[offset .. offset + length - 1]` (no zlib or gzip
--- header) into a new buffer of exactly `size` bytes.
-function inflate(data: Bytes, offset: integer, length: integer, size: integer): Bytes
+-- header) into a new buffer of exactly `size` bytes. When `yield_ns` is positive, cooperatively
+-- yields at bounded output strides once `yield_ns` nanoseconds elapse (default `0` = never yield).
+function inflate(data: Bytes, offset: integer, length: integer, size: integer, yield_ns: integer?): Bytes
   if offset < 0 or length < 0 or offset + length > #data or size < 0 then
     raise "isomap.inflate: byte range outside the buffer"
   end
+  const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
+  const start_ns = (budget > 0) and timer.monotonic_ns() or 0
   const z = Inflater { data = data, size = offset + length, pos = offset, bitbuf = 0, bitcnt = 0, out = bytes(size),
-                       limit = size, written = 0 }
+                       limit = size, written = 0, yield_ns = budget, next_yield_at = YIELD_STRIDE,
+                       last_yield_ns = start_ns }
   local last = 0
   repeat
     last = z:bits(1)

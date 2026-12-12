@@ -8,6 +8,8 @@
     "Blocked": "{type} documents cannot be created in “{scene}”: its isometric map bundle defines them.",
     "Fitted": "“{scene}” now measures {cols} × {rows} grid spaces, like its isometric map.",
     "DoorDenied": "No Gamemaster is connected to change that door.",
+    "MapActionNoPermission": "You do not have permission to send map action requests to the Gamemaster.",
+    "MapActionDenied": "That map change was not allowed.",
     "BackgroundHint": "Isometric Maps: pick a map bundle (.zip) with the cube button (stored with a # prefix) to draw this Scene isometrically. Its walls, doors, and lights come from the bundle.",
     "BrowseBundles": "Browse for an isometric map bundle (.zip)",
     "NotABundle": "An isometric map bundle is a .zip file.",
@@ -21,6 +23,13 @@
       "Hint": "Ignore interior room props and narrow passage widths on isometric maps while still being blocked by walls and closed doors (useful for large tokens)."
     },
     "Settings": {
+      "GraphicsQuality": {
+        "Name": "Graphics quality",
+        "Hint": "Changes map resolution and soft shadows on this device. Text and controls stay sharp.",
+        "Low": "Low",
+        "Medium": "Medium",
+        "High": "High"
+      },
       "Flicker": {
         "Name": "Flickering lights",
         "Hint": "Animate the flames of an isometric map's lights."
@@ -79,6 +88,7 @@
     "SheetRescaleClamped": "Isometric Maps: spritesheet of “{token}” was clamped to fit GPU texture limits while preserving aspect ratio.",
     "DoorLocked": "The door is locked.",
     "DoorGmOnly": "Only a Gamemaster can lock or unlock doors.",
+    "DoorReveal": "Click to reveal secret door.",
     "NoPath": "No clear path: one or more selected tokens have no way there.",
     "BlankSelect": "Select one of your tokens to see the map.",
     "BlankNoToken": "You have no token in this Scene.",
@@ -86,7 +96,29 @@
     "Door": {
       "open": "Door: open",
       "closed": "Door: closed",
-      "locked": "Door: locked"
+      "locked": "Door: locked",
+      "secret": "Door: secret"
+    },
+    "Surface": {
+      "Label": "Surface",
+      "Top": "Top",
+      "Base": "Base",
+      "TraverseTo": "Go: {target}",
+      "Unsupported": "Token “{token}” is no longer on an active floor surface; move it to an adjacent valid surface or ask the GM to reposition it."
+    },
+    "Features": {
+      "ToolTitle": "Map features & secret doors",
+      "Title": "Map Features & Secret Doors",
+      "SectionFeatures": "Map features",
+      "SectionSecrets": "Secret doors",
+      "StateDefault": "Default",
+      "StateOverride": "Override",
+      "ResetAll": "Reset all to defaults",
+      "Reveal": "Reveal",
+      "Conceal": "Re-conceal",
+      "Inactive": "Inactive",
+      "GmOnly": "Only a Gamemaster can change map features.",
+      "None": "This map defines no toggleable features or secret doors."
     },
     "PathBlocked": "blocked",
     "EnableAcceleration": "To turn it on in Chrome: open chrome://settings/system, switch on “Use graphics acceleration when available”, and press Relaunch. Then check chrome://gpu to confirm WebGL2 is listed as “Hardware accelerated”."

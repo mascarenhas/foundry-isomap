@@ -39,12 +39,10 @@ gen:
 gen-check:
 	cd src && titan-dts-gen -q -o . --check isomap/bridge.d.ts
 
-build: $(WASM)/isomap.mjs $(WASM)/isomap.wasm $(WASM)/isomap.wasm.trace $(STAGED_BINDINGS)
+build: $(WASM)/isomap.mjs $(WASM)/isomap.wasm $(WASM)/isomap.wasm.trace $(WASM)/isomap.worker.mjs $(STAGED_BINDINGS)
 
-$(OUT)/isomap.mjs: $(SOURCES) $(PROVIDERS) | check-sdk
+$(OUT)/isomap.mjs $(OUT)/isomap.wasm $(OUT)/isomap.wasm.trace $(OUT)/isomap.worker.mjs &: $(SOURCES) $(PROVIDERS) | check-sdk
 	$(TITAN_ENV) titanc -q --incremental -T browser --tree src -o build/obj --exe $(OUT)/isomap.mjs main
-
-$(OUT)/isomap.wasm $(OUT)/isomap.wasm.trace: $(OUT)/isomap.mjs
 
 $(WASM)/isomap.mjs: $(OUT)/isomap.mjs
 	mkdir -p $(WASM)
@@ -56,6 +54,10 @@ $(WASM)/isomap.wasm: $(OUT)/isomap.wasm
 	python3 tools/strip_source_map.py $< $@
 
 $(WASM)/isomap.wasm.trace: $(OUT)/isomap.wasm.trace
+	mkdir -p $(WASM)
+	cp $< $@
+
+$(WASM)/isomap.worker.mjs: $(OUT)/isomap.worker.mjs
 	mkdir -p $(WASM)
 	cp $< $@
 
@@ -96,6 +98,9 @@ package: build
 	rm -rf $(RELEASE)
 	mkdir -p $(RELEASE)/foundry-isomap
 	cp -r module/. $(RELEASE)/foundry-isomap/
+	@test -f $(RELEASE)/foundry-isomap/wasm/isomap.worker.mjs || { echo "missing wasm/isomap.worker.mjs in package"; exit 1; }
+	@bad=$$(find $(RELEASE)/foundry-isomap \( -name '*.wasm.map' -o -name '.titan-build.lock' -o -name '*.sqlite3.wasm' \)); \
+	  test -z "$$bad" || { echo "unexpected non-runtime files in package: $$bad"; exit 1; }
 	cd $(RELEASE)/foundry-isomap && zip -q -r -9 ../foundry-isomap.zip .
 	cp module/module.json $(RELEASE)/module.json
 	@echo "packaged $(VERSION): $(RELEASE)/foundry-isomap.zip, $(RELEASE)/module.json"

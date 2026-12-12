@@ -52,10 +52,10 @@ export function isIsometric(scene) {
 
 /**
  * Leaves only the controls and tools that work on an isometric Scene, and adds tools for spell
- * area templates, showing the whole map, resetting movement tallies, and (for GMs) resetting
- * Fog of War.
+ * area templates, GM v2 map features/secrets, showing the whole map, resetting movement tallies,
+ * and (for GMs) resetting Fog of War.
  */
-export function filterControls(controls, { fitView, resetMovement, clearTemplates }) {
+export function filterControls(controls, { fitView, resetMovement, clearTemplates, mapFeatures, hasMapFeatures }) {
   if (!isIsometric(canvas.scene)) return;
   const resetFog = controls.lighting?.tools?.reset;
   for (const name of Object.keys(controls)) {
@@ -80,6 +80,12 @@ export function filterControls(controls, { fitView, resetMovement, clearTemplate
     name: "clearTemplates", order: 53, title: "ISOMAP.Templates.Clear", icon: "fa-solid fa-eraser", button: true,
     onChange: () => clearTemplates?.(),
   };
+  if (game.user?.isGM && hasMapFeatures?.()) {
+    tools.mapFeatures = {
+      name: "mapFeatures", order: 99, title: "ISOMAP.Features.ToolTitle", icon: "fa-solid fa-sliders", button: true,
+      onChange: () => mapFeatures?.(),
+    };
+  }
   tools.isomapFit = {
     name: "isomapFit", order: 100, title: "ISOMAP.FitView", icon: "fa-solid fa-magnifying-glass-minus", button: true,
     onChange: () => fitView(),

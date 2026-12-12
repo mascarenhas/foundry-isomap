@@ -15,6 +15,8 @@ import { count, decode as decodeShot, difference, luma, mean } from "./lib/png.m
 import { diamond, mapBundle, png, publish, spritesheet } from "./lib/bundle.mjs";
 import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
+import { runCacheTests } from "./lib/cache-tests.mjs";
+import { runV2Tests } from "./lib/v2-tests.mjs";
 import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/world.mjs";
 
 const filter = process.argv[2] ?? "";
@@ -52,6 +54,9 @@ try {
       if (!game.settings.get(MODULE_ID, "flicker")) {
         await game.settings.set(MODULE_ID, "flicker", true);
       }
+      if (game.settings.get(MODULE_ID, "graphicsQuality") !== "medium") {
+        await game.settings.set(MODULE_ID, "graphicsQuality", "medium");
+      }
       if (game.settings.get("core", "gridDiagonals") !== CONST.GRID_DIAGONALS.EQUIDISTANT) {
         await game.settings.set("core", "gridDiagonals", CONST.GRID_DIAGONALS.EQUIDISTANT);
         const s = game.scenes.get(ids.iso);
@@ -73,23 +78,27 @@ try {
         "environment.darknessLevel": darkness, "environment.globalLight.enabled": globalLight, tokenVision: true,
         "grid.distance": 5, "grid.units": "ft",
         [`flags.${MODULE_ID}.doors`]: new foundry.data.operators.ForcedDeletion(),
+        [`flags.${MODULE_ID}.doorsEncoded`]: new foundry.data.operators.ForcedDeletion(),
+        [`flags.${MODULE_ID}.doorStates`]: new foundry.data.operators.ForcedDeletion(),
+
+        [`flags.${MODULE_ID}.features`]: new foundry.data.operators.ForcedDeletion(),
         [`flags.${MODULE_ID}.templates`]: new foundry.data.operators.ForcedDeletion(),
         "fog.mode": fog ? CONST.FOG_EXPLORATION_MODES.INDIVIDUAL : CONST.FOG_EXPLORATION_MODES.DISABLED,
       });
       const cell = (x, y) => ({ x: x * 100, y: y * 100 });
       const del = () => new foundry.data.operators.ForcedDeletion();
       await scene.updateEmbeddedDocuments("Token", [
-        { _id: ids.tokens.Hero, ...cell(5, 5), width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
+        { _id: ids.tokens.Hero, ...cell(5, 5), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
           movementAction: null, "sight.enabled": true, "sight.range": 30, "sight.angle": 360,
           "sight.visionMode": "basic", [`flags.${MODULE_ID}.spritesheet`]: ids.sheet,
-          [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del() },
-        { _id: ids.tokens.Goblin, ...cell(3, 6), width: 1, height: 1, rotation: 270, lockRotation: false, hidden: false,
+          [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
+        { _id: ids.tokens.Goblin, ...cell(3, 6), elevation: 0, width: 1, height: 1, rotation: 270, lockRotation: false, hidden: false,
           movementAction: null, "sight.enabled": true, "sight.range": 15, "sight.angle": 120,
           [`flags.${MODULE_ID}.spritesheet`]: "",
-          [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del() },
-        { _id: ids.tokens.Scout, ...cell(14, 4), width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
+          [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
+        { _id: ids.tokens.Scout, ...cell(14, 4), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
           movementAction: null, [`flags.${MODULE_ID}.spritesheet`]: "",
-          [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del() },
+          [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
       ], { animate: false });
       ui.notifications.clear();
     }, { ids: { ...ids, sheet: SPRITESHEET }, darkness, globalLight, fog, MODULE_ID });
@@ -2873,6 +2882,8 @@ try {
     }
   });
 
+  await runV2Tests({ run, browser, page, ids, reset, select_, zoomAt, colorAt });
+
   await reset();
   await gm.context.close();
 
@@ -2932,6 +2943,8 @@ try {
       await context.close();
     }
   });
+
+  await runCacheTests({ run, browser, ids });
 
   failures = summary();
 } finally {

@@ -4,10 +4,12 @@
 // Token state of its own. The JavaScript side is module/scripts/bridge.mjs.
 
 /**
- * The viewed Scene as JSON: user, settings, grid, environment, active tool, door states,
- * level-scoped spell templates (plus visible V14 Region templates), and every Token
- * (position, size, rotation, disposition, sight, spritesheet, semiGhost, movementAction,
- * committed move correlation, effects, statuses, dead, ownership, control, moved).
+ * The viewed Scene as JSON: user, levelId, levelBase, paused, hudTokenId, settings, grid,
+ * environment, active tool, door state overrides (flat v1 or Level-scoped v2), Level-scoped v2
+ * feature overrides, level-scoped spell templates (plus visible V14 Region templates, with
+ * optional v2 surface band), and every Token (position, size, elevation, surface, rotation,
+ * disposition, sight, spritesheet, semiGhost, movementAction, committed move correlation,
+ * effects, statuses, dead, ownership, control, moved).
  */
 declare function snapshot(): string;
 
@@ -21,6 +23,9 @@ declare function snapshot(): string;
  * - `event("mods", payload)` when live modifier keys (`"0"`..`"3"`: `1` = Ctrl/Meta, `2` = Shift)
  *   change on the page, or `"up:<mask>"` on left-button `pointerup` to latch release-time modifiers
  * - `event("cancel", reason)` when Escape cancels an active drag, measurement, template tool, or cut buffer
+ * - `event("surface", bandName)` when the client-local View surface selector changes ("" = Top)
+ * - `event("traverse", bandName)` when the user triggers an explicit same-cell link transfer
+ * - `event("drop", json)` (`{request, x, y}` canvas-relative px) to invert a v2 Actor drop point
  * - `event("pointer", "enter" | "leave")` as the pointer enters and leaves the map
  * - `event("view", "fit")` to show the whole map again
  * - `event("fog", ...)` about the stored exploration ("load", "reset", "saved N", "failed N", "flush").
@@ -39,12 +44,23 @@ declare function releaseTokens(): void;
 
 /**
  * Moves Token `id` so that its top-left corner is at (`x`, `y`) Scene pixels, facing `rotation`
- * degrees (`TokenDocument#move` for position changes, `TokenDocument#update` for rotation-only).
- * `rotation` < 0 keeps the Token's rotation. When `moved` > 0, adds `moved` (measured in the
- * Scene's grid units) to the Token's movement tally flag. When `teleport` is true, dispatches
- * the move as a Foundry V14 `"blink"` teleport action correlated on all clients.
+ * degrees (`TokenDocument#move` for position changes, `TokenDocument#update` for same-XY vertical
+ * support transfers or rotation-only updates). `rotation` < 0 keeps the Token's rotation. When
+ * `moved` > 0 and position or support changed, adds `moved` (measured in the Scene's grid units)
+ * to the Token's movement tally flag. When `teleport` is true, dispatches position moves as a
+ * Foundry V14 `"blink"` teleport action correlated on all clients. On v2 maps, non-empty `surface`
+ * commits Level-qualified `flags.foundry-isomap.surface` atomically; pass `""` on every v1 or
+ * rotation-only call to leave support unchanged.
  */
-declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number, teleport: boolean): void;
+declare function moveToken(
+  id: string,
+  x: number,
+  y: number,
+  rotation: number,
+  moved: number,
+  teleport: boolean,
+  surface: string,
+): void;
 
 /**
  * Clears the movement tally flag on Token `id`, or on the controlled Tokens (or all Tokens on the
@@ -67,7 +83,9 @@ declare function openTokenSheet(id: string): void;
  */
 declare function loadIcon(url: string, size: TitanInt): Promise<Uint8Array>;
 
-/** Places a spell area template (JSON `{kind, x, y, distance, angle, width, rotation, color?}`). */
+/**
+ * Places a spell area template (JSON `{kind, x, y, distance, angle, width, rotation, color?, surface?}`).
+ */
 declare function addTemplate(templateJson: string): void;
 
 /** Removes a placed spell area template by `id` (GM: any; player: own only). */
@@ -76,14 +94,58 @@ declare function removeTemplate(id: string): void;
 /** Clears placed spell area templates on the viewed Level (GM: all; player: own only). */
 declare function clearTemplates(): void;
 
-/** Asks for door `id` of the map to become `state` ("open", "closed" or "locked"). */
-declare function setDoor(id: string, state: string): void;
+/**
+ * Asks the active GM (`foundry-isomap.mapAction`) to change door `id` to `state`
+ * ("open", "closed", "locked", or GM-only "secret"), checked against `expected` current state
+ * (`""` if unspecified; GM reveal sends `state="closed"`, `expected="secret"`).
+ */
+declare function setDoor(id: string, state: string, expected: string): void;
 
 /**
  * The length, in the Scene's grid units, of the path through `waypoints`: a JSON array
  * [x0, y0, x1, y1, ...] of Scene pixel coordinates (`BaseGrid#measurePath`).
  */
 declare function measurePath(waypoints: string): number;
+
+/**
+ * The 3D length, in the Scene's grid units, of the v2 route through `pointsJson`: a JSON array
+ * `[x0, y0, elevation0, x1, y1, elevation1, ...]` of Scene pixel `(x, y)` and Scene grid-unit
+ * `elevation` (`z_cells * grid.distance`) triples, passed to `BaseGrid#measurePath` with
+ * `elevation` on every waypoint including waypoint 0.
+ */
+declare function measureRoute(pointsJson: string): number;
+
+/**
+ * Private local GM-only callback supplying validated map policy JSON:
+ * `{request, policy: {version, bands, doors, features} | null, error?}` (`request = 0` for the
+ * live mounted GM stage; positive request ID for the off-scene `--policy` GM service). Ignored
+ * for non-GM clients and never published to `stage.state` or `isomapState`.
+ */
+declare function setMapPolicy(json: string): void;
+
+/**
+ * Suspends the GM-only `--policy` Wasm service loop waiting for the next off-scene lookup job
+ * JSON (`{request, url}` using a GM-local bundle URL) or `""` to shut down cleanly.
+ */
+declare function nextPolicyRequest(): Promise<string>;
+
+/**
+ * Replies to a `watch("drop", {request, x, y})` request with the inverted cell coordinates
+ * `(gx, gy)`, resolved support `band`, and whether the landing is valid (`ok`).
+ */
+declare function resolveDrop(request: TitanInt, gx: number, gy: number, band: string, ok: boolean): void;
+
+/**
+ * Updates the open authorized Token HUD anchor for Token `id` (`snapshot.hudTokenId`) using
+ * ground cell center `(gx, gy)`, total map-pixel `lift`, and whether it is visible (`!occluded`).
+ */
+declare function setHudAnchor(id: string, gx: number, gy: number, lift: number, visible: boolean): void;
+
+/**
+ * Updates the client-local View surface selector UI on stacked v2 maps with JSON
+ * `{stacked, selected, choices: [{id, label?}], traverse?: [{band, label?}]}` (or `""` to hide).
+ */
+declare function setSurfaceChoices(json: string): void;
 
 /**
  * What the user's Tokens have explored of the viewed Scene, as the renderer last stored it with

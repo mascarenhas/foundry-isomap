@@ -172,15 +172,29 @@ function isolatePointerEvents(el, signal) {
 export class IsomapHud {
   /**
    * @param {import("./stage.mjs").Stage} stage
-   * @param {(cfg: {coneAngle: number, lineWidth: number}) => void} onTemplateConfig
+   * @param {((cfg: {coneAngle: number, lineWidth: number}) => void) | {
+   *   onTemplateConfig?: (cfg: {coneAngle: number, lineWidth: number}) => void,
+   *   onSurfaceSelect?: (band: string) => void,
+   *   onTraverse?: (band: string) => void,
+   *   onHudVisibilityChange?: () => void,
+   * }} [callbacks]
    */
-  constructor(stage, onTemplateConfig) {
+  constructor(stage, callbacks = {}) {
+    const cbs = typeof callbacks === "function" ? { onTemplateConfig: callbacks } : (callbacks ?? {});
     this.stage = stage;
-    this.onTemplateConfig = onTemplateConfig;
+    this.onTemplateConfig = cbs.onTemplateConfig ?? null;
+    this.onSurfaceSelect = cbs.onSurfaceSelect ?? null;
+    this.onTraverse = cbs.onTraverse ?? null;
+    this.onHudVisibilityChange = cbs.onHudVisibilityChange ?? null;
     this.tokenId = null;
     this.openPanel = null; // null | "effects" | "movement"
     this.tool = "select";
     this.templateConfig = { coneAngle: 53.13, lineWidth: 1 };
+    /** Optional v2 anchor supplied by Titan `setHudAnchor(id, gx, gy, lift, visible)`. */
+    this.anchor = null;
+    this.anchorVisible = true;
+    /** Latest stacked-surface selector state from Titan `setSurfaceChoices`. */
+    this.surfaceData = null;
     this.listeners = new AbortController();
     this.collapseHook = null;
     this.resizeObserver = null;
@@ -201,6 +215,14 @@ export class IsomapHud {
     this.optionsEl.hidden = true;
     isolatePointerEvents(this.optionsEl, signal);
     stage.element.append(this.optionsEl);
+
+    // 3. Client-local View surface selector & same-cell link traverse bar (stacked v2 maps only).
+    this.surfaceEl = document.createElement("div");
+    this.surfaceEl.className = "isomap-surface-bar";
+    this.surfaceEl.hidden = true;
+    this.surfaceEl.setAttribute("role", "toolbar");
+    isolatePointerEvents(this.surfaceEl, signal);
+    stage.element.append(this.surfaceEl);
 
     // Keep overlays clear of Foundry chrome when the viewport resizes or sidebar toggles.
     const onLayout = () => this.reposition();
@@ -227,14 +249,24 @@ export class IsomapHud {
     this.resizeObserver = null;
     this.tokenId = null;
     this.openPanel = null;
+    this.anchor = null;
+    this.anchorVisible = true;
+    this.surfaceData = null;
     this.root?.remove();
     this.optionsEl?.remove();
+    this.surfaceEl?.remove();
   }
 
   /** Repositions whichever HUD overlays are currently visible. */
   reposition() {
     this.position();
     this.positionTemplateOptions();
+    this.positionSurfaceBar();
+  }
+
+  /** Returns the open authorized Token ID (for `snapshot.hudTokenId`), or "". */
+  authorizedTokenId() {
+    return this.activeDocument()?.id ?? "";
   }
 
   /** Returns the current TokenDocument if open and still valid/authorized on this Level. */
@@ -273,19 +305,44 @@ export class IsomapHud {
       this.close();
       return;
     }
+    const changed = this.tokenId !== id;
     this.tokenId = id;
     this.openPanel = null;
+    this.anchor = null;
+    this.anchorVisible = true;
     this.render();
     this.position();
+    if (changed) this.onHudVisibilityChange?.();
   }
 
   close() {
     if (!this.tokenId && this.root.hidden) return;
+    const hadToken = this.tokenId !== null;
     this.tokenId = null;
     this.openPanel = null;
+    this.anchor = null;
+    this.anchorVisible = true;
     this.root.hidden = true;
     this.root.replaceChildren();
     delete this.root.dataset.tokenId;
+    if (hadToken) this.onHudVisibilityChange?.();
+  }
+
+  /**
+   * Applies Titan's surface-aware HUD anchor (`setHudAnchor`) for the currently open authorized
+   * Token HUD. Suppresses visual rendering and clicks when `visible` is false (behind a deck).
+   */
+  setAnchor(id, gx, gy, lift, visible) {
+    if (!this.tokenId || id !== this.tokenId) return;
+    if (!this.activeDocument()) {
+      this.close();
+      return;
+    }
+    if (!Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(lift)) return;
+    this.anchor = { id, gx, gy, lift, visible: Boolean(visible) };
+    this.anchorVisible = Boolean(visible);
+    this.root.hidden = !this.anchorVisible;
+    if (this.anchorVisible) this.position();
   }
 
   /** Refreshes the open HUD when Foundry documents change (ActiveEffects, Token, Actor). */
@@ -315,7 +372,7 @@ export class IsomapHud {
       this.close();
       return;
     }
-    this.root.hidden = false;
+    this.root.hidden = !this.anchorVisible;
     this.root.dataset.tokenId = doc.id;
     this.root.replaceChildren();
 
@@ -482,15 +539,24 @@ export class IsomapHud {
 
   /** Anchors the open Token HUD beside the token in `#isomap-stage`, clear of Foundry chrome. */
   position() {
-    if (this.root.hidden) return;
+    if (!this.tokenId || !this.anchorVisible || this.root.hidden) return;
     const doc = this.activeDocument();
     const view = this.stage.state?.view;
     if (!doc || !view || !this.stage.element) return;
-    const d = this.stage.scene.dimensions;
-    const gx = (doc.x - d.sceneX) / d.size + doc.width * 0.5 - 0.5;
-    const gy = (doc.y - d.sceneY) / d.size + doc.height * 0.5 - 0.5;
-    const distance = this.stage.scene.grid.distance || 1;
-    const lift = ((doc.elevation ?? 0) / distance) * view.halfH * 2.0 + 36.0;
+    let gx;
+    let gy;
+    let lift;
+    if (this.anchor && this.anchor.id === doc.id) {
+      gx = this.anchor.gx;
+      gy = this.anchor.gy;
+      lift = this.anchor.lift;
+    } else {
+      const d = this.stage.scene.dimensions;
+      gx = (doc.x - d.sceneX) / d.size + doc.width * 0.5 - 0.5;
+      gy = (doc.y - d.sceneY) / d.size + doc.height * 0.5 - 0.5;
+      const distance = this.stage.scene.grid.distance || 1;
+      lift = ((doc.elevation ?? 0) / distance) * view.halfH * 2.0 + 36.0;
+    }
     const client = this.stage.cellToClient(gx, gy, lift);
     if (!client) return;
     const stageRect = this.stage.element.getBoundingClientRect();
@@ -541,6 +607,7 @@ export class IsomapHud {
     if (!showCone && !showLine) {
       this.optionsEl.hidden = true;
       this.optionsEl.replaceChildren();
+      this.positionSurfaceBar();
       return;
     }
     this.optionsEl.hidden = false;
@@ -571,5 +638,97 @@ export class IsomapHud {
       this.optionsEl.append(btn);
     }
     this.positionTemplateOptions();
+    this.positionSurfaceBar();
+  }
+
+  /**
+   * Updates the client-local View surface selector (and optional same-cell link traverse actions)
+   * on stacked v2 maps. Never clears Foundry token selection or writes Scene documents.
+   */
+  setSurfaceChoices(data) {
+    this.surfaceData = data ?? null;
+    const choices = Array.isArray(data?.choices) ? data.choices : [];
+    if (!data?.stacked || choices.length === 0) {
+      this.surfaceEl.hidden = true;
+      this.surfaceEl.replaceChildren();
+      return;
+    }
+    const selected = typeof data.selected === "string" ? data.selected : "";
+    this.surfaceEl.hidden = false;
+    this.surfaceEl.replaceChildren();
+
+    const title = document.createElement("span");
+    title.className = "isomap-surface-label";
+    title.textContent = loc("ISOMAP.Surface.Label");
+    this.surfaceEl.append(title);
+
+    const labelOf = (id, label) => {
+      if (typeof label === "string" && label) return label;
+      if (id === "") return loc("ISOMAP.Surface.Top");
+      if (id === "base") return loc("ISOMAP.Surface.Base");
+      return id;
+    };
+
+    for (const choice of choices) {
+      if (!choice || typeof choice.id !== "string") continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "isomap-surface-btn";
+      const isActive = choice.id === selected;
+      if (isActive) btn.classList.add("active");
+      btn.dataset.surface = choice.id;
+      btn.setAttribute("aria-pressed", String(isActive));
+      btn.textContent = labelOf(choice.id, choice.label);
+      btn.addEventListener("click", () => {
+        this.onSurfaceSelect?.(choice.id);
+      });
+      this.surfaceEl.append(btn);
+    }
+
+    const traverse = Array.isArray(data.traverse) ? data.traverse : [];
+    const validTraverse = traverse.filter(item => item && typeof item.band === "string" && item.band !== "");
+    if (validTraverse.length > 0) {
+      const divider = document.createElement("span");
+      divider.className = "isomap-surface-divider";
+      divider.setAttribute("aria-hidden", "true");
+      this.surfaceEl.append(divider);
+
+      for (const item of validTraverse) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "isomap-surface-traverse";
+        btn.dataset.traverse = item.band;
+        const icon = document.createElement("i");
+        icon.className = "fa-solid fa-up-down";
+        icon.setAttribute("aria-hidden", "true");
+        const span = document.createElement("span");
+        span.textContent = game.i18n.format("ISOMAP.Surface.TraverseTo", {
+          target: labelOf(item.band, item.label),
+        });
+        btn.append(icon, span);
+        btn.addEventListener("click", () => {
+          this.onTraverse?.(item.band);
+        });
+        this.surfaceEl.append(btn);
+      }
+    }
+
+    this.positionSurfaceBar();
+  }
+
+  /** Keeps the floating View surface selector clear of Foundry chrome and template options. */
+  positionSurfaceBar() {
+    if (this.surfaceEl.hidden || !this.stage.element) return;
+    const stageRect = this.stage.element.getBoundingClientRect();
+    if (stageRect.width <= 0) return;
+    this.surfaceEl.style.transform = "none";
+    this.surfaceEl.style.left = "0px";
+    const w = this.surfaceEl.getBoundingClientRect().width || this.surfaceEl.offsetWidth || 0;
+    const safe = safeStageBounds(stageRect);
+    const centered = (stageRect.width - w) * 0.5;
+    const maxLeft = Math.max(safe.left, safe.right - w);
+    const left = Math.max(safe.left, Math.min(maxLeft, centered));
+    this.surfaceEl.style.left = `${Math.round(left)}px`;
+    this.surfaceEl.style.top = this.optionsEl.hidden ? "14px" : "54px";
   }
 }

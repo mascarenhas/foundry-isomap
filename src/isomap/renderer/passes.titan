@@ -2,9 +2,9 @@
 -- and `Renderer:render`, which draws a frame.
 
 local const FAN_FLOATS: integer = 14
-local const GLOW_FLOATS: integer = 9
--- A viewer's own range in the lightmap does not flicker.
-local const STEADY: float = -1000.0
+local const GLOW_FLOATS: integer = 10
+-- A viewer's own range or a non-flickering map light does not flicker.
+local const STEADY: float = model.STEADY_PHASE
 
 local const CORNERS: const {float} = { -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0 }
 local const BLACK: gpu.Color = gpu.rgba(0.0, 0.0, 0.0, 1.0)
@@ -13,8 +13,8 @@ local const BLACK: gpu.Color = gpu.rgba(0.0, 0.0, 0.0, 1.0)
 local function fans_size(fans: const? {lighting.Fan}, first: integer, count: integer): (integer, integer)
   local nv, ni = 0, 0
   for i = first + 1, first + count do
-    const f = fans[i]
-    if f.count >= 2 then
+    const f? = fans[i]
+    if f ~= nil and f.count >= 2 then
       nv = nv + f.count + 1
       ni = ni + f.count * 3
     end
@@ -22,13 +22,34 @@ local function fans_size(fans: const? {lighting.Fan}, first: integer, count: int
   return nv, ni
 end
 
--- Appends the triangle fan of polygon `f`, lit or seen from (cx, cy).
+-- Vertices and indices needed for active map lights' soft fans.
+local function light_fans_size(map: model.Map, light: lighting.Lighting): (integer, integer)
+  const n = light.light_samples
+  const soft = light.light_soft
+  local nv, ni = 0, 0
+  for i = 1, #map.lights do
+    if map.lights[i].active then
+      const base = (i - 1) * n
+      for sample = 1, n do
+        const f? = soft[base + sample]
+        if f ~= nil and f.count >= 2 then
+          nv = nv + f.count + 1
+          ni = ni + f.count * 3
+        end
+      end
+    end
+  end
+  return nv, ni
+end
+
+-- Appends the triangle fan of polygon `f`, lit or seen from (cx, cy), with a deterministic
+-- per-emitter/sample dither `seed` independent of earlier fans' vertex counts.
 local function write_fan(vs: Stream, ix: IndexStream, f: lighting.Fan, cx: float, cy: float, r: float, g: float,
-                         b: float, radius: float, dir_x: float, dir_y: float, cone: float, atten: float, phase: float)
+                         b: float, radius: float, dir_x: float, dir_y: float, cone: float, atten: float, seed: float,
+                         phase: float)
   if f.count < 2 then return end
   const nv, ni = vs.count, ix.count
   const d = vs.data
-  const seed = (nv % 977) * 1.0
   for i = -1, f.count - 1 do
     const o = (nv + 1 + i) * FAN_FLOATS
     if i < 0 then
@@ -58,34 +79,42 @@ local function upload(vs: Stream, ix: IndexStream)
   end
 end
 
--- The lights' fans (one per sample of each light's disc), remade when the lights' polygons are.
+-- The lights' fans (one per sample of each active light's disc), remade when light polygons change.
 local function Renderer:update_light_fans(light: lighting.Lighting)
   if self.light_fans_revision == light.light_revision then return end
   self.light_fans_revision = light.light_revision
   const map = self.map
   const n = light.light_samples
-  const nv, ni = fans_size(light.light_soft, 0, #map.lights * n)
+  const nv, ni = light_fans_size(map, light)
   const vs, ix = self.light_vertices, self.light_indices
   self:grow(vs, math.max(1, nv) * FAN_FLOATS)
   self:grow_indices(ix, math.max(1, ni))
   vs.count, ix.count = 0, 0
+  const share = 1.0 / n
   for i = 1, #map.lights do
     const l = map.lights[i]
-    const share = 1.0 / n
-    for sample = 1, n do
-      write_fan(vs, ix, light.light_soft[(i - 1) * n + sample], l.x, l.y, l.r * share, l.g * share, l.b * share,
-                l.radius, 1.0, 0.0, -2.0, 1.0, l.phase)
+    if l.active then
+      const phase = l.flicker and l.phase or STEADY
+      const base = (i - 1) * n
+      for sample = 1, n do
+        const f? = light.light_soft[base + sample]
+        if f ~= nil and f.count >= 2 then
+          const seed = ((((i - 1) * 16 + sample - 1) * 53) % 977) * 1.0
+          write_fan(vs, ix, f, l.x, l.y, l.r * share, l.g * share, l.b * share, l.radius, 1.0, 0.0, -2.0, 1.0, seed,
+                    phase)
+        end
+      end
     end
   end
   upload(vs, ix)
 end
 
 -- The viewers' fans: drawn into the lightmap as their own range, and into the sight map as their
--- line of sight. Remade when the viewers change.
+-- line of sight. Remade when the viewers or `light.viewer_samples` change.
 local function Renderer:update_viewer_fans(light: lighting.Lighting)
   if self.viewer_fans_revision == light.revision then return end
   self.viewer_fans_revision = light.revision
-  const samples = lighting.SIGHT_SAMPLES
+  const samples = geom.imax(1, light.viewer_samples)
   const nv, ni = fans_size(light.viewer_soft, 0, #light.viewers * samples)
   const vs, ix = self.viewer_vertices, self.viewer_indices
   self:grow(vs, math.max(1, nv) * FAN_FLOATS)
@@ -94,40 +123,61 @@ local function Renderer:update_viewer_fans(light: lighting.Lighting)
   const share = 1.0 / samples
   for i = 1, #light.viewers do
     const v = light.viewers[i]
+    const base = (i - 1) * samples
     for sample = 1, samples do
-      write_fan(vs, ix, light.viewer_soft[(i - 1) * samples + sample], v.x, v.y, v.r * share, v.g * share,
-                v.b * share, v.range, v.dir_x, v.dir_y, v.cone, math.max(v.attenuation, 0.02), STEADY)
+      const f? = light.viewer_soft[base + sample]
+      if f ~= nil and f.count >= 2 then
+        const seed = ((((i - 1) * 16 + sample - 1) * 71) % 977) * 1.0
+        write_fan(vs, ix, f, v.x, v.y, v.r * share, v.g * share, v.b * share, v.range, v.dir_x, v.dir_y, v.cone,
+                  math.max(v.attenuation, 0.02), seed, STEADY)
+      end
     end
   end
   upload(vs, ix)
 end
 
--- The flames' halos: of every light, or with sightlines of those a viewer sees.
-local function Renderer:update_glows(light: lighting.Lighting, sighted: boolean)
+-- The flames' halos grouped by authored support band (`1 .. max_band`): only active lights with
+-- `halo == true` (and viewer visibility in SIGHT).
+local function Renderer:update_glows(light: lighting.Lighting, sighted: boolean, max_band: integer)
   if self.glow_light_revision == light.light_revision and self.glow_viewer_revision == light.revision
-     and self.glow_sighted == sighted then
+     and self.glow_sighted == sighted and self.glow_plane == max_band then
     return
   end
-  self.glow_light_revision, self.glow_viewer_revision, self.glow_sighted = light.light_revision, light.revision, sighted
+  self.glow_light_revision = light.light_revision
+  self.glow_viewer_revision = light.revision
+  self.glow_sighted = sighted
+  self.glow_plane = max_band
   const map = self.map
   const s = self.glows
   self:grow(s, math.max(1, #map.lights) * 6 * GLOW_FLOATS)
   local n = 0
   const d = s.data
-  const size = map.half_w / 64.0
-  for i = 1, #map.lights do
-    const l = map.lights[i]
-    if not sighted or light:sees(map, l.x, l.y, true) then
-      const gx, gy = map:iso(l.x, l.y)
-      const o = n * 6 * GLOW_FLOATS
-      for k = 0, 5 do
-        const at = o + k * GLOW_FLOATS
-        d:set4(at, gx, gy - l.height, CORNERS[2 * k + 1], CORNERS[2 * k + 2])
-        d:set4(at + 4, l.r, l.g, l.b, size)
-        d:set(at + 8, l.phase)
+  const base_size = map.half_w / 64.0
+  for b = 1, max_band do
+    const first_v = n * 6
+    self.band_glow_first[b] = first_v
+    for i = 1, #map.lights do
+      const l = map.lights[i]
+      if l.active and l.halo and l.band == b and (not sighted or light:sees(map, l.x, l.y, true)) then
+        const gx, gy = map:iso(l.x, l.y)
+        const yshift = l.lift + l.height
+        const size = base_size * l.halo_radius
+        const phase = l.flicker and l.phase or STEADY
+        const o = n * 6 * GLOW_FLOATS
+        for k = 0, 5 do
+          const at = o + k * GLOW_FLOATS
+          d:set4(at, gx, gy - yshift, CORNERS[2 * k + 1], CORNERS[2 * k + 2])
+          d:set4(at + 4, l.r, l.g, l.b, size)
+          d:set2(at + 8, phase, yshift)
+        end
+        n = n + 1
       end
-      n = n + 1
     end
+    self.band_glow_count[b] = n * 6 - first_v
+  end
+  for b = max_band + 1, map.band_count do
+    self.band_glow_first[b] = 0
+    self.band_glow_count[b] = 0
   end
   s.count = n * 6
   const b? = s.buffer
@@ -145,19 +195,24 @@ local function Renderer:draw_fans(pass: gpu.Pass, pipeline: gpu.Pipeline, vs: St
   pass:draw_indexed(0, ix.count)
 end
 
--- The lightmap: redrawn while flames flicker, or when the lights, the viewers or the ambient
--- light change.
+-- The lightmap: redrawn when active flames advance `f.time`, once when flicker turns off, or
+-- when the lights, viewers, ambient light, or ground-map size change. Holding `f.time` constant
+-- during Low/Medium motion reuses the cached lightmap directly.
 local function Renderer:draw_lightmap(f: Frame, light: lighting.Lighting, sighted: boolean)
-  const flickering = f.flicker and #self.map.lights > 0
-  if not flickering and self.lightmap_light == light.light_revision and self.lightmap_viewers == light.revision
-     and self.lightmap_sighted == sighted and self.lightmap_r == f.ambient_r and self.lightmap_g == f.ambient_g
-     and self.lightmap_b == f.ambient_b then
+  const flickering = f.flicker and self.map.has_flicker
+  const flame_moved = flickering and (not self.lightmap_flickered or self.lightmap_time ~= f.time)
+  const flicker_stopped = not flickering and self.lightmap_flickered
+  if not flame_moved and not flicker_stopped and self.lightmap_light == light.light_revision
+     and self.lightmap_viewers == light.revision and self.lightmap_sighted == sighted
+     and self.lightmap_r == f.ambient_r and self.lightmap_g == f.ambient_g and self.lightmap_b == f.ambient_b then
     return
   end
+  self.lightmap_flickered = flickering
+  self.lightmap_time = f.time
   self.lightmap_light, self.lightmap_viewers, self.lightmap_sighted = light.light_revision, light.revision, sighted
   self.lightmap_r, self.lightmap_g, self.lightmap_b = f.ambient_r, f.ambient_g, f.ambient_b
   self.lightmap_version = self.lightmap_version + 1
-  self.dev:pass(self.map_targets[1], function (pass: gpu.Pass)
+  self.dev:pass(self.ground.targets[1], function (pass: gpu.Pass)
     self:draw_fans(pass, self.light_fan, self.light_vertices, self.light_indices)
     if sighted then self:draw_fans(pass, self.light_fan, self.viewer_vertices, self.viewer_indices) end
   end, gpu.rgba(f.ambient_r, f.ambient_g, f.ambient_b, 1.0))
@@ -165,10 +220,11 @@ end
 
 -- The sight map and the seen map, redrawn when what they are made of changes.
 local function Renderer:draw_seen(f: Frame, light: lighting.Lighting, explored_tex: gpu.Texture, memory_revision: integer)
+  const gmaps = self.ground.maps
   if self.sight_revision ~= light.revision then
     self.sight_revision = light.revision
     self.sight_version = self.sight_version + 1
-    self.dev:pass(self.map_targets[2], function (pass: gpu.Pass)
+    self.dev:pass(self.ground.targets[2], function (pass: gpu.Pass)
       self:draw_fans(pass, self.sight_fan, self.viewer_vertices, self.viewer_indices)
     end, BLACK)
   end
@@ -178,11 +234,11 @@ local function Renderer:draw_seen(f: Frame, light: lighting.Lighting, explored_t
   end
   self.seen_lightmap, self.seen_sight, self.seen_explored, self.seen_ghost =
     self.lightmap_version, self.sight_version, memory_revision, f.ghost
-  self.dev:pass(self.map_targets[3], function (pass: gpu.Pass)
+  self.dev:pass(self.ground.targets[3], function (pass: gpu.Pass)
     pass:set_pipeline(self.seen)
     pass:set_uniforms(0, self.view)
-    pass:set_texture(0, self.maps[1], self.nearest)
-    pass:set_texture(1, self.maps[2], self.nearest)
+    pass:set_texture(0, gmaps[1], self.nearest)
+    pass:set_texture(1, gmaps[2], self.nearest)
     pass:set_texture(2, explored_tex, self.linear)
     pass:draw(0, 3)
   end)
@@ -207,36 +263,38 @@ end
 -- Uploads the sprite batch, chunk by chunk.
 local function Renderer:upload_sprites()
   const quads = self.batch.quads
+  const qf = self.batch.quad_floats
   local c = 1
   while (c - 1) * MAX_QUADS < quads do
     local b? = self.sprite_buffers[c]
     if b == nil then
-      const made = self.dev:create_buffer(gpu.BUFFER_VERTEX, MAX_QUADS * QUAD_FLOATS * 4, true)
+      const made = self.dev:create_buffer(gpu.BUFFER_VERTEX, MAX_QUADS * qf * 4, true)
       self.sprite_buffers[c] = made
       b = made
     end
-    const n = math.min(MAX_QUADS, quads - (c - 1) * MAX_QUADS)
-    b:write_floats(0, self.sprite_chunks[c], 0, n * QUAD_FLOATS)
+    const n = geom.imin(MAX_QUADS, quads - (c - 1) * MAX_QUADS)
+    b:write_floats(0, self.sprite_chunks[c], 0, n * qf)
     c = c + 1
   end
 end
 
--- Draws runs `from .. to` of the batch. `setup(ref)` binds a pipeline and its resources (other
--- than vertices and texture 0) for stencil reference `ref`; it is called again when the
--- reference changes.
+-- Draws runs `from .. to` of the batch. `setup(ref, blend)` binds a pipeline and its resources
+-- (other than vertices and texture 0) for `(ref, blend)`; called again when either changes.
 local function Renderer:draw_runs(pass: gpu.Pass, from: integer, to: integer, level: integer,
-                                  setup: function (integer))
+                                  setup: function (integer, integer))
   const batch = self.batch
   local bound = 0
   local ref = -1
+  local blend = -1
   for r = from, to do
     const first = batch.run_first[r]
     local finish = batch.quads
     if r < batch.runs then finish = batch.run_first[r + 1] end
     if finish > first then
-      if batch.run_ref[r] ~= ref then
+      if batch.run_ref[r] ~= ref or batch.run_blend[r] ~= blend then
         ref = batch.run_ref[r]
-        setup(ref)
+        blend = batch.run_blend[r]
+        setup(ref, blend)
         bound = 0
       end
       const chunk = first // MAX_QUADS + 1
@@ -259,23 +317,24 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   const st = self.stats
   const blank = f.mode == MODE_BLANK
   const sighted = f.mode == MODE_SIGHT
+  const max_band = max_band_of(map, f.plane)
   st.pieces, st.faded, st.occluded, st.animating = 0, 0, 0, false
+  st.map_texels = self.ground.texels
+  st.target_width, st.target_height = target.width, target.height
   -- The picture spans the page's `width` x `height` points, whatever the target's pixels.
   VIEW:set_vec4(self.view_data, "u_view", f.cam_x, f.cam_y, 2.0 * f.zoom / f.width, -2.0 * f.zoom / f.height)
   VIEW:set_vec4(self.view_data, "u_world", 1.0 / map.cols, 1.0 / map.rows, f.time, f.flicker and 1.0 or 0.0)
   VIEW:set_vec4(self.view_data, "u_tile", map.half_w, map.half_h, (sighted and f.cutaway) and 1.0 or 0.0, CUTAWAY_ALPHA)
-  VIEW:set_vec4(self.view_data, "u_memory", f.ghost, EXPLORED_LEVEL, 0.0, 0.0)
+  VIEW:set_vec4(self.view_data, "u_memory", f.ghost, EXPLORED_LEVEL, sighted and 1.0 or 0.0,
+                1.0 / geom.imax(1, light.viewer_samples))
   -- Visible iso rectangle (plus a margin), and the atlas level for the target's pixels.
   const hw, hh = f.width / (2.0 * f.zoom), f.height / (2.0 * f.zoom)
-  self:emit(f, figures, f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0)
-  -- No mask or silhouettes unless the target has a stencil buffer to draw them with.
-  self.mask_first, self.mask_last, self.sil_first, self.sil_last = 1, 0, 1, 0
-  if target.depth then self:emit_silhouettes(f, figures) end
+  self:emit(f, figures, f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0, target.depth)
   const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
   if not blank then
     self:update_light_fans(light)
     if sighted then self:update_viewer_fans(light) end
-    self:update_glows(light, sighted)
+    self:update_glows(light, sighted, max_band)
   end
   local explored_tex, memory_revision = self.blank, -1
   if sighted then explored_tex, memory_revision = self:explored_texture(memory) end
@@ -286,42 +345,71 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
     self:draw_lightmap(f, light, sighted)
     if sighted then self:draw_seen(f, light, explored_tex, memory_revision) end
   end
-  const light_map = sighted and self.maps[3] or self.maps[1]
-  const has_mask = self.mask_last >= self.mask_first
-  const draw_picture = function (pass: gpu.Pass)
-    self:draw_runs(pass, 1, self.main_last, level, function (_: integer)
-      pass:set_pipeline(self.sprite_pipe)
-      pass:set_uniforms(0, self.view)
-      pass:set_indices(self.quad_indices)
-      pass:set_texture(1, light_map, self.linear)
-      pass:set_texture(2, self.maps[3], self.linear)
-    end)
-    const gb? = self.glows.buffer
-    if not blank and self.glows.count > 0 and gb ~= nil then
-      pass:set_pipeline(self.glow)
-      pass:set_uniforms(0, self.view)
-      pass:set_vertices(gb)
-      pass:draw(0, self.glows.count)
+  const gmaps = self.ground.maps
+  const light_map = sighted and gmaps[3] or gmaps[1]
+  const sight_tex = sighted and gmaps[2] or self.blank
+  const v2 = self.v2
+  const add_pipe? = self.sprite_pipe_add
+  for b = 1, max_band do
+    const m_first, m_last = self.band_main_first[b], self.band_main_last[b]
+    const k_first, k_last = self.band_mask_first[b], self.band_mask_last[b]
+    const s_first, s_last = self.band_sil_first[b], self.band_sil_last[b]
+    const g_first, g_count = self.band_glow_first[b], self.band_glow_count[b]
+    const has_mask = k_last >= k_first
+    const has_work = (m_last >= m_first) or (not blank and g_count > 0) or has_mask
+    if b == 1 or has_work then
+      const draw_band = function (pass: gpu.Pass)
+        if m_last >= m_first then
+          self:draw_runs(pass, m_first, m_last, level, function (_: integer, blend: integer)
+            if v2 and blend == BLEND_ADD and add_pipe ~= nil then
+              pass:set_pipeline(add_pipe)
+            else
+              pass:set_pipeline(self.sprite_pipe)
+            end
+            pass:set_uniforms(0, self.view)
+            pass:set_indices(self.quad_indices)
+            pass:set_texture(1, light_map, self.linear)
+            pass:set_texture(2, gmaps[3], self.linear)
+            if v2 then pass:set_texture(3, sight_tex, self.linear) end
+          end)
+        end
+        const gb? = self.glows.buffer
+        if not blank and g_count > 0 and gb ~= nil then
+          pass:set_pipeline(self.glow)
+          pass:set_uniforms(0, self.view)
+          pass:set_texture(0, sight_tex, self.linear)
+          pass:set_vertices(gb)
+          pass:draw(g_first, g_count)
+        end
+        if has_mask then
+          self:draw_runs(pass, k_first, k_last, level, function (ref: integer, _: integer)
+            pass:set_pipeline(ref == 0 and self.mask_figure or self.mask_piece)
+            pass:set_uniforms(0, self.view)
+            pass:set_indices(self.quad_indices)
+            if ref ~= 0 then pass:set_texture(1, gmaps[3], self.linear) end
+            pass:set_stencil_reference(ref)
+          end)
+          self:draw_runs(pass, s_first, s_last, level, function (_ref: integer, _blend: integer)
+            pass:set_pipeline(self.silhouette)
+            pass:set_uniforms(0, self.view)
+            pass:set_indices(self.quad_indices)
+            pass:set_stencil_reference(1)
+          end)
+        end
+      end
+      if b == 1 then
+        if has_mask then
+          self.dev:pass(target, draw_band, BLACK, false, 0)
+        else
+          self.dev:pass(target, draw_band, BLACK)
+        end
+      else
+        if has_mask then
+          self.dev:pass(target, draw_band, nil, false, 0)
+        else
+          self.dev:pass(target, draw_band)
+        end
+      end
     end
-    if has_mask then
-      self:draw_runs(pass, self.mask_first, self.mask_last, level, function (ref: integer)
-        pass:set_pipeline(ref == 0 and self.mask_figure or self.mask_piece)
-        pass:set_uniforms(0, self.view)
-        pass:set_indices(self.quad_indices)
-        if ref ~= 0 then pass:set_texture(1, self.maps[3], self.linear) end
-        pass:set_stencil_reference(ref)
-      end)
-      self:draw_runs(pass, self.sil_first, self.sil_last, level, function (_: integer)
-        pass:set_pipeline(self.silhouette)
-        pass:set_uniforms(0, self.view)
-        pass:set_indices(self.quad_indices)
-        pass:set_stencil_reference(1)
-      end)
-    end
-  end
-  if has_mask then
-    self.dev:pass(target, draw_picture, BLACK, false, 0)
-  else
-    self.dev:pass(target, draw_picture, BLACK)
   end
 end

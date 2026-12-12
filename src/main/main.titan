@@ -30,9 +30,12 @@ local strings = import "string"
 local timer = import "timer"
 local iteration = import "iteration"
 local atlas = import "isomap.atlas"
+local atlascodec = import "isomap.atlascodec"
 local bloodsplat = import "isomap.bloodsplat"
 local bridge = import "isomap.bridge"
+local cache = import "isomap.cache"
 local explored = import "isomap.explored"
+local geometry = import "isomap.geometry"
 local jsonutil = import "isomap.jsonutil"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
@@ -41,6 +44,7 @@ local png = import "isomap.png"
 local renderer = import "isomap.renderer"
 local sheets = import "isomap.sheet"
 local state = import "isomap.state"
+local tilesheet = import "isomap.tilesheet"
 local zip = import "isomap.zip"
 
 local const CANVAS_ID: string = "isomap"
@@ -62,6 +66,12 @@ local const SAVE_INTERVAL: float = 2.0
 local const TELEPORT_FALLBACK_DUR: float = 0.22
 --- Pixel size for rasterized status-effect icons.
 local const ICON_SIZE: integer = 32
+--- Maximum wall-clock wait (ms) to pre-warm unique initial token spritesheets before `ready`.
+local const PRELOAD_BUDGET_MS: integer = 2250
+--- Concurrent cooperative preload worker Tasks for initial unique token spritesheets.
+local const PRELOAD_WORKERS: integer = 4
+--- Cooperative yield tranche (ns) during cold spritesheet PNG decode/resample.
+local const SHEET_YIELD_NS: integer = 8000000
 
 -- Pointer gestures (mirrored in module/scripts/stage.mjs).
 local const IDLE: integer = 0
@@ -80,8 +90,22 @@ local record Actor
   -- Where the snapshot has it.
   tx: float
   ty: float
+  -- Current visual & authoritative support band (`1..band_count`) and support pixel lift.
+  band: integer
+  tband: integer
+  lift: float
+  tlift: float
+  -- Dense per-waypoint ground coords, support bands, and support pixel lifts.
   route: {float}
+  route_bands: {integer}
+  route_lifts: {float}
   route_at: integer
+  -- Active segment origin for continuous lift interpolation and same-XY link transitions.
+  seg_sx: float
+  seg_sy: float
+  seg_sband: integer
+  seg_slift: float
+  seg_prog: float
   moving: boolean
   facing: integer
   last_rotation: float
@@ -93,6 +117,9 @@ local record Actor
   tp_phase: integer
   tp_time: float
   tp_dur: float
+  -- Origin band & lift retained through teleport Phase 1 departure.
+  tp_from_band: integer
+  tp_from_lift: float
   -- Dead bloodsplat lifecycle (already-dead tokens start settled on final frame).
   dead_was: boolean
   dead_t: float
@@ -101,22 +128,62 @@ local record Actor
   idle_anim: string
   idle_sheet: string
   idle_start: float
+  -- Last warned unsupported-support key (prevents repeating notices on unchanged vanished decks).
+  warned_unsupported: string
 end
 
--- A token captured by Ctrl+X (Cut for teleport) with its original cell position & footprint.
+-- A token captured by Ctrl+X (Cut for teleport) with its original cell position, band, & footprint.
 local record CutItem
   const id: string
   const x: float
   const y: float
+  const band: integer
   const width: float
   const height: float
 end
 
--- A spritesheet being fetched (`sheet` is nil), ready, or failed.
+-- A pending v2 Actor drop request (`watch("drop", {request, x, y})`).
+local record DropRequest
+  const request: integer
+  const x: float
+  const y: float
+end
+
+-- A spritesheet being fetched (`sheet` is nil), ready, or failed. Diagnostics are deferred to
+-- `View:flush_sheet_notices()` so non-GM clients never receive hidden/unseen token names or raw
+-- server URLs/errors.
 local record SheetEntry
   sheet: sheets.Sheet?
   layout: atlas.Layout?
   failed: boolean
+  fail_reason: string
+  fail_noticed: boolean
+  clamp_noticed: boolean
+end
+
+
+-- One Task awaiting an in-flight content-key spritesheet decode.
+local record SheetWaiter
+  const task: async.Task
+  const token: async.ResumeToken
+  done: boolean
+end
+
+-- Shared in-flight lookup/decode state for a spritesheet content hash key.
+local record SheetDecodeFlight
+  done: boolean
+  ok: boolean
+  sheet: sheets.Sheet?
+  layout: atlas.Layout?
+  err: value
+  const waiters: {SheetWaiter}
+end
+
+-- One-shot completion gate for initial token spritesheet preload.
+local record PreloadGate
+  remaining: integer
+  waiter: async.Task?
+  token: async.ResumeToken?
 end
 
 -- A status-effect icon being rasterized (`loading`), ready (`rgba` retained for context-loss
@@ -142,13 +209,39 @@ local record View
   const host: gcui.Host
   const view: gcui.Viewport
   const map: model.Map
-  -- Distinct positive ground-tile lifts in `map.flats` (for raised-floor fog containment).
+  -- Distinct non-zero signed ground-tile lifts in `map.flats` (for v1 raised-floor SAT containment).
   const floor_lifts: {float}
+  -- Cached signed vertical lift bounds (v2, keyed by `map.support_revision`).
+  lift_bounds_rev: integer
+  lift_lo: float
+  lift_hi: float
   const layout: atlas.Layout
   -- The first pawn sprite in `layout` (after the tiles), and the selection ring's.
   const pawns: integer
   const ring: integer
+  -- Pinned GPU texture side limit (`min(max_texture_size, 8192)`) shared across map/sheet/blood.
+  const atlas_limit: integer
+  -- Unified persistent/bypass OPFS atlas cache handle (`nil`-free; closed on teardown).
+  const store: cache.Store
+  -- Set true on teardown so detached background loaders exit cleanly without touching UI.
+  closed: boolean
   const light: lighting.Lighting
+  -- Active client Graphics Quality profile (`0 = Low`, `1 = Medium` [default], `2 = High`).
+  quality: lighting.Quality
+  -- Independent flame animation clock (frozen during Low/Medium pan/drag/inertia motion).
+  flame_time: float
+  flame_frozen: boolean
+  -- Lazy per-cell cache for `sees_or_remembers` (eliminates redundant raycasts in `draw_template`).
+  const seen_grid: {boolean}
+  const seen_cell_stamp: {integer}
+  seen_stamp: integer
+  seen_lrev: integer
+  seen_llrev: integer
+  seen_mrev: integer
+  seen_srev: integer
+  seen_mode: integer
+  seen_global: boolean
+  seen_fog: boolean
   -- What the user's tokens have explored; the revision Foundry has stored (acknowledged), the one
   -- sent last and when; whether the stored record has been merged in (nothing is saved before:
   -- it would replace what is stored).
@@ -182,12 +275,33 @@ local record View
   -- After canceling a held left-button gesture, ignore the old press until left is released.
   ignore_left: boolean
   clipboard_cmd: string
+  -- Client-local View surface selector (`0` = Top/all, `1..band_count` = view through band).
+  view_plane: integer
+  -- Pending explicit same-cell link transfer target band name from `watch("traverse", bandName)`.
+  traverse_cmd: string
+  -- Pending v2 Actor drop coordinates from `watch("drop", json)`.
+  const pending_drops: {DropRequest}
+  -- Last published surface-selector JSON and HUD anchor key (deduplicates bridge calls).
+  last_surface_json: string
+  last_hud_key: string
 
   const cut_tokens: {CutItem}
   cut_anchor_x: float
   cut_anchor_y: float
   const actors: {string: Actor}
   const sheet_cache: {string: SheetEntry}
+  -- Per-mount content-key RAM dedup + in-flight coalescing across distinct URLs with equal bytes.
+  const sheet_by_key: {string: SheetEntry}
+  const sheet_flights: {string: SheetDecodeFlight}
+  const sheet_tasks: {integer: async.Task<|boolean, value|>}
+  next_sheet_task_id: integer
+  sheet_preload_timed_out: boolean
+  initial_sheet_pending: integer
+  first_frame_recorded: boolean
+  first_frame_sheet_count: integer
+  first_frame_pending_pawns: integer
+  last_frame_sheet_count: integer
+  last_frame_pending_pawns: integer
   const icon_cache: {string: IconEntry}
   const blood_layouts: {integer: atlas.Layout}
   -- Localized texts already asked for.
@@ -202,9 +316,10 @@ local record View
   anchor_y: float
   anchor_px: float
   anchor_py: float
-  -- Pan inertia, iso pixels per second.
+  -- Pan inertia, iso pixels per second, and unclamped `ambient_time` of the last pan sample.
   pan_vx: float
   pan_vy: float
+  pan_time: float
   -- Canvas size in points and pixels per point, from the last frame.
   width: float
   height: float
@@ -220,21 +335,44 @@ local record View
   press_token: string
   press_tally: string
   press_template: string
+  press_band: integer
+  press_lift: float
   last_click_token: string
   last_click_time: float
-  -- The path of the gesture: ground points (x, y pairs), whether it can be walked, its length.
+  -- The path of the gesture: ground points (x, y pairs), per-waypoint bands & support lifts,
+  -- token offset lift, whether it can be walked, and its length.
   path: {float}
+  path_bands: {integer}
+  path_lifts: {float}
+  path_target_band: integer
+  path_offset_lift: float
   path_ok: boolean
   path_teleport: boolean
   path_distance: float
   path_label: string
+  -- Generation & grid-measure cache for skipping redundant `measure()` JSON serialization.
+  path_gen: integer
+  measure_gen: integer
+  measure_grid_size: float
+  measure_grid_dist: float
+  measure_grid_units: string
+  measure_origin_x: float
+  measure_origin_y: float
+  measure_diag_rule: integer
   label_key: string
   plan_key: string
+  -- Reusable per-template scratch buffers (logical counts reset per template; zero per-frame allocs).
+  const tpl_known_x: {integer}
+  const tpl_known_y: {integer}
+  const tpl_known_b: {integer}
+  const tpl_known_l: {float}
+  const tpl_stroke_segs: {float}
   -- Spell area template placement options and live drag preview.
   tpl_cone_angle: float
   tpl_line_width: float
   tpl_active: boolean
   tpl_kind: string
+  tpl_surface: string
   tpl_x: float
   tpl_y: float
   tpl_distance: float
@@ -245,6 +383,7 @@ local record View
   -- Hover.
   hover_x: integer
   hover_y: integer
+  hover_lift: float
   hover_token: string
   hover_door: string
   hover_tally: string
@@ -252,14 +391,21 @@ local record View
   -- Drawn pill hitboxes from the last overlay paint (back to front).
   const tally_pills: {PillBox}
   const template_pills: {PillBox}
-  -- What the last frame showed: the figures (with the ids of their tokens), and the counts that
-  -- decide what a blank picture says.
+  -- Reusable scratch buffers for exact v2 pill horizontal-interval coverage (`screen_rect_known_v2`).
+  const sat_cx: {float}
+  const sat_cy: {float}
+  const sat_lx: {float}
+  const sat_rx: {float}
+  -- What the last frame showed: the figures (with the ids of their tokens), each viewer's support
+  -- band (1:1 with `self.light.viewers`), and the counts that decide what a blank picture says.
   mode: integer
   viewers: integer
+  const viewer_bands: {integer}
   owned_count: integer
   controlled_count: integer
   const figures: {renderer.Figure}
   const figure_ids: {string}
+
   time: float
   -- Unclamped monotonic elapsed seconds since startup (drives ambient spritesheet frames).
   ambient_time: float
@@ -336,7 +482,7 @@ local function clamp(v: float, lo: float, hi: float): float
 end
 
 local function fetch(url: string): string
-  const res = http.get(url)
+  const res = http.get(url, http.RequestOptions { cache = http.CacheMode.no_cache() })
   defer res:close()
   if res.status ~= 200 then raise "the server answered " .. res.status .. " for " .. url end
   const out = strings.writer()
@@ -374,10 +520,84 @@ local function close_icons(v: View)
   end
 end
 
+-- Serializes immutable authored map policy for GM-only validation (`bridge.set_map_policy`).
+local function encode_map_policy(request_id: integer, map: model.Map): string
+  const bands: {value} = {}
+  for b = 1, map.band_count do bands[b] = map.band_names[b] end
+  const features: {value} = {}
+  for i = 1, #map.features do
+    const f = map.features[i]
+    features[i] = { ["id"] = f.id, ["label"] = f.label, ["active"] = f.initial, ["gmOnly"] = f.gm_only } as {string: value}
+  end
+  const doors: {value} = {}
+  for i = 1, #map.doors do
+    const d = map.doors[i]
+    const feat_id = (d.gate >= 1 and d.gate <= #map.features) and map.features[d.gate].id or ""
+    doors[i] = { ["id"] = d.id, ["initial"] = d.initial, ["feature"] = feat_id,
+                 ["invertFeature"] = d.gate_invert } as {string: value}
+  end
+  const policy: {string: value} = {
+    ["version"] = map.version, ["bands"] = bands, ["doors"] = doors, ["features"] = features }
+  return json.encode({ ["request"] = request_id, ["policy"] = policy } as {string: value})
+end
+
+local function encode_policy_error(request_id: integer, message: string): string
+  return strings.format('{"request":%d,"policy":null,"error":%s}', request_id, json.encode(message))
+end
+
+-- Leaf helpers for `--policy` off-scene GM validation service (keeps `catch` out of loops).
+local function pull_policy_request(): string
+  return bridge.next_policy_request()
+catch
+  return ""
+end
+
+local function decode_policy_request(raw: string): (integer, string, boolean)
+  const doc = jsonutil.decode(raw, "isomap.main", "policyRequest")
+  if doc ~= nil and doc is {string: value} then
+    const obj = doc as {string: value}
+    const req = jsonutil.whole_or(obj["request"], 0)
+    const url = jsonutil.text_or(obj["url"], "")
+    if req > 0 and url ~= "" then return req, url, true end
+  end
+  return 0, "", false
+catch
+  return 0, "", false
+end
+
+local function parse_policy_bundle(url: string): (model.Map?, string)
+  const archive = zip.open(fetch(url))
+  if archive:entry("map.json") == nil then return nil, "the bundle has no map.json" end
+  return model.parse(archive:read("map.json")), ""
+catch
+  return nil, reason_of(error)
+end
+
+-- Headless GM-only `--policy` loop: parses bundle `map.json` without creating a WebGL context or
+-- decoding PNGs, replying via `bridge.set_map_policy` until `next_policy_request` returns `""`.
+local function run_policy_service(): integer
+  while true do
+    const raw = pull_policy_request()
+    if raw == "" then return 0 end
+    const req, url, ok = decode_policy_request(raw)
+    if ok then
+      const map?, err = parse_policy_bundle(url)
+      if map ~= nil then
+        bridge.set_map_policy(encode_map_policy(req, map))
+      else
+        bridge.set_map_policy(encode_policy_error(req, err))
+      end
+    end
+  end
+  return 0
+end
+
 local function run(args: {string}): integer
+  if flag(args, "--policy") then return run_policy_service() end
   const url? = option(args, "--map=")
   if url == nil then fail("no --map=URL argument") end
   publish("phase", { ["state"] = "starting" })
+  const store = cache.open()
   const window = app.create { title = "Isometric map", width = 1280, height = 800, theme = cui.THEME_DARK,
                               renderer = app.RENDERER_OPENGL }
   local host: gcui.Host? = nil
@@ -386,10 +606,13 @@ local function run(args: {string}): integer
   defer do
     const vv? = v
     if vv ~= nil then
+      vv.closed = true
+      cancel_sheet_tasks(vv)
       close_icons(vv)
       const sc? = vv.scene
       if sc ~= nil then sc:close() end
     end
+    store:close()
     const vp? = viewport
     if vp ~= nil then vp:close() end
     const h? = host
@@ -401,20 +624,37 @@ local function run(args: {string}): integer
   host = made_host
   const dev? = made_host:device()
   if dev == nil then fail("WebGL2 is not available") end
+  local limit = dev:limits().max_texture_size
+  if limit > 8192 then limit = 8192 end
   publish("phase", { ["state"] = "loading", ["gpu"] = dev:describe() })
-  const map, packed, pawns, ring = load(url, math.min(dev:limits().max_texture_size, 8192))
+  const map, packed, pawns, ring = load(url, limit, store)
+  -- Parse one initial snapshot for immediate GM policy + initial sheet/blood preload.
+  -- `View.stale` stays true so the first `refresh()` re-reads live Foundry state after preload.
+  const initial_snap = state.parse(bridge.snapshot())
+  if initial_snap.is_gm then
+    bridge.set_map_policy(encode_map_policy(0, map))
+  end
   const vp = made_host:viewport(true)
   viewport = vp
-  const view = new_view(window, made_host, vp, map, packed, pawns, ring, flag(args, "--still"),
-                        option(args, "--view=") or "")
+  const view = new_view(window, made_host, vp, map, packed, pawns, ring, limit, store,
+                        flag(args, "--still"), option(args, "--view=") or "")
   v = view
+  store:set_on_change(function ()
+    if not ui:is_closed() then ui:request_redraw() end
+  end)
   bridge.watch(function (name: string, payload: string)
     view:on_event(name, payload)
     if not ui:is_closed() then ui:request_redraw() end
   end)
+  -- Hydrate already-cached bloodsplats (plus any initially dead tokens' tiers) outside CUI/GPU.
+  view:preload_blood(initial_snap)
+  -- Pre-warm unique initial token spritesheets concurrently (bounded 2.25 s curtain) BEFORE
+  -- publishing `ready` and BEFORE first GPU pipeline creation (preserves Test 24 loss contract).
+  view:preload_sheets(initial_snap, PRELOAD_BUDGET_MS)
   publish("phase", { ["state"] = "ready" })
   run_loop(window, view)
   return 0
+
 end
 
 function main(args: {string}): integer

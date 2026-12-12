@@ -30,6 +30,7 @@ local gbatch = import "gpu.batch"
 local math = import "math"
 local atlas = import "isomap.atlas"
 local explored = import "isomap.explored"
+local geom = import "isomap.geometry"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 
@@ -89,6 +90,8 @@ record Figure
   --- Ground-plane decal (e.g. dead bloodsplat): emitted right after the floor beneath pieces and
   -- upright figures, lit per ground corner in linear light, excluded from occlusion silhouettes.
   const ground: boolean
+  --- Authored support band (`1` = base, `2 .. band_count` = passUnder decks).
+  const band: integer
 end
 
 
@@ -115,6 +118,8 @@ record Frame
   --- Seconds since start, and since the last frame.
   const time: float
   const dt: float
+  --- Visible band cap (`0` = Top / all bands, `1 .. band_count` = draw up through band `plane`).
+  const plane: integer
 end
 
 --- Counters of the last frame.
@@ -127,6 +132,47 @@ record Stats
   occluded: integer
   --- Something is still fading: draw another frame.
   animating: boolean
+  --- Active ground-map resolution in texels per cell (`maps[1..3]` = `cols*tpc x rows*tpc`).
+  map_texels: integer
+  --- Backing pixel dimensions of the last rendered viewport target.
+  target_width: integer
+  target_height: integer
+end
+
+-- The three ground-space maps (light, sight, seen) and their render targets as one owned set,
+-- swapped transactionally when the graphics quality preset changes `map_texels`.
+local record GroundMaps
+  const texels: integer
+  const maps: const {gpu.Texture}
+  const targets: const {gpu.Target}
+  closed: boolean
+end
+
+local function GroundMaps:close()
+  if self.closed then return end
+  self.closed = true
+  -- Close every target before its color texture (`Target:close` does not close `color`).
+  for i = #self.targets, 1, -1 do self.targets[i]:close() end
+  for i = #self.maps, 1, -1 do self.maps[i]:close() end
+end
+
+local function build_ground_maps(dev: gpu.Device, cols: integer, rows: integer, texels: integer): GroundMaps
+  const maps: {gpu.Texture} = {}
+  const targets: {gpu.Target} = {}
+  local ok = false
+  defer if not ok then
+    for i = #targets, 1, -1 do targets[i]:close() end
+    for i = #maps, 1, -1 do maps[i]:close() end
+  end
+  const w, h = cols * texels, rows * texels
+  for i = 1, 3 do
+    const t = dev:create_texture(w, h)
+    maps[i] = t
+    targets[i] = dev:create_target(t, false, false)
+  end
+  ok = true
+  return GroundMaps { texels = texels, maps = maps as const {gpu.Texture}, targets = targets as const {gpu.Target},
+                      closed = false }
 end
 
 -- A growable stream of floats with its vertex buffer.
@@ -147,6 +193,7 @@ end
 record Renderer
   local const dev: gpu.Device
   local const map: model.Map
+  local const v2: boolean
   local const layout: atlas.Layout
   local const ring_sprite: integer
   local const tex: atlas.Textures
@@ -158,6 +205,7 @@ record Renderer
   local const linear: gpu.Sampler
   local const nearest: gpu.Sampler
   local const sprite_pipe: gpu.Pipeline
+  local const sprite_pipe_add: gpu.Pipeline?
   local const mask_figure: gpu.Pipeline
   local const mask_piece: gpu.Pipeline
   local const silhouette: gpu.Pipeline
@@ -177,20 +225,23 @@ record Renderer
   local const viewer_vertices: Stream
   local const viewer_indices: IndexStream
   local const glows: Stream
-  -- The three ground-space maps: light, sight, and light seen.
-  local const maps: {gpu.Texture}
-  local const map_targets: {gpu.Target}
+  -- Owned ground-space maps (light, sight, light seen) and their targets; replaced on quality change.
+  local ground: GroundMaps
   -- What the streams were last made from.
   local light_fans_revision: integer
   local viewer_fans_revision: integer
   local glow_light_revision: integer
   local glow_viewer_revision: integer
   local glow_sighted: boolean
-  -- What the maps were last drawn from: the lightmap (redrawn every frame while flames
-  -- flicker), the sight map, the seen map; each counts its versions.
+  local glow_plane: integer
+  -- What the maps were last drawn from: the lightmap (redrawn when active flames advance
+  -- `f.time`, once when flicker turns off, or when inputs/size change), the sight map, the seen
+  -- map; each counts versions.
   local lightmap_light: integer
   local lightmap_viewers: integer
   local lightmap_sighted: boolean
+  local lightmap_flickered: boolean
+  local lightmap_time: float
   local lightmap_r: float
   local lightmap_g: float
   local lightmap_b: float
@@ -205,20 +256,49 @@ record Renderer
   local const blank: gpu.Texture
   local explored_tex: gpu.Texture?
   local explored_revision: integer
-  -- Per piece (the map's order): the base lines its columns are lit along, and its rectangle in
-  -- the iso plane (remade when a door changes a piece's tile).
+  -- Per piece (the map's order): the base lines its columns are lit along, and its transformed
+  -- iso rectangle, physical slot, flip, and UVs (remade when `map.revision` changes).
   local const left_spans: {Span}
   local const right_spans: {Span}
   local const splits: {float}
   local const piece_box: {float}
+  local const piece_slot: {integer}
+  local const piece_flip: {boolean}
+  local const piece_uv: {float}
   local piece_revision: integer
-  -- This frame's runs: the picture (1 .. main_last), the mask and the silhouettes.
-  local main_last: integer
-  local mask_first: integer
-  local mask_last: integer
-  local sil_first: integer
-  local sil_last: integer
-  -- Per figure scratch: rectangles, places in the pieces' order, drawing-order items.
+  -- Projected iso-space spatial index of active opaque upper-band (band >= 2) art for CPU
+  -- `deck_covers` / `deck_overlaps` queries.
+  local const deck_x0: {float}
+  local const deck_y0: {float}
+  local const deck_x1: {float}
+  local const deck_y1: {float}
+  local const deck_band: {integer}
+  local const deck_slot: {integer}
+  local const deck_flip: {boolean}
+  local const deck_piece: {integer}
+  local const deck_alpha: {float}
+  local deck_count: integer
+  local deck_min_x: float
+  local deck_min_y: float
+  local deck_max_x: float
+  local deck_max_y: float
+  local deck_bin_cols: integer
+  local deck_bin_rows: integer
+  local deck_bin_inv_w: float
+  local deck_bin_inv_h: float
+  local const deck_bin_first: {integer}
+  local const deck_bin_items: {integer}
+  local const deck_bin_counts: {integer}
+  -- This frame's runs per band (1 .. band_count): picture, stencil mask, silhouettes, and glows.
+  local const band_main_first: {integer}
+  local const band_main_last: {integer}
+  local const band_mask_first: {integer}
+  local const band_mask_last: {integer}
+  local const band_sil_first: {integer}
+  local const band_sil_last: {integer}
+  local const band_glow_first: {integer}
+  local const band_glow_count: {integer}
+  -- Per figure scratch: rectangles, places in the pieces' order, per-band lists, drawing items.
   local const fig_span: Span
   local const fig_box: {float}
   local const place: {integer}
@@ -226,6 +306,8 @@ record Renderer
   local const high: {integer}
   local const fig_item: {integer}
   local const candidate: {boolean}
+  local const band_figs: {integer}
+  local const band_order: {integer}
   local const item_kind: {integer}
   local const item_ref: {integer}
   local const item_first: {integer}
@@ -261,25 +343,27 @@ local function Renderer:grow_indices(s: IndexStream, count: integer)
 end
 
 --- Texels of the ground-space maps per cell, for a map of `cols` x `rows` cells on a device
--- whose textures are at most `limit` wide.
-function map_texels(cols: integer, rows: integer, limit: integer): integer
-  const side = math.max(cols, rows)
-  local texels = math.min(2048, limit) // side
+-- whose textures are at most `limit` wide, capped to `side` (default 2048) on the longest side.
+function map_texels(cols: integer, rows: integer, limit: integer, side: integer?): integer
+  const cap = side or 2048
+  const longest = geom.imax(1, geom.imax(cols, rows))
+  local texels = geom.imin(cap, limit) // longest
   if texels > 48 then texels = 48 end
   if texels < 4 then texels = 4 end
   return texels
 end
 
 --- Builds the renderer on `dev`: the atlas levels of `layout`, pipelines, buffers and the
--- ground-space maps; `ring_sprite` is the selection ring's sprite in `layout`. On failure,
--- whatever it made is closed again.
-function Renderer.new(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring_sprite: integer): Renderer
+-- ground-space maps sized for `profile` (default Medium); `ring_sprite` is the selection ring's
+-- sprite in `layout`. On failure, whatever it made is closed again.
+function Renderer.new(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring_sprite: integer,
+                      profile: lighting.Quality?): Renderer
   const closers: {function()} = {}
   local ok = false
   defer if not ok then
     for i = #closers, 1, -1 do closers[i]() end
   end
-  const r = build(dev, map, layout, ring_sprite, closers)
+  const r = build(dev, map, layout, ring_sprite, profile or lighting.quality(1), closers)
   ok = true
   return r
 end
@@ -287,7 +371,7 @@ end
 -- `Renderer.new` without its clean-up (kept apart: a function with a `defer` pays for every
 -- value live across its calls). What it makes is added to `closers`.
 local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring_sprite: integer,
-                     closers: {function()}): Renderer
+                     profile: lighting.Quality, closers: {function()}): Renderer
   const shader = function (vs: string, fs: string): gpu.Shader
     const s = dev:create_shader(vs, fs)
     closers[#closers + 1] = function () s:close() end
@@ -299,21 +383,39 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
   end
   const tex = atlas.Textures(dev, layout)
   closers[#closers + 1] = function () tex:close() end
+  const v2 = map.version >= 2
   const view_block = { VIEW.block }
-  const sprite = sprite_layout()
-  const sprite_samplers = { "u_atlas", "u_light", "u_seen" }
-  const sprite_pipe = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, SPRITE_FS), vertices = sprite, uniform_blocks = view_block,
-                                                     samplers = sprite_samplers, blend = gpu.BLEND_PREMULTIPLIED })
   const write_ref = gpu.stencil(gpu.COMPARE_ALWAYS, gpu.STENCIL_REPLACE)
-  const mask_figure = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, MASK_FIGURE_FS), vertices = sprite,
+  const sprite = v2 and sprite_layout_v2() or sprite_layout()
+  const sprite_vs = v2 and SPRITE_VS_V2 or SPRITE_VS
+  const sprite_pipe = v2
+    and pipeline(dev:create_pipeline { shader = shader(SPRITE_VS_V2, SPRITE_FS_V2), vertices = sprite,
+                                       uniform_blocks = view_block,
+                                       samplers = { "u_atlas", "u_light", "u_seen", "u_sight" },
+                                       blend = gpu.BLEND_PREMULTIPLIED })
+    or pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, SPRITE_FS), vertices = sprite,
+                                      uniform_blocks = view_block, samplers = { "u_atlas", "u_light", "u_seen" },
+                                      blend = gpu.BLEND_PREMULTIPLIED })
+  local sprite_pipe_add: gpu.Pipeline? = nil
+  if v2 then
+    -- Premultiplied additive: RGB ONE + ONE without squaring alpha, destination alpha preserved.
+    const premul_add = gpu.blend(gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ZERO, gpu.FACTOR_ONE)
+    sprite_pipe_add = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS_V2, SPRITE_FS_V2_ADD),
+                                                     vertices = sprite, uniform_blocks = view_block,
+                                                     samplers = { "u_atlas", "u_light", "u_seen", "u_sight" },
+                                                     blend = premul_add })
+  end
+  const mask_figure = pipeline(dev:create_pipeline { shader = shader(sprite_vs, MASK_FIGURE_FS), vertices = sprite,
                                                      uniform_blocks = view_block, samplers = { "u_atlas" },
                                                      stencil = write_ref, color_write = false })
-  const mask_piece = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS, MASK_PIECE_FS), vertices = sprite,
-                                                    uniform_blocks = view_block, samplers = { "u_atlas", "u_seen" },
-                                                    stencil = write_ref, color_write = false })
+  const mask_piece = pipeline(dev:create_pipeline { shader = shader(sprite_vs, v2 and MASK_PIECE_FS_V2 or MASK_PIECE_FS),
+                                                    vertices = sprite, uniform_blocks = view_block,
+                                                    samplers = { "u_atlas", "u_seen" }, stencil = write_ref,
+                                                    color_write = false })
   const silhouette = pipeline(dev:create_pipeline { shader = shader(SILHOUETTE_VS, SILHOUETTE_FS),
-                                                    vertices = silhouette_layout(), uniform_blocks = view_block,
-                                                    samplers = { "u_atlas" }, blend = gpu.BLEND_PREMULTIPLIED,
+                                                    vertices = v2 and silhouette_layout_v2() or silhouette_layout(),
+                                                    uniform_blocks = view_block, samplers = { "u_atlas" },
+                                                    blend = gpu.BLEND_PREMULTIPLIED,
                                                     stencil = gpu.stencil(gpu.COMPARE_EQUAL, gpu.STENCIL_KEEP) })
   const seen = pipeline(dev:create_pipeline { shader = shader(FULLSCREEN_VS, SEEN_FS), uniform_blocks = view_block,
                                               samplers = { "u_light", "u_sight", "u_explored" } })
@@ -323,7 +425,8 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
   const sight_fan = pipeline(dev:create_pipeline { shader = shader(FAN_VS, SIGHT_FAN_FS), vertices = fan,
                                                    uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE })
   const glow = pipeline(dev:create_pipeline { shader = shader(GLOW_VS, GLOW_FS), vertices = glow_layout(),
-                                              uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE })
+                                              uniform_blocks = view_block, samplers = { "u_sight" },
+                                              blend = gpu.BLEND_ADDITIVE })
   const buffer = function (kind: integer, bytes: integer, dynamic: boolean): gpu.Buffer
     const b = dev:create_buffer(kind, bytes, dynamic)
     closers[#closers + 1] = function () b:close() end
@@ -338,46 +441,51 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     return s
   end
   const linear, nearest = sampler(gpu.FILTER_LINEAR), sampler(gpu.FILTER_NEAREST)
-  const texels = map_texels(map.cols, map.rows, dev:limits().max_texture_size)
-  const maps: {gpu.Texture} = {}
-  const map_targets: {gpu.Target} = {}
-  for i = 1, 3 do
-    const t = dev:create_texture(map.cols * texels, map.rows * texels)
-    closers[#closers + 1] = function () t:close() end
-    maps[i] = t
-    const target = dev:create_target(t, false, false)
-    closers[#closers + 1] = function () target:close() end
-    map_targets[i] = target
-  end
   const blank = dev:create_texture(1, 1, "\0", gpu.FORMAT_R8)
   closers[#closers + 1] = function () blank:close() end
+  const texels = map_texels(map.cols, map.rows, dev:limits().max_texture_size, profile.side)
+  -- Allocated last among GPU resources: `build_ground_maps` cleans up partially created resources on
+  -- failure, and `Renderer:close` owns closing whichever active `self.ground` is installed.
+  const ground = build_ground_maps(dev, map.cols, map.rows, texels)
   const chunks: {gpu.Floats} = {}
   const r: Renderer = {
-    dev = dev, map = map, layout = layout, ring_sprite = ring_sprite, tex = tex, sheet_index = {}, sheet_layouts = {},
-    sheets = {}, closers = closers, linear = linear, nearest = nearest, sprite_pipe = sprite_pipe,
-    mask_figure = mask_figure, mask_piece = mask_piece, silhouette = silhouette, seen = seen, light_fan = light_fan,
-    sight_fan = sight_fan, glow = glow, view = view, view_data = VIEW:floats(), quad_indices = quad_indices,
-    sprite_chunks = chunks, sprite_buffers = {},
-    batch = Batch { chunks = chunks, half_w = map.half_w, eyes = {}, quads = 0, run_texture = {},
-                    run_first = {}, run_ref = {}, runs = 0, sealed = 0 },
+    dev = dev, map = map, v2 = v2, layout = layout, ring_sprite = ring_sprite, tex = tex, sheet_index = {},
+    sheet_layouts = {}, sheets = {}, closers = closers, linear = linear, nearest = nearest, sprite_pipe = sprite_pipe,
+    sprite_pipe_add = sprite_pipe_add, mask_figure = mask_figure, mask_piece = mask_piece, silhouette = silhouette,
+    seen = seen, light_fan = light_fan, sight_fan = sight_fan, glow = glow, view = view, view_data = VIEW:floats(),
+    quad_indices = quad_indices, sprite_chunks = chunks, sprite_buffers = {},
+    batch = Batch { chunks = chunks, half_w = map.half_w, v2 = v2,
+                    quad_floats = v2 and QUAD_FLOATS_V2 or QUAD_FLOATS_V1, eyes = {}, quads = 0, run_texture = {},
+                    run_first = {}, run_ref = {}, run_blend = {}, runs = 0, sealed = 0 },
     light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
     light_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
     viewer_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
     viewer_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
     glows = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
-    maps = maps, map_targets = map_targets, light_fans_revision = -1, viewer_fans_revision = -1,
-    glow_light_revision = -1, glow_viewer_revision = -1, glow_sighted = false, lightmap_light = -1,
-    lightmap_viewers = -1, lightmap_sighted = false, lightmap_r = -1.0, lightmap_g = -1.0, lightmap_b = -1.0,
-    lightmap_version = 0, sight_revision = -1, sight_version = 0, seen_lightmap = -1, seen_sight = -1,
-    seen_explored = -2, seen_ghost = -1.0, blank = blank, explored_tex = nil,
-    explored_revision = -1, left_spans = {}, right_spans = {}, splits = {}, piece_box = {}, piece_revision = -1,
-    main_last = 0, mask_first = 1, mask_last = 0, sil_first = 1, sil_last = 0,
-    fig_span = span(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-    fig_box = {}, place = {}, low = {}, high = {}, fig_item = {}, candidate = {}, item_kind = {}, item_ref = {},
-    item_first = {}, item_count = {}, closed = false,
-    stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, animating = false }, drawn = {} }
+    ground = ground, light_fans_revision = -1, viewer_fans_revision = -1, glow_light_revision = -1,
+    glow_viewer_revision = -1, glow_sighted = false, glow_plane = -1, lightmap_light = -1, lightmap_viewers = -1,
+    lightmap_sighted = false, lightmap_flickered = false, lightmap_time = -1.0, lightmap_r = -1.0, lightmap_g = -1.0,
+    lightmap_b = -1.0, lightmap_version = 0, sight_revision = -1, sight_version = 0, seen_lightmap = -1,
+    seen_sight = -1, seen_explored = -2, seen_ghost = -1.0, blank = blank, explored_tex = nil, explored_revision = -1,
+    left_spans = {}, right_spans = {}, splits = {}, piece_box = {}, piece_slot = {}, piece_flip = {}, piece_uv = {},
+    piece_revision = -1, deck_x0 = {}, deck_y0 = {}, deck_x1 = {}, deck_y1 = {}, deck_band = {}, deck_slot = {},
+    deck_flip = {}, deck_piece = {}, deck_alpha = {}, deck_count = 0, deck_min_x = 0.0, deck_min_y = 0.0,
+    deck_max_x = 0.0, deck_max_y = 0.0, deck_bin_cols = 0, deck_bin_rows = 0, deck_bin_inv_w = 0.0,
+    deck_bin_inv_h = 0.0, deck_bin_first = {}, deck_bin_items = {}, deck_bin_counts = {}, band_main_first = {},
+    band_main_last = {}, band_mask_first = {}, band_mask_last = {}, band_sil_first = {}, band_sil_last = {},
+    band_glow_first = {}, band_glow_count = {}, fig_span = span(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), fig_box = {},
+    place = {}, low = {}, high = {}, fig_item = {}, candidate = {}, band_figs = {}, band_order = {}, item_kind = {},
+    item_ref = {}, item_first = {}, item_count = {}, closed = false,
+    stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, animating = false, map_texels = texels,
+                    target_width = 0, target_height = 0 }, drawn = {} }
+  for b = 1, map.band_count do
+    r.band_main_first[b], r.band_main_last[b] = 1, 0
+    r.band_mask_first[b], r.band_mask_last[b] = 1, 0
+    r.band_sil_first[b], r.band_sil_last[b] = 1, 0
+    r.band_glow_first[b], r.band_glow_count[b] = 0, 0
+  end
   for i = 1, #map.pieces do
-    const a, b, split = piece_spans(map.pieces[i], map.half_w)
+    const a, b, split = piece_spans(map, map.pieces[i], map.half_w)
     r.left_spans[i] = a
     r.right_spans[i] = b
     r.splits[i] = split
@@ -388,6 +496,24 @@ end
 --- The device it draws with.
 function Renderer:device(): gpu.Device
   return self.dev
+end
+
+--- Updates ground-space map resolution for `profile` (no-op unless effective texels/cell changed).
+-- Stages replacement textures and render targets before swapping and closing the previous set.
+function Renderer:configure(profile: lighting.Quality)
+  if self.closed then return end
+  const want = map_texels(self.map.cols, self.map.rows, self.dev:limits().max_texture_size, profile.side)
+  if want == self.ground.texels then return end
+  const next_ground = build_ground_maps(self.dev, self.map.cols, self.map.rows, want)
+  const old = self.ground
+  self.ground = next_ground
+  old:close()
+  self.lightmap_light = -1
+  self.sight_revision = -1
+  self.seen_lightmap = -1
+  self.seen_sight = -1
+  self.seen_explored = -1
+  self.stats.map_texels = want
 end
 
 --- The texture number of the spritesheet `key`, uploading `sheet_layout` the first time.
@@ -415,6 +541,7 @@ end
 function Renderer:close()
   if self.closed then return end
   self.closed = true
+  self.ground:close()
   const et? = self.explored_tex
   if et ~= nil then et:close() end
   for i = 1, #self.sprite_buffers do self.sprite_buffers[i]:close() end
@@ -434,8 +561,8 @@ local function Renderer:layout_of(number: integer): atlas.Layout
 end
 
 local function Renderer:texture(number: integer, level: integer): gpu.Texture
-  if number == 0 then return self.tex.levels[level] end
-  return self.sheets[number].levels[level]
+  if number == 0 then return self.tex:at(level) end
+  return self.sheets[number]:at(level)
 end
 
 --- The opacity (0 .. 255) of figure `fg`'s sprite at iso-plane point (`px`, `py`).
@@ -445,5 +572,16 @@ function Renderer:figure_alpha(fg: Figure, px: float, py: float): integer
   const gx, gy = self.map:iso(fg.x, fg.y)
   const left, top = gx + fg.ox, gy + fg.oy - fg.lift
   if fg.w <= 0.0 or fg.h <= 0.0 then return 0 end
-  return l:alpha_at(fg.sprite, (px - left) * sp.w / fg.w, (py - top) * sp.h / fg.h)
+  return alpha_at_flipped(l, fg.sprite, (px - left) * sp.w / fg.w, (py - top) * sp.h / fg.h, fg.u0 > fg.u1)
+end
+
+--- Whether iso-plane point (`px`, `py`) hits an active transformed opaque pixel of `door`'s leaf.
+function Renderer:door_hit(door: model.Door, px: float, py: float): boolean
+  if not door.active then return false end
+  const p = door.piece
+  if not p.active or p.material.alpha <= 0.0 then return false end
+  const slot, left, top, right, bottom, _, _, _, _, eff_flip =
+    resolve_placement(self.map, self.layout, p.tile, p.x, p.y, p.dx, p.dy, p.lift, p.flip_x)
+  if px < left or px >= right or py < top or py >= bottom then return false end
+  return alpha_at_flipped(self.layout, slot, px - left, py - top, eff_flip) * p.material.alpha >= 64.0
 end

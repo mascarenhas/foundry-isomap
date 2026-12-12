@@ -100,7 +100,7 @@ local function Explored:fill(points: const? {float}, count: integer, span: funct
   end
 end
 
--- Marks what the map's lights reach.
+-- Marks what the map's active lights reach.
 local function Explored:light(map: model.Map, light: lighting.Lighting)
   const lit = self.lit
   const w = self.width
@@ -108,27 +108,31 @@ local function Explored:light(map: model.Map, light: lighting.Lighting)
   for i = 0, w * self.height - 1 do lit[i] = 0 as foreign unsigned char end
   for k = 1, #map.lights do
     const l = map.lights[k]
-    const f = light.light_fans[k]
-    const reach = l.radius * LIT_SHARE
-    self:fill(f.points, f.count, function (row: integer, a: integer, b: integer)
-      const dy = (row + 0.5) / e - 0.5 - l.y
-      for x = a, b do
-        const dx = (x + 0.5) / e - 0.5 - l.x
-        if dx * dx + dy * dy <= reach * reach then lit[row * w + x] = 255 as foreign unsigned char end
+    if l.active then
+      const f? = light.light_fans[k]
+      if f ~= nil and f.count >= 3 then
+        const reach = l.radius * LIT_SHARE
+        self:fill(f.points, f.count, function (row: integer, a: integer, b: integer)
+          const dy = (row + 0.5) / e - 0.5 - l.y
+          for x = a, b do
+            const dx = (x + 0.5) / e - 0.5 - l.x
+            if dx * dx + dy * dy <= reach * reach then lit[row * w + x] = 255 as foreign unsigned char end
+          end
+        end)
       end
-    end)
+    end
   end
-  self.lit_revision = map.revision
+  self.lit_revision = light.light_revision
 end
 
 --- Adds what `light`'s viewers see now: ground in their line of sight that is lit by a map
 -- light, by the Scene's global light (`global`), or within their own range. Returns whether the
 -- record grew.
 function Explored:reveal(map: model.Map, light: lighting.Lighting, global: boolean): boolean
-  if self.seen_revision == light.revision and self.lit_revision == map.revision and self.seen_global == global then
+  if self.seen_revision == light.revision and self.lit_revision == light.light_revision and self.seen_global == global then
     return false
   end
-  if self.lit_revision ~= map.revision then self:light(map, light) end
+  if self.lit_revision ~= light.light_revision then self:light(map, light) end
   self.seen_revision = light.revision
   self.seen_global = global
   const data, lit = self.data, self.lit

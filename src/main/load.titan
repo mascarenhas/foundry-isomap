@@ -4,6 +4,9 @@
 local const RING_COLOR_R: integer = 255
 local const RING_COLOR_G: integer = 214
 local const RING_COLOR_B: integer = 120
+local const RING_GUTTER: integer = 4
+-- Fixed header bytes in `atlascodec.encode_map_meta` (`6 x u32`).
+local const MAP_META_HEADER_BYTES: integer = 24
 
 -- The selection ring: the outline of a cell's diamond (`w` x `h` pixels), soft-edged,
 -- premultiplied.
@@ -24,44 +27,156 @@ local function ring_image(w: integer, h: integer): png.Image
   return png.Image { width = w, height = h, pixels = out:drain(), text = {} }
 end
 
--- Tile `tile` of `archive`, decoded; errors name the image.
-local function decode_tile(archive: zip.Archive, tile: model.Tile): png.Image
-  if archive:entry(tile.image) == nil then fail("the bundle has no " .. tile.image .. " (tile " .. tile.name .. ")") end
-  const data, offset, length = archive:read_bytes(tile.image)
-  return png.decode_bytes(data, offset, length)
-catch
-  raise "isomap: " .. tile.image .. ": " .. reason_of(error)
+-- Strictly validates a cached map atlas entry against freshly parsed `map.json`, ring size, and
+-- GPU `limit` BEFORE mutating any `map.tiles[i].slot`. Returns decoded `MapMeta` on full match.
+local function validate_cached_map(map: model.Map, entry: cache.Entry, rw: integer, rh: integer,
+                                   limit: integer): atlascodec.MapMeta?
+  const meta? = atlascodec.decode_map_meta(entry.meta)
+  if meta == nil then return nil end
+  const layout = entry.layout
+  const ntiles = #map.tiles
+  if meta.schema_version ~= map.version or meta.logical_tile_count ~= ntiles or #meta.slots ~= ntiles then
+    return nil
+  end
+  const pawn_count = pawn.FACINGS * pawn.DISPOSITIONS
+  const expected_pawns = meta.unique_rects + 1
+  const expected_ring = expected_pawns + pawn_count
+  if meta.pawns ~= expected_pawns or meta.ring ~= expected_ring then return nil end
+  if layout:slot_count() ~= expected_ring then return nil end
+  if map.version < 2 then
+    if layout.level_count ~= atlas.MIN_LEVELS then return nil end
+    if layout.width > limit or layout.height > limit then return nil end
+    if meta.unique_rects ~= ntiles then return nil end
+    if ntiles > 0 then
+      if meta.unique_images < 1 or meta.unique_images > ntiles then return nil end
+    elseif meta.unique_images ~= 0 then
+      return nil
+    end
+    for i = 1, ntiles do
+      if meta.slots[i] ~= i then return nil end
+      const _, _, _, _, sax, say, _ = layout:slot_at(i)
+      const t = map.tiles[i]
+      if math.abs(sax - t.anchor_x) > 1.0e-6 or math.abs(say - t.anchor_y) > 1.0e-6 then return nil end
+    end
+  else
+    local max_side = limit
+    if max_side > atlas.MAX_MAP_SIDE then max_side = atlas.MAX_MAP_SIDE end
+    if layout.level_count < atlas.MIN_LEVELS or layout.level_count > atlas.MAX_LEVELS then return nil end
+    if layout.width > max_side or layout.height > max_side then return nil end
+    const q = 1 << (layout.level_count - 1)
+    if layout.width % q ~= 0 or layout.height % q ~= 0 then return nil end
+    if ntiles > 0 then
+      if meta.unique_rects < 1 or meta.unique_rects > ntiles
+         or meta.unique_images < 1 or meta.unique_images > ntiles then
+        return nil
+      end
+    elseif meta.unique_rects ~= 0 or meta.unique_images ~= 0 then
+      return nil
+    end
+    for s = 1, meta.unique_rects do
+      const _, _, _, _, sax, say, _ = layout:slot_at(s)
+      if math.abs(sax) > 1.0e-6 or math.abs(say) > 1.0e-6 then return nil end
+    end
+    for i = 1, ntiles do
+      const slot = meta.slots[i]
+      if slot < 1 or slot > meta.unique_rects then return nil end
+      const rect? = map.tiles[i].rect
+      if rect ~= nil and #rect == 4 then
+        const _, _, sw, sh, _, _, _ = layout:slot_at(slot)
+        if sw ~= rect[3] or sh ~= rect[4] then return nil end
+      end
+    end
+  end
+  for k = 0, pawn_count - 1 do
+    const _, _, sw, sh, sax, say, _ = layout:slot_at(expected_pawns + k)
+    if sw ~= pawn.WIDTH or sh ~= pawn.HEIGHT then return nil end
+    if math.abs(sax - pawn.ANCHOR_X) > 1.0e-6 or math.abs(say - pawn.ANCHOR_Y) > 1.0e-6 then return nil end
+  end
+  const _, _, rsw, rsh, rsx, rsy, _ = layout:slot_at(expected_ring)
+  if rsw ~= rw or rsh ~= rh then return nil end
+  if math.abs(rsx - rw * 0.5) > 1.0e-6 or math.abs(rsy - rh * 0.5) > 1.0e-6 then return nil end
+  return meta
 end
 
--- Fetches and decodes the bundle at `url`: the map, and its tiles, the pawns and the ring in one
--- atlas at most `limit` pixels wide; the first pawn's sprite number and the ring's.
-local function load(url: string, limit: integer): (model.Map, atlas.Layout, integer, integer)
+-- Fetches and decodes the bundle at `url`: parses `map.json` fresh every time, restores the packed
+-- CPU atlas from OPFS on a validated content-hash hit (else runs `tilesheet.pack` and enqueues a
+-- non-blocking cache write). Never publishes door/secret catalogs to public `map` state.
+local function load(url: string, limit: integer, store: cache.Store): (model.Map, atlas.Layout, integer, integer)
   const t0 = timer.monotonic_ns()
-  const archive = zip.open(fetch(url))
+  const raw_zip = fetch(url)
+  const archive = zip.open(raw_zip)
   if archive:entry("map.json") == nil then fail("the bundle has no map.json") end
   const map = model.parse(archive:read("map.json"))
-  const images: {png.Image} = {}
-  const anchors: {float} = {}
-  for i = 1, #map.tiles do
-    const tile = map.tiles[i]
-    images[i] = decode_tile(archive, tile)
-    anchors[2 * i - 1], anchors[2 * i] = tile.anchor_x, tile.anchor_y
+  -- Bound tile/ring dimensions and pixel area against GPU device and atlas gutter limits BEFORE
+  -- any cache lookup or procedural selection-ring allocation.
+  const max_side = math.min(limit, atlas.MAX_MAP_SIDE)
+  const max_q3 = (max_side // RING_GUTTER) * RING_GUTTER
+  if max_q3 < 2 * RING_GUTTER then
+    fail("GPU texture limit " .. limit .. " is too small for the map atlas")
   end
-  const pawns = #images + 1
-  const pawn_images = pawn.images()
-  for k = 1, #pawn_images do
-    const n = #images + 1
-    images[n] = pawn_images[k]
-    anchors[2 * n - 1], anchors[2 * n] = pawn.ANCHOR_X, pawn.ANCHOR_Y
+  const max_ring = math.min(max_q3 - RING_GUTTER, model.MAX_TILE_SIDE)
+  const raw_w, raw_h = map.half_w * 2.0, map.half_h * 2.0
+  if not geometry.is_finite(raw_w) or not geometry.is_finite(raw_h)
+     or raw_w < 1.0 or raw_h < 1.0 or raw_w > max_ring * 1.0 or raw_h > max_ring * 1.0 then
+    fail("tile dimensions (" .. raw_w .. " x " .. raw_h .. ") exceed maximum ring/atlas limit " .. max_ring)
   end
-  const ring = #images + 1
-  const rw = math.tointeger(math.floor(map.half_w * 2.0 + 0.5)) or 128
-  const rh = math.tointeger(math.floor(map.half_h * 2.0 + 0.5)) or 64
-  images[ring] = ring_image(rw, rh)
-  anchors[2 * ring - 1], anchors[2 * ring] = rw * 0.5, rh * 0.5
-  const packed = atlas.pack(images, anchors, limit)
-  publish("map", { ["name"] = map.name, ["cols"] = map.cols, ["rows"] = map.rows, ["tiles"] = #map.tiles,
-                   ["atlasWidth"] = packed.width, ["atlasHeight"] = packed.height,
-                   ["loadMs"] = (timer.monotonic_ns() - t0) / 1.0e6 })
-  return map, packed, pawns, ring
+  const rw = math.tointeger(math.floor(raw_w + 0.5)) or 0
+  const rh = math.tointeger(math.floor(raw_h + 0.5)) or 0
+  if rw < 1 or rh < 1 or rw > max_ring or rh > max_ring then
+    fail("tile dimensions (" .. rw .. " x " .. rh .. ") exceed maximum ring/atlas limit " .. max_ring)
+  end
+  if rw > model.MAX_TILE_AREA // rh then
+    fail("tile dimensions (" .. rw .. " x " .. rh .. ") exceed maximum selection-ring area")
+  end
+  const aligned_w = (rw + RING_GUTTER + 3) // 4 * 4
+  const aligned_h = (rh + RING_GUTTER + 3) // 4 * 4
+  const area_cap = (max_q3 + RING_GUTTER) * max_q3
+  if aligned_w > area_cap // aligned_h then
+    fail("tile dimensions (" .. rw .. " x " .. rh .. ") exceed atlas capacity for limit " .. limit)
+  end
+
+  local map_key: cache.Key? = nil
+  local packed: atlas.Layout? = nil
+  local pawns, ring, unique_images, unique_rects = 0, 0, 0, 0
+
+  if store:is_persistent() then
+    const k = cache.key(cache.KIND_MAP, raw_zip, 0.0, limit, 0)
+    map_key = k
+    const cached? = store:get(cache.KIND_MAP, k, limit)
+    if cached ~= nil then
+      const meta? = validate_cached_map(map, cached, rw, rh, limit)
+      if meta ~= nil then
+        for i = 1, #map.tiles do map.tiles[i].slot = meta.slots[i] end
+        packed = cached.layout
+        pawns, ring = meta.pawns, meta.ring
+        unique_images, unique_rects = meta.unique_images, meta.unique_rects
+      else
+        store:discard(cache.KIND_MAP, k)
+      end
+    end
+  end
+
+  if packed == nil then
+    const pawn_images = pawn.images()
+    const cold_layout, cpawns, cring, cuimg, curect =
+      tilesheet.pack(archive, map, pawn_images, ring_image(rw, rh), limit)
+    packed = cold_layout
+    pawns, ring, unique_images, unique_rects = cpawns, cring, cuimg, curect
+    const k? = map_key
+    if k ~= nil and #map.tiles <= (atlascodec.MAX_META_BYTES - MAP_META_HEADER_BYTES) // 4 then
+      const slots: {integer} = {}
+      for i = 1, #map.tiles do slots[i] = map.tiles[i].slot end
+      const enc_meta = atlascodec.encode_map_meta(map.version, pawns, ring, unique_images, unique_rects, slots)
+      store:put(cache.KIND_MAP, k, cache.Entry { layout = cold_layout, meta = enc_meta })
+    end
+
+  end
+
+  const final_packed = packed as atlas.Layout
+  publish("map", { ["name"] = map.name, ["version"] = map.version, ["cols"] = map.cols, ["rows"] = map.rows,
+                   ["tiles"] = #map.tiles, ["uniqueImages"] = unique_images, ["uniqueRects"] = unique_rects,
+                   ["mipLevels"] = final_packed.level_count, ["atlasWidth"] = final_packed.width,
+                   ["atlasHeight"] = final_packed.height, ["loadMs"] = (timer.monotonic_ns() - t0) / 1.0e6 })
+  return map, final_packed, pawns, ring
 end
+

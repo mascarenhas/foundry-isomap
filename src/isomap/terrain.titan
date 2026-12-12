@@ -1,0 +1,125 @@
+--- Pure terrain kinds, movement-mode rules, diagonal cost policies, and A* heuristics shared by
+-- `isomap.model`. No dependency on `isomap.model` (strictly acyclic).
+-- @module isomap.terrain
+local strings = import "string"
+
+--- Cell terrain kinds.
+const CELL_VOID: integer = 0  -- '.' void / out of play
+const CELL_FLOOR: integer = 1 -- '#' walkable floor
+const CELL_PROP: integer = 2  -- 'x' occupied floor (props/furniture)
+const CELL_WATER: integer = 3 -- '~' water / costly hazard (v2)
+const CELL_PIT: integer = 4   -- '_' open drop / pit (v2: fly hover/cross, jump cross only)
+
+--- Wall movement blocking kinds.
+const WALL_MOVE_NONE: integer = 0 -- move: false
+const WALL_MOVE_ALL: integer = 1  -- move: true (blocks walk, swim, semi-ghost, fly, jump)
+const WALL_MOVE_WALK: integer = 2 -- move: "walk" (low barrier / railing: blocks ground modes only)
+
+--- Movement modes: shared policy for landing, stepping, routing, and animation.
+const MOVE_NORMAL: integer = 0
+const MOVE_SEMI_GHOST: integer = 1
+const MOVE_FLY: integer = 2
+const MOVE_JUMP: integer = 3
+const MOVE_BLINK: integer = 4
+const MOVE_UNCONSTRAINED: integer = 5
+const MOVE_SWIM: integer = 6
+
+--- Foundry V14 `CONST.GRID_DIAGONALS` rules.
+const DIAG_EQUIDISTANT: integer = 0
+const DIAG_EXACT: integer = 1
+const DIAG_APPROXIMATE: integer = 2
+const DIAG_RECTILINEAR: integer = 3
+const DIAG_ALTERNATING_1: integer = 4
+const DIAG_ALTERNATING_2: integer = 5
+const DIAG_ILLEGAL: integer = 6
+
+--- A* integer step costs (1000 = 1 straight grid step).
+const STRAIGHT_COST: integer = 1000
+const EXACT_DIAG_COST: integer = 1414
+const APPROX_DIAG_COST: integer = 1500
+const ALT_LOW_COST: integer = 1000
+const ALT_HIGH_COST: integer = 2000
+--- Extra A* bias (+8 straight steps) for walking / semi-ghost entering water unless targeting it.
+const WATER_PENALTY: integer = 8000
+
+--- Parses one ASCII byte from `cells[y]`. In v1, only `#` and `x` are non-void and all other
+-- bytes become void (preserving legacy behavior). In v2, only `.`, `#`, `x`, `~`, `_` are valid.
+function parse_cell_byte(b: integer, v2: boolean): (integer, boolean)
+  if b == 35 then return CELL_FLOOR, true end  -- '#'
+  if b == 120 then return CELL_PROP, true end  -- 'x'
+  if not v2 then return CELL_VOID, true end
+  if b == 46 then return CELL_VOID, true end   -- '.'
+  if b == 126 then return CELL_WATER, true end -- '~'
+  if b == 95 then return CELL_PIT, true end    -- '_'
+  return CELL_VOID, false
+end
+
+--- Parses a 1-character v2 terrain string (`#`, `x`, `~`, `_`, and optionally `.`).
+function parse_terrain_string(s: string, allow_void: boolean): (integer, boolean)
+  if #s ~= 1 then return CELL_VOID, false end
+  const b = strings.byte(s, 1) or 0
+  if b == 46 and not allow_void then return CELL_VOID, false end
+  return parse_cell_byte(b, true)
+end
+
+--- Whether a token in `mode` can legally land/stand on a cell with terrain `cell`.
+function can_land_cell(cell: integer, mode: integer): boolean
+  if mode == MOVE_UNCONSTRAINED then return true end
+  if mode == MOVE_FLY then return cell ~= CELL_VOID end
+  if mode == MOVE_SEMI_GHOST or mode == MOVE_BLINK then
+    return cell == CELL_FLOOR or cell == CELL_PROP or cell == CELL_WATER
+  end
+  -- MOVE_NORMAL, MOVE_SWIM, MOVE_JUMP
+  return cell == CELL_FLOOR or cell == CELL_WATER
+end
+
+--- Whether a token in `mode` can cross a cell on a legal step or jump leap.
+function can_cross_cell(cell: integer, mode: integer): boolean
+  if mode == MOVE_UNCONSTRAINED or mode == MOVE_BLINK then return true end
+  if mode == MOVE_FLY or mode == MOVE_JUMP then return cell ~= CELL_VOID end
+  if mode == MOVE_SEMI_GHOST then return cell == CELL_FLOOR or cell == CELL_PROP or cell == CELL_WATER end
+  return cell == CELL_FLOOR or cell == CELL_WATER
+end
+
+--- Whether low barriers (`move: "walk"` railings) block movement in `mode`.
+function low_barrier_blocks(mode: integer): boolean
+  return mode == MOVE_NORMAL or mode == MOVE_SWIM or mode == MOVE_SEMI_GHOST
+end
+
+--- Whether water cells (`~`) incur `WATER_PENALTY` for `mode` given `swimming`.
+function water_penalized(mode: integer, swimming: boolean): boolean
+  if swimming or mode == MOVE_SWIM or mode == MOVE_FLY or mode == MOVE_BLINK or mode == MOVE_UNCONSTRAINED then
+    return false
+  end
+  return true
+end
+
+--- Step cost and next diagonal parity `(cost, next_parity)` for a horizontal step.
+function step_cost(is_diag: boolean, parity: integer, rule: integer): (integer, integer)
+  if not is_diag then return STRAIGHT_COST, parity end
+  if rule == DIAG_ALTERNATING_1 or rule == DIAG_ALTERNATING_2 then
+    return (parity == 0) and ALT_LOW_COST or ALT_HIGH_COST, 1 - parity
+  end
+  if rule == DIAG_EXACT then return EXACT_DIAG_COST, parity end
+  if rule == DIAG_APPROXIMATE then return APPROX_DIAG_COST, parity end
+  return STRAIGHT_COST, parity
+end
+
+--- Admissible and consistent horizontal A* heuristic for Foundry V14 `GRID_DIAGONALS` rules.
+-- Ignores nonnegative vertical and water-penalty surcharges so admissibility holds with links and `~`.
+function heuristic(cx: integer, cy: integer, tx: integer, ty: integer, parity: integer, rule: integer,
+                   allow_diag: boolean): integer
+  const adx = cx < tx and (tx - cx) or (cx - tx)
+  const ady = cy < ty and (ty - cy) or (cy - ty)
+  if not allow_diag or rule == DIAG_RECTILINEAR or rule == DIAG_ILLEGAL then
+    return STRAIGHT_COST * (adx + ady)
+  end
+  const hi = adx > ady and adx or ady
+  const lo = adx < ady and adx or ady
+  if rule == DIAG_EXACT then return STRAIGHT_COST * (hi - lo) + EXACT_DIAG_COST * lo end
+  if rule == DIAG_APPROXIMATE then return STRAIGHT_COST * (hi - lo) + APPROX_DIAG_COST * lo end
+  if rule == DIAG_ALTERNATING_1 or rule == DIAG_ALTERNATING_2 then
+    return STRAIGHT_COST * hi + STRAIGHT_COST * ((lo + parity) // 2)
+  end
+  return STRAIGHT_COST * hi
+end

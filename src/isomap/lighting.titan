@@ -7,6 +7,7 @@
 -- sees in darkness (its range) is applied separately.
 -- @module isomap.lighting
 local math = import "math"
+local geom = import "isomap.geometry"
 local model = import "isomap.model"
 local sight = import "isomap.sight"
 
@@ -42,7 +43,7 @@ end
 const LIGHT_SIZE: float = 0.28
 --- The radius of a viewer's disc, in cells.
 const EYE_SIZE: float = 0.14
---- Samples of a viewer's disc.
+--- Default/maximum samples of a viewer's disc.
 const SIGHT_SAMPLES: integer = 12
 -- Samples of a light's disc: as many as a budget of polygons allows, for maps with many lights.
 local const MAX_LIGHT_SAMPLES: integer = 16
@@ -52,32 +53,91 @@ local const GOLDEN_ANGLE: float = 2.399963229728653
 --- A light lights the ground out to this share of its radius (beyond, too dim to see by).
 const LIT_SHARE: float = 0.9
 
+--- Client graphics quality preset: controls viewport DPR cap, ground-map long-side cap,
+-- v2 adaptive light sample budget, viewer soft-shadow samples, and motion flicker pause.
+record Quality
+  const index: integer
+  const dpr: float
+  const side: integer
+  const light_budget_v2: integer
+  const viewer_v1: integer
+  const viewer_v2: integer
+  const pause_flicker_in_motion: boolean
+end
+
+local const QUALITY_LOW: Quality = Quality {
+  index = 0, dpr = 0.85, side = 1024, light_budget_v2 = 256, viewer_v1 = 6, viewer_v2 = 6,
+  pause_flicker_in_motion = true }
+local const QUALITY_MEDIUM: Quality = Quality {
+  index = 1, dpr = 1.0, side = 1280, light_budget_v2 = 480, viewer_v1 = 12, viewer_v2 = 8,
+  pause_flicker_in_motion = true }
+local const QUALITY_HIGH: Quality = Quality {
+  index = 2, dpr = 2.0, side = 2048, light_budget_v2 = 640, viewer_v1 = 12, viewer_v2 = 12,
+  pause_flicker_in_motion = false }
+
+--- Shared immutable quality profile for `index` (`0` = Low, `1` = Medium [default], `2` = High).
+function quality(index: integer): Quality
+  if index == 0 then return QUALITY_LOW end
+  if index == 2 then return QUALITY_HIGH end
+  return QUALITY_MEDIUM
+end
+
 record Lighting
   local const scratch: sight.Scratch
+  local profile: Quality
   --- One per map light, in the map's order: what its center lights.
   const light_fans: {Fan}
   --- Samples per light, and the samples' polygons (`light_samples` per light, in the lights' order).
   light_samples: integer
   const light_soft: {Fan}
+  --- Cumulative per-emitter polygon rebuild count since creation.
+  light_rebuilds: integer
+  --- Currently active map light emitters.
+  active_lights: integer
+  local built_light_samples: integer
+  local const light_built_rev: {integer}
+  local const light_built_active: {boolean}
   local lights_revision: integer
   --- The viewers of the last `update`, and one polygon per viewer: what its center sees.
   viewers: {Viewer}
   const viewer_fans: {Fan}
-  --- The samples' polygons (`SIGHT_SAMPLES` per viewer, in the viewers' order).
+  --- Samples per viewer (`viewer_samples` per viewer in `viewer_soft`, in the viewers' order).
+  viewer_samples: integer
   const viewer_soft: {Fan}
+  local built_viewer_samples: integer
   local viewers_revision: integer
   --- Changes whenever the polygons of the lights do.
   light_revision: integer
-  --- Changes whenever a viewer's polygon does (geometry), and whenever anything about the
-  -- viewers changes (what they see: range, angle, which viewers there are).
+  --- Changes whenever a viewer's center polygon does (geometry), and whenever anything about
+  -- the viewers or their soft sampling changes (`revision`).
   geometry_revision: integer
   revision: integer
 end
 
 function Lighting.new(): Lighting
-  return { scratch = sight.Scratch(), light_fans = {}, light_samples = MAX_LIGHT_SAMPLES, light_soft = {},
-           lights_revision = -1, viewers = {}, viewer_fans = {}, viewer_soft = {}, viewers_revision = -1,
+  return { scratch = sight.Scratch(), profile = QUALITY_MEDIUM, light_fans = {}, light_samples = MAX_LIGHT_SAMPLES,
+           light_soft = {}, light_rebuilds = 0, active_lights = 0, built_light_samples = -1, light_built_rev = {},
+           light_built_active = {}, lights_revision = -1, viewers = {}, viewer_fans = {},
+           viewer_samples = SIGHT_SAMPLES, viewer_soft = {}, built_viewer_samples = -1, viewers_revision = -1,
            light_revision = 0, geometry_revision = 0, revision = 0 }
+end
+
+local function desired_light_samples(map: model.Map, profile: Quality): integer
+  const budget = (map.version >= 2) and profile.light_budget_v2 or LIGHT_POLYGONS
+  return geom.imax(MIN_LIGHT_SAMPLES, geom.imin(MAX_LIGHT_SAMPLES, budget // geom.imax(1, #map.lights)))
+end
+
+local function desired_viewer_samples(map: model.Map, profile: Quality): integer
+  return (map.version >= 2) and profile.viewer_v2 or profile.viewer_v1
+end
+
+--- Selects `profile` for `map`: updates `light_samples` and `viewer_samples` immediately so the
+-- next `update` resamples soft shadows once if either sample count changed (keeping CPU center
+-- visibility completely invariant).
+function Lighting:configure(map: model.Map, profile: Quality)
+  self.profile = profile
+  self.light_samples = desired_light_samples(map, profile)
+  self.viewer_samples = desired_viewer_samples(map, profile)
 end
 
 -- Whether the open segment (ax, ay)-(bx, by) crosses one of `segments`.
@@ -142,49 +202,101 @@ local function same(a: Viewer, b: Viewer): boolean
      and a.dir_y == b.dir_y and a.cone == b.cone and a.r == b.r and a.g == b.g and a.b == b.b
 end
 
--- The lights' polygons, remade when a door changes.
-local function Lighting:update_lights(map: model.Map, segments: const? {float})
-  const samples = math.max(MIN_LIGHT_SAMPLES, math.min(MAX_LIGHT_SAMPLES, LIGHT_POLYGONS // math.max(1, #map.lights)))
+-- The lights' polygons: incremental per-emitter rebuilds keyed by `l.dirty_revision`, `l.active`,
+-- and quality `light_samples`, keeping fixed slots per authored light (disabled slots zeroed).
+local function Lighting:update_lights(map: model.Map, segments: const? {float}, samples: integer)
+  const first_build = self.lights_revision < 0
+  const sample_changed = not first_build and self.built_light_samples ~= samples
   self.light_samples = samples
+  local active_count = 0
+  local changed = first_build or sample_changed
   for i = 1, #map.lights do
     const l = map.lights[i]
-    const reach = l.radius + LIGHT_SIZE
-    const x0, y0 = math.max(-0.5, l.x - reach), math.max(-0.5, l.y - reach)
-    const x1, y1 = math.min(map.cols - 0.5, l.x + reach), math.min(map.rows - 0.5, l.y + reach)
     const f = fan_at(self.light_fans, i)
-    f.x, f.y = l.x, l.y
-    f.count = sight.polygon(self.scratch, segments, l.x, l.y, x0, y0, x1, y1, f.points)
-    self:sample(self.light_soft, (i - 1) * samples, samples, segments, f, LIGHT_SIZE, x0, y0, x1, y1)
+    const base = (i - 1) * samples
+    const prev_active = self.light_built_active[i] == true
+    if not l.active then
+      if first_build or sample_changed or prev_active or f.count ~= 0 then
+        f.count = 0
+        for k = 1, samples do fan_at(self.light_soft, base + k).count = 0 end
+        if prev_active then changed = true end
+      end
+      self.light_built_active[i] = false
+      self.light_built_rev[i] = l.dirty_revision
+    else
+      active_count = active_count + 1
+      const prev_rev? = self.light_built_rev[i]
+      const center_dirty = first_build or not prev_active or prev_rev == nil or prev_rev ~= l.dirty_revision
+      if center_dirty or sample_changed then
+        const reach = l.radius + LIGHT_SIZE
+        const x0, y0 = math.max(-0.5, l.x - reach), math.max(-0.5, l.y - reach)
+        const x1, y1 = math.min(map.cols - 0.5, l.x + reach), math.min(map.rows - 0.5, l.y + reach)
+        if center_dirty then
+          f.x, f.y = l.x, l.y
+          f.count = sight.polygon(self.scratch, segments, l.x, l.y, x0, y0, x1, y1, f.points)
+        end
+        self:sample(self.light_soft, base, samples, segments, f, LIGHT_SIZE, x0, y0, x1, y1)
+        self.light_built_active[i] = true
+        self.light_built_rev[i] = l.dirty_revision
+        self.light_rebuilds = self.light_rebuilds + 1
+        changed = true
+      end
+    end
   end
   for i = #self.light_fans, #map.lights + 1, -1 do self.light_fans[i] = nil end
-  self.lights_revision = map.revision
-  self.light_revision = self.light_revision + 1
+  for i = #self.light_soft, #map.lights * samples + 1, -1 do self.light_soft[i] = nil end
+  for i = #self.light_built_rev, #map.lights + 1, -1 do self.light_built_rev[i] = nil end
+  for i = #self.light_built_active, #map.lights + 1, -1 do self.light_built_active[i] = nil end
+  self.active_lights = active_count
+  self.built_light_samples = samples
+  self.lights_revision = map.light_revision
+  if changed then self.light_revision = self.light_revision + 1 end
 end
 
---- Brings the polygons up to date with `map`'s doors and with `viewers`.
+--- Brings the polygons up to date with `map`'s doors, quality profile, and `viewers`.
 function Lighting:update(map: model.Map, viewers: {Viewer})
-  const segments = map:sight_segments()
-  if self.lights_revision ~= map.revision then self:update_lights(map, segments) end
-  local changed = #viewers ~= #self.viewers
+  const want_lights = desired_light_samples(map, self.profile)
+  const want_viewers = desired_viewer_samples(map, self.profile)
+  self.light_samples = want_lights
+  self.viewer_samples = want_viewers
+  local segments: {float}? = nil
+  if self.lights_revision ~= map.light_revision or self.built_light_samples ~= want_lights then
+    const s = map:sight_segments()
+    segments = s
+    self:update_lights(map, s, want_lights)
+  end
+  const sight_changed = self.viewers_revision ~= map.sight_revision
+  const viewer_samples_changed = self.built_viewer_samples ~= want_viewers
+  local changed = #viewers ~= #self.viewers or (viewer_samples_changed and #viewers > 0)
   for i = 1, #viewers do
     const v = viewers[i]
     const f = fan_at(self.viewer_fans, i)
-    if f.x ~= v.x or f.y ~= v.y or self.viewers_revision ~= map.revision then
+    const center_dirty = f.x ~= v.x or f.y ~= v.y or sight_changed
+    if center_dirty or viewer_samples_changed then
+      local s? = segments
+      if s == nil then
+        const built = map:sight_segments()
+        segments = built
+        s = built
+      end
       const x0, y0, x1, y1 = map_box(map, v.x, v.y)
-      f.x, f.y = v.x, v.y
-      f.count = sight.polygon(self.scratch, segments, v.x, v.y, x0, y0, x1, y1, f.points)
-      self:sample(self.viewer_soft, (i - 1) * SIGHT_SAMPLES, SIGHT_SAMPLES, segments, f, EYE_SIZE, x0, y0, x1, y1)
-      self.geometry_revision = self.geometry_revision + 1
+      if center_dirty then
+        f.x, f.y = v.x, v.y
+        f.count = sight.polygon(self.scratch, s, v.x, v.y, x0, y0, x1, y1, f.points)
+        self.geometry_revision = self.geometry_revision + 1
+      end
+      self:sample(self.viewer_soft, (i - 1) * want_viewers, want_viewers, s, f, EYE_SIZE, x0, y0, x1, y1)
       changed = true
     end
     const old? = self.viewers[i]
     if old == nil or not same(old, v) then changed = true end
   end
   for i = #self.viewer_fans, #viewers + 1, -1 do self.viewer_fans[i] = nil end
-  for i = #self.viewer_soft, #viewers * SIGHT_SAMPLES + 1, -1 do self.viewer_soft[i] = nil end
+  for i = #self.viewer_soft, #viewers * want_viewers + 1, -1 do self.viewer_soft[i] = nil end
+  self.built_viewer_samples = want_viewers
   if changed then self.revision = self.revision + 1 end
   self.viewers = viewers
-  self.viewers_revision = map.revision
+  self.viewers_revision = map.sight_revision
 end
 
 local function in_cone(v: Viewer, x: float, y: float): boolean
@@ -195,17 +307,47 @@ local function in_cone(v: Viewer, x: float, y: float): boolean
   return (dx * v.dir_x + dy * v.dir_y) / d >= v.cone
 end
 
---- Whether ground point (`x`, `y`) is lit by a map light.
+--- Whether ground point (`x`, `y`) is lit by an active map light.
 function Lighting:lit(map: model.Map, x: float, y: float): boolean
   for k = 1, #map.lights do
     const l = map.lights[k]
-    const lx, ly = x - l.x, y - l.y
-    if lx * lx + ly * ly <= l.radius * l.radius * LIT_SHARE * LIT_SHARE then
-      const lf? = self.light_fans[k]
-      if lf ~= nil and sight.contains(lf.points, lf.count, x, y) then return true end
+    if l.active then
+      const lx, ly = x - l.x, y - l.y
+      if lx * lx + ly * ly <= l.radius * l.radius * LIT_SHARE * LIT_SHARE then
+        const lf? = self.light_fans[k]
+        if lf ~= nil and lf.count >= 3 and sight.contains(lf.points, lf.count, x, y) then return true end
+      end
     end
   end
   return false
+end
+
+--- Whether viewer `i` (`1 <= i <= #self.viewers`) sees what stands at (`x`, `y`): in its line
+-- of sight and angle, and lit by a map light, by the Scene's global light (`global`), or within
+-- the viewer's own range.
+function Lighting:viewer_sees(map: model.Map, i: integer, x: float, y: float, global: boolean): boolean
+  if i < 1 or i > #self.viewers or i > #self.viewer_fans then return false end
+  const v = self.viewers[i]
+  const f = self.viewer_fans[i]
+  if f.count < 3 or not in_cone(v, x, y) or not sight.contains(f.points, f.count, x, y) then return false end
+  if global then return true end
+  const dx, dy = x - v.x, y - v.y
+  if dx * dx + dy * dy <= v.range * v.range then return true end
+  return self:lit(map, x, y)
+end
+
+--- Whether viewer `i` (`1 <= i <= #self.viewers`) sees some of a `w` x `h` cell footprint
+-- centered at (`x`, `y`): its center or a point near one of its corners (matching `sees_area`).
+function Lighting:viewer_sees_area(map: model.Map, i: integer, x: float, y: float, w: float, h: float,
+                                   global: boolean): boolean
+  if i < 1 or i > #self.viewers or i > #self.viewer_fans then return false end
+  if self:viewer_sees(map, i, x, y, global) then return true end
+  if w < 0.75 and h < 0.75 then return false end
+  const hx, hy = math.max(0.0, w * 0.5 - 0.2), math.max(0.0, h * 0.5 - 0.2)
+  return self:viewer_sees(map, i, x - hx, y - hy, global)
+      or self:viewer_sees(map, i, x + hx, y - hy, global)
+      or self:viewer_sees(map, i, x + hx, y + hy, global)
+      or self:viewer_sees(map, i, x - hx, y + hy, global)
 end
 
 --- Whether a viewer sees what stands at (`x`, `y`): in its line of sight and angle, and lit by a

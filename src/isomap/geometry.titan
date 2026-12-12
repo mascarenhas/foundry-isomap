@@ -1,0 +1,301 @@
+--- Pure 2D ground geometry, segment splitting, and safe identifier validation shared by
+-- `isomap.model` and downstream consumers. No dependency on `isomap.model` (strictly acyclic).
+-- @module isomap.geometry
+local math = import "math"
+local strings = import "string"
+
+local const SPLIT_EPSILON: float = 1.0e-9
+local const MAX_ID_LEN: integer = 64
+
+local const RESERVED_IDS: {string: boolean} = {
+  ["__proto__"] = true,
+  ["prototype"] = true,
+  ["constructor"] = true,
+  ["toString"] = true,
+  ["valueOf"] = true,
+  ["hasOwnProperty"] = true,
+  ["isPrototypeOf"] = true,
+  ["propertyIsEnumerable"] = true,
+  ["toLocaleString"] = true,
+  ["__defineGetter__"] = true,
+  ["__defineSetter__"] = true,
+  ["__lookupGetter__"] = true,
+  ["__lookupSetter__"] = true,
+  ["_del"] = true,
+  ["_replace"] = true,
+  ["ForcedDeletion"] = true,
+  ["ForcedReplacement"] = true }
+
+--- Whether `v` is finite (not NaN or infinity).
+function is_finite(v: float): boolean
+  return v == v and v > -1.0e308 and v < 1.0e308
+end
+
+--- Integer min/max (Titan's `math.min`/`math.max` return `float`).
+function imin(a: integer, b: integer): integer
+  return (a < b) and a or b
+end
+
+function imax(a: integer, b: integer): integer
+  return (a > b) and a or b
+end
+
+--- Whether `id` is a safe ASCII flag-path segment `[A-Za-z0-9_-]{1,64}`, excluding reserved
+-- JavaScript property names and Foundry V14 mutation operators.
+function is_safe_id(id: string): boolean
+  const len = #id
+  if len < 1 or len > MAX_ID_LEN then return false end
+  if RESERVED_IDS[id] == true then return false end
+  for i = 1, len do
+    const b = strings.byte(id, i) or 0
+    const ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 45
+    if not ok then return false end
+  end
+  return true
+end
+
+--- Whether segment A-B has effectively zero length.
+function is_degenerate(ax: float, ay: float, bx: float, by: float): boolean
+  const dx, dy = bx - ax, by - ay
+  return dx * dx + dy * dy <= 1.0e-12
+end
+
+--- Whether the open step from P to Q meets segment A-B (endpoints included).
+function crosses(px: float, py: float, qx: float, qy: float, ax: float, ay: float, bx: float, by: float): boolean
+  const rx, ry = qx - px, qy - py
+  const sx, sy = bx - ax, by - ay
+  const denom = rx * sy - ry * sx
+  if denom > -1.0e-12 and denom < 1.0e-12 then return false end
+  const t = ((ax - px) * sy - (ay - py) * sx) / denom
+  const u = ((ax - px) * ry - (ay - py) * rx) / denom
+  return t > 1.0e-9 and t < 1.0 - 1.0e-9 and u >= -1.0e-9 and u <= 1.0 + 1.0e-9
+end
+
+--- Squared Euclidean distance from point (`px`, `py`) to segment A-B (handles zero-length A == B).
+function point_segment_dist_sq(px: float, py: float, ax: float, ay: float, bx: float, by: float): float
+  const dx, dy = bx - ax, by - ay
+  const len_sq = dx * dx + dy * dy
+  if len_sq <= 1.0e-12 then
+    const ex, ey = px - ax, py - ay
+    return ex * ex + ey * ey
+  end
+  local t = ((px - ax) * dx + (py - ay) * dy) / len_sq
+  if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+  const ex, ey = px - (ax + dx * t), py - (ay + dy * t)
+  return ex * ex + ey * ey
+end
+
+--- Whether segment A-B intersects the closed disc centered at (`px`, `py`) with radius `r`.
+function segment_disc_overlaps(px: float, py: float, r: float, ax: float, ay: float, bx: float, by: float): boolean
+  if r < 0.0 then return false end
+  return point_segment_dist_sq(px, py, ax, ay, bx, by) <= r * r
+end
+
+--- Midpoint of segment A-B.
+function segment_midpoint(ax: float, ay: float, bx: float, by: float): (float, float)
+  return (ax + bx) * 0.5, (ay + by) * 0.5
+end
+
+--- Unit perpendicular to segment A-B pointing toward (`cx`, `cy`), with a deterministic
+-- endpoint-order-invariant tie-break toward the camera direction V = (1, 1) when (`cx`, `cy`)
+-- lies on the line. Returns (0, 0) for a degenerate segment.
+function segment_normal_toward(ax: float, ay: float, bx: float, by: float, cx: float, cy: float): (float, float)
+  const dx, dy = bx - ax, by - ay
+  const len = math.sqrt(dx * dx + dy * dy)
+  if len <= 1.0e-12 then return 0.0, 0.0 end
+  const nx, ny = -dy / len, dx / len
+  const mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
+  const dot = (cx - mx) * nx + (cy - my) * ny
+  if dot < -1.0e-12 then return -nx, -ny end
+  if dot > 1.0e-12 then return nx, ny end
+  const cam = nx + ny
+  if cam < -1.0e-12 then return -nx, -ny end
+  if cam > 1.0e-12 then return nx, ny end
+  if nx < 0.0 then return -nx, -ny end
+  return nx, ny
+end
+
+--- Side test for a span A-B against figure position (`px`, `py`) using camera direction V = (1, 1):
+-- returns `-1` if the span stands in front of the figure, `+1` if behind, or `0` on a tie
+-- (collinear figure or edge-on span `dx == dy`). Invariant to swapping endpoints A and B.
+function in_front_span(ax: float, ay: float, bx: float, by: float, px: float, py: float): integer
+  const dx, dy = bx - ax, by - ay
+  const prod = (dx * (py - ay) - dy * (px - ax)) * (dx - dy)
+  if prod < -1.0e-12 then return -1 end
+  if prod > 1.0e-12 then return 1 end
+  return 0
+end
+
+--- Grid-midpoint bevel span `(ax, ay, bx, by)` around (`x`, `y`) for `WALL_NE` (12),
+-- `WALL_NW` (13), `WALL_SE` (14), `WALL_SW` (15):
+-- N=(x, y-0.5), E=(x+0.5, y), S=(x, y+0.5), W=(x-0.5, y);
+-- NE: N->E, NW: W->N, SE: E->S, SW: S->W.
+function bevel_span(kind: integer, x: float, y: float): (float, float, float, float)
+  if kind == 12 then return x, y - 0.5, x + 0.5, y end
+  if kind == 13 then return x - 0.5, y, x, y - 0.5 end
+  if kind == 14 then return x + 0.5, y, x, y + 0.5 end
+  return x, y + 0.5, x - 0.5, y
+end
+
+-- Segment splitting (for 2D visibility polygons) ----------------------------------------------
+
+local function push4(a: {float}, x1: float, y1: float, x2: float, y2: float)
+  const n = #a
+  a[n + 1] = x1
+  a[n + 2] = y1
+  a[n + 3] = x2
+  a[n + 4] = y2
+end
+
+local function quantize(v: float): integer
+  return math.tointeger(math.floor(v * 1.0e7 + 0.5)) or 0
+end
+
+local function cell_box(cols: integer, rows: integer, x0: float, y0: float, x1: float, y1: float): (integer, integer,
+                                                                                                    integer, integer)
+  const e = 1.0e-6
+  const cx0 = imax(0, imin(cols - 1, math.tointeger(math.floor(x0 + 0.5 - e)) or 0))
+  const cx1 = imax(0, imin(cols - 1, math.tointeger(math.floor(x1 + 0.5 + e)) or 0))
+  const cy0 = imax(0, imin(rows - 1, math.tointeger(math.floor(y0 + 0.5 - e)) or 0))
+  const cy1 = imax(0, imin(rows - 1, math.tointeger(math.floor(y1 + 0.5 + e)) or 0))
+  return cx0, cy0, cx1, cy1
+end
+
+-- Where along segment i (0 .. 1) segment j meets it, stored in `ts` after its first `n` values
+-- (returns the new count): where they cross, where an end of j lies inside i, and the ends of j
+-- where the two overlap on one line.
+local function split_points(s: const? {float}, i: integer, j: integer, ts: {float}, n: integer): integer
+  const ax, ay, bx, by = s[i], s[i + 1], s[i + 2], s[i + 3]
+  const cx, cy, dx, dy = s[j], s[j + 1], s[j + 2], s[j + 3]
+  const rx, ry = bx - ax, by - ay
+  const qx, qy = dx - cx, dy - cy
+  const rr = rx * rx + ry * ry
+  const denom = rx * qy - ry * qx
+  const scale = math.sqrt(rr * (qx * qx + qy * qy))
+  if math.abs(denom) <= 1.0e-12 * scale then
+    const cross = (cx - ax) * ry - (cy - ay) * rx
+    if math.abs(cross) > 1.0e-9 * math.sqrt(rr) then return n end
+    local m = n
+    for k = 0, 1 do
+      const px, py = (k == 0) and cx or dx, (k == 0) and cy or dy
+      const t = ((px - ax) * rx + (py - ay) * ry) / rr
+      if t > SPLIT_EPSILON and t < 1.0 - SPLIT_EPSILON then
+        m = m + 1
+        ts[m] = t
+      end
+    end
+    return m
+  end
+  const t = ((cx - ax) * qy - (cy - ay) * qx) / denom
+  const u = ((cx - ax) * ry - (cy - ay) * rx) / denom
+  if u >= -SPLIT_EPSILON and u <= 1.0 + SPLIT_EPSILON and t > SPLIT_EPSILON and t < 1.0 - SPLIT_EPSILON then
+    ts[n + 1] = t
+    return n + 1
+  end
+  return n
+end
+
+--- Splits segments `s` (x1, y1, x2, y2 quadruples) where they cross or touch each other, without
+-- zero-length pieces or repeats.
+function split_segments(cols: integer, rows: integer, s: {float}): {float}
+  const count = #s // 4
+  const cells = cols * rows
+  const long: {boolean} = {}
+  const first: {integer} = {}
+  for c = 1, cells + 1 do first[c] = 0 end
+  const fill: {integer} = {}
+  const items: {integer} = {}
+  for pass = 1, 2 do
+    for k = 0, count - 1 do
+      const i = 4 * k + 1
+      if pass == 1 then
+        const dx, dy = s[i + 2] - s[i], s[i + 3] - s[i + 1]
+        long[k + 1] = dx * dx + dy * dy > SPLIT_EPSILON * SPLIT_EPSILON
+      end
+      if long[k + 1] then
+        const x0, y0, x1, y1 = cell_box(cols, rows, math.min(s[i], s[i + 2]), math.min(s[i + 1], s[i + 3]),
+                                        math.max(s[i], s[i + 2]), math.max(s[i + 1], s[i + 3]))
+        for cy = y0, y1 do
+          for cx = x0, x1 do
+            const c = cy * cols + cx + 1
+            if pass == 1 then
+              first[c + 1] = first[c + 1] + 1
+            else
+              items[fill[c]] = i
+              fill[c] = fill[c] + 1
+            end
+          end
+        end
+      end
+    end
+    if pass == 1 then
+      first[1] = 1
+      for c = 1, cells do first[c + 1] = first[c + 1] + first[c] end
+      for c = 1, cells do fill[c] = first[c] end
+    end
+  end
+  const out: {float} = {}
+  const seen: {string: boolean} = {}
+  const ts: {float} = {}
+  const tried: {integer} = {}
+  for k = 1, count do tried[k] = 0 end
+  for k = 0, count - 1 do
+    if long[k + 1] then
+      const i = 4 * k + 1
+      const ax, ay, bx, by = s[i], s[i + 1], s[i + 2], s[i + 3]
+      const minx, maxx = math.min(ax, bx), math.max(ax, bx)
+      const miny, maxy = math.min(ay, by), math.max(ay, by)
+      ts[1] = 0.0
+      ts[2] = 1.0
+      local n = 2
+      const stamp = k + 1
+      tried[stamp] = stamp
+      const x0, y0, x1, y1 = cell_box(cols, rows, minx, miny, maxx, maxy)
+      for cy = y0, y1 do
+        for cx = x0, x1 do
+          const c = cy * cols + cx + 1
+          for slot = first[c], first[c + 1] - 1 do
+            const j = items[slot]
+            const other = (j - 1) // 4 + 1
+            if tried[other] ~= stamp then
+              tried[other] = stamp
+              if math.max(s[j], s[j + 2]) >= minx - SPLIT_EPSILON and math.min(s[j], s[j + 2]) <= maxx + SPLIT_EPSILON
+                 and math.max(s[j + 1], s[j + 3]) >= miny - SPLIT_EPSILON
+                 and math.min(s[j + 1], s[j + 3]) <= maxy + SPLIT_EPSILON then
+                n = split_points(s, i, j, ts, n)
+              end
+            end
+          end
+        end
+      end
+      for p = 2, n do
+        const v = ts[p]
+        local q = p
+        while q > 1 and ts[q - 1] > v do
+          ts[q] = ts[q - 1]
+          q = q - 1
+        end
+        ts[q] = v
+      end
+      const dx, dy = bx - ax, by - ay
+      for p = 1, n - 1 do
+        const t0, t1 = ts[p], ts[p + 1]
+        if t1 - t0 > SPLIT_EPSILON then
+          local px, py = ax + dx * t0, ay + dy * t0
+          local qx, qy = ax + dx * t1, ay + dy * t1
+          if t0 == 0.0 then px, py = ax, ay end
+          if t1 == 1.0 then qx, qy = bx, by end
+          local ix, iy = quantize(px), quantize(py)
+          local jx, jy = quantize(qx), quantize(qy)
+          if jx < ix or (jx == ix and jy < iy) then ix, iy, jx, jy = jx, jy, ix, iy end
+          const key = strings.pack("<i8i8i8i8", ix, iy, jx, jy)
+          if seen[key] ~= true then
+            seen[key] = true
+            push4(out, px, py, qx, qy)
+          end
+        end
+      end
+    end
+  end
+  return out
+end

@@ -36,6 +36,8 @@ record Template
   const color: integer
   --- Whether the current user may remove this template (false for read-only Regions).
   const owner: boolean
+  --- v2 support band name ("" on v1, Top, or read-only Regions).
+  const surface: string
 end
 
 --- A Token of the viewed Level (`TokenDocument`).
@@ -50,6 +52,8 @@ record Token
   const height: float
   --- `TokenDocument.elevation`, in grid distance units.
   const elevation: float
+  --- v2 support band name (`flags.foundry-isomap.surface` matching this Level), or "" when absent/stale.
+  const surface: string
   --- Degrees, 0 facing +y (down in Foundry's top view), clockwise.
   const rotation: float
   const lock_rotation: boolean
@@ -95,7 +99,15 @@ end
 --- The whole snapshot.
 record Snapshot
   const scene: string
+  --- The viewed Foundry Level id ("" when a Scene has no Levels).
+  const level_id: string
+  --- `Level.elevation.base`, in Scene grid distance units (0 when unset).
+  const level_base: float
   const is_gm: boolean
+  --- Whether the Foundry game is paused (`game.paused`).
+  const paused: boolean
+  --- Token id of the open authorized Token HUD, or "" when closed.
+  const hud_token_id: string
   --- `Scene.tokenVision`: sightlines apply.
   const token_vision: boolean
   --- `Scene.environment.darknessLevel`, 0 .. 1.
@@ -119,13 +131,16 @@ record Snapshot
   const unconstrained: boolean
   --- Whether the Scene remembers what tokens have explored (its fog exploration mode).
   const fog: boolean
-  --- The user's "wall cutaway" and "flickering lights" settings.
+  --- The user's "wall cutaway", "flickering lights", and "graphics quality" (0=low, 1=medium, 2=high) settings.
   const cutaway: boolean
   const flicker: boolean
+  const quality: integer
   --- Packed unsigned 32-bit `0xRRGGBBAA` color of the current Foundry user (for live previews).
   const user_color: integer
-  --- Door states the Scene overrides, by door id.
+  --- Door states the Scene overrides, by door id (flat on v1, Level-scoped on v2).
   const doors: {string: string}
+  --- Effective Level-scoped v2 feature overrides (absent = authored default, true/false = override).
+  const features: {string: boolean}
   --- Level-scoped spell area templates (module flags + visible read-only V14 Regions).
   const templates: const {Template}
   const tokens: {Token}
@@ -134,10 +149,11 @@ end
 --- An empty Scene, before the first snapshot.
 function empty(): Snapshot
   const templates: {Template} = {}
-  return Snapshot { scene = "", is_gm = false, token_vision = true, darkness = 0.0, global_light = false,
+  return Snapshot { scene = "", level_id = "", level_base = 0.0, is_gm = false, paused = false, hud_token_id = "",
+                    token_vision = true, darkness = 0.0, global_light = false,
                     grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, diagonal_rule = 0,
                     origin_x = 0.0, origin_y = 0.0, tool = "select", unconstrained = false, fog = false,
-                    cutaway = true, flicker = true, user_color = DEFAULT_COLOR, doors = {},
+                    cutaway = true, flicker = true, quality = 1, user_color = DEFAULT_COLOR, doors = {}, features = {},
                     templates = templates as const {Template}, tokens = {} }
 end
 
@@ -185,7 +201,7 @@ local function templates_of(raw: value): const {Template}
           id = text_or(t["id"], ""), kind = kind, x = number_or(t["x"], 0.0), y = number_or(t["y"], 0.0),
           distance = distance, angle = number_or(t["angle"], 0.0), width = number_or(t["width"], 0.0),
           rotation = number_or(t["rotation"], 0.0), color = whole_or(t["color"], DEFAULT_COLOR) & 0xffffffff,
-          owner = flag_or(t["owner"], false) }
+          owner = flag_or(t["owner"], false), surface = text_or(t["surface"], "") }
       end
     end
   end
@@ -202,7 +218,8 @@ local function token_of(t: {string: value}): Token
   return Token {
     id = text_or(t["id"], ""), name = text_or(t["name"], ""), x = x, y = y,
     width = number_or(t["width"], 1.0), height = number_or(t["height"], 1.0), elevation = number_or(t["elevation"], 0.0),
-    rotation = number_or(t["rotation"], 0.0), lock_rotation = flag_or(t["lockRotation"], false),
+    surface = text_or(t["surface"], ""), rotation = number_or(t["rotation"], 0.0),
+    lock_rotation = flag_or(t["lockRotation"], false),
     hidden = flag_or(t["hidden"], false), disposition = jsonutil.whole_or(t["disposition"], 0),
     sheet = text_or(t["sheet"], ""), effects = effects_of(t["effects"]), statuses = statuses_of(t["statuses"]),
     dead = flag_or(t["dead"], false), semi_ghost = flag_or(t["semiGhost"], false), movement_action = action,
@@ -224,6 +241,14 @@ function parse(source: string): Snapshot
   for id, state in iteration.pairs(jsonutil.object_or_empty(doc["doors"])) do
     if state ~= nil and state is string then doors[id] = state as string end
   end
+  const features: {string: boolean} = {}
+  for id, active in iteration.pairs(jsonutil.object_or_empty(doc["features"])) do
+    if active == true then
+      features[id] = true
+    elseif active == false then
+      features[id] = false
+    end
+  end
   const tokens: {Token} = {}
   const list = jsonutil.list_or_empty(doc["tokens"])
   for i = 1, #list do
@@ -234,7 +259,11 @@ function parse(source: string): Snapshot
   if size < 1.0 then size = 100.0 end
   local distance = number_or(grid["distance"], 5.0)
   if distance <= 0.0 then distance = 1.0 end
-  return Snapshot { scene = text_or(doc["scene"], ""), is_gm = flag_or(doc["isGM"], false),
+  local quality = jsonutil.whole_or(doc["quality"], 1)
+  if quality < 0 or quality > 2 then quality = 1 end
+  return Snapshot { scene = text_or(doc["scene"], ""), level_id = text_or(doc["levelId"], ""),
+                    level_base = number_or(doc["levelBase"], 0.0), is_gm = flag_or(doc["isGM"], false),
+                    paused = flag_or(doc["paused"], false), hud_token_id = text_or(doc["hudTokenId"], ""),
                     token_vision = flag_or(doc["tokenVision"], true), darkness = number_or(doc["darkness"], 0.0),
                     global_light = flag_or(doc["globalLight"], false), grid_size = size, grid_distance = distance,
                     grid_units = text_or(grid["units"], ""), diagonals = flag_or(grid["diagonals"], true),
@@ -242,8 +271,8 @@ function parse(source: string): Snapshot
                     origin_x = number_or(doc["originX"], 0.0), origin_y = number_or(doc["originY"], 0.0),
                     tool = text_or(doc["tool"], "select"), unconstrained = flag_or(doc["unconstrained"], false),
                     fog = flag_or(doc["fog"], false), cutaway = flag_or(doc["cutaway"], true),
-                    flicker = flag_or(doc["flicker"], true),
+                    flicker = flag_or(doc["flicker"], true), quality = quality,
                     user_color = jsonutil.whole_or(doc["userColor"], DEFAULT_COLOR) & 0xffffffff,
-                    doors = doors, templates = templates_of(doc["templates"]), tokens = tokens }
+                    doors = doors, features = features, templates = templates_of(doc["templates"]), tokens = tokens }
 end
 

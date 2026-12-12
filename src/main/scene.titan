@@ -5,7 +5,7 @@ local function distinct_lifts(map: model.Map): {float}
   const lifts: {float} = {}
   for i = 1, #map.flats do
     const lift = map.flats[i].lift
-    if lift > 0.0 then
+    if lift ~= 0.0 then
       local seen = false
       for k = 1, #lifts do
         if lifts[k] == lift then
@@ -20,28 +20,42 @@ local function distinct_lifts(map: model.Map): {float}
 end
 
 local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map: model.Map, packed: atlas.Layout,
-                        pawns: integer, ring: integer, still: boolean, start_view: string): View
+                        pawns: integer, ring: integer, atlas_limit: integer, store: cache.Store,
+                        still: boolean, start_view: string): View
   return View {
-    window = window, host = host, view = vp, map = map, floor_lifts = distinct_lifts(map), layout = packed,
-    pawns = pawns, ring = ring,
-    light = lighting.Lighting(), memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
+    window = window, host = host, view = vp, map = map, floor_lifts = distinct_lifts(map), lift_bounds_rev = -1,
+    lift_lo = 0.0, lift_hi = 0.0, layout = packed, pawns = pawns, ring = ring, atlas_limit = atlas_limit,
+    store = store, closed = false,
+    light = lighting.Lighting(), quality = lighting.quality(1), flame_time = 0.0, flame_frozen = false,
+    seen_grid = {}, seen_cell_stamp = {}, seen_stamp = 0, seen_lrev = -1, seen_llrev = -1, seen_mrev = -1,
+    seen_srev = -1, seen_mode = -1, seen_global = false, seen_fog = false,
+    memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
     memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_loaded = false, still = still,
     start_view = start_view, scene = nil, snap = state.empty(), stale = true, needs_redraw = false,
     nudge_x = 0, nudge_y = 0, rotate_steps = 0, page_mods = 0, release_mods = -1, cancel_pending = false,
-    ignore_left = false,
-    clipboard_cmd = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0, actors = {}, sheet_cache = {},
-    icon_cache = {}, blood_layouts = {}, texts = {}, cam_x = 0.0, cam_y = 0.0, zoom = 1.0, zoom_target = 1.0,
-    anchor_x = 0.0, anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0, pan_vx = 0.0, pan_vy = 0.0, width = 0.0,
-    height = 0.0, scale = 1.0, fitted = false, gesture = IDLE, button = 0, press_x = 0.0, press_y = 0.0,
-    last_x = 0.0, last_y = 0.0, press_token = "", press_tally = "", press_template = "", last_click_token = "",
-    last_click_time = -10.0, path = {}, path_ok = false, path_teleport = false, path_distance = 0.0,
-    path_label = "", label_key = "", plan_key = "", tpl_cone_angle = 53.13, tpl_line_width = 1.0,
-    tpl_active = false, tpl_kind = "", tpl_x = 0.0, tpl_y = 0.0, tpl_distance = 0.0, tpl_angle = 53.13,
-    tpl_width = 1.0, tpl_rotation = 0.0, tpl_label = "", hover_x = -1, hover_y = -1, hover_token = "",
-    hover_door = "", hover_tally = "", hover_template = "", tally_pills = {}, template_pills = {},
-    mode = renderer.MODE_FULL, viewers = 0, owned_count = 0, controlled_count = 0, figures = {},
-    figure_ids = {}, time = 0.0, ambient_time = 0.0, animating = false, ambient_wakeup = 0.0,
-    pointer_inside = true, report = new_report() }
+    ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
+    last_surface_json = "", last_hud_key = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0,
+    actors = {}, sheet_cache = {}, sheet_by_key = {}, sheet_flights = {}, sheet_tasks = {},
+    next_sheet_task_id = 0, sheet_preload_timed_out = false, initial_sheet_pending = 0,
+    first_frame_recorded = false, first_frame_sheet_count = 0, first_frame_pending_pawns = 0,
+    last_frame_sheet_count = 0, last_frame_pending_pawns = 0,
+    icon_cache = {}, blood_layouts = {}, texts = {}, cam_x = 0.0, cam_y = 0.0,
+    zoom = 1.0, zoom_target = 1.0, anchor_x = 0.0, anchor_y = 0.0, anchor_px = 0.0, anchor_py = 0.0,
+    pan_vx = 0.0, pan_vy = 0.0, pan_time = 0.0, width = 0.0, height = 0.0, scale = 1.0, fitted = false, gesture = IDLE,
+    button = 0, press_x = 0.0, press_y = 0.0, last_x = 0.0, last_y = 0.0, press_token = "", press_tally = "",
+    press_template = "", press_band = 1, press_lift = 0.0, last_click_token = "", last_click_time = -10.0,
+    path = {}, path_bands = {}, path_lifts = {}, path_target_band = 1, path_offset_lift = 0.0, path_ok = false,
+    path_teleport = false, path_distance = 0.0, path_label = "", path_gen = 0, measure_gen = -1,
+    measure_grid_size = 0.0, measure_grid_dist = 0.0, measure_grid_units = "", measure_origin_x = 0.0,
+    measure_origin_y = 0.0, measure_diag_rule = -1, label_key = "", plan_key = "",
+    tpl_known_x = {}, tpl_known_y = {}, tpl_known_b = {}, tpl_known_l = {}, tpl_stroke_segs = {},
+    tpl_cone_angle = 53.13, tpl_line_width = 1.0, tpl_active = false, tpl_kind = "", tpl_surface = "",
+    tpl_x = 0.0, tpl_y = 0.0, tpl_distance = 0.0, tpl_angle = 53.13, tpl_width = 1.0, tpl_rotation = 0.0,
+    tpl_label = "", hover_x = -1, hover_y = -1, hover_lift = 0.0, hover_token = "", hover_door = "",
+    hover_tally = "", hover_template = "", tally_pills = {}, template_pills = {},
+    sat_cx = {}, sat_cy = {}, sat_lx = {}, sat_rx = {}, mode = renderer.MODE_FULL,
+    viewers = 0, viewer_bands = {}, owned_count = 0, controlled_count = 0, figures = {}, figure_ids = {}, time = 0.0,
+    ambient_time = 0.0, animating = false, ambient_wakeup = 0.0, pointer_inside = true, report = new_report() }
 end
 
 local function decode_template_config(payload: string): {string: value}?
@@ -50,6 +64,30 @@ local function decode_template_config(payload: string): {string: value}?
   return nil
 catch
   return nil
+end
+
+local function decode_drop_request(payload: string): DropRequest?
+  const doc = jsonutil.decode(payload, "isomap.main", "drop")
+  if doc ~= nil and doc is {string: value} then
+    const obj = doc as {string: value}
+    const req = jsonutil.whole_or(obj["request"], 0)
+    const x = jsonutil.number_or(obj["x"], -1.0)
+    const y = jsonutil.number_or(obj["y"], -1.0)
+    if req > 0 and geometry.is_finite(x) and geometry.is_finite(y) then
+      return DropRequest { request = req, x = x, y = y }
+    end
+  end
+  return nil
+catch
+  return nil
+end
+
+-- Clears stale overlay pill hitboxes whenever visibility, plane, or map support state changes.
+local function View:invalidate_pills()
+  const tp = self.template_pills
+  for i = #tp, 1, -1 do tp[i] = nil end
+  const mp = self.tally_pills
+  for i = #mp, 1, -1 do mp[i] = nil end
 end
 
 -- What the page says between frames (see `watch` in bridge.d.ts).
@@ -66,10 +104,14 @@ local function View:on_event(name: string, payload: string)
       self.memory_sent = self.memory_saved
     elseif payload == "load" then
       self:take_stored()
+      self.seen_lrev = -1
+      self:invalidate_pills()
     elseif payload == "reset" then
       self.memory:clear()
       self.memory_saved, self.memory_sent = self.memory.revision, self.memory.revision
       self.fog_loaded = true
+      self.seen_lrev = -1
+      self:invalidate_pills()
       self.needs_redraw = true
     end
   elseif name == "pointer" then
@@ -77,7 +119,7 @@ local function View:on_event(name: string, payload: string)
   elseif name == "view" then
     -- Back to the whole map.
     self.fitted = false
-    self.pan_vx, self.pan_vy = 0.0, 0.0
+    self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
   elseif name == "nudge" then
     const comma? = strings.find(payload, ",", 1, true)
     if comma ~= nil then
@@ -97,6 +139,30 @@ local function View:on_event(name: string, payload: string)
     self.cancel_pending = true
   elseif name == "clipboard" then
     if payload == "cut" or payload == "paste" then self.clipboard_cmd = payload end
+  elseif name == "surface" then
+    if self.map.version >= 2 and self.map:has_active_decks() then
+      if payload == "" then
+        if self.view_plane ~= 0 then
+          self.view_plane = 0
+          self:invalidate_pills()
+          self.needs_redraw = true
+          self.plan_key = ""
+        end
+      else
+        const b = self.map:band_of(payload)
+        if b >= 1 and b <= self.map.band_count and self.view_plane ~= b then
+          self.view_plane = b
+          self:invalidate_pills()
+          self.needs_redraw = true
+          self.plan_key = ""
+        end
+      end
+    end
+  elseif name == "traverse" then
+    if payload ~= "" then self.traverse_cmd = payload end
+  elseif name == "drop" then
+    const drop? = decode_drop_request(payload)
+    if drop ~= nil then self.pending_drops[#self.pending_drops + 1] = drop end
   elseif name == "templateConfig" then
     const cfg? = decode_template_config(payload)
     if cfg ~= nil then
@@ -170,19 +236,98 @@ local function View:teleport_duration(t: state.Token): float
   return TELEPORT_FALLBACK_DUR
 end
 
--- Takes a new snapshot: door states, movement rules, icons/sheets, and where every token is going.
+-- Whether `band` (`0` = Top, `1..band_count`) is allowed in the client-local View surface selector.
+-- In `MODE_SIGHT` for non-GM clients, only bands occupied by or directly linked to a controlled,
+-- located, seeing token are offered (never allows an unauthorized peek under opaque decks).
+local function View:band_allowed_in_view(band: integer): boolean
+  const m = self.map
+  if m.version < 2 or not m:has_active_decks() or self.mode == renderer.MODE_BLANK then
+    return band == 0
+  end
+  if band == 0 then return true end
+  if band < 1 or band > m.band_count or not m:band_active(band) then return false end
+  if self.mode == renderer.MODE_FULL or self.snap.is_gm then return true end
+  const tokens = self.snap.tokens
+  for i = 1, #tokens do
+    const t = tokens[i]
+    if t.controlled and t.located and t.sees then
+      const a? = self.actors[t.id]
+      if a ~= nil then
+        if a.tband == band then return true end
+        const links = m:same_cell_link_bands(a.tx, a.ty, a.tband, t.width, t.height, self:move_mode(t, false))
+        for k = 1, #links do
+          if links[k] == band then return true end
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- Effective view plane (`0` = Top/all, `1..band_count` = view through band), clamping away any
+-- plane that is inactive or unauthorized in the current mode.
+local function View:effective_plane(): integer
+  if self.view_plane == 0 then return 0 end
+  if self:band_allowed_in_view(self.view_plane) then return self.view_plane end
+  return 0
+end
+
+-- Resolves token `t`'s authoritative support `(band, support_lift, unsupported)` on v2 maps.
+-- On v1 always returns `(1, 0.0, false)`. On vanished pinned support with no lower support, stays
+-- on its prior band/lift and reports `unsupported = true` (never auto-teleports).
+local function View:resolve_token_support(t: state.Token, gx: float, gy: float, prev_band: integer,
+                                          prev_lift: float): (integer, float, boolean)
+  const m = self.map
+  if m.version < 2 then return 1, 0.0, false end
+  const ax, ay, _, _ = model.anchor_of(t.width, t.height, gx, gy)
+  const req_band = (t.surface ~= "") and m:band_of(t.surface) or 0
+  const surf? = m:resolve_surface(ax, ay, req_band, t.movement_action == "swim")
+  if surf ~= nil then return surf.band, surf.lift, false end
+  local fb_band = prev_band
+  if fb_band < 1 or fb_band > m.band_count then
+    fb_band = (req_band >= 1 and req_band <= m.band_count) and req_band or 1
+  end
+  return fb_band, prev_lift, true
+end
+
+-- Takes a new snapshot: door & feature state, movement rules, icons/sheets, and token destinations.
 local function View:refresh()
   self.stale = false
   const old_scene = self.snap.scene
+  const old_level = self.snap.level_id
   const old_tool = self.snap.tool
+  const old_flicker = self.snap.flicker
+  const old_fog = self.snap.fog
+  const old_global = self.snap.global_light
   const snap = state.parse(bridge.snapshot())
   self.snap = snap
-  if snap.scene ~= old_scene then
+  const next_q = lighting.quality(snap.quality)
+  if next_q.index ~= self.quality.index then
+    self.quality = next_q
+    self.needs_redraw = true
+  end
+  if snap.scene ~= old_scene or snap.level_id ~= old_level then
     for i = #self.cut_tokens, 1, -1 do self.cut_tokens[i] = nil end
+    for i = #self.pending_drops, 1, -1 do
+      bridge.resolve_drop(self.pending_drops[i].request, 0.0, 0.0, "", false)
+      self.pending_drops[i] = nil
+    end
     self.release_mods = -1
+    self.view_plane = 0
+    self.traverse_cmd = ""
+    self.last_surface_json = ""
+    self.last_hud_key = ""
+    self.seen_lrev = -1
+    self:invalidate_pills()
     self:clear_path()
     self:clear_template_preview()
   end
+  if snap.fog ~= old_fog or snap.global_light ~= old_global then
+    self.seen_lrev = -1
+    self:invalidate_pills()
+    self.needs_redraw = true
+  end
+  if snap.flicker ~= old_flicker then self.needs_redraw = true end
   if snap.tool ~= old_tool then
     self:clear_path()
     self:clear_template_preview()
@@ -197,10 +342,18 @@ local function View:refresh()
   const map = self.map
   map:set_diagonals(snap.diagonals)
   map:set_diagonal_rule(snap.diagonal_rule)
-  for i = 1, #map.doors do
-    const d = map.doors[i]
-    map:set_door(d.id, snap.doors[d.id] or d.initial)
+  -- Apply authoritative door and feature overrides ONCE before actor, sight, or hover work.
+  if map:apply_state(snap.doors, snap.features) then
+    self:invalidate_pills()
+    self.needs_redraw = true
+    self.plan_key = ""
   end
+  if self.view_plane ~= 0 and not map:band_active(self.view_plane) then
+    self.view_plane = 0
+    self:invalidate_pills()
+    self.needs_redraw = true
+  end
+
   const present: {string: boolean} = {}
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
@@ -209,6 +362,19 @@ local function View:refresh()
     const dx, dy = direction_of(t.rotation)
     const a? = self.actors[t.id]
     if a ~= nil then
+      const dest_band, dest_lift, unsupported = self:resolve_token_support(t, gx, gy, a.tband, a.tlift)
+      if unsupported then
+        if t.owner or snap.is_gm then
+          const wkey = strings.format("%g,%g,%s,%d", gx, gy, t.surface, map.support_revision)
+          if a.warned_unsupported ~= wkey then
+            a.warned_unsupported = wkey
+            const label_name = (t.name ~= "") and t.name or t.id
+            self:notify("warn", self:text("Surface.Unsupported", json.encode({ ["token"] = label_name } as {string: value})))
+          end
+        end
+      else
+        a.warned_unsupported = ""
+      end
       -- Dead bloodsplat transition: live alive -> dead animates once; dead -> alive restores.
       if t.dead and not a.dead_was then
         a.dead_was = true
@@ -226,20 +392,24 @@ local function View:refresh()
         and math.abs(t.move_x - t.x) < 1.0e-3 and math.abs(t.move_y - t.y) < 1.0e-3
       if t.move_id ~= "" then a.last_move_id = t.move_id end
 
-      if a.tx ~= gx or a.ty ~= gy then
+      if a.tx ~= gx or a.ty ~= gy or a.tband ~= dest_band then
         if committed_tp then
           const dur = self:teleport_duration(t)
           if a.tp_phase == 1 then
             -- Already departing: retarget destination cleanly without restarting vanish.
-            a.tx, a.ty = gx, gy
+            a.tx, a.ty, a.tband, a.tlift = gx, gy, dest_band, dest_lift
             a.tp_dur = dur
           else
-            -- Idle, mid-walk, or arriving at prior target: cancel walk and depart from current (x, y).
+            -- Idle, mid-walk, or arriving at prior target: cancel walk and depart from current visual state.
             a.moving = false
             a.route = {}
+            a.route_bands = {}
+            a.route_lifts = {}
             a.route_at = 1
             a.walked = 0.0
-            a.tx, a.ty = gx, gy
+            a.tp_from_band = a.band
+            a.tp_from_lift = a.lift
+            a.tx, a.ty, a.tband, a.tlift = gx, gy, dest_band, dest_lift
             a.tp_phase = 1
             a.tp_time = 0.0
             a.tp_dur = dur
@@ -249,30 +419,50 @@ local function View:refresh()
           end
           a.last_rotation = t.rotation
         else
-          -- Walk or external move: if mid-teleport, snap to prior committed target then walk.
+          -- Walk, vertical transfer, or external move: if mid-teleport, snap to prior committed target first.
           if a.tp_phase ~= 0 then
-            a.x, a.y = a.tx, a.ty
+            a.x, a.y, a.band, a.lift = a.tx, a.ty, a.tband, a.tlift
             a.tp_phase = 0
             a.tp_time = 0.0
           end
-          self:walk(a, t, gx, gy)
+          self:walk(a, t, gx, gy, dest_band, dest_lift)
           a.last_rotation = t.rotation
         end
-      elseif not a.moving and math.abs(t.rotation - a.last_rotation) > 1.0e-3 then
-        -- Explicit rotation change from Foundry (Ctrl+Left/Right, wheel, external update).
-        a.facing = pawn.facing_of(dx, dy)
-        a.last_rotation = t.rotation
+      else
+        if a.tlift ~= dest_lift then
+          a.tlift = dest_lift
+          if not a.moving and a.tp_phase == 0 then a.lift = dest_lift end
+          self.needs_redraw = true
+        end
+        if not a.moving and math.abs(t.rotation - a.last_rotation) > 1.0e-3 then
+          -- Explicit rotation change from Foundry (Ctrl+Left/Right, wheel, external update).
+          a.facing = pawn.facing_of(dx, dy)
+          a.last_rotation = t.rotation
+        end
       end
     else
       -- Initial sight of token: already-dead tokens start settled on final resting pool frame.
+      const init_band, init_lift, init_unsupported = self:resolve_token_support(t, gx, gy, 1, 0.0)
+      local init_warn = ""
+      if init_unsupported and (t.owner or snap.is_gm) then
+        init_warn = strings.format("%g,%g,%s,%d", gx, gy, t.surface, map.support_revision)
+        const label_name = (t.name ~= "") and t.name or t.id
+        self:notify("warn", self:text("Surface.Unsupported", json.encode({ ["token"] = label_name } as {string: value})))
+      end
       self.actors[t.id] = Actor {
-        id = t.id, x = gx, y = gy, tx = gx, ty = gy, route = {}, route_at = 1, moving = false,
-        facing = pawn.facing_of(dx, dy), last_rotation = t.rotation, walked = 0.0, move_anim = "run",
-        last_move_id = t.move_id, tp_phase = 0, tp_time = 0.0, tp_dur = TELEPORT_FALLBACK_DUR,
+        id = t.id, x = gx, y = gy, tx = gx, ty = gy, band = init_band, tband = init_band,
+        lift = init_lift, tlift = init_lift, route = {}, route_bands = {}, route_lifts = {}, route_at = 1,
+        seg_sx = gx, seg_sy = gy, seg_sband = init_band, seg_slift = init_lift, seg_prog = 0.0,
+        moving = false, facing = pawn.facing_of(dx, dy), last_rotation = t.rotation, walked = 0.0,
+        move_anim = "run", last_move_id = t.move_id, tp_phase = 0, tp_time = 0.0,
+        tp_dur = TELEPORT_FALLBACK_DUR, tp_from_band = init_band, tp_from_lift = init_lift,
         dead_was = t.dead, dead_t = t.dead and bloodsplat.DURATION or 0.0, dead_settled = t.dead,
-        idle_anim = "", idle_sheet = "", idle_start = self.ambient_time }
+        idle_anim = "", idle_sheet = "", idle_start = self.ambient_time, warned_unsupported = init_warn }
     end
-    if t.sheet ~= "" and self.sheet_cache[t.sheet] == nil then self:load_sheet(t.sheet, t.name) end
+
+    if t.sheet ~= "" and (snap.is_gm or not t.hidden or t.owner) and self.sheet_cache[t.sheet] == nil then
+      self:load_sheet(t.sheet)
+    end
     const effects = t.effects
     for k = 1, #effects do
       const img_url = effects[k].img
@@ -298,6 +488,10 @@ local function View:refresh()
     if not valid_cut then self:clear_cut() end
   end
 
+  if self.hover_door ~= "" then
+    const hd? = self:door(self.hover_door)
+    if hd == nil or not self:door_eligible(hd) then self.hover_door = "" end
+  end
   if self.press_token ~= "" and present[self.press_token] ~= true then
     self.press_token = ""
     if self.gesture == DRAGGING_TOKEN then self.gesture = IDLE end
@@ -315,62 +509,470 @@ local function View:refresh()
   end
 end
 
--- Sends actor `a` (token `t`) walking to ground point (gx, gy) under the unified movement policy
--- (no arbitrary path-length wall-crossing fallback). Only the drawing walks.
-local function View:walk(a: Actor, t: state.Token, gx: float, gy: float)
-  a.tx, a.ty = gx, gy
+-- Sends actor `a` (token `t`) walking/climbing to `(gx, gy, dest_band, dest_lift)` under the
+-- unified surface movement policy. On v2, a missing route for an external reposition snaps
+-- directly to the authoritative destination instead of animating through a closed wall.
+local function View:walk(a: Actor, t: state.Token, gx: float, gy: float, dest_band: integer, dest_lift: float)
+  a.tx, a.ty, a.tband, a.tlift = gx, gy, dest_band, dest_lift
   const mode = self:move_mode(t, false)
-  const found? = self.map:route_token(a.x, a.y, gx, gy, t.width, t.height, mode)
-  local route: {float} = {}
-  if found ~= nil and #found >= 2 then
-    route = found
-  else
-    route[1], route[2] = gx, gy
+  const found? = self.map:route_surface(a.x, a.y, a.band, gx, gy, dest_band, t.width, t.height, mode,
+                                        t.movement_action == "swim")
+  if found ~= nil then
+    if #found.xy >= 2 then
+      a.route = found.xy
+      a.route_bands = found.bands
+      a.route_lifts = found.lifts
+      a.route_at = 1
+      a.seg_sx, a.seg_sy, a.seg_sband, a.seg_slift = a.x, a.y, a.band, a.lift
+      a.seg_prog = 0.0
+      a.moving = true
+      a.walked = 0.0
+      a.move_anim = t.movement_action
+      return
+    end
+    a.x, a.y, a.band, a.lift = gx, gy, dest_band, dest_lift
+    a.route = {}
+    a.route_bands = {}
+    a.route_lifts = {}
+    a.route_at = 1
+    a.moving = false
+    a.walked = 0.0
+    self.needs_redraw = true
+    return
   end
-  a.route = route
+  if self.map.version >= 2 then
+    -- V2: snap external blocked moves cleanly without ever animating through a closed wall.
+    a.x, a.y, a.band, a.lift = gx, gy, dest_band, dest_lift
+    a.route = {}
+    a.route_bands = {}
+    a.route_lifts = {}
+    a.route_at = 1
+    a.moving = false
+    a.walked = 0.0
+    self.needs_redraw = true
+    return
+  end
+  a.route = { gx, gy }
+  a.route_bands = { dest_band }
+  a.route_lifts = { dest_lift }
   a.route_at = 1
+  a.seg_sx, a.seg_sy, a.seg_sband, a.seg_slift = a.x, a.y, a.band, a.lift
+  a.seg_prog = 0.0
   a.moving = true
   a.walked = 0.0
   a.move_anim = t.movement_action
 end
 
--- Decodes a fetched spritesheet: its layout (optionally rescaled to `target_tile_w`) and atlas.
-local function decode_sheet(bytes: string, limit: integer, target_tile_w: float): (sheets.Sheet, atlas.Layout)
-  const s = sheets.Sheet(png.decode(bytes))
-  return s, s:pack(target_tile_w, limit)
+local const BLOOD_TIER_W: const {integer} = { 96, 144, 192 }
+local const BLOOD_TIER_H: const {integer} = { 48, 72, 96 }
+
+local function validate_blood_layout(layout: atlas.Layout, tier: integer, limit: integer): boolean
+  if tier < 1 or tier > bloodsplat.TIERS then return false end
+  if layout.level_count ~= atlas.MIN_LEVELS or layout.width > limit or layout.height > limit then return false end
+  const total = bloodsplat.VARIANTS * bloodsplat.FRAMES
+  if layout:slot_count() ~= total then return false end
+  const ew, eh = BLOOD_TIER_W[tier], BLOOD_TIER_H[tier]
+  const eax, eay = ew * 0.5, eh * 0.5
+  for i = 1, total do
+    const _, _, sw, sh, sax, say, _ = layout:slot_at(i)
+    if sw ~= ew or sh ~= eh or math.abs(sax - eax) > 1.0e-6 or math.abs(say - eay) > 1.0e-6 then
+      return false
+    end
+  end
+  return true
 end
 
--- Fetches and decodes spritesheet `url` (of token `name`) in its own Task; tokens show a pawn
--- meanwhile, and for good when it cannot be used.
-local function View:load_sheet(url: string, name: string)
-  const entry = SheetEntry { sheet = nil, layout = nil, failed = false }
-  self.sheet_cache[url] = entry
-  const ui = self.window:ui()
-  local limit = 8192
-  const dev? = self.host:device()
-  if dev ~= nil then limit = math.min(limit, dev:limits().max_texture_size) end
-  const target_tile_w = self.map.half_w * 2.0
-  async.run(function (): boolean
-    do
-      const s, l = decode_sheet(fetch(url), limit, target_tile_w)
-      entry.layout = l
-      entry.sheet = s
-      if s.clamped then
-        self:notify("warn", self:text("SheetRescaleClamped", json.encode({ ["token"] = name } as {string: value})))
-      end
-    catch
-      entry.failed = true
-      self:sheet_failed(name, error)
+-- Hydrates already-stored bloodsplat tier `tier` from OPFS outside any CUI/GPU frame. When
+-- `required` is true (an initially dead token needs this tier), generates on miss and enqueues
+-- persistence; otherwise loads only if already present (zero phantom misses, zero unused CPU/VRAM).
+local function View:preload_blood_tier(tier: integer, required: boolean)
+  if self.blood_layouts[tier] ~= nil then return end
+  const limit = self.atlas_limit
+  const k = cache.key(cache.KIND_BLOOD, "", 0.0, limit, tier)
+  if not required and not self.store:has(cache.KIND_BLOOD, k) then return end
+  const cached? = self.store:get(cache.KIND_BLOOD, k, limit)
+  if cached ~= nil then
+    if atlascodec.decode_blood_meta(cached.meta) == tier and validate_blood_layout(cached.layout, tier, limit) then
+      self.blood_layouts[tier] = cached.layout
+      return
     end
-    -- (The Scene may have been left meanwhile.)
-    if not ui:is_closed() then ui:request_redraw() end
+    self.store:discard(cache.KIND_BLOOD, k)
+  end
+  if required then
+    const layout = bloodsplat.layout(tier, limit)
+    self.blood_layouts[tier] = layout
+    self.store:put(cache.KIND_BLOOD, k, cache.Entry { layout = layout, meta = atlascodec.encode_blood_meta(tier) })
+  end
+end
+
+-- Startup bloodsplat hydration (outside CUI/GPU): prioritizes tiers needed by initially dead
+-- tokens, then loads any other already-stored cached tiers into RAM with zero phantom misses.
+local function View:preload_blood(initial_snap: state.Snapshot)
+  if not self.store:is_persistent() then return end
+  const dead_need: {boolean} = { false, false, false }
+  const tokens = initial_snap.tokens
+  for i = 1, #tokens do
+    const t = tokens[i]
+    if t.dead then dead_need[bloodsplat.tier_of(t.width, t.height)] = true end
+  end
+  for tier = 1, bloodsplat.TIERS do
+    if dead_need[tier] then self:preload_blood_tier(tier, true) end
+  end
+  for tier = 1, bloodsplat.TIERS do
+    if not dead_need[tier] then self:preload_blood_tier(tier, false) end
+  end
+end
+
+local function cancel_sheet_tasks(v: View)
+  for _, task in iteration.pairs(v.sheet_tasks) do
+    task:cancel(async.CancellationReason.simple("stage closed"))
+  end
+end
+
+local function PreloadGate:wait()
+  if self.remaining <= 0 then return end
+  const cur = async.running()
+  const tok = async.ResumeToken("isomap.sheet.preload")
+  self.waiter = cur
+  self.token = tok
+  const detach = function ()
+    if self.waiter == cur then
+      self.waiter = nil
+      self.token = nil
+    end
+  end
+  defer detach()
+  if self.remaining <= 0 then return end
+  async.suspend(tok, detach)
+end
+
+local function PreloadGate:settle_one()
+  if self.remaining > 0 then self.remaining = self.remaining - 1 end
+  if self.remaining <= 0 then
+    const w?, t? = self.waiter, self.token
+    if w ~= nil and t ~= nil then
+      self.waiter = nil
+      self.token = nil
+      w:resume(t)
+    end
+  end
+end
+
+local function await_sheet_flight(flight: SheetDecodeFlight)
+  if flight.done then return end
+  const cur = async.running()
+  const tok = async.ResumeToken("isomap.sheet.flight")
+  const w = SheetWaiter { task = cur, token = tok, done = false }
+  flight.waiters[#flight.waiters + 1] = w
+  const detach = function ()
+    w.done = true
+    const ws = flight.waiters
+    for i = #ws, 1, -1 do
+      if ws[i] == w then
+        ws[i] = ws[#ws]
+        ws[#ws] = nil
+        break
+      end
+    end
+  end
+  defer detach()
+  if flight.done then return end
+  async.suspend(tok, detach)
+end
+
+local function finish_sheet_flight(flights: {string: SheetDecodeFlight}, hex: string, flight: SheetDecodeFlight)
+  if flights[hex] == flight then flights[hex] = nil end
+  flight.done = true
+  const ws = flight.waiters
+  for i = 1, #ws do
+    const w = ws[i]
+    if not w.done then
+      w.done = true
+      w.task:resume(w.token)
+    end
+  end
+  for i = #ws, 1, -1 do ws[i] = nil end
+end
+
+-- Fixed header bytes in `atlascodec.encode_sheet_meta` (`u16+u16+f64+u8+u32`).
+local const SHEET_META_HEADER_BYTES: integer = 17
+
+local function new_sheet_entry(): SheetEntry
+  return SheetEntry {
+    sheet = nil, layout = nil, failed = false, fail_reason = "",
+    fail_noticed = false, clamp_noticed = false,
+  }
+end
+
+-- Resolves raw PNG bytes into `(Sheet, Layout, put_key?)`, coalescing concurrent decodes and
+-- per-mount RAM reuse across distinct URLs sharing identical full content identity
+-- `(hash, fingerprint, source_len)` when persistent (without retaining raw PNG bytes).
+-- Returns `put_key ~= nil` ONLY on a cold persistent miss that should be persisted after install.
+local function View:resolve_sheet_bytes(raw_png: string, target_tile_w: float, limit: integer,
+                                        yield_ns: integer): (sheets.Sheet, atlas.Layout, cache.Key?)
+  if not self.store:is_persistent() then
+    const s, l = sheets.decode_pack(raw_png, target_tile_w, limit, yield_ns)
+    return s, l, nil
+  end
+  const k = cache.key(cache.KIND_SHEET, raw_png, target_tile_w, limit, 0)
+  const hex = k.hex
+  if hex == "" then
+    const s, l = sheets.decode_pack(raw_png, target_tile_w, limit, yield_ns)
+    return s, l, nil
+  end
+  const full_key = strings.format("%s:%016x:%d", hex, k.fingerprint, k.source_len)
+  const mem? = self.sheet_by_key[full_key]
+  if mem ~= nil then
+    const ms?, ml? = mem.sheet, mem.layout
+    if ms ~= nil and ml ~= nil then return ms, ml, nil end
+  end
+  const existing? = self.sheet_flights[full_key]
+  if existing ~= nil then
+    await_sheet_flight(existing)
+    async.checkpoint()
+    if existing.ok then
+      const es?, el? = existing.sheet, existing.layout
+      if es ~= nil and el ~= nil then return es, el, nil end
+    end
+    raise existing.err
+  end
+  const flight = SheetDecodeFlight {
+    done = false, ok = false, sheet = nil, layout = nil, err = "sheet decode aborted", waiters = {},
+  }
+  self.sheet_flights[full_key] = flight
+  defer finish_sheet_flight(self.sheet_flights, full_key, flight)
+  -- Persistent lookup (synchronous on hydrated /cache; silent discard + cold fallback if invalid).
+  const cached? = self.store:get(cache.KIND_SHEET, k, limit)
+  if cached ~= nil then
+    const meta? = atlascodec.decode_sheet_meta(cached.meta)
+    if meta ~= nil then
+      const restored? = sheets.restore_cached(meta.orig_w, meta.orig_h, meta.text, meta.effective_scale,
+                                              meta.rescaled, meta.clamped, cached.layout, target_tile_w, limit)
+      if restored ~= nil then
+        const cached_entry = new_sheet_entry()
+        cached_entry.sheet, cached_entry.layout = restored, cached.layout
+        self.sheet_by_key[full_key] = cached_entry
+        flight.ok, flight.sheet, flight.layout = true, restored, cached.layout
+        return restored, cached.layout, nil
+      end
+    end
+    self.store:discard(cache.KIND_SHEET, k)
+  end
+  do
+    const s, l = sheets.decode_pack(raw_png, target_tile_w, limit, yield_ns)
+    const fresh_entry = new_sheet_entry()
+    fresh_entry.sheet, fresh_entry.layout = s, l
+    self.sheet_by_key[full_key] = fresh_entry
+    flight.ok, flight.sheet, flight.layout = true, s, l
+    return s, l, k
+  catch
+    flight.err = error
+    raise
+  end
+end
+
+-- Leaf helper so `catch` stays compact (Wasm SjLj hygiene) and always propagates Task cancellation.
+local function fetch_and_resolve_sheet(v: View, url: string, target_tile_w: float,
+                                       limit: integer): (sheets.Sheet?, atlas.Layout?, cache.Key?, value)
+  const raw_png = fetch(url)
+  if v.closed then return nil, nil, nil, nil end
+  const s, l, pk? = v:resolve_sheet_bytes(raw_png, target_tile_w, limit, SHEET_YIELD_NS)
+  return s, l, pk, nil
+catch
+  async.checkpoint()
+  return nil, nil, nil, error
+end
+
+-- Completes one claimed `SheetEntry`: installs `(Sheet, Layout)` or records failure state and
+-- signals preload readiness BEFORE enqueuing any non-blocking OPFS write. Notifications are
+-- deferred to `View:flush_sheet_notices()` so non-GM clients never leak unseen/hidden diagnostics.
+local function View:finish_sheet_entry(url: string, entry: SheetEntry,
+                                       is_initial: boolean, gate: PreloadGate?)
+  const ui = self.window:ui()
+  local settled = false
+  defer do
+    if is_initial and gate ~= nil and not settled then
+      settled = true
+      if self.initial_sheet_pending > 0 then self.initial_sheet_pending = self.initial_sheet_pending - 1 end
+      gate:settle_one()
+    end
+  end
+  const s?, l?, put_key?, err = fetch_and_resolve_sheet(self, url, self.map.half_w * 2.0, self.atlas_limit)
+  if self.closed then return end
+  if err ~= nil or s == nil or l == nil then
+    entry.failed = true
+    if err ~= nil then
+      entry.fail_reason = reason_of(err)
+    elseif entry.fail_reason == "" then
+      entry.fail_reason = "unexpected error"
+    end
+  else
+    entry.layout = l
+    entry.sheet = s
+  end
+  if is_initial and gate ~= nil and not settled then
+    settled = true
+    if self.initial_sheet_pending > 0 then self.initial_sheet_pending = self.initial_sheet_pending - 1 end
+    gate:settle_one()
+  end
+  if put_key ~= nil and s ~= nil and l ~= nil and not self.closed
+     and #s.meta_text <= atlascodec.MAX_META_BYTES - SHEET_META_HEADER_BYTES then
+    const meta = atlascodec.encode_sheet_meta(s.orig_w, s.orig_h, s.effective_scale, s.rescaled, s.clamped, s.meta_text)
+    self.store:put(cache.KIND_SHEET, put_key, cache.Entry { layout = l, meta = meta })
+  end
+  if not ui:is_closed() then ui:request_redraw() end
+end
+
+-- Spawns a tracked background sheet Task (cancelled cleanly if the Stage closes).
+local function View:spawn_sheet_task(body: function(): boolean)
+  const id = self.next_sheet_task_id + 1
+  self.next_sheet_task_id = id
+  const task = async.run(function (): boolean
+    defer self.sheet_tasks[id] = nil
+    return body()
+  end)
+  self.sheet_tasks[id] = task
+end
+
+-- Pre-warms unique initial token spritesheets concurrently (up to `PRELOAD_WORKERS` workers over a
+-- shared array worklist + cursor — no `async.channel`) bounded by `budget_ms`. Non-GM clients skip
+-- hidden unowned tokens so hidden NPCs are not eagerly probed before reveal. On timeout, detaches
+-- ONLY the wait so live loaders continue and trigger redraw when finished.
+local function View:preload_sheets(initial_snap: state.Snapshot, budget_ms: integer)
+  const urls: {string} = {}
+  const tokens = initial_snap.tokens
+  const is_gm = initial_snap.is_gm
+  for i = 1, #tokens do
+    const t = tokens[i]
+    if t.sheet ~= "" and (is_gm or not t.hidden or t.owner) and self.sheet_cache[t.sheet] == nil then
+      self.sheet_cache[t.sheet] = new_sheet_entry()
+      urls[#urls + 1] = t.sheet
+    end
+  end
+  if #urls == 0 then return end
+  self.initial_sheet_pending = #urls
+  self.sheet_preload_timed_out = false
+  const gate = PreloadGate { remaining = #urls, waiter = nil, token = nil }
+  const deadline_ns = timer.monotonic_ns() + budget_ms * 1000000
+  const cursor: {integer} = { 1 }
+  local workers = PRELOAD_WORKERS
+  if #urls < workers then workers = #urls end
+  for _ = 1, workers do
+    self:spawn_sheet_task(function (): boolean
+      while not self.closed do
+        const idx = cursor[1]
+        if idx > #urls then break end
+        cursor[1] = idx + 1
+        const u = urls[idx]
+        const entry? = self.sheet_cache[u]
+        if entry ~= nil then
+          if timer.monotonic_ns() >= deadline_ns then async.yield() end
+          self:finish_sheet_entry(u, entry, true, gate)
+        end
+      end
+      return true
+    end)
+  end
+  if gate.remaining <= 0 then return end
+  const gate_task = async.run(function (): boolean
+    gate:wait()
+    return true
+  end)
+  const rem_ns = deadline_ns - timer.monotonic_ns()
+  const rem_ms = (rem_ns > 0) and ((rem_ns + 999999) // 1000000) or 1
+  const sleep_task = async.run(function (): boolean
+    timer.sleep(rem_ms)
+    return true
+  end)
+  defer do
+    if not gate_task:status():has_finished() then
+      gate_task:cancel(async.CancellationReason.simple("preload done"))
+    end
+    if not sleep_task:status():has_finished() then
+      sleep_task:cancel(async.CancellationReason.simple("preload done"))
+    end
+  end
+  case async.any_two(gate_task, sleep_task)
+  when first(_) then
+    sleep_task:cancel(async.CancellationReason.simple("preload complete"))
+    async.join(sleep_task)
+  when second(_) then
+    if gate.remaining > 0 then self.sheet_preload_timed_out = true end
+    gate_task:cancel(async.CancellationReason.simple("preload timeout"))
+    async.join(gate_task)
+  when none() then
+    gate_task:cancel(async.CancellationReason.simple("preload aborted"))
+    sleep_task:cancel(async.CancellationReason.simple("preload aborted"))
+    async.join_two(gate_task, sleep_task)
+  end
+end
+
+-- Fetches and decodes a mid-scene spritesheet `url` in its own Task via the shared OPFS cache
+-- path; tokens show a pawn meanwhile, and for good when it cannot be used.
+local function View:load_sheet(url: string)
+  const entry = new_sheet_entry()
+  self.sheet_cache[url] = entry
+  self:spawn_sheet_task(function (): boolean
+    self:finish_sheet_entry(url, entry, false, nil)
     return not entry.failed
   end)
 end
 
-local function View:sheet_failed(name: string, e: value)
-  self:notify("warn", self:text("SheetFailed", json.encode({ ["token"] = name, ["reason"] = reason_of(e) }
-                                                           as {string: value})))
+-- Emits deferred `SheetFailed` / `SheetRescaleClamped` notices at most once per `SheetEntry`:
+-- - GM receives full diagnostics (`t.name` + raw `entry.fail_reason`) for any token on the level.
+-- - Non-GM players receive a sanitized notice (`reason = "unavailable"`, never URLs/server errors)
+--   ONLY when a currently visible, live, player-owned token (`t.owner`, `not t.hidden`, `not t.dead`,
+--   rendered in `self.figure_ids` after sight/deck composition) uses that sheet.
+local function View:flush_sheet_notices()
+  if self.closed then return end
+  const snap = self.snap
+  if snap.is_gm then
+    const tokens = snap.tokens
+    for i = 1, #tokens do
+      const t = tokens[i]
+      if t.sheet ~= "" then
+        const entry? = self.sheet_cache[t.sheet]
+        if entry ~= nil then
+          if entry.failed and not entry.fail_noticed then
+            entry.fail_noticed = true
+            const reason = (entry.fail_reason ~= "") and entry.fail_reason or "unexpected error"
+            self:notify("warn", self:text("SheetFailed", json.encode({ ["token"] = t.name, ["reason"] = reason }
+                                                                     as {string: value})))
+          elseif not entry.failed and not entry.clamp_noticed then
+            const s? = entry.sheet
+            if s ~= nil and s.clamped then
+              entry.clamp_noticed = true
+              self:notify("warn", self:text("SheetRescaleClamped", json.encode({ ["token"] = t.name }
+                                                                               as {string: value})))
+            end
+          end
+        end
+      end
+    end
+    return
+  end
+  if self.scene == nil then return end
+  const ids = self.figure_ids
+  for i = 1, #ids do
+    const t? = self:token(ids[i])
+    if t ~= nil and t.sheet ~= "" and t.owner and not t.hidden and not t.dead then
+      const entry? = self.sheet_cache[t.sheet]
+      if entry ~= nil then
+        if entry.failed and not entry.fail_noticed then
+          entry.fail_noticed = true
+          self:notify("warn", self:text("SheetFailed", json.encode({ ["token"] = t.name, ["reason"] = "unavailable" }
+                                                                   as {string: value})))
+        elseif not entry.failed and not entry.clamp_noticed then
+          const s? = entry.sheet
+          if s ~= nil and s.clamped then
+            entry.clamp_noticed = true
+            self:notify("warn", self:text("SheetRescaleClamped", json.encode({ ["token"] = t.name }
+                                                                             as {string: value})))
+          end
+        end
+      end
+    end
+  end
 end
 
 -- Leaf helper so `catch` stays out of large functions (Wasm SjLj hygiene).
@@ -416,7 +1018,7 @@ local function View:animate(dt: float): boolean
     if a.tp_phase == 1 then
       a.tp_time = a.tp_time + dt
       if a.tp_time >= a.tp_dur then
-        a.x, a.y = a.tx, a.ty
+        a.x, a.y, a.band, a.lift = a.tx, a.ty, a.tband, a.tlift
         a.tp_phase = 2
         a.tp_time = 0.0
       end
@@ -434,25 +1036,58 @@ local function View:animate(dt: float): boolean
       -- Far behind (a long route): catch up.
       const left = (#a.route - a.route_at + 1) // 2
       if left > 6 then budget = budget * (left / 6.0) end
+      const tile_h = math.max(self.map.half_h * 2.0, 1.0)
       while budget > 0.0 and a.route_at <= #a.route - 1 do
+        const wp = (a.route_at + 1) // 2
         const wx, wy = a.route[a.route_at], a.route[a.route_at + 1]
-        const dx, dy = wx - a.x, wy - a.y
-        const d = math.sqrt(dx * dx + dy * dy)
-        if d > 1.0e-4 then a.facing = pawn.facing_of(dx, dy) end
-        if d <= budget then
-          a.x, a.y = wx, wy
-          budget = budget - d
-          a.route_at = a.route_at + 2
+        const wband = (wp <= #a.route_bands) and a.route_bands[wp] or a.tband
+        const wlift = (wp <= #a.route_lifts) and a.route_lifts[wp] or a.tlift
+        const sdx, sdy = wx - a.seg_sx, wy - a.seg_sy
+        const seg_len = math.sqrt(sdx * sdx + sdy * sdy)
+        if seg_len <= 1.0e-4 then
+          -- Same-XY vertical link transfer: interpolate lift smoothly without dividing by zero
+          -- or resetting facing; switch support band at the midpoint.
+          const dz_cells = math.abs(wlift - a.seg_slift) / tile_h
+          const climb = math.max(0.5, dz_cells * 0.75)
+          a.seg_prog = a.seg_prog + budget
+          if a.seg_prog >= climb then
+            budget = a.seg_prog - climb
+            a.x, a.y, a.band, a.lift = wx, wy, wband, wlift
+            a.seg_sx, a.seg_sy, a.seg_sband, a.seg_slift = wx, wy, wband, wlift
+            a.seg_prog = 0.0
+            a.route_at = a.route_at + 2
+          else
+            const u = clamp(a.seg_prog / climb, 0.0, 1.0)
+            a.x, a.y = wx, wy
+            a.lift = a.seg_slift + (wlift - a.seg_slift) * u
+            a.band = (u >= 0.5) and wband or a.seg_sband
+            budget = 0.0
+          end
         else
-          a.x, a.y = a.x + dx / d * budget, a.y + dy / d * budget
-          budget = 0.0
+          const dx, dy = wx - a.x, wy - a.y
+          const d = math.sqrt(dx * dx + dy * dy)
+          if d > 1.0e-4 then a.facing = pawn.facing_of(dx, dy) end
+          if d <= budget then
+            a.x, a.y, a.band, a.lift = wx, wy, wband, wlift
+            a.seg_sx, a.seg_sy, a.seg_sband, a.seg_slift = wx, wy, wband, wlift
+            a.seg_prog = 0.0
+            budget = budget - d
+            a.route_at = a.route_at + 2
+          else
+            a.x, a.y = a.x + dx / d * budget, a.y + dy / d * budget
+            const pdx, pdy = a.x - a.seg_sx, a.y - a.seg_sy
+            const u = clamp(math.sqrt(pdx * pdx + pdy * pdy) / seg_len, 0.0, 1.0)
+            a.lift = a.seg_slift + (wlift - a.seg_slift) * u
+            a.band = (u >= 0.5) and wband or a.seg_sband
+            budget = 0.0
+          end
         end
       end
       a.walked = a.walked + dt
       if a.route_at > #a.route - 1 then
         -- Preserve final animated movement facing instead of resetting from rotation.
         a.moving = false
-        a.x, a.y = a.tx, a.ty
+        a.x, a.y, a.band, a.lift = a.tx, a.ty, a.tband, a.tlift
         a.walked = 0.0
       else
         active = true
@@ -460,6 +1095,143 @@ local function View:animate(dt: float): boolean
     end
   end
   return active
+end
+
+-- Resolves pending v2 Actor drop coordinates (`watch("drop", ...)`) via Titan's surface inverse.
+local function View:process_drops()
+  const drops = self.pending_drops
+  if #drops == 0 then return end
+  const m = self.map
+  for i = 1, #drops do
+    const req = drops[i]
+    if m.version < 2 or self.mode == renderer.MODE_BLANK then
+      bridge.resolve_drop(req.request, 0.0, 0.0, "", false)
+    else
+      const gx, gy, band, _, hit = self:pick_at(req.x, req.y)
+      if hit and band >= 1 then
+        bridge.resolve_drop(req.request, gx, gy, m:band_name(band), true)
+      elseif self.snap.unconstrained and self.snap.is_gm then
+        const ep = self:effective_plane()
+        const b = (ep >= 1) and ep or 1
+        bridge.resolve_drop(req.request, gx, gy, m:band_name(b), true)
+      else
+        bridge.resolve_drop(req.request, 0.0, 0.0, "", false)
+      end
+    end
+  end
+  for i = #drops, 1, -1 do drops[i] = nil end
+end
+
+-- Executes an explicit same-cell vertical link transfer (`watch("traverse", bandName)`) for
+-- controlled movable tokens standing on an active link to `band_name`.
+local function View:traverse_selection(band_name: string)
+  const m = self.map
+  if m.version < 2 then return end
+  if self.snap.paused and not self.snap.is_gm then return end
+  const dest_band = m:band_of(band_name)
+  if dest_band < 1 or dest_band > m.band_count then return end
+  const tokens = self.snap.tokens
+  for i = 1, #tokens do
+    const t = tokens[i]
+    if t.controlled and self:may_move(t) then
+      const a? = self.actors[t.id]
+      if a ~= nil and a.tband ~= dest_band then
+        const mode = self:move_mode(t, false)
+        const links = m:same_cell_link_bands(a.tx, a.ty, a.tband, t.width, t.height, mode)
+        local allowed = false
+        for k = 1, #links do
+          if links[k] == dest_band then
+            allowed = true
+            break
+          end
+        end
+        if allowed then
+          const ax, ay, _, _ = model.anchor_of(t.width, t.height, a.tx, a.ty)
+          const ds? = m:surface_at(ax, ay, dest_band)
+          const dlift = (ds ~= nil) and ds.lift or a.tlift
+          const dist = self:measure_route_points({ a.tx, a.ty, a.tx, a.ty }, { a.tlift, dlift })
+          bridge.move_token(t.id, t.x, t.y, -1.0, dist, false, band_name)
+        end
+      end
+    end
+  end
+end
+
+-- Pushes client-local View surface selector choices & actionable same-cell links when changed.
+local function View:sync_surface_choices()
+  const m = self.map
+  if m.version < 2 or not m:has_active_decks() or self.mode == renderer.MODE_BLANK then
+    if self.last_surface_json ~= "" then
+      self.last_surface_json = ""
+      bridge.set_surface_choices("")
+    end
+    return
+  end
+  const ep = self:effective_plane()
+  if self.view_plane ~= ep then self.view_plane = ep end
+  const choices: {value} = {}
+  choices[1] = { ["id"] = "" } as {string: value}
+  for b = 1, m.band_count do
+    if self:band_allowed_in_view(b) then
+      choices[#choices + 1] = { ["id"] = m:band_name(b) } as {string: value}
+    end
+  end
+  const trav_set: {integer: boolean} = {}
+  const tokens = self.snap.tokens
+  for i = 1, #tokens do
+    const t = tokens[i]
+    if t.controlled and self:may_move(t) and (self.mode ~= renderer.MODE_SIGHT or t.located) then
+      const a? = self.actors[t.id]
+      if a ~= nil then
+        const links = m:same_cell_link_bands(a.tx, a.ty, a.tband, t.width, t.height, self:move_mode(t, false))
+        for k = 1, #links do trav_set[links[k]] = true end
+      end
+    end
+  end
+  const traverse: {value} = {}
+  for b = 1, m.band_count do
+    if trav_set[b] == true then
+      traverse[#traverse + 1] = { ["band"] = m:band_name(b) } as {string: value}
+    end
+  end
+  local payload = ""
+  if #choices > 1 or #traverse > 0 then
+    payload = json.encode({
+      ["stacked"] = true, ["selected"] = m:band_name(ep), ["choices"] = choices,
+      ["traverse"] = traverse } as {string: value})
+  end
+  if payload ~= self.last_surface_json then
+    self.last_surface_json = payload
+    bridge.set_surface_choices(payload)
+  end
+end
+
+-- Pushes surface-aware Token HUD anchor and upper-deck visibility for an open authorized HUD.
+local function View:sync_hud_anchor()
+  const hud_id = self.snap.hud_token_id
+  if hud_id == "" then
+    self.last_hud_key = ""
+    return
+  end
+  local visible = false
+  local gx, gy, lift = 0.0, 0.0, 0.0
+  const sc? = self.scene
+  if sc ~= nil and self.mode ~= renderer.MODE_BLANK then
+    for k = 1, #self.figure_ids do
+      if self.figure_ids[k] == hud_id then
+        const fg = self.figures[k]
+        gx, gy = fg.x, fg.y
+        lift = fg.lift + 36.0
+        visible = fg.alpha > 0.0 and not self:figure_covered(sc, fg)
+        break
+      end
+    end
+  end
+  const key = strings.format("%s|%.3f|%.3f|%.2f|%d", hud_id, gx, gy, lift, visible and 1 or 0)
+  if key ~= self.last_hud_key then
+    self.last_hud_key = key
+    bridge.set_hud_anchor(hud_id, gx, gy, lift, visible)
+  end
 end
 
 -- One frame. `dt` is clamped simulation time; `elapsed` is unclamped monotonic seconds since start.
@@ -500,7 +1272,14 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
     return
   end
   if not self.fitted then self:fit(r.w, r.h) end
+  self:ensure_seen_cache()
+  self:process_drops()
   self:input(ui, r, wheel, dt)
+  if self.traverse_cmd ~= "" then
+    const target_band = self.traverse_cmd
+    self.traverse_cmd = ""
+    self:traverse_selection(target_band)
+  end
   if self.clipboard_cmd ~= "" then
     const cmd = self.clipboard_cmd
     self.clipboard_cmd = ""
@@ -510,10 +1289,27 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
       self:paste_selection()
     end
   end
-  local animating = self:camera(dt)
-  if self:animate(dt) then animating = true end
+  const cam_anim = self:camera(dt)
+  const actor_anim = self:animate(dt)
+  local animating = cam_anim or actor_anim
+  -- On Low/Medium, freeze the flame clock (not the frame) during active pan/zoom/drag motion.
+  const was_frozen = self.flame_frozen
+  const in_motion = cam_anim or self.gesture == PANNING or self.gesture == DRAGGING_TOKEN
+    or self.gesture == GESTURE_TEMPLATE
+  const freeze_flame = self.quality.pause_flicker_in_motion and in_motion
+  if not freeze_flame and not self.still and self.snap.flicker and self.map.has_flicker then
+    self.flame_time = self.flame_time + dt
+  end
+  self.flame_frozen = freeze_flame
+  if was_frozen and not freeze_flame and not self.still and self.snap.flicker and self.map.has_flicker then
+    self.needs_redraw = true
+  end
   if self:render_frame(r.w, r.h, dt) then animating = true end
+  self:flush_sheet_notices()
   self:prepare_icons(ui)
+  self:sync_surface_choices()
+
+  self:sync_hud_anchor()
   -- Sheets and icons still loading show up when they arrive (their Task asks for a redraw).
 
   self.animating = animating
@@ -525,7 +1321,7 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
     ui:request_redraw()
   elseif not self.still and self.mode ~= renderer.MODE_BLANK then
     local wakeup = 0.0
-    if self.snap.flicker and #self.map.lights > 0 then wakeup = 1.0 / 20.0 end
+    if self.snap.flicker and self.map.has_flicker and not self.flame_frozen then wakeup = 1.0 / 20.0 end
     if self.ambient_wakeup > 0.0 and (wakeup <= 0.0 or self.ambient_wakeup < wakeup) then
       wakeup = self.ambient_wakeup
     end
