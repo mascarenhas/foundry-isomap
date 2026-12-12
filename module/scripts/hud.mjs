@@ -1,7 +1,9 @@
 // Lightweight DOM overlays mounted inside #isomap-stage:
 // 1. Simplified Token HUD (right-click on a token): Token Config, Actor Sheet, Status Effects
-//    palette, and Foundry V14 native Movement Mode picker (including Default / inferred).
+//    palette, Foundry V14 native Movement Mode picker (including Default / inferred), and GM visibility toggle.
 // 2. Floating Spell Template options pill (Cone angle / Line width) when placing cones or lines.
+// 3. Top floating view bar: stacked v2 Surface selector + GM client-only Global Light toggle.
+import { MODULE_ID } from "./scene.mjs";
 
 const CONE_ANGLES = [
   { value: 53.13, label: "53°" },
@@ -216,13 +218,42 @@ export class IsomapHud {
     isolatePointerEvents(this.optionsEl, signal);
     stage.element.append(this.optionsEl);
 
-    // 3. Client-local View surface selector & same-cell link traverse bar (stacked v2 maps only).
+    // 3. Top floating view bar: stacked v2 Surface selector + GM client-only Global Light toggle.
+    this.topBarEl = document.createElement("div");
+    this.topBarEl.className = "isomap-top-bar";
+    this.topBarEl.hidden = true;
+    stage.element.append(this.topBarEl);
+
     this.surfaceEl = document.createElement("div");
     this.surfaceEl.className = "isomap-surface-bar";
     this.surfaceEl.hidden = true;
     this.surfaceEl.setAttribute("role", "toolbar");
     isolatePointerEvents(this.surfaceEl, signal);
-    stage.element.append(this.surfaceEl);
+    this.topBarEl.append(this.surfaceEl);
+
+    this.gmLightEl = document.createElement("div");
+    this.gmLightEl.className = "isomap-gm-light-bar";
+    this.gmLightEl.hidden = true;
+    this.gmLightEl.setAttribute("role", "toolbar");
+    isolatePointerEvents(this.gmLightEl, signal);
+    this.gmLightBtn = document.createElement("button");
+    this.gmLightBtn.type = "button";
+    this.gmLightBtn.className = "isomap-gm-light-btn";
+    this.gmLightBtn.title = loc("ISOMAP.GmLight.Tooltip");
+    this.gmLightBtn.setAttribute("aria-pressed", "false");
+    const sunIcon = document.createElement("i");
+    sunIcon.className = "fa-solid fa-sun";
+    sunIcon.setAttribute("aria-hidden", "true");
+    const sunLabel = document.createElement("span");
+    sunLabel.textContent = loc("ISOMAP.GmLight.Label");
+    this.gmLightBtn.append(sunIcon, sunLabel);
+    this.gmLightBtn.addEventListener("click", () => {
+      if (!game.user?.isGM) return;
+      const next = !Boolean(game.settings.get(MODULE_ID, "gmGlobalLight"));
+      game.settings.set(MODULE_ID, "gmGlobalLight", next);
+    });
+    this.gmLightEl.append(this.gmLightBtn);
+    this.topBarEl.append(this.gmLightEl);
 
     // Keep overlays clear of Foundry chrome when the viewport resizes or sidebar toggles.
     const onLayout = () => this.reposition();
@@ -254,14 +285,14 @@ export class IsomapHud {
     this.surfaceData = null;
     this.root?.remove();
     this.optionsEl?.remove();
-    this.surfaceEl?.remove();
+    this.topBarEl?.remove();
   }
 
   /** Repositions whichever HUD overlays are currently visible. */
   reposition() {
     this.position();
     this.positionTemplateOptions();
-    this.positionSurfaceBar();
+    this.positionTopBar();
   }
 
   /** Returns the open authorized Token ID (for `snapshot.hudTokenId`), or "". */
@@ -432,6 +463,19 @@ export class IsomapHud {
       this.position();
     });
     bar.append(moveBtn);
+
+    // 5. GM-only Token Visibility (`hidden`) toggle, matching Foundry's native Token HUD.
+    if (game.user?.isGM) {
+      const visBtn = this.#makeBarButton("visibility", "ISOMAP.Hud.Visibility", "fa-solid fa-eye-slash");
+      visBtn.classList.toggle("active", doc.hidden === true);
+      visBtn.setAttribute("aria-pressed", String(doc.hidden === true));
+      visBtn.addEventListener("click", () => {
+        const target = this.activeDocument();
+        if (!target || !game.user?.isGM) return;
+        target.update({ hidden: !target.hidden });
+      });
+      bar.append(visBtn);
+    }
 
     this.root.append(bar);
 
@@ -607,7 +651,7 @@ export class IsomapHud {
     if (!showCone && !showLine) {
       this.optionsEl.hidden = true;
       this.optionsEl.replaceChildren();
-      this.positionSurfaceBar();
+      this.positionTopBar();
       return;
     }
     this.optionsEl.hidden = false;
@@ -638,7 +682,7 @@ export class IsomapHud {
       this.optionsEl.append(btn);
     }
     this.positionTemplateOptions();
-    this.positionSurfaceBar();
+    this.positionTopBar();
   }
 
   /**
@@ -651,6 +695,7 @@ export class IsomapHud {
     if (!data?.stacked || choices.length === 0) {
       this.surfaceEl.hidden = true;
       this.surfaceEl.replaceChildren();
+      this.positionTopBar();
       return;
     }
     const selected = typeof data.selected === "string" ? data.selected : "";
@@ -713,22 +758,36 @@ export class IsomapHud {
       }
     }
 
-    this.positionSurfaceBar();
+    this.positionTopBar();
   }
 
-  /** Keeps the floating View surface selector clear of Foundry chrome and template options. */
-  positionSurfaceBar() {
-    if (this.surfaceEl.hidden || !this.stage.element) return;
+  /** Syncs the GM Global Light button state with the client setting and repositions the top bar. */
+  syncGmLight() {
+    const show = this.stage.state.phase.state === "ready" && game.user.isGM;
+    this.gmLightEl.hidden = !show;
+    if (show) {
+      const active = Boolean(game.settings.get(MODULE_ID, "gmGlobalLight"));
+      this.gmLightBtn.classList.toggle("active", active);
+      this.gmLightBtn.setAttribute("aria-pressed", String(active));
+    }
+    this.positionTopBar();
+  }
+
+  /** Keeps the floating top view bar (Surface selector + GM Global Light toggle) clear of Foundry chrome. */
+  positionTopBar() {
+    const hasAny = !this.surfaceEl.hidden || !this.gmLightEl.hidden;
+    this.topBarEl.hidden = !hasAny;
+    if (!hasAny || !this.stage.element) return;
     const stageRect = this.stage.element.getBoundingClientRect();
     if (stageRect.width <= 0) return;
-    this.surfaceEl.style.transform = "none";
-    this.surfaceEl.style.left = "0px";
-    const w = this.surfaceEl.getBoundingClientRect().width || this.surfaceEl.offsetWidth || 0;
     const safe = safeStageBounds(stageRect);
+    this.topBarEl.style.maxWidth = `${safe.right - safe.left}px`;
+    const w = this.topBarEl.getBoundingClientRect().width;
     const centered = (stageRect.width - w) * 0.5;
     const maxLeft = Math.max(safe.left, safe.right - w);
     const left = Math.max(safe.left, Math.min(maxLeft, centered));
-    this.surfaceEl.style.left = `${Math.round(left)}px`;
-    this.surfaceEl.style.top = this.optionsEl.hidden ? "14px" : "54px";
+    this.topBarEl.style.left = `${Math.round(left)}px`;
+    const top = this.optionsEl.hidden ? 14 : this.optionsEl.getBoundingClientRect().bottom - stageRect.top + 6;
+    this.topBarEl.style.top = `${top}px`;
   }
 }

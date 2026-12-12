@@ -219,9 +219,11 @@ record Renderer
   local const sprite_chunks: {gpu.Floats}
   local const sprite_buffers: {gpu.Buffer}
   local const batch: Batch
-  -- Fans of the lights, and of the viewers; flame halos.
+  -- Fans of the map lights, dynamic token lights, and viewers; flame halos.
   local const light_vertices: Stream
   local const light_indices: IndexStream
+  local const token_light_vertices: Stream
+  local const token_light_indices: IndexStream
   local const viewer_vertices: Stream
   local const viewer_indices: IndexStream
   local const glows: Stream
@@ -229,6 +231,7 @@ record Renderer
   local ground: GroundMaps
   -- What the streams were last made from.
   local light_fans_revision: integer
+  local token_light_fans_revision: integer
   local viewer_fans_revision: integer
   local glow_light_revision: integer
   local glow_viewer_revision: integer
@@ -238,6 +241,7 @@ record Renderer
   -- `f.time`, once when flicker turns off, or when inputs/size change), the sight map, the seen
   -- map; each counts versions.
   local lightmap_light: integer
+  local lightmap_token_lights: integer
   local lightmap_viewers: integer
   local lightmap_sighted: boolean
   local lightmap_flickered: boolean
@@ -459,11 +463,14 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
                     run_first = {}, run_ref = {}, run_blend = {}, runs = 0, sealed = 0 },
     light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
     light_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
+    token_light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
+    token_light_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
     viewer_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
     viewer_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
     glows = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
-    ground = ground, light_fans_revision = -1, viewer_fans_revision = -1, glow_light_revision = -1,
-    glow_viewer_revision = -1, glow_sighted = false, glow_plane = -1, lightmap_light = -1, lightmap_viewers = -1,
+    ground = ground, light_fans_revision = -1, token_light_fans_revision = -1, viewer_fans_revision = -1,
+    glow_light_revision = -1, glow_viewer_revision = -1, glow_sighted = false, glow_plane = -1,
+    lightmap_light = -1, lightmap_token_lights = -1, lightmap_viewers = -1,
     lightmap_sighted = false, lightmap_flickered = false, lightmap_time = -1.0, lightmap_r = -1.0, lightmap_g = -1.0,
     lightmap_b = -1.0, lightmap_version = 0, sight_revision = -1, sight_version = 0, seen_lightmap = -1,
     seen_sight = -1, seen_explored = -2, seen_ghost = -1.0, blank = blank, explored_tex = nil, explored_revision = -1,
@@ -509,6 +516,7 @@ function Renderer:configure(profile: lighting.Quality)
   self.ground = next_ground
   old:close()
   self.lightmap_light = -1
+  self.lightmap_token_lights = -1
   self.sight_revision = -1
   self.seen_lightmap = -1
   self.seen_sight = -1
@@ -547,6 +555,8 @@ function Renderer:close()
   for i = 1, #self.sprite_buffers do self.sprite_buffers[i]:close() end
   close_stream(self.light_vertices)
   close_index_stream(self.light_indices)
+  close_stream(self.token_light_vertices)
+  close_index_stream(self.token_light_indices)
   close_stream(self.viewer_vertices)
   close_index_stream(self.viewer_indices)
   close_stream(self.glows)

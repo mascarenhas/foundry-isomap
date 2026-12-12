@@ -39,8 +39,17 @@ declare function watch(/** @titan-async-callback */ event: (name: string, payloa
  */
 declare function controlToken(id: string, additive: boolean): void;
 
+/**
+ * Controls a batch of Tokens from a JSON array of Token IDs (box-select marquee).
+ * When `additive` (Shift) is false, replaces the current selection (releasing all for GM if empty;
+ * keeping selection for non-GM players if empty). When `additive` is true, adds all listed owned
+ * Tokens without toggling already-controlled ones off.
+ */
+declare function controlTokens(idsJson: string, additive: boolean): void;
+
 /** Releases every controlled Token (`TokenLayer#releaseAll`). */
 declare function releaseTokens(): void;
+
 
 /**
  * Moves Token `id` so that its top-left corner is at (`x`, `y`) Scene pixels, facing `rotation`

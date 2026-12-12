@@ -10,7 +10,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.3.0).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.3.1).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -66,7 +66,7 @@ illumination, doors, templates, and fog.
   `ALTERNATING_1/2`, and `ILLEGAL`).
 - **Simplified right-click Token HUD and multi-band surface controls:** Right-clicking a token
   opens an inline HUD anchored clear of Foundry chrome with Token Configuration, Actor Sheet, a
-  Status Effects palette, and Foundry V14's native Movement Mode picker. On stacked v2 maps, a
+  Status Effects palette, Movement Mode picker, and GM-only visibility toggle. On stacked v2 maps, a
   floating **Surface** selector switches between **Top**, **Base**, and named decks (with
   same-cell vertical link buttons) while keeping hidden decks and covered tokens non-interactive.
 - **GM Map Features & Secret Doors:** On v2 maps that declare toggleable features or secret
@@ -78,8 +78,8 @@ illumination, doors, templates, and fog.
 - **Teleportation, semi-ghost movement, and facing persistence:** Teleport (including across
   stacked v2 surfaces) via `Ctrl+Left-Drag`, formation-preserving `Ctrl+X`/`Ctrl+V`, or HUD
   `blink` mode with two-phase animation; enable **Semi-Ghost Movement** on large tokens to pass
-  interior props and narrow doorways while respecting walls and closed doors; cycle 45° facings
-  with `Ctrl+Left`/`Ctrl+Right` with final facing persisted even when `lockRotation` is set.
+  interior props and narrow doorways while respecting walls and closed doors. `Ctrl+Left` and
+  `Ctrl+Right` cycle through the spritesheet's poses even when `lockRotation` is set.
 - **Spell area templates:** Place Circle, Cone, and Line overlays (level-scoped via authenticated
   `User#query`), project visible read-only V14 non-behavior Regions, and clip templates
   pixel-exactly against Token Vision fog.
@@ -144,10 +144,9 @@ Every release includes the compiled WebAssembly renderer, the sample map bundle
 
 ### Pointer controls
 
-The pointer cursor reflects what is under it: `pointer` over tokens, doors, movement tallies, and
-removable template pills; `grabbing` while panning or dragging a token; and `crosshair` while using
-the Ruler or spell template tools. When a living token stands over a dead bloodsplat, clicking
-always selects the living token first.
+Click a token's sprite or anywhere on its occupied floor tiles. Hovering outlines the full
+footprint, even when the sprite moves during its idle animation. A visible door takes priority
+over a tile hit, and living tokens take priority over bloodsplats underneath them.
 
 | Input | Action |
 |---|---|
@@ -163,7 +162,8 @@ always selects the living token first.
 | Right-click the floor | Move every selected token there and add to each token's movement tally; notifies once if any selected token cannot reach it |
 | Left-click a door | Open or close an unlocked door; Gamemaster unlocks a locked door or reveals a visible secret door (`secret → closed`); blocked for players while paused |
 | Right-click a door | Gamemaster locks or unlocks the door (players receive a notice) |
-| Left-drag empty floor | Pan the camera |
+| Left-drag empty floor in Select | Select visible tokens whose center or footprint intersects the box (players: owned tokens only). An empty box clears the GM's selection but keeps a player's selection |
+| `Shift` + left-drag empty floor | Add tokens to the selection without deselecting any |
 | Right-drag or middle-drag anywhere | Pan the camera—even when starting on a token or door—without changing the selection or opening the HUD |
 | Mouse wheel | Zoom smoothly toward the pointer |
 | `Shift` + wheel / `Ctrl` + wheel | Rotate selected tokens by 45° (`Shift`) or 15° (`Ctrl`), persisted even when `lockRotation` is enabled |
@@ -191,21 +191,22 @@ to Foundry's own bindings.
 | Step right | `Numpad9` | Diagonal `+x, -y` (screen right) |
 | Step left | `Numpad1` | Diagonal `-x, +y` (screen left) |
 | Step down | `Numpad3` | Diagonal `+x, +y` (screen down) |
-| Rotate facing counter-clockwise | `Ctrl+ArrowLeft` | Cycle controlled tokens `-45°` (persisted even with `lockRotation`) |
-| Rotate facing clockwise | `Ctrl+ArrowRight` | Cycle controlled tokens `+45°` (persisted even with `lockRotation`) |
+| Rotate facing counter-clockwise | `Ctrl+ArrowLeft` | Step back one pose (90° for four facings, 45° for eight facings or a pawn) |
+| Rotate facing clockwise | `Ctrl+ArrowRight` | Advance one pose and save the facing, even with `lockRotation` |
 | Cut selected tokens for teleport | `Ctrl+X` | Capture selected movable tokens into the teleport buffer (dims them to 65% opacity without deleting; yields when browser text is selected) |
 | Teleport cut tokens to cursor | `Ctrl+V` | Rigidly teleport the cut formation to the pointer cell, adding `0` to movement tallies (yields when browser text is selected) |
-| Close Token HUD or cancel gesture | `Escape` | Closes the Token HUD or cancels an active drag, measurement, template tool (returning to Select), or cut buffer without opening Foundry's Main Menu |
+| Close Token HUD or cancel gesture | `Escape` | Close the Token HUD or cancel a selection box, drag, measurement, template tool (returning to Select), or cut buffer without opening Foundry's Main Menu |
 | Show the whole map | `0` (`Digit0`), `Home` | Fits the entire map in the viewport |
 | Reset movement tally | `M` (`KeyM`) | Clears the movement tally on controlled tokens (or all tokens for GM when none are selected) |
 
 ### Simplified Token HUD and condition icons
 
 - **Token HUD:** Right-clicking an owned token (or any token as GM) opens a compact HUD beside it
-  containing four buttons: **Token Configuration**, **Actor Sheet** (when *Limited*+ permission
+  containing **Token Configuration**, **Actor Sheet** (when *Limited*+ permission
   applies), **Status Effects** (left-click toggles a condition; right-click toggles it as an
   overlay), and **Movement Mode** (exposes Foundry V14's native **Default (`<inferred>`)** mode
-  plus all selectable movement actions from `CONFIG.Token.movement.actions`). The HUD tracks the
+  plus all selectable movement actions from `CONFIG.Token.movement.actions`). GMs also get
+  **Toggle visibility**: the crossed-out eye is highlighted when the token is hidden. The HUD tracks the
   token's true v2 surface lift, hides automatically if the token becomes occluded behind an upper
   deck, and clamps inside the unobstructed stage area clear of `#sidebar` (flipping to the token's
   left near the sidebar), `#scene-controls`, and `#hotbar`.
@@ -317,6 +318,17 @@ to Foundry's own bindings.
   zero fill, stroke, or label pixels leak into unseen fog; in `MODE_BLANK` (player with no active
   sightlines), templates are suppressed completely.
 
+### Lighting
+
+- **Global Light** (GM only, off by default): click the sun at the top of the map to light
+  your full-map view. Selecting a sighted token still shows its normal vision. This setting stays
+  on your client and never changes the Scene's global light, players' views, or fog exploration.
+- **Token lights:** set bright or dim range in Token Configuration. Light moves with the token,
+  casts shadows at walls and closed doors, and follows its facing for directional cones. Color,
+  alpha, luminosity, attenuation, and darkness limits apply. An ally with sight enabled but zero
+  range can still see and explore lit areas in line of sight. Hidden or burrowed tokens, disabled
+  sources, and negative lights emit no light.
+
 ### Client settings, toolbar, and Map Features
 
 - **Client settings** (**Configure Settings → Isometric Maps**):
@@ -327,8 +339,8 @@ to Foundry's own bindings.
     flicker clock during active pan, zoom/inertia, and token or template drags on **Low** and
     **Medium** to reduce per-frame lighting work on large dungeons and integrated GPUs. Text,
     condition icons, and overlays always remain HiDPI-sharp. Takes effect immediately.
-  - **Flickering lights** (default: on): animates flame flicker on map lights. Takes effect
-    immediately.
+  - **Flickering lights** (default: on): animates map lights and token lights with torch, flame,
+    or pulse animations. Takes effect immediately.
   - **Wall cutaway** (default: on): fades walls and tall furniture near selected tokens where
     they hide a token or ground it sees (scoped to the selected token's support band on stacked v2
     maps). Takes effect immediately.
@@ -392,8 +404,8 @@ centered error card over the stage whose text can be selected and copied.
   non-`gridBased` circles, round cones, or lines (hidden Regions remain visible to the GM when
   their visibility setting permits).
 - **Levels:** Only the currently viewed Level of a Scene is drawn isometrically.
-- **Bundle-defined geometry:** Doors (including v2 bundle secret doors), walls, and lights come
-  exclusively from the bundle; Foundry walls, lights, tiles, drawings, notes, and behavior Regions
+- **Bundle-defined geometry:** Doors (including v2 secret doors), walls, and fixed lights come
+  from the bundle; Foundry walls, ambient lights, tiles, drawings, notes, and behavior Regions
   are not rendered. Stacked v2 `passUnder` decks share the viewed Level's projected XY sight and
   fog; use separate Foundry Levels for completely independent multi-story sight and fog.
 - **Fog exploration:** Remembered per user; Foundry's *Shared* fog mode behaves like
@@ -459,7 +471,7 @@ Foundry VTT page                                      WebAssembly (Titan)
   artifacts. Each band uses a fresh D24S8 stencil pass to mark exact pixels where opaque upright
   tiles cover tokens on that band—including selected tokens when cutaway is off—and draws
   disposition-colored silhouettes only on those pixels before rendering higher decks.
-- **Exploration:** Whenever a viewer's authoritative Foundry position or sight changes, its
+- **Exploration:** Whenever a viewer's Foundry position, sight, or illumination changes, its
   visibility polygon is scan-filled into an explored-ground bitmask where lit and persisted as a
   run-length encoded flag on the user's `FogExploration` document.
 
@@ -504,7 +516,7 @@ npm install
 TITAN_CHROME=/path/to/chrome make test    # or: TITAN_CHROME=... node tests/run.mjs [filter]
 ```
 
-The end-to-end suite (`57` tests across `tests/run.mjs`, `tests/lib/v2-tests.mjs`, and
+The end-to-end suite (`61` tests across `tests/run.mjs`, `tests/lib/v2-tests.mjs`, and
 `tests/lib/cache-tests.mjs`, including the native `tests/cache_unit_test.titan` unit suite) starts
 a scratch Foundry VTT **V14** server on port `30614` (override with `ISOMAP_FOUNDRY_PORT`) using:
 - `TITAN_CHROME` — path to Chrome or `chrome-headless-shell` (required).

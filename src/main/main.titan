@@ -59,7 +59,7 @@ local const CLICK_SLOP: float = 4.0
 --- Opacity (0 .. 255) of a token's pixel that takes a click.
 local const PICK_ALPHA: integer = 64
 --- Points beside a token's opaque pixels that still take a click on it (thin sprites, far out).
-local const PICK_SLOP: float = 3.0
+local const PICK_SLOP: float = 5.0
 --- Seconds between two stores of the explored record.
 local const SAVE_INTERVAL: float = 2.0
 --- Seconds per phase for fallback teleport vanish/materialize when sheet has no "teleport" anim.
@@ -80,6 +80,7 @@ local const PANNING: integer = 2
 local const DRAGGING_TOKEN: integer = 3
 local const MEASURING: integer = 4
 local const GESTURE_TEMPLATE: integer = 5
+local const SELECTING: integer = 6
 
 -- A token as it is drawn: where it is on its way to where Foundry says it is. Only the drawing
 -- walks; what the token sees and reveals is where Foundry has it (`tx`, `ty`).
@@ -108,6 +109,8 @@ local record Actor
   seg_prog: float
   moving: boolean
   facing: integer
+  -- Once explicitly turned, keep that pose through the rest of this walk.
+  walk_turned: boolean
   last_rotation: float
   walked: float
   -- Movement animation key for the active walk (falls back to "run").
@@ -226,6 +229,7 @@ local record View
   -- Set true on teardown so detached background loaders exit cleanly without touching UI.
   closed: boolean
   const light: lighting.Lighting
+  token_lights: {lighting.TokenLight}
   -- Active client Graphics Quality profile (`0 = Low`, `1 = Medium` [default], `2 = High`).
   quality: lighting.Quality
   -- Independent flame animation clock (frozen during Low/Medium pan/drag/inertia motion).
@@ -237,6 +241,7 @@ local record View
   seen_stamp: integer
   seen_lrev: integer
   seen_llrev: integer
+  seen_tlrev: integer
   seen_mrev: integer
   seen_srev: integer
   seen_mode: integer
@@ -257,6 +262,7 @@ local record View
   start_view: string
   scene: renderer.Renderer?
   snap: state.Snapshot
+  tokens_by_id: {string: state.Token}
   -- Set by the bridge between frames.
   stale: boolean
   -- Something changed that the next frame shows (not an animation: the picture is settled).

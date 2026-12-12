@@ -26,12 +26,13 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     window = window, host = host, view = vp, map = map, floor_lifts = distinct_lifts(map), lift_bounds_rev = -1,
     lift_lo = 0.0, lift_hi = 0.0, layout = packed, pawns = pawns, ring = ring, atlas_limit = atlas_limit,
     store = store, closed = false,
-    light = lighting.Lighting(), quality = lighting.quality(1), flame_time = 0.0, flame_frozen = false,
-    seen_grid = {}, seen_cell_stamp = {}, seen_stamp = 0, seen_lrev = -1, seen_llrev = -1, seen_mrev = -1,
+    light = lighting.Lighting(), token_lights = {}, quality = lighting.quality(1), flame_time = 0.0, flame_frozen = false,
+    seen_grid = {}, seen_cell_stamp = {}, seen_stamp = 0, seen_lrev = -1, seen_llrev = -1, seen_tlrev = -1,
+    seen_mrev = -1,
     seen_srev = -1, seen_mode = -1, seen_global = false, seen_fog = false,
     memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
     memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_loaded = false, still = still,
-    start_view = start_view, scene = nil, snap = state.empty(), stale = true, needs_redraw = false,
+    start_view = start_view, scene = nil, snap = state.empty(), tokens_by_id = {}, stale = true, needs_redraw = false,
     nudge_x = 0, nudge_y = 0, rotate_steps = 0, page_mods = 0, release_mods = -1, cancel_pending = false,
     ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
     last_surface_json = "", last_hud_key = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0,
@@ -128,7 +129,8 @@ local function View:on_event(name: string, payload: string)
     end
   elseif name == "rotate" then
     const delta = math.tointeger(math.tonumber(payload)) or 0
-    if delta ~= 0 then self.rotate_steps = self.rotate_steps + delta end
+    self.rotate_steps = self.rotate_steps + delta
+    self.needs_redraw = true
   elseif name == "mods" then
     if strings.sub(payload, 1, 3) == "up:" then
       self.release_mods = (math.tointeger(math.tonumber(strings.sub(payload, 4))) or 0) & 3
@@ -214,11 +216,7 @@ local function View:take_stored()
 end
 
 local function View:token(id: string): state.Token?
-  const tokens = self.snap.tokens
-  for i = 1, #tokens do
-    if tokens[i].id == id then return tokens[i] end
-  end
-  return nil
+  return self.tokens_by_id[id]
 end
 
 -- Duration (seconds) of one teleport phase for token `t` (origin departure or destination arrival).
@@ -299,8 +297,10 @@ local function View:refresh()
   const old_flicker = self.snap.flicker
   const old_fog = self.snap.fog
   const old_global = self.snap.global_light
+  const old_gm_global = self.snap.gm_global_light
   const snap = state.parse(bridge.snapshot())
   self.snap = snap
+  self.token_lights = self:token_lights_of()
   const next_q = lighting.quality(snap.quality)
   if next_q.index ~= self.quality.index then
     self.quality = next_q
@@ -322,7 +322,7 @@ local function View:refresh()
     self:clear_path()
     self:clear_template_preview()
   end
-  if snap.fog ~= old_fog or snap.global_light ~= old_global then
+  if snap.fog ~= old_fog or snap.global_light ~= old_global or snap.gm_global_light ~= old_gm_global then
     self.seen_lrev = -1
     self:invalidate_pills()
     self.needs_redraw = true
@@ -331,7 +331,7 @@ local function View:refresh()
   if snap.tool ~= old_tool then
     self:clear_path()
     self:clear_template_preview()
-    if self.gesture == GESTURE_TEMPLATE or self.gesture == MEASURING then
+    if self.gesture == GESTURE_TEMPLATE or self.gesture == MEASURING or self.gesture == SELECTING then
       self.gesture = IDLE
       self.button = 0
       if not self.window:ui():is_closed() and self.window:ui():mouse_down(cui.MOUSE_LEFT) then
@@ -354,12 +354,13 @@ local function View:refresh()
     self.needs_redraw = true
   end
 
-  const present: {string: boolean} = {}
+  const present: {string: state.Token} = {}
+  self.tokens_by_id = present
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
-    present[t.id] = true
+    present[t.id] = t
     const gx, gy = self:token_ground(t)
-    const dx, dy = direction_of(t.rotation)
+    const dx, dy = direction_of(t.pose)
     const a? = self.actors[t.id]
     if a ~= nil then
       const dest_band, dest_lift, unsupported = self:resolve_token_support(t, gx, gy, a.tband, a.tlift)
@@ -414,10 +415,10 @@ local function View:refresh()
             a.tp_time = 0.0
             a.tp_dur = dur
           end
-          if math.abs(t.rotation - a.last_rotation) > 1.0e-3 then
+          if math.abs(t.pose - a.last_rotation) > 1.0e-3 then
             a.facing = pawn.facing_of(dx, dy)
           end
-          a.last_rotation = t.rotation
+          a.last_rotation = t.pose
         else
           -- Walk, vertical transfer, or external move: if mid-teleport, snap to prior committed target first.
           if a.tp_phase ~= 0 then
@@ -426,7 +427,7 @@ local function View:refresh()
             a.tp_time = 0.0
           end
           self:walk(a, t, gx, gy, dest_band, dest_lift)
-          a.last_rotation = t.rotation
+          a.last_rotation = t.pose
         end
       else
         if a.tlift ~= dest_lift then
@@ -434,10 +435,8 @@ local function View:refresh()
           if not a.moving and a.tp_phase == 0 then a.lift = dest_lift end
           self.needs_redraw = true
         end
-        if not a.moving and math.abs(t.rotation - a.last_rotation) > 1.0e-3 then
-          -- Explicit rotation change from Foundry (Ctrl+Left/Right, wheel, external update).
-          a.facing = pawn.facing_of(dx, dy)
-          a.last_rotation = t.rotation
+        if math.abs(t.pose - a.last_rotation) > 1.0e-3 then
+          a.facing, a.last_rotation, a.walk_turned = pawn.facing_of(dx, dy), t.pose, a.moving
         end
       end
     else
@@ -453,7 +452,7 @@ local function View:refresh()
         id = t.id, x = gx, y = gy, tx = gx, ty = gy, band = init_band, tband = init_band,
         lift = init_lift, tlift = init_lift, route = {}, route_bands = {}, route_lifts = {}, route_at = 1,
         seg_sx = gx, seg_sy = gy, seg_sband = init_band, seg_slift = init_lift, seg_prog = 0.0,
-        moving = false, facing = pawn.facing_of(dx, dy), last_rotation = t.rotation, walked = 0.0,
+        moving = false, facing = pawn.facing_of(dx, dy), walk_turned = false, last_rotation = t.pose, walked = 0.0,
         move_anim = "run", last_move_id = t.move_id, tp_phase = 0, tp_time = 0.0,
         tp_dur = TELEPORT_FALLBACK_DUR, tp_from_band = init_band, tp_from_lift = init_lift,
         dead_was = t.dead, dead_t = t.dead and bloodsplat.DURATION or 0.0, dead_settled = t.dead,
@@ -470,7 +469,7 @@ local function View:refresh()
     end
   end
   for id, _ in iteration.pairs(self.actors) do
-    if present[id] ~= true then self.actors[id] = nil end
+    if present[id] == nil then self.actors[id] = nil end
   end
   -- Invalidate the entire cut-for-teleport buffer if any member disappeared, lost move permission,
   -- or changed footprint size (never leave a partial formation behind).
@@ -479,7 +478,7 @@ local function View:refresh()
     for i = 1, #self.cut_tokens do
       const item = self.cut_tokens[i]
       const t? = self:token(item.id)
-      if present[item.id] ~= true or t == nil or not self:may_move(t)
+      if t == nil or not self:may_move(t)
          or t.width ~= item.width or t.height ~= item.height then
         valid_cut = false
         break
@@ -492,11 +491,11 @@ local function View:refresh()
     const hd? = self:door(self.hover_door)
     if hd == nil or not self:door_eligible(hd) then self.hover_door = "" end
   end
-  if self.press_token ~= "" and present[self.press_token] ~= true then
+  if self.press_token ~= "" and present[self.press_token] == nil then
     self.press_token = ""
     if self.gesture == DRAGGING_TOKEN then self.gesture = IDLE end
   end
-  if self.press_tally ~= "" and present[self.press_tally] ~= true then self.press_tally = "" end
+  if self.press_tally ~= "" and present[self.press_tally] == nil then self.press_tally = "" end
   if self.press_template ~= "" then
     local found_tpl = false
     for i = 1, #snap.templates do
@@ -513,6 +512,7 @@ end
 -- unified surface movement policy. On v2, a missing route for an external reposition snaps
 -- directly to the authoritative destination instead of animating through a closed wall.
 local function View:walk(a: Actor, t: state.Token, gx: float, gy: float, dest_band: integer, dest_lift: float)
+  a.walk_turned = false
   a.tx, a.ty, a.tband, a.tlift = gx, gy, dest_band, dest_lift
   const mode = self:move_mode(t, false)
   const found? = self.map:route_surface(a.x, a.y, a.band, gx, gy, dest_band, t.width, t.height, mode,
@@ -1066,7 +1066,7 @@ local function View:animate(dt: float): boolean
         else
           const dx, dy = wx - a.x, wy - a.y
           const d = math.sqrt(dx * dx + dy * dy)
-          if d > 1.0e-4 then a.facing = pawn.facing_of(dx, dy) end
+          if not a.walk_turned and d > 1.0e-4 then a.facing = pawn.facing_of(dx, dy) end
           if d <= budget then
             a.x, a.y, a.band, a.lift = wx, wy, wband, wlift
             a.seg_sx, a.seg_sy, a.seg_sband, a.seg_slift = wx, wy, wband, wlift
@@ -1085,7 +1085,7 @@ local function View:animate(dt: float): boolean
       end
       a.walked = a.walked + dt
       if a.route_at > #a.route - 1 then
-        -- Preserve final animated movement facing instead of resetting from rotation.
+        -- Keep the last step's facing or the explicit turn made while walking.
         a.moving = false
         a.x, a.y, a.band, a.lift = a.tx, a.ty, a.tband, a.tlift
         a.walked = 0.0
@@ -1297,11 +1297,12 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
   const in_motion = cam_anim or self.gesture == PANNING or self.gesture == DRAGGING_TOKEN
     or self.gesture == GESTURE_TEMPLATE
   const freeze_flame = self.quality.pause_flicker_in_motion and in_motion
-  if not freeze_flame and not self.still and self.snap.flicker and self.map.has_flicker then
+  const has_flicker_pre = self.map.has_flicker or self.light.has_token_flicker
+  if not freeze_flame and not self.still and self.snap.flicker and has_flicker_pre then
     self.flame_time = self.flame_time + dt
   end
   self.flame_frozen = freeze_flame
-  if was_frozen and not freeze_flame and not self.still and self.snap.flicker and self.map.has_flicker then
+  if was_frozen and not freeze_flame and not self.still and self.snap.flicker and has_flicker_pre then
     self.needs_redraw = true
   end
   if self:render_frame(r.w, r.h, dt) then animating = true end
@@ -1321,7 +1322,9 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
     ui:request_redraw()
   elseif not self.still and self.mode ~= renderer.MODE_BLANK then
     local wakeup = 0.0
-    if self.snap.flicker and self.map.has_flicker and not self.flame_frozen then wakeup = 1.0 / 20.0 end
+    const has_flicker = self.map.has_flicker or self.light.has_token_flicker
+    if self.snap.flicker and has_flicker and not self.flame_frozen then wakeup = 1.0 / 20.0 end
+
     if self.ambient_wakeup > 0.0 and (wakeup <= 0.0 or self.ambient_wakeup < wakeup) then
       wakeup = self.ambient_wakeup
     end

@@ -65,6 +65,8 @@ record Sheet
   local const image: png.Image?
   -- The row of each facing (1 .. 8).
   local const rows: {integer}
+  -- Authored facings in clockwise order, independent of PNG row order.
+  local const poses: {integer}
   -- Named animations; always contains `"idle"` and `"run"`.
   local const anims: {string: Anim}
 end
@@ -90,17 +92,22 @@ local function single(width: integer, height: integer, meta_text: string, image:
     frame_w = width, frame_h = height,
     anchor_x = width * 0.5, anchor_y = height * 1.0,
     columns = 1, lines = 1, tile_size = 0.0, effective_scale = 1.0, rescaled = false, clamped = false,
-    image = image, rows = { 0, 0, 0, 0, 0, 0, 0, 0 }, anims = anims,
+    image = image, rows = { 0, 0, 0, 0, 0, 0, 0, 0 },
+    poses = {}, anims = anims,
   }
 end
 
 -- The row of each facing: the facings the sheet names, the others borrow the nearest one it has.
-local function rows_of(facings: {value}, lines: integer): {integer}
+local function rows_of(facings: {value}, lines: integer): ({integer}, {integer})
   const have: {integer} = {}
   for row = 1, #facings do
     for f = 1, 8 do
       if facings[row] == NAMES[f] and row <= lines then have[f] = row - 1 end
     end
+  end
+  const poses: {integer} = {}
+  for f = 8, 1, -1 do
+    if have[f] ~= nil then poses[#poses + 1] = f end
   end
   const rows: {integer} = {}
   for f = 1, 8 do
@@ -118,7 +125,7 @@ local function rows_of(facings: {value}, lines: integer): {integer}
     end
     rows[f] = row
   end
-  return rows
+  return rows, poses
 end
 
 local function default_fps_for(name: string): float
@@ -189,7 +196,7 @@ local function build_sheet(width: integer, height: integer, text: string?, image
   local ax, ay = jsonutil.number_or(anchor[1], fw * 0.5), jsonutil.number_or(anchor[2], fh * 1.0)
   if not is_finite(ax) then ax = fw * 0.5 end
   if not is_finite(ay) then ay = fh * 1.0 end
-  const rows = rows_of(jsonutil.list_or_empty(doc["facings"]), lines)
+  const rows, poses = rows_of(jsonutil.list_or_empty(doc["facings"]), lines)
   const animations = jsonutil.object_or_empty(doc["animations"])
 
   -- Core `idle` and `run` animations (malformed explicit core definitions fall back to single;
@@ -223,8 +230,19 @@ local function build_sheet(width: integer, height: integer, text: string?, image
     frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay,
     columns = columns, lines = lines, tile_size = tile_size,
     effective_scale = 1.0, rescaled = false, clamped = false,
-    image = image, rows = rows, anims = anims,
+    image = image, rows = rows, poses = poses, anims = anims,
   }
+end
+
+--- Advance from the currently displayed pose, including a borrowed nearest facing.
+function Sheet:turn(facing: integer, delta: integer): integer
+  const poses = self.poses
+  if #poses > 1 then
+    for i = 1, #poses do
+      if self.rows[poses[i]] == self.rows[facing] then return poses[(i - 1 + delta) % #poses + 1] end
+    end
+  end
+  return (facing - 1 - delta) % 8 + 1
 end
 
 --- Builds a runtime `Sheet` metadata/animation descriptor from source dimensions and optional raw

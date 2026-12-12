@@ -49,6 +49,15 @@ Hooks.once("init", () => {
     scope: "client", config: true, type: Boolean, default: true,
     onChange: () => currentStage()?.bridge?.changed("setting"),
   });
+  game.settings.register(MODULE_ID, "gmGlobalLight", {
+    scope: "client", config: false, type: Boolean, default: false,
+    onChange: () => {
+      const stage = currentStage();
+      stage?.hud?.syncGmLight();
+      stage?.bridge?.changed("setting");
+    },
+  });
+
   // On an isometric Scene the movement keys step the controlled Tokens along the map's axes,
   // around its walls and doors; elsewhere they fall through to Foundry's own bindings.
   for (const [action, [direction, keys]] of Object.entries(MOVE_KEYS)) {

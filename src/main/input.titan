@@ -307,17 +307,53 @@ local function View:clear_template_preview()
   self.tpl_label = ""
 end
 
--- Whether figure `fg` is opaque at iso-plane point (px, py) or `r` beside it.
-local function hits(sc: renderer.Renderer, fg: renderer.Figure, px: float, py: float, r: float): boolean
-  return sc:figure_alpha(fg, px, py) >= PICK_ALPHA or sc:figure_alpha(fg, px - r, py) >= PICK_ALPHA
-      or sc:figure_alpha(fg, px + r, py) >= PICK_ALPHA or sc:figure_alpha(fg, px, py - r) >= PICK_ALPHA
-      or sc:figure_alpha(fg, px, py + r) >= PICK_ALPHA
+-- Stable alpha probe for figure `fg` at iso-plane point `(px, py)`: for stationary idle spritesheets
+-- samples the active idle animation's rest pose (frame 0) so breathing/bobbing loops never make the
+-- hover hitbox or tile outline flicker across frames.
+local function View:figure_pick_alpha(sc: renderer.Renderer, id: string, fg: renderer.Figure,
+                                      px: float, py: float): integer
+  if not fg.ground and fg.texture ~= 0 then
+    const t? = self:token(id)
+    const a? = self.actors[id]
+    if t ~= nil and a ~= nil and not a.moving and a.tp_phase == 0 and t.sheet ~= "" then
+      const entry? = self.sheet_cache[t.sheet]
+      if entry ~= nil then
+        const s? = entry.sheet
+        const sl? = entry.layout
+        if s ~= nil and sl ~= nil then
+          const anim = (a.idle_anim ~= "") and a.idle_anim or "idle"
+          const ps = s:frame_of(anim, a.facing, 0.0, false)
+          const sp = sl.sprites[ps]
+          const scale = math.max(t.width, t.height) * s:draw_scale(self.map.half_w)
+          if scale > 0.0 then
+            const gx, gy = self.map:iso(fg.x, fg.y)
+            const left, top = gx + sp.ox * scale, gy + sp.oy * scale - fg.lift
+            return sl:alpha_at(ps, (px - left) / scale, (py - top) / scale)
+          end
+        end
+      end
+    end
+  end
+  return sc:figure_alpha(fg, px, py)
 end
 
--- The token drawn under canvas point (cx, cy): front to back, the first whose sprite is opaque
--- there or within `PICK_SLOP` points. Because `Renderer.drawn` orders ground figures (dead
--- bloodsplats) before upright figures, reverse scan strictly prioritizes living tokens over
--- bloodsplats beneath them. Returns "" when none.
+-- Whether figure `fg` is opaque at iso-plane point (px, py) or `r` beside it.
+local function View:hits_figure(sc: renderer.Renderer, id: string, fg: renderer.Figure,
+                                px: float, py: float, r: float): boolean
+  return self:figure_pick_alpha(sc, id, fg, px, py) >= PICK_ALPHA
+      or self:figure_pick_alpha(sc, id, fg, px - r, py) >= PICK_ALPHA
+      or self:figure_pick_alpha(sc, id, fg, px + r, py) >= PICK_ALPHA
+      or self:figure_pick_alpha(sc, id, fg, px, py - r) >= PICK_ALPHA
+      or self:figure_pick_alpha(sc, id, fg, px, py + r) >= PICK_ALPHA
+end
+
+-- The token drawn under canvas point (cx, cy):
+-- 1. Pass 1 (pixel-exact, front to back): the first visible, non-deck-covered sprite whose stable
+--    opaque pixels sit at `(px, py)` or within `PICK_SLOP` points (keeps overlapping heads/torsos
+--    ahead of tiles behind them and living tokens ahead of bloodsplats).
+-- 2. Pass 2 (tile-footprint fallback, front to back): unless pointing at a door leaf, matches the
+--    picked surface cell `(gx, gy, pband)` against each grounded visible token's grid footprint so
+--    clicking anywhere on a token's tile(s) selects it without hunting for slender sprite pixels.
 local function View:token_at(cx: float, cy: float): string
   const sc? = self.scene
   if sc == nil then return "" end
@@ -325,14 +361,52 @@ local function View:token_at(cx: float, cy: float): string
   const r = PICK_SLOP / self.zoom
   const plane = self:effective_plane()
   const drawn = sc.drawn
+  local splat = ""
   for n = #drawn, 1, -1 do
     const k = drawn[n]
     const fg? = self.figures[k]
+    const id = self.figure_ids[k]
     if fg ~= nil and fg.alpha > 0.0 and not (self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane))
-       and hits(sc, fg, px, py, r) then
-      return self.figure_ids[k]
+       and self:hits_figure(sc, id, fg, px, py, r) then
+      if not fg.ground then return id end
+      if splat == "" then splat = id end
     end
   end
+
+  -- Even an opaque bloodsplat yields to a living token occupying the same tile.
+  local footprint = ""
+  const m = self.map
+  const gx, gy, pband, _, phit = self:pick_at(cx, cy)
+  for n = #drawn, 1, -1 do
+    const k = drawn[n]
+    const fg? = self.figures[k]
+    const id = self.figure_ids[k]
+    const t? = self:token(id)
+    if fg ~= nil and t ~= nil and fg.alpha > 0.0
+       and math.abs(self:offset_lift(t)) <= m.half_h
+       and not (self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane)) then
+      local tx, ty = gx, gy
+      local ok = true
+      if m.version >= 2 then
+        if phit and pband >= 1 then
+          ok = fg.band == pband
+        elseif self.snap.is_gm then
+          tx, ty = m:ground(px, py + fg.lift)
+        else
+          ok = false
+        end
+      end
+      if ok and math.abs(tx - fg.x) <= t.width * 0.5 and math.abs(ty - fg.y) <= t.height * 0.5 then
+        if not fg.ground then
+          if self:door_at(cx, cy) ~= "" then return "" end
+          return id
+        end
+        if footprint == "" then footprint = id end
+      end
+    end
+  end
+  if splat ~= "" then return splat end
+  if footprint ~= "" and self:door_at(cx, cy) == "" then return footprint end
   return ""
 end
 
@@ -433,22 +507,24 @@ local function View:nudge(dx: integer, dy: integer)
   end
 end
 
--- Cycles the discrete 45-degree facing of every controlled movable token (`delta > 0`: clockwise
--- on screen; `delta < 0`: counter-clockwise), persisting via Foundry even when `lockRotation` is set.
+-- Each press steps one authored pose clockwise (+) or counter-clockwise (-).
 local function View:rotate_step(delta: integer)
   const tokens = self.snap.tokens
   for i = 1, #tokens do
     const t = tokens[i]
-    if t.controlled and self:may_move(t) then
-      local base_rot = t.rotation
-      const a? = self.actors[t.id]
-      if a ~= nil then
-        const bdx, bdy = pawn.direction(a.facing)
-        base_rot = rotation_of(bdx, bdy)
+    const a? = self.actors[t.id]
+    if a ~= nil and t.controlled and self:may_move(t) then
+      const entry? = self.sheet_cache[t.sheet]
+      local facing = (a.facing - 1 - delta) % 8 + 1
+      if entry ~= nil and not entry.failed then
+        const s? = entry.sheet
+        if s ~= nil then facing = s:turn(a.facing, delta) end
       end
-      const cur = math.tointeger(math.floor(base_rot / 45.0 + 0.5)) or 0
-      const next_step = ((cur + delta) % 8 + 8) % 8
-      const r = next_step * 45.0
+      const dx, dy = pawn.direction(facing)
+      const r = rotation_of(dx, dy)
+      if self.snap.is_gm or not self.snap.paused then
+        a.facing, a.last_rotation, a.walk_turned = facing, r, a.moving
+      end
       bridge.move_token(t.id, t.x, t.y, r, 0.0, false, "")
     end
   end
@@ -800,18 +876,20 @@ end
 local function View:ensure_seen_cache()
   const lrev = self.light.revision
   const llrev = self.light.light_revision
+  const tlrev = self.light.token_light_revision
   const mrev = self.memory.revision
   const srev = self.map.sight_revision
   const mode = self.mode
   const global = self.snap.global_light
   const fog = self.snap.fog
-  if self.seen_lrev == lrev and self.seen_llrev == llrev and self.seen_mrev == mrev
+  if self.seen_lrev == lrev and self.seen_llrev == llrev and self.seen_tlrev == tlrev and self.seen_mrev == mrev
      and self.seen_srev == srev and self.seen_mode == mode and self.seen_global == global
      and self.seen_fog == fog then
     return
   end
   self.seen_lrev = lrev
   self.seen_llrev = llrev
+  self.seen_tlrev = tlrev
   self.seen_mrev = mrev
   self.seen_srev = srev
   self.seen_mode = mode
@@ -1119,7 +1197,51 @@ local function View:decay_pan_release()
   end
 end
 
--- The left button held at (mx, my): a drag places a template, measures, moves/teleports a token, or pans.
+-- Selects every visible, owned (or GM), non-deck-occluded token whose ground footprint diamond or
+-- visual center intersects the canvas-space marquee rectangle `(x0, y0) .. (x1, y1)`.
+local function View:select_box(x0: float, y0: float, x1: float, y1: float, additive: boolean)
+  const sc? = self.scene
+  if sc == nil then return end
+  const m = self.map
+  const bx0, bx1 = math.min(x0, x1), math.max(x0, x1)
+  const by0, by1 = math.min(y0, y1), math.max(y0, y1)
+  const ix0, iy0 = self:iso_point(bx0, by0)
+  const ix1, iy1 = self:iso_point(bx1, by1)
+  const ids: {value} = {}
+  const drawn = sc.drawn
+  for n = 1, #drawn do
+    const k = drawn[n]
+    const fg? = self.figures[k]
+    const id = self.figure_ids[k]
+    const t? = self:token(id)
+    if fg ~= nil and t ~= nil and fg.alpha > 0.0 and (t.owner or self.snap.is_gm)
+       and not self:figure_covered(sc, fg) then
+      const px, py = m:iso(fg.x, fg.y)
+      const vcx = px + fg.ox + fg.w * 0.5
+      const vcy = py + fg.oy - fg.lift + fg.h * 0.5
+      local hit = vcx >= ix0 and vcx <= ix1 and vcy >= iy0 and vcy <= iy1
+      if not hit then
+        -- Exact 4-axis SAT overlap between marquee rect and token's isometric footprint diamond.
+        const hw, hh = t.width * 0.5, t.height * 0.5
+        const span_x = (hw + hh) * m.half_w
+        const span_y = (hw + hh) * m.half_h
+        const cy = py - fg.lift
+        if ix1 >= px - span_x and ix0 <= px + span_x and iy1 >= cy - span_y and iy0 <= cy + span_y then
+          const g0x, _ = m:ground(ix0, iy0 + fg.lift)
+          const g1x, _ = m:ground(ix1, iy1 + fg.lift)
+          const _, g0y = m:ground(ix1, iy0 + fg.lift)
+          const _, g1y = m:ground(ix0, iy1 + fg.lift)
+          hit = g1x >= fg.x - hw and g0x <= fg.x + hw and g1y >= fg.y - hh and g0y <= fg.y + hh
+        end
+      end
+      if hit then ids[#ids + 1] = id end
+    end
+  end
+  bridge.control_tokens(json.encode(ids), additive)
+end
+
+-- The left button held at (mx, my): places a template, measures, moves/teleports a token, or
+-- drags a multi-token selection box on the map (panning is right-drag or middle-drag only).
 local function View:left_drag(ui: cui.Context, mx: float, my: float)
   const snap = self.snap
   if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
@@ -1132,9 +1254,9 @@ local function View:left_drag(ui: cui.Context, mx: float, my: float)
     elseif t ~= nil and self:may_move(t) and snap.tool == "select" then
       self.gesture = DRAGGING_TOKEN
       if not t.controlled then bridge.control_token(t.id, false) end
-    else
-      self.gesture = PANNING
-      self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
+    elseif snap.tool == "select" then
+      self.gesture = SELECTING
+      self.needs_redraw = true
     end
   end
   if self.gesture == MEASURING then
@@ -1149,6 +1271,8 @@ local function View:left_drag(ui: cui.Context, mx: float, my: float)
     self:plan_ruler(cx, cy, b0, l0, ex, ey, b1, l1)
   elseif self.gesture == GESTURE_TEMPLATE then
     self:update_template_preview(mx, my, self:shift_down(ui))
+  elseif self.gesture == SELECTING then
+    self.needs_redraw = true
   elseif self.gesture == DRAGGING_TOKEN then
     const t? = self:token(self.press_token)
     const a? = self.actors[self.press_token]
@@ -1169,13 +1293,14 @@ local function View:left_drag(ui: cui.Context, mx: float, my: float)
   end
 end
 
--- The left button released at (mx, my): a click, a placed template, or the end of a token's drag.
+-- The left button released at (mx, my): a click, a selection box, a placed template, or a token drag.
 -- Always recomputes from live release coordinates, modifiers, and snapshot (using `plan_key`).
 local function View:left_release(ui: cui.Context, mx: float, my: float)
   if self.gesture == PRESSED then
     self:click(ui, mx, my)
-  elseif self.gesture == PANNING then
-    self:decay_pan_release()
+  elseif self.gesture == SELECTING then
+    self:select_box(self.press_x, self.press_y, mx, my, self:release_shift_down(ui))
+    self.needs_redraw = true
   elseif self.gesture == GESTURE_TEMPLATE then
     self:update_template_preview(mx, my, self:release_shift_down(ui))
     if self.tpl_active and self.mode ~= renderer.MODE_BLANK then

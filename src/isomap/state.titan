@@ -56,6 +56,8 @@ record Token
   const surface: string
   --- Degrees, 0 facing +y (down in Foundry's top view), clockwise.
   const rotation: float
+  --- Display-only facing while a turn is in flight. Sight and light use committed rotation.
+  const pose: float
   const lock_rotation: boolean
   const hidden: boolean
   --- `CONST.TOKEN_DISPOSITIONS`: -2 secret, -1 hostile, 0 neutral, 1 friendly.
@@ -92,6 +94,17 @@ record Token
   const sight_angle: float
   const vision_mode: string
   const attenuation: float
+  --- Positive light emitted by this Token (`TokenDocument#light`), in grid cells (radius 0 = off).
+  const light_bright: float
+  const light_dim: float
+  const light_radius: float
+  const light_angle: float
+  const light_attenuation: float
+  const light_alpha: float
+  const light_luminosity: float
+  const light_color: integer
+  const light_tinted: boolean
+  const light_flicker: boolean
   --- Accumulated movement distance in the Scene's grid units (0 when none or not visible to user).
   const moved: float
 end
@@ -114,6 +127,8 @@ record Snapshot
   const darkness: float
   --- `Scene.environment.globalLight` is enabled and applies at this darkness level.
   const global_light: boolean
+  --- GM-only client-local full-map global illumination toggle (always false for non-GM clients).
+  const gm_global_light: boolean
   --- `Scene.grid`: pixels per cell, and what a cell measures ("5 ft").
   const grid_size: float
   const grid_distance: float
@@ -150,7 +165,7 @@ end
 function empty(): Snapshot
   const templates: {Template} = {}
   return Snapshot { scene = "", level_id = "", level_base = 0.0, is_gm = false, paused = false, hud_token_id = "",
-                    token_vision = true, darkness = 0.0, global_light = false,
+                    token_vision = true, darkness = 0.0, global_light = false, gm_global_light = false,
                     grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, diagonal_rule = 0,
                     origin_x = 0.0, origin_y = 0.0, tool = "select", unconstrained = false, fog = false,
                     cutaway = true, flicker = true, quality = 1, user_color = DEFAULT_COLOR, doors = {}, features = {},
@@ -211,14 +226,17 @@ end
 local function token_of(t: {string: value}): Token
   const number_or, flag_or, text_or = jsonutil.number_or, jsonutil.flag_or, jsonutil.text_or
   const sight = jsonutil.object_or_empty(t["sight"])
+  const light = jsonutil.object_or_empty(t["light"])
   const x = number_or(t["x"], 0.0)
   const y = number_or(t["y"], 0.0)
   local action = text_or(t["movementAction"], "walk")
   if action == "" then action = "walk" end
+  const lradius = number_or(light["radius"], 0.0)
   return Token {
     id = text_or(t["id"], ""), name = text_or(t["name"], ""), x = x, y = y,
     width = number_or(t["width"], 1.0), height = number_or(t["height"], 1.0), elevation = number_or(t["elevation"], 0.0),
     surface = text_or(t["surface"], ""), rotation = number_or(t["rotation"], 0.0),
+    pose = number_or(t["pose"], number_or(t["rotation"], 0.0)),
     lock_rotation = flag_or(t["lockRotation"], false),
     hidden = flag_or(t["hidden"], false), disposition = jsonutil.whole_or(t["disposition"], 0),
     sheet = text_or(t["sheet"], ""), effects = effects_of(t["effects"]), statuses = statuses_of(t["statuses"]),
@@ -229,7 +247,18 @@ local function token_of(t: {string: value}): Token
     controlled = flag_or(t["controlled"], false), located = flag_or(t["located"], true),
     sees = flag_or(sight["sees"], false), sight_radius = number_or(sight["radius"], 0.0),
     sight_angle = number_or(sight["angle"], 360.0), vision_mode = text_or(sight["visionMode"], "basic"),
-    attenuation = number_or(sight["attenuation"], 0.1), moved = number_or(t["moved"], 0.0) }
+    attenuation = number_or(sight["attenuation"], 0.1),
+    light_bright = (lradius > 0.0) and number_or(light["bright"], 0.0) or 0.0,
+    light_dim = (lradius > 0.0) and number_or(light["dim"], 0.0) or 0.0,
+    light_radius = (lradius > 0.0) and lradius or 0.0,
+    light_angle = number_or(light["angle"], 360.0),
+    light_attenuation = number_or(light["attenuation"], 0.5),
+    light_alpha = number_or(light["alpha"], 0.5),
+    light_luminosity = number_or(light["luminosity"], 0.5),
+    light_color = jsonutil.whole_or(light["color"], DEFAULT_TINT) & 0xffffffff,
+    light_tinted = flag_or(light["tinted"], false),
+    light_flicker = flag_or(light["flicker"], false),
+    moved = number_or(t["moved"], 0.0) }
 end
 
 --- Parses a snapshot. Raises `isomap.state: ...` when it is not JSON.
@@ -261,11 +290,14 @@ function parse(source: string): Snapshot
   if distance <= 0.0 then distance = 1.0 end
   local quality = jsonutil.whole_or(doc["quality"], 1)
   if quality < 0 or quality > 2 then quality = 1 end
+  const is_gm = flag_or(doc["isGM"], false)
   return Snapshot { scene = text_or(doc["scene"], ""), level_id = text_or(doc["levelId"], ""),
-                    level_base = number_or(doc["levelBase"], 0.0), is_gm = flag_or(doc["isGM"], false),
+                    level_base = number_or(doc["levelBase"], 0.0), is_gm = is_gm,
                     paused = flag_or(doc["paused"], false), hud_token_id = text_or(doc["hudTokenId"], ""),
                     token_vision = flag_or(doc["tokenVision"], true), darkness = number_or(doc["darkness"], 0.0),
-                    global_light = flag_or(doc["globalLight"], false), grid_size = size, grid_distance = distance,
+                    global_light = flag_or(doc["globalLight"], false),
+                    gm_global_light = is_gm and flag_or(doc["gmGlobalLight"], false),
+                    grid_size = size, grid_distance = distance,
                     grid_units = text_or(grid["units"], ""), diagonals = flag_or(grid["diagonals"], true),
                     diagonal_rule = jsonutil.whole_or(grid["diagonalRule"], 0),
                     origin_x = number_or(doc["originX"], 0.0), origin_y = number_or(doc["originY"], 0.0),

@@ -36,6 +36,24 @@ record Viewer
   const b: float
 end
 
+--- One token's emitted light (from its `TokenDocument#light`): position, total radius in cells,
+-- outer falloff share (`attenuation`), directional cone (`dir_x`, `dir_y`, `cone`; -2: 360 deg),
+-- linear RGB color, flicker flag, and deterministic flicker phase.
+record TokenLight
+  const x: float
+  const y: float
+  const radius: float
+  const attenuation: float
+  const dir_x: float
+  const dir_y: float
+  const cone: float
+  const r: float
+  const g: float
+  const b: float
+  const flicker: boolean
+  const phase: float
+end
+
 --- Soft shadows: a flame and an eye are small discs, not points. Each is sampled at several
 -- points of its disc, and the visibility polygons of the samples are averaged, so a shadow's
 -- edge is a penumbra that is sharp at the wall casting it and widens with distance.
@@ -98,6 +116,14 @@ record Lighting
   local const light_built_rev: {integer}
   local const light_built_active: {boolean}
   local lights_revision: integer
+  --- Dynamic light sources emitted by Tokens (`TokenDocument#light`), independent of static map lights.
+  token_lights: {TokenLight}
+  const token_light_fans: {Fan}
+  token_light_samples: integer
+  const token_light_soft: {Fan}
+  has_token_flicker: boolean
+  local built_token_light_samples: integer
+  local token_lights_revision: integer
   --- The viewers of the last `update`, and one polygon per viewer: what its center sees.
   viewers: {Viewer}
   const viewer_fans: {Fan}
@@ -106,8 +132,10 @@ record Lighting
   const viewer_soft: {Fan}
   local built_viewer_samples: integer
   local viewers_revision: integer
-  --- Changes whenever the polygons of the lights do.
+  --- Changes whenever the polygons of the static map lights do.
   light_revision: integer
+  --- Changes whenever any dynamic token light's polygons, appearance, or count change.
+  token_light_revision: integer
   --- Changes whenever a viewer's center polygon does (geometry), and whenever anything about
   -- the viewers or their soft sampling changes (`revision`).
   geometry_revision: integer
@@ -117,9 +145,12 @@ end
 function Lighting.new(): Lighting
   return { scratch = sight.Scratch(), profile = QUALITY_MEDIUM, light_fans = {}, light_samples = MAX_LIGHT_SAMPLES,
            light_soft = {}, light_rebuilds = 0, active_lights = 0, built_light_samples = -1, light_built_rev = {},
-           light_built_active = {}, lights_revision = -1, viewers = {}, viewer_fans = {},
-           viewer_samples = SIGHT_SAMPLES, viewer_soft = {}, built_viewer_samples = -1, viewers_revision = -1,
-           light_revision = 0, geometry_revision = 0, revision = 0 }
+           light_built_active = {}, lights_revision = -1, token_lights = {}, token_light_fans = {},
+           token_light_samples = SIGHT_SAMPLES, token_light_soft = {}, has_token_flicker = false,
+           built_token_light_samples = -1, token_lights_revision = -1,
+           viewers = {}, viewer_fans = {}, viewer_samples = SIGHT_SAMPLES, viewer_soft = {},
+           built_viewer_samples = -1, viewers_revision = -1, light_revision = 0, token_light_revision = 0,
+           geometry_revision = 0, revision = 0 }
 end
 
 local function desired_light_samples(map: model.Map, profile: Quality): integer
@@ -202,6 +233,17 @@ local function same(a: Viewer, b: Viewer): boolean
      and a.dir_y == b.dir_y and a.cone == b.cone and a.r == b.r and a.g == b.g and a.b == b.b
 end
 
+local function same_token_light(a: TokenLight, b: TokenLight): boolean
+  return a.x == b.x and a.y == b.y and a.radius == b.radius and a.attenuation == b.attenuation
+     and a.dir_x == b.dir_x and a.dir_y == b.dir_y and a.cone == b.cone and a.r == b.r and a.g == b.g
+     and a.b == b.b and a.flicker == b.flicker and a.phase == b.phase
+end
+
+local function desired_token_light_samples(count: integer, viewer_cap: integer): integer
+  if count <= 0 then return viewer_cap end
+  return geom.imin(viewer_cap, geom.imax(MIN_LIGHT_SAMPLES, 64 // count))
+end
+
 -- The lights' polygons: incremental per-emitter rebuilds keyed by `l.dirty_revision`, `l.active`,
 -- and quality `light_samples`, keeping fixed slots per authored light (disabled slots zeroed).
 local function Lighting:update_lights(map: model.Map, segments: const? {float}, samples: integer)
@@ -253,12 +295,14 @@ local function Lighting:update_lights(map: model.Map, segments: const? {float}, 
   if changed then self.light_revision = self.light_revision + 1 end
 end
 
---- Brings the polygons up to date with `map`'s doors, quality profile, and `viewers`.
-function Lighting:update(map: model.Map, viewers: {Viewer})
+--- Brings the polygons up to date with `map`'s doors, quality profile, `viewers`, and `token_lights`.
+function Lighting:update(map: model.Map, viewers: {Viewer}, tlights: {TokenLight})
   const want_lights = desired_light_samples(map, self.profile)
   const want_viewers = desired_viewer_samples(map, self.profile)
+  const want_tlights = desired_token_light_samples(#tlights, want_viewers)
   self.light_samples = want_lights
   self.viewer_samples = want_viewers
+  self.token_light_samples = want_tlights
   local segments: {float}? = nil
   if self.lights_revision ~= map.light_revision or self.built_light_samples ~= want_lights then
     const s = map:sight_segments()
@@ -297,17 +341,60 @@ function Lighting:update(map: model.Map, viewers: {Viewer})
   if changed then self.revision = self.revision + 1 end
   self.viewers = viewers
   self.viewers_revision = map.sight_revision
+
+  -- Dynamic token-emitted lights: incremental per-emitter rebuild independent of static map lights.
+  const tl_sight_changed = self.token_lights_revision ~= map.sight_revision
+  const tl_samples_changed = self.built_token_light_samples ~= want_tlights
+  if tlights == self.token_lights and not tl_sight_changed and not tl_samples_changed then return end
+  local tl_changed = #tlights ~= #self.token_lights or (tl_samples_changed and #tlights > 0)
+  local any_flicker = false
+  for i = 1, #tlights do
+    const tl = tlights[i]
+    if tl.flicker then any_flicker = true end
+    const f = fan_at(self.token_light_fans, i)
+    const old? = self.token_lights[i]
+    const center_dirty = f.x ~= tl.x or f.y ~= tl.y or old == nil or old.radius ~= tl.radius or tl_sight_changed
+    if center_dirty or tl_samples_changed then
+      local s? = segments
+      if s == nil then
+        const built = map:sight_segments()
+        segments = built
+        s = built
+      end
+      const reach = tl.radius + LIGHT_SIZE
+      const x0, y0 = math.max(-0.5, tl.x - reach), math.max(-0.5, tl.y - reach)
+      const x1, y1 = math.min(map.cols - 0.5, tl.x + reach), math.min(map.rows - 0.5, tl.y + reach)
+      if center_dirty then
+        f.x, f.y = tl.x, tl.y
+        f.count = sight.polygon(self.scratch, s, tl.x, tl.y, x0, y0, x1, y1, f.points)
+      end
+      self:sample(self.token_light_soft, (i - 1) * want_tlights, want_tlights, s, f, LIGHT_SIZE, x0, y0, x1, y1)
+      tl_changed = true
+    end
+    if old == nil or not same_token_light(old, tl) then tl_changed = true end
+  end
+  for i = #self.token_light_fans, #tlights + 1, -1 do self.token_light_fans[i] = nil end
+  for i = #self.token_light_soft, #tlights * want_tlights + 1, -1 do self.token_light_soft[i] = nil end
+  self.built_token_light_samples = want_tlights
+  self.has_token_flicker = any_flicker
+  if tl_changed then self.token_light_revision = self.token_light_revision + 1 end
+  self.token_lights = tlights
+  self.token_lights_revision = map.sight_revision
+end
+
+local function in_cone_dir(ox: float, oy: float, dir_x: float, dir_y: float, cone: float, x: float, y: float): boolean
+  if cone <= -1.0 then return true end
+  const dx, dy = x - ox, y - oy
+  const d = math.sqrt(dx * dx + dy * dy)
+  if d < 1.0e-4 then return true end
+  return (dx * dir_x + dy * dir_y) / d >= cone
 end
 
 local function in_cone(v: Viewer, x: float, y: float): boolean
-  if v.cone <= -1.0 then return true end
-  const dx, dy = x - v.x, y - v.y
-  const d = math.sqrt(dx * dx + dy * dy)
-  if d < 1.0e-4 then return true end
-  return (dx * v.dir_x + dy * v.dir_y) / d >= v.cone
+  return in_cone_dir(v.x, v.y, v.dir_x, v.dir_y, v.cone, x, y)
 end
 
---- Whether ground point (`x`, `y`) is lit by an active map light.
+--- Whether ground point (`x`, `y`) is lit by an active map light or token-emitted light.
 function Lighting:lit(map: model.Map, x: float, y: float): boolean
   for k = 1, #map.lights do
     const l = map.lights[k]
@@ -317,6 +404,15 @@ function Lighting:lit(map: model.Map, x: float, y: float): boolean
         const lf? = self.light_fans[k]
         if lf ~= nil and lf.count >= 3 and sight.contains(lf.points, lf.count, x, y) then return true end
       end
+    end
+  end
+  for k = 1, #self.token_lights do
+    const tl = self.token_lights[k]
+    const lx, ly = x - tl.x, y - tl.y
+    if lx * lx + ly * ly <= tl.radius * tl.radius * LIT_SHARE * LIT_SHARE
+       and in_cone_dir(tl.x, tl.y, tl.dir_x, tl.dir_y, tl.cone, x, y) then
+      const lf? = self.token_light_fans[k]
+      if lf ~= nil and lf.count >= 3 and sight.contains(lf.points, lf.count, x, y) then return true end
     end
   end
   return false

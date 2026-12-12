@@ -109,6 +109,34 @@ local function Renderer:update_light_fans(light: lighting.Lighting)
   upload(vs, ix)
 end
 
+-- Dynamic token-emitted lights' fans: drawn into the lightmap independently of static map lights.
+local function Renderer:update_token_light_fans(light: lighting.Lighting)
+  if self.token_light_fans_revision == light.token_light_revision then return end
+  self.token_light_fans_revision = light.token_light_revision
+  const vs, ix = self.token_light_vertices, self.token_light_indices
+  vs.count, ix.count = 0, 0
+  if #light.token_lights == 0 then return end
+  const samples = light.token_light_samples
+  const nv, ni = fans_size(light.token_light_soft, 0, #light.token_lights * samples)
+  self:grow(vs, math.max(1, nv) * FAN_FLOATS)
+  self:grow_indices(ix, math.max(1, ni))
+  const share = 1.0 / samples
+  for i = 1, #light.token_lights do
+    const tl = light.token_lights[i]
+    const phase = tl.flicker and tl.phase or STEADY
+    const base = (i - 1) * samples
+    for sample = 1, samples do
+      const f? = light.token_light_soft[base + sample]
+      if f ~= nil and f.count >= 2 then
+        const seed = ((((i - 1) * 16 + sample - 1) * 61) % 977) * 1.0
+        write_fan(vs, ix, f, tl.x, tl.y, tl.r * share, tl.g * share, tl.b * share, tl.radius, tl.dir_x, tl.dir_y,
+                  tl.cone, math.max(tl.attenuation, 0.02), seed, phase)
+      end
+    end
+  end
+  upload(vs, ix)
+end
+
 -- The viewers' fans: drawn into the lightmap as their own range, and into the sight map as their
 -- line of sight. Remade when the viewers or `light.viewer_samples` change.
 local function Renderer:update_viewer_fans(light: lighting.Lighting)
@@ -199,21 +227,25 @@ end
 -- when the lights, viewers, ambient light, or ground-map size change. Holding `f.time` constant
 -- during Low/Medium motion reuses the cached lightmap directly.
 local function Renderer:draw_lightmap(f: Frame, light: lighting.Lighting, sighted: boolean)
-  const flickering = f.flicker and self.map.has_flicker
+  const flickering = f.flicker and (self.map.has_flicker or light.has_token_flicker)
   const flame_moved = flickering and (not self.lightmap_flickered or self.lightmap_time ~= f.time)
   const flicker_stopped = not flickering and self.lightmap_flickered
   if not flame_moved and not flicker_stopped and self.lightmap_light == light.light_revision
+     and self.lightmap_token_lights == light.token_light_revision
      and self.lightmap_viewers == light.revision and self.lightmap_sighted == sighted
      and self.lightmap_r == f.ambient_r and self.lightmap_g == f.ambient_g and self.lightmap_b == f.ambient_b then
     return
   end
   self.lightmap_flickered = flickering
   self.lightmap_time = f.time
-  self.lightmap_light, self.lightmap_viewers, self.lightmap_sighted = light.light_revision, light.revision, sighted
+  self.lightmap_light = light.light_revision
+  self.lightmap_token_lights = light.token_light_revision
+  self.lightmap_viewers, self.lightmap_sighted = light.revision, sighted
   self.lightmap_r, self.lightmap_g, self.lightmap_b = f.ambient_r, f.ambient_g, f.ambient_b
   self.lightmap_version = self.lightmap_version + 1
   self.dev:pass(self.ground.targets[1], function (pass: gpu.Pass)
     self:draw_fans(pass, self.light_fan, self.light_vertices, self.light_indices)
+    self:draw_fans(pass, self.light_fan, self.token_light_vertices, self.token_light_indices)
     if sighted then self:draw_fans(pass, self.light_fan, self.viewer_vertices, self.viewer_indices) end
   end, gpu.rgba(f.ambient_r, f.ambient_g, f.ambient_b, 1.0))
 end
@@ -333,6 +365,7 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
   if not blank then
     self:update_light_fans(light)
+    self:update_token_light_fans(light)
     if sighted then self:update_viewer_fans(light) end
     self:update_glows(light, sighted, max_band)
   end

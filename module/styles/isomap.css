@@ -63,7 +63,9 @@
 }
 #isomap-stage > .isomap-token-hud[hidden],
 #isomap-stage > .isomap-template-options[hidden],
-#isomap-stage > .isomap-surface-bar[hidden] {
+#isomap-stage > .isomap-top-bar[hidden],
+.isomap-top-bar > .isomap-surface-bar[hidden],
+.isomap-top-bar > .isomap-gm-light-bar[hidden] {
   display: none;
 }
 .isomap-hud-bar {
@@ -238,13 +240,20 @@
   color: #ffe8a8;
 }
 
-/* Client-local View surface selector & same-cell link traverse bar (stacked v2 maps). */
-#isomap-stage > .isomap-surface-bar {
+/* Top floating view bar: stacked v2 Surface selector + GM client-only Global Light toggle. */
+#isomap-stage > .isomap-top-bar {
   position: absolute;
   top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  width: max-content;
   z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  user-select: none;
+}
+.isomap-top-bar > .isomap-surface-bar,
+.isomap-top-bar > .isomap-gm-light-bar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -258,12 +267,21 @@
   pointer-events: auto;
   user-select: none;
 }
+.isomap-top-bar > .isomap-surface-bar {
+  min-width: 0;
+  overflow-x: auto;
+}
+.isomap-top-bar > .isomap-gm-light-bar {
+  padding: 5px 6px;
+  flex: none;
+}
 .isomap-surface-label {
   color: #c8c4b8;
   margin-right: 2px;
 }
 .isomap-surface-btn,
-.isomap-surface-traverse {
+.isomap-surface-traverse,
+.isomap-gm-light-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -275,17 +293,21 @@
   color: #f0ede4;
   font-size: 12px;
   line-height: 1.2;
+  white-space: nowrap;
   cursor: pointer;
 }
 .isomap-surface-btn:hover,
-.isomap-surface-traverse:hover {
+.isomap-surface-traverse:hover,
+.isomap-gm-light-btn:hover {
   background: rgb(255 255 255 / 16%);
 }
-.isomap-surface-btn.active {
+.isomap-surface-btn.active,
+.isomap-gm-light-btn.active {
   background: rgb(255 214 120 / 26%);
   border-color: #ffd678;
   color: #ffe8a8;
 }
+
 .isomap-surface-divider {
   width: 1px;
   height: 16px;
