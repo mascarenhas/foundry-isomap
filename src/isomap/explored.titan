@@ -24,9 +24,10 @@ record Explored
   const texels: integer
   -- One byte per texel, row by row from ground y = -0.5: 255 explored, 0 not.
   local const data: inflate.Bytes
-  -- Which texels the map's lights reach, as of `lit_revision`.
+  -- Which texels the map's lights and token lights reach, as of `lit_revision` / `token_lit_revision`.
   local const lit: inflate.Bytes
   local lit_revision: integer
+  local token_lit_revision: integer
   -- The line of sight last filled.
   local seen_revision: integer
   local seen_global: boolean
@@ -43,7 +44,8 @@ function Explored.new(map: model.Map): Explored
   if texels < 2 then texels = 2 end
   const w, h = map.cols * texels, map.rows * texels
   return { width = w, height = h, texels = texels, data = inflate.bytes(w * h), lit = inflate.bytes(w * h),
-           lit_revision = -1, seen_revision = -1, seen_global = false, crossings = {}, revision = 0 }
+           lit_revision = -1, token_lit_revision = -1, seen_revision = -1, seen_global = false, crossings = {},
+           revision = 0 }
 end
 
 --- The grid as `width * height` bytes, for a single-channel texture.
@@ -100,7 +102,7 @@ local function Explored:fill(points: const? {float}, count: integer, span: funct
   end
 end
 
--- Marks what the map's active lights reach.
+-- Marks what the map's active lights and dynamic token lights reach.
 local function Explored:light(map: model.Map, light: lighting.Lighting)
   const lit = self.lit
   const w = self.width
@@ -122,17 +124,41 @@ local function Explored:light(map: model.Map, light: lighting.Lighting)
       end
     end
   end
+  for k = 1, #light.token_lights do
+    const tl = light.token_lights[k]
+    const f? = light.token_light_fans[k]
+    if f ~= nil and f.count >= 3 then
+      const reach = tl.radius * LIT_SHARE
+      const r2 = reach * reach
+      self:fill(f.points, f.count, function (row: integer, a: integer, b: integer)
+        const dy = (row + 0.5) / e - 0.5 - tl.y
+        for x = a, b do
+          const dx = (x + 0.5) / e - 0.5 - tl.x
+          const d2 = dx * dx + dy * dy
+          if d2 <= r2
+             and (tl.cone <= -1.0 or d2 < 1.0e-6 or (dx * tl.dir_x + dy * tl.dir_y) >= tl.cone * math.sqrt(d2)) then
+            lit[row * w + x] = 255 as foreign unsigned char
+          end
+        end
+      end)
+    end
+  end
   self.lit_revision = light.light_revision
+  self.token_lit_revision = light.token_light_revision
 end
 
 --- Adds what `light`'s viewers see now: ground in their line of sight that is lit by a map
--- light, by the Scene's global light (`global`), or within their own range. Returns whether the
--- record grew.
+-- light, by a token light, by the Scene's global light (`global`), or within their own range.
+-- Returns whether the record grew.
 function Explored:reveal(map: model.Map, light: lighting.Lighting, global: boolean): boolean
-  if self.seen_revision == light.revision and self.lit_revision == light.light_revision and self.seen_global == global then
+  if self.seen_revision == light.revision and self.lit_revision == light.light_revision
+     and self.token_lit_revision == light.token_light_revision and self.seen_global == global then
     return false
   end
-  if self.lit_revision ~= light.light_revision then self:light(map, light) end
+  if self.lit_revision ~= light.light_revision or self.token_lit_revision ~= light.token_light_revision then
+    self:light(map, light)
+  end
+
   self.seen_revision = light.revision
   self.seen_global = global
   const data, lit = self.data, self.lit

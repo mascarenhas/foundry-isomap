@@ -22,6 +22,8 @@ local record Report
   light_samples: integer
   light_rebuilds: integer
   active_lights: integer
+  token_lights: integer
+  gm_global_light: boolean
   viewers: integer
   owned: integer
   controlled: integer
@@ -72,7 +74,8 @@ local function new_report(): Report
   return Report { last_view = "", last_stats = "", cam_x = 0.0, cam_y = 0.0, zoom = 0.0, width = 0.0, height = 0.0,
                   mode = -1, plane = -1, is_gm = false, quality = -1, target_width = -1, target_height = -1,
                   map_texels = -1, viewer_samples = -1, light_samples = -1, light_rebuilds = -1, active_lights = -1,
-                  viewers = -1, owned = -1, controlled = -1, figure_ids = {}, hover_token = "",
+                  token_lights = -1, gm_global_light = false, viewers = -1, owned = -1, controlled = -1,
+                  figure_ids = {}, hover_token = "",
                   hover_door = "", hover_tally = "", hover_template = "", hover_x = -2, hover_y = -2,
                   path_points = -1, path_label = "", path_ok = false, path_teleport = false, tpl_label = "",
                   template_count = -1, cut_count = -1, gesture = -1, map_revision = -1, memory_revision = -1,
@@ -116,6 +119,8 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
   const ls = is_gm and self.light.light_samples or -1
   const lr = is_gm and self.light.light_rebuilds or -1
   const al = is_gm and self.light.active_lights or -1
+  const tl = is_gm and #self.light.token_lights or -1
+  const ggl = is_gm and self.snap.gm_global_light
   const sch = is_gm and cs.sheet_hits or -1
   const scm = is_gm and cs.sheet_misses or -1
   const mch = is_gm and cs.map_hits or -1
@@ -131,7 +136,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
      and r.width == self.width and r.height == self.height and r.mode == self.mode and r.plane == plane
      and r.is_gm == is_gm and r.quality == q and r.target_width == tw and r.target_height == th
      and r.map_texels == mt and r.viewer_samples == vs and r.light_samples == ls
-     and r.light_rebuilds == lr and r.active_lights == al
+     and r.light_rebuilds == lr and r.active_lights == al and r.token_lights == tl and r.gm_global_light == ggl
      and r.viewers == self.viewers and r.owned == self.owned_count and r.controlled == self.controlled_count
      and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.hover_tally == self.hover_tally
      and r.hover_template == self.hover_template and r.hover_x == self.hover_x and r.hover_y == self.hover_y
@@ -155,7 +160,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
   r.cam_x, r.cam_y, r.zoom, r.width, r.height = self.cam_x, self.cam_y, self.zoom, self.width, self.height
   r.mode, r.plane, r.is_gm = self.mode, plane, is_gm
   r.quality, r.target_width, r.target_height, r.map_texels, r.viewer_samples = q, tw, th, mt, vs
-  r.light_samples, r.light_rebuilds, r.active_lights = ls, lr, al
+  r.light_samples, r.light_rebuilds, r.active_lights, r.token_lights, r.gm_global_light = ls, lr, al, tl, ggl
   r.viewers, r.owned, r.controlled = self.viewers, self.owned_count, self.controlled_count
   r.hover_token, r.hover_door, r.hover_tally = self.hover_token, self.hover_door, self.hover_tally
   r.hover_template, r.hover_x, r.hover_y = self.hover_template, self.hover_x, self.hover_y
@@ -257,6 +262,8 @@ local function View:report_state()
     fields["lightSamples"] = self.light.light_samples
     fields["lightFanRebuilds"] = self.light.light_rebuilds
     fields["activeLights"] = self.light.active_lights
+    fields["tokenLights"] = #self.light.token_lights
+    fields["gmGlobalLight"] = self.snap.gm_global_light
     fields["sheetCacheHits"] = cs.sheet_hits
     fields["sheetCacheMisses"] = cs.sheet_misses
     fields["mapCacheHits"] = cs.map_hits

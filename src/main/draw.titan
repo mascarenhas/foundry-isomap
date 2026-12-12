@@ -47,6 +47,59 @@ local function View:viewers_of(): {lighting.Viewer}
   return viewers
 end
 
+-- Deterministic flicker phase in `[0, 2*pi)` from a token's id.
+local function token_phase(id: string): float
+  local h = 0
+  for i = 1, #id do h = (h * 31 + (strings.byte(id, i) or 0)) % 628 end
+  return h * 0.01
+end
+
+-- Positive dynamic lights emitted by located, non-hidden tokens on this Level (`TokenDocument#light`),
+-- positioned at Foundry's committed cell (matching `viewers_of`).
+local function View:token_lights_of(): {lighting.TokenLight}
+  const snap = self.snap
+  const out: {lighting.TokenLight} = {}
+  for i = 1, #snap.tokens do
+    const t = snap.tokens[i]
+    if t.located and not t.hidden and t.light_radius > 0.0 then
+      const gx, gy = self:token_ground(t)
+      const dx, dy = direction_of(t.rotation)
+      local cone = -2.0
+      if t.light_angle < 360.0 then cone = math.cos(t.light_angle * math.pi / 360.0) end
+      const lum = clamp(t.light_luminosity, 0.0, 1.0)
+      const raw_atten = clamp(t.light_attenuation, 0.0, 1.0)
+      local strength = 1.0
+      local atten = 0.5
+      if t.light_bright > 0.0 then
+        strength = 0.65 + 0.7 * lum
+        if t.light_dim > t.light_bright then
+          atten = clamp((t.light_dim - t.light_bright) / t.light_radius + 0.15 * raw_atten, 0.05, 1.0)
+        else
+          atten = clamp(raw_atten, 0.05, 1.0)
+        end
+      else
+        strength = 0.25 + 0.4 * lum
+        atten = clamp(math.max(0.25, raw_atten), 0.05, 1.0)
+      end
+      local r, g, b = strength, strength, strength
+      if t.light_tinted then
+        const a = clamp(t.light_alpha, 0.0, 1.0)
+        const tr = linear(((t.light_color >> 24) & 0xff) / 255.0)
+        const tg = linear(((t.light_color >> 16) & 0xff) / 255.0)
+        const tb = linear(((t.light_color >> 8) & 0xff) / 255.0)
+        r = (1.0 + (tr - 1.0) * a) * strength
+        g = (1.0 + (tg - 1.0) * a) * strength
+        b = (1.0 + (tb - 1.0) * a) * strength
+      end
+      out[#out + 1] = lighting.TokenLight {
+        x = gx, y = gy, radius = t.light_radius, attenuation = atten,
+        dir_x = dx, dir_y = dy, cone = cone, r = r, g = g, b = b,
+        flicker = t.light_flicker, phase = t.light_flicker and token_phase(t.id) or 0.0 }
+    end
+  end
+  return out
+end
+
 -- The tile-atlas sprite of the pawn for token `t` facing `facing`.
 local function View:pawn_sprite(t: state.Token, facing: integer): integer
   return self.pawns + (pawn.disposition_index(t.disposition) - 1) * pawn.FACINGS + facing - 1
@@ -357,7 +410,7 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
   self.ambient_wakeup = 0.0
   const viewers = self:viewers_of()
   self.light:configure(map, self.quality)
-  self.light:update(map, viewers)
+  self.light:update(map, viewers, self.token_lights)
   local mode = renderer.MODE_FULL
   if snap.token_vision then
     if #viewers > 0 then
@@ -399,10 +452,11 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
     if not hover_vis then self.hover_token = "" end
     if not tally_vis then self.hover_tally = "" end
   end
-  -- The lightmap's base: the global light; else what the darkness level leaves (none where only
-  -- sightlines show the map).
+  -- The lightmap's base: the Scene's global light; else in MODE_SIGHT zero (sightlines + active
+  -- lights only); else in MODE_FULL the GM's client-only global light toggle or ambient darkness.
   if snap.global_light then return 1.0, 1.0, 1.0 end
   if mode == renderer.MODE_SIGHT then return 0.0, 0.0, 0.0 end
+  if snap.is_gm and snap.gm_global_light then return 1.0, 1.0, 1.0 end
   const d = snap.darkness
   return linear(1.0 - 0.9 * d), linear(1.0 - 0.885 * d), linear(1.0 - 0.84 * d)
 end
@@ -493,6 +547,8 @@ local const TALLY_COLOR: cui.Color = cui.rgba(0x9bd4ffff)
 local const TALLY_HOVER: cui.Color = cui.rgba(0xe0f2ffff)
 local const ICON_BG: cui.Color = cui.rgba(0x0b0c10cc)
 local const ICON_BORDER: cui.Color = cui.rgba(0xffffff44)
+local const SELECT_FILL: cui.Color = cui.rgba(0xffd27a2c)
+local const SELECT_BORDER: cui.Color = cui.rgba(0xffd27ae6)
 local const PILL_PAD: float = 9.0
 
 local function color_with_alpha(rgba: integer, alpha: integer): cui.Color
@@ -565,19 +621,26 @@ local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text
   label_box(ui, d, x, y, text, color, size)
 end
 
--- The outline of cell (x, y) drawn at explicit pixel `lift`.
-local function View:diamond_at_lift(d: draw.DrawList, x: integer, y: integer, lift: float, color: cui.Color,
-                                    thickness: float)
+-- The outline of a `w` x `h` footprint centered at `(x, y)` drawn at explicit pixel `lift`.
+local function View:footprint_diamond_at_lift(d: draw.DrawList, x: float, y: float, w: float, h: float, lift: float,
+                                              color: cui.Color, thickness: float)
   const m = self.map
-  const ax, ay = m:iso(x - 0.5, y - 0.5)
-  const bx, by = m:iso(x + 0.5, y - 0.5)
-  const cx, cy = m:iso(x + 0.5, y + 0.5)
-  const ex, ey = m:iso(x - 0.5, y + 0.5)
+  const hw, hh = w * 0.5, h * 0.5
+  const ax, ay = m:iso(x - hw, y - hh)
+  const bx, by = m:iso(x + hw, y - hh)
+  const cx, cy = m:iso(x + hw, y + hh)
+  const ex, ey = m:iso(x - hw, y + hh)
   const p1x, p1y = self:canvas_point(ax, ay - lift)
   const p2x, p2y = self:canvas_point(bx, by - lift)
   const p3x, p3y = self:canvas_point(cx, cy - lift)
   const p4x, p4y = self:canvas_point(ex, ey - lift)
   d:polyline({ p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }, thickness, color, true)
+end
+
+-- The outline of cell (x, y) drawn at explicit pixel `lift`.
+local function View:diamond_at_lift(d: draw.DrawList, x: integer, y: integer, lift: float, color: cui.Color,
+                                    thickness: float)
+  self:footprint_diamond_at_lift(d, x * 1.0, y * 1.0, 1.0, 1.0, lift, color, thickness)
 end
 
 -- Filled horizontal strip of contiguous cells `(x0..x1, y)` at constant pixel `lift` (1 convex
@@ -1590,8 +1653,24 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     return
   end
 
+  -- 3b. Active left-drag multi-token box-selection marquee.
+  if self.gesture == SELECTING then
+    const x0 = math.min(self.press_x, self.last_x)
+    const y0 = math.min(self.press_y, self.last_y)
+    const x1 = math.max(self.press_x, self.last_x)
+    const y1 = math.max(self.press_y, self.last_y)
+    const bw, bh = x1 - x0, y1 - y0
+    if bw >= 1.0 or bh >= 1.0 then
+      d:rect(x0, y0, bw, bh, SELECT_FILL, 2.0)
+      const box_pts: {float} = { x0, y0, x1, y0, x1, y1, x0, y1 }
+      d:polyline(box_pts, 1.5, SELECT_BORDER, true)
+    end
+    return
+  end
+
   -- 4. Hover hints (door state, token nameplate, or floor cell diamond).
   if self.gesture ~= IDLE and self.gesture ~= PRESSED then return end
+
   if self.hover_tally ~= "" or self.hover_template ~= "" then return end
   if self.hover_door ~= "" then
     const door? = self:door(self.hover_door)
@@ -1610,15 +1689,18 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     end
   elseif self.hover_token ~= "" then
     const t? = self:token(self.hover_token)
-    if t ~= nil and t.name ~= "" and sc ~= nil then
+    if t ~= nil and sc ~= nil then
       for k = 1, #self.figure_ids do
         if self.figure_ids[k] == t.id then
           const fg = self.figures[k]
           if not self:figure_covered(sc, fg) then
-            const px, py = map:iso(fg.x, fg.y)
-            const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
-            const dy = t.moved > 0.0 and 40.0 or 14.0
-            label(ui, d, x, y - dy, t.name, WHITE, 13.0)
+            self:footprint_diamond_at_lift(d, fg.x, fg.y, t.width, t.height, fg.lift, HOVER, 1.5)
+            if t.name ~= "" then
+              const px, py = map:iso(fg.x, fg.y)
+              const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
+              const dy = t.moved > 0.0 and 40.0 or 14.0
+              label(ui, d, x, y - dy, t.name, WHITE, 13.0)
+            end
           end
         end
       end

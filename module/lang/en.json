@@ -60,8 +60,14 @@
       "TokenConfig": "Token Configuration",
       "ActorSheet": "Actor Sheet",
       "Conditions": "Status Effects",
-      "MovementMode": "Movement Mode"
+      "MovementMode": "Movement Mode",
+      "Visibility": "Toggle visibility"
     },
+    "GmLight": {
+      "Label": "Global Light",
+      "Tooltip": "Illuminate the entire map for the Gamemaster when no sighted token is selected (client-only; does not affect players)."
+    },
+
     "Templates": {
       "Circle": "Spell template: Circle",
       "Cone": "Spell template: Cone",

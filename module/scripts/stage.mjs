@@ -199,6 +199,7 @@ export class Stage {
     }
     this.mountedBundleSrc = null;
     this.state.phase = { state: "failed", message };
+    this.hud?.syncGmLight();
     this.message(game.i18n.format("ISOMAP.Failed", { scene: this.scene.name, message }), true);
   }
 
@@ -476,6 +477,7 @@ export class Stage {
       }
       this.hud?.position();
     } else if (topic === "phase") {
+      this.hud?.syncGmLight();
       if (payload.state === "ready") {
         this.message(null);
         if (this.hud) this.bridge?.templateConfig(this.hud.templateConfig);
@@ -562,6 +564,7 @@ export class Stage {
       stats.gesture === GESTURE_DRAGGING
       || stats.gesture === GESTURE_MEASURING
       || stats.gesture === GESTURE_TEMPLATE
+      || stats.gesture === GESTURE_SELECTING
       || (this.leftDown && (stats.gesture === GESTURE_PRESSED || isTemplateTool || tool === "ruler"))
     );
     const hasPath = (stats?.pathPoints ?? 0) > 0;
@@ -717,6 +720,7 @@ const GESTURE_PANNING = 2;
 const GESTURE_DRAGGING = 3;
 const GESTURE_MEASURING = 4;
 const GESTURE_TEMPLATE = 5;
+const GESTURE_SELECTING = 6;
 
 // Keyboard steps: the keys Foundry moves Tokens and pans with step along the map's axes.
 const held = new Set();

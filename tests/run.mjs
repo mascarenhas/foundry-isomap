@@ -17,6 +17,7 @@ import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
 import { runCacheTests } from "./lib/cache-tests.mjs";
 import { runV2Tests } from "./lib/v2-tests.mjs";
+import { stackedDungeonFixture } from "./lib/v2-fixtures.mjs";
 import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/world.mjs";
 
 const filter = process.argv[2] ?? "";
@@ -50,6 +51,9 @@ try {
       if (game.paused) await game.togglePause(false, { broadcast: true });
       if (ui.controls?.controls?.tokens?.tools?.unconstrainedMovement?.active) {
         await ui.controls.activate({ control: "tokens", toggles: { unconstrainedMovement: false } });
+      }
+      if (game.settings.get(MODULE_ID, "gmGlobalLight")) {
+        await game.settings.set(MODULE_ID, "gmGlobalLight", false);
       }
       if (!game.settings.get(MODULE_ID, "flicker")) {
         await game.settings.set(MODULE_ID, "flicker", true);
@@ -87,17 +91,18 @@ try {
       });
       const cell = (x, y) => ({ x: x * 100, y: y * 100 });
       const del = () => new foundry.data.operators.ForcedDeletion();
+      const light = new foundry.data.LightData().toObject();
       await scene.updateEmbeddedDocuments("Token", [
         { _id: ids.tokens.Hero, ...cell(5, 5), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
-          movementAction: null, "sight.enabled": true, "sight.range": 30, "sight.angle": 360,
+          light, movementAction: null, "sight.enabled": true, "sight.range": 30, "sight.angle": 360,
           "sight.visionMode": "basic", [`flags.${MODULE_ID}.spritesheet`]: ids.sheet,
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
         { _id: ids.tokens.Goblin, ...cell(3, 6), elevation: 0, width: 1, height: 1, rotation: 270, lockRotation: false, hidden: false,
-          movementAction: null, "sight.enabled": true, "sight.range": 15, "sight.angle": 120,
+          light, movementAction: null, "sight.enabled": true, "sight.range": 15, "sight.angle": 120,
           [`flags.${MODULE_ID}.spritesheet`]: "",
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
         { _id: ids.tokens.Scout, ...cell(14, 4), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
-          movementAction: null, [`flags.${MODULE_ID}.spritesheet`]: "",
+          light, movementAction: null, [`flags.${MODULE_ID}.spritesheet`]: "",
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
       ], { animate: false });
       ui.notifications.clear();
@@ -526,7 +531,7 @@ try {
     await shot(page, "07-right-click-token-sheet");
   });
 
-  await run("8. cursor-anchored wheel zoom and drag pan", async () => {
+  await run("8. cursor-anchored wheel zoom; only right and middle drags pan", async () => {
     await reset();
     const before = (await stageState(page)).view;
     const cursor = await cellPoint(page, 5, 5);
@@ -551,11 +556,13 @@ try {
     const moved = await cellPoint(page, 6, 4);
     assert.ok(Math.abs(moved.x - grab.x - 180) < 40 && Math.abs(moved.y - grab.y - 90) < 30,
       `the grabbed cell followed the pointer (${JSON.stringify(moved)})`);
-    // So does a left drag on the empty floor; neither opened a sheet nor moved a Token.
-    await drag(page, moved, { x: moved.x - 120, y: moved.y - 60 });
+    await drag(page, moved, { x: moved.x - 120, y: moved.y - 60 }, { button: "middle" });
     await settle(page);
     const back = await cellPoint(page, 6, 4);
-    assert.ok(back.x < moved.x - 80, "a left drag on the floor pans too");
+    assert.ok(back.x < moved.x - 80, "a middle drag pans too");
+    await drag(page, back, { x: back.x + 120, y: back.y + 60 });
+    await settle(page);
+    assert.deepEqual(await cellPoint(page, 6, 4), back, "left drag selects without panning");
     assert.equal(await page.evaluate(() => !!document.querySelector(".token-config")), false);
     await shot(page, "08-panned");
     // Zoom out past the limit stops at the whole map.
@@ -1558,11 +1565,18 @@ try {
   await run("29. simplified Token HUD on right-click (config, actor sheet, conditions toggle, V14 Default & movement modes)", async () => {
     await reset({ globalLight: true });
     await zoomAt(5, 5, 5);
-    // Right-click Hero opens Token HUD with 4 buttons (lift 36 hits solid torso across all 8 facings).
+    // Only a GM can hide or reveal a token from the HUD.
     await click(page, await cellPoint(page, 5, 5, 36), { button: "right" });
     await page.waitForSelector(`.isomap-token-hud[data-token-id="${T.Hero}"]:not([hidden])`);
     const actions = await page.evaluate(() => [...document.querySelectorAll(".isomap-token-hud .isomap-hud-btn")].map(b => b.dataset.action));
-    assert.deepEqual(actions, ["config", "sheet", "effects", "movement"]);
+    assert.deepEqual(actions, ["config", "sheet", "effects", "movement", "visibility"]);
+    const visibility = '.isomap-token-hud button[data-action="visibility"]';
+    for (const hidden of [true, false]) {
+      await page.click(visibility);
+      await page.waitForFunction(([id, hidden]) => canvas.scene.tokens.get(id).hidden === hidden, [T.Hero, hidden]);
+      await page.waitForSelector(`${visibility}[aria-pressed="${hidden}"]`);
+      assert.equal(await page.locator(visibility).evaluate(b => b.classList.contains("active")), hidden);
+    }
 
     // Actor Sheet button opens Actor sheet and closes HUD.
     await page.click('.isomap-token-hud button[data-action="sheet"]');
@@ -1668,6 +1682,10 @@ try {
       await player.page.waitForTimeout(250);
       assert.equal(await player.page.evaluate(() => document.querySelector(".isomap-token-hud")?.hidden !== false), true,
         "player cannot open Token HUD on unowned Goblin");
+      await click(player.page, await cellPoint(player.page, 5, 5, 36), { button: "right" });
+      await player.page.waitForSelector(`.isomap-token-hud[data-token-id="${T.Hero}"]:not([hidden])`);
+      assert.deepEqual(await player.page.locator(".isomap-token-hud .isomap-hud-btn")
+        .evaluateAll(buttons => buttons.map(b => b.dataset.action)), ["config", "sheet", "effects", "movement"]);
     } finally {
       await player.context.close();
     }
@@ -2883,6 +2901,420 @@ try {
   });
 
   await runV2Tests({ run, browser, page, ids, reset, select_, zoomAt, colorAt });
+
+  async function withFixtureScene(name, bundle, cols, rows, body) {
+    const path = `isomap-tests/${name}.zip`;
+    publish(dataPath, path, bundle);
+    const id = await page.evaluate(async ({ name, path, cols, rows }) => (await Scene.create({
+      name, padding: 0, width: cols * 100, height: rows * 100, tokenVision: true,
+      grid: { type: CONST.GRID_TYPES.SQUARE, size: 100, distance: 5, units: "ft" },
+      environment: { darknessLevel: 1, globalLight: { enabled: false } },
+      fog: { mode: CONST.FOG_EXPLORATION_MODES.INDIVIDUAL },
+      levels: [{ name: "Ground", background: { src: `#${path}` } }],
+    })).id, { name, path, cols, rows });
+    try {
+      await viewScene(page, id);
+      await waitStage(page, id);
+      await page.mouse.move(720, 860);
+      await body();
+    } finally {
+      await viewScene(page, ids.iso);
+      await waitStage(page, ids.iso);
+      await page.evaluate(id => game.scenes.get(id).delete(), id);
+    }
+  }
+
+  await run("51. GM Global Light: local full-map illumination, selection, privacy and stacked toolbar", async () => {
+    await reset({ darkness: 1, fog: true });
+    await page.evaluate(id => game.settings.set(id, "flicker", false), MODULE_ID);
+    const sun = page.locator(".isomap-top-bar .isomap-gm-light-btn");
+    assert.equal(await sun.isVisible(), true);
+    assert.equal(await sun.getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator(".isomap-surface-bar").evaluate(el => el.hidden), true);
+    const corridor = async () => luma(await colorAt(decodeShot(await page.screenshot()), 6, 12));
+    const dark = await corridor();
+    const before = (await stageState(page)).stats;
+    await sun.click();
+    await waitStats(page, "s => s.gmGlobalLight && s.mode === 'full'");
+    assert.equal(await sun.getAttribute("aria-pressed"), "true");
+    assert.ok(await corridor() > dark + 60, "the GM can see the previously dark corridor");
+    assert.equal(await page.evaluate(() => canvas.scene.environment.globalLight.enabled), false);
+    assert.equal((await stageState(page)).stats.explored, before.explored, "full map does not reveal fog");
+    const player = await join(browser, "Player One");
+    try {
+      const p = player.page;
+      await waitStage(p, ids.iso);
+      await waitStats(p, "s => s.mode === 'sight'");
+      assert.equal(await p.locator(".isomap-gm-light-bar").isVisible(), false);
+      assert.equal(await p.evaluate(id => game.settings.get(id, "gmGlobalLight"), MODULE_ID), false);
+      // A stale GM setting on a shared browser must not grant the player light or diagnostics.
+      assert.equal(await p.evaluate(async id => {
+        await game.settings.set(id, "gmGlobalLight", true);
+        return JSON.parse(game.modules.get(id).api.stage.bridge.snapshot()).gmGlobalLight;
+      }, MODULE_ID), false);
+      const stats = (await stageState(p)).stats;
+      assert.ok(!("gmGlobalLight" in stats) && !("tokenLights" in stats));
+      assert.ok(!stats.shown.includes(T.Scout));
+    } finally {
+      await player.context.close();
+    }
+    await select_("Hero");
+    const seen = (await stageState(page)).stats;
+    assert.equal(seen.mode, "sight");
+    assert.ok(!seen.shown.includes(T.Scout));
+    const sight = await page.screenshot().then(decodeShot);
+    await sun.click();
+    await waitStats(page, "s => !s.gmGlobalLight && s.mode === 'sight'");
+    const normal = await page.screenshot().then(decodeShot);
+    assert.ok(difference(sight, normal, 350, 190, 1070, 770) < 0.4, "no ambient change through a token's eyes");
+    assert.equal((await stageState(page)).stats.explored, seen.explored);
+
+    await withFixtureScene("stacked-light", stackedDungeonFixture(), 16, 14, async () => {
+      await page.evaluate(async () => { if (!ui.sidebar.expanded) await ui.sidebar.expand(); });
+      await page.click('#scene-controls button.tool[data-tool="templateCone"]');
+      await page.waitForSelector(".isomap-template-options:not([hidden])");
+      await page.waitForSelector(".isomap-surface-bar:not([hidden])");
+      await settle(page);
+      const [surface, gmLight, options, sidebar, controls] = await page.evaluate(() =>
+        [".isomap-surface-bar", ".isomap-gm-light-bar", ".isomap-template-options", "#sidebar", "#scene-controls"]
+          .map(s => document.querySelector(s).getBoundingClientRect().toJSON()));
+      assert.ok(surface.width > 0 && gmLight.width > 0 && surface.right < gmLight.left);
+      assert.ok(Math.max(surface.top, gmLight.top) < Math.min(surface.bottom, gmLight.bottom));
+      assert.ok(Math.min(surface.top, gmLight.top) > options.bottom);
+      assert.ok(surface.left > controls.right && gmLight.right < sidebar.left);
+      await sun.click();
+      await waitStats(page, "s => s.gmGlobalLight");
+    });
+  });
+
+  await run("52. token lights: shadows, cones, tint, suppression, exploration and emitter cleanup", async () => {
+    await reset();
+    const cols = 14, rows = 12;
+    const bundle = mapBundle({
+      name: "Token light", cols, rows, tiles: { stone: diamond([200, 200, 200, 255]) },
+      floor: Array.from({ length: cols * rows }, (_, i) => ({ tile: "stone", x: i % cols, y: Math.floor(i / cols) })),
+      walls: [{ a: [6.5, -0.5], b: [6.5, 4.5] }, { a: [6.5, 5.5], b: [6.5, 11.5] }],
+      doors: [{ id: "gate", x: 7, y: 5, kind: "wall-e", a: [6.5, 4.5], b: [6.5, 5.5],
+        state: "closed", tiles: { closed: "stone", open: "stone" } }],
+    });
+    await withFixtureScene("token-light", bundle, cols, rows, async () => {
+      const [viewer, enemy, torch] = await page.evaluate(async ids => {
+        const level = canvas.level.id;
+        const tokens = await Promise.all([[ids.hero, 2, 5], [ids.goblin, 4, 7], [ids.scout, 4, 5]].map(
+          async ([id, x, y]) => (await game.actors.get(id).getTokenDocument({ level, x: x * 100, y: y * 100,
+            sight: { enabled: id === ids.hero, range: 0, angle: 360 }, rotation: 0 })).toObject()));
+        const docs = await canvas.scene.createEmbeddedDocuments("Token", tokens);
+        canvas.tokens.releaseAll();
+        return [ids.hero, ids.goblin, ids.scout].map(id => docs.find(t => t.actorId === id).id);
+      }, ids);
+      const update = async (changes, lights = 1) => {
+        await page.evaluate(([id, changes]) => canvas.scene.tokens.get(id).update(changes, { animate: false }), [torch, changes]);
+        await waitStats(page, `s => s.tokenLights === ${lights}`);
+        await settle(page);
+      };
+      const image = () => page.screenshot().then(decodeShot);
+      const brightness = async (img, x, y) => luma(await colorAt(img, x, y));
+      await waitStats(page, "s => s.shown.length === 3 && s.mode === 'full'");
+      const dark = await image();
+      assert.ok(await brightness(dark, 4, 3) < 40);
+      await update({ light: { bright: 20, dim: 0, attenuation: 0, luminosity: 0.5 } });
+      const lit = await image();
+      assert.ok(await brightness(lit, 4, 3) > 170, "a token illuminates a dark room");
+      assert.ok(await brightness(lit, 8, 5) < 40, "the closed gate casts a shadow");
+      await page.evaluate(id => canvas.scene.setFlag(id, "doors", { gate: "open" }), MODULE_ID);
+      await waitStats(page, "s => s.doors.gate === 'open'");
+      await settle(page);
+      const open = await image();
+      const edge = await brightness(open, 8.15, 5);
+      assert.ok(edge > 150, `20 ft on a 5 ft grid reaches 4.5 cells through the gate (luma ${edge})`);
+      assert.ok(await brightness(open, 8.8, 5) < 40, "outside the token's light radius");
+      assert.ok(await brightness(open, 7.4, 3) < 40, "the wall beside the gate still blocks light");
+      await update({ "light.angle": 70, "light.color": "#ff0000", "light.alpha": 1 });
+      const cone = await image();
+      const red = await colorAt(cone, 4, 6.25);
+      assert.ok(red[0] > 170 && red[1] < 50 && red[2] < 50, `red cone (${red.map(Math.round)})`);
+      assert.ok(await brightness(cone, 4, 3) < 40, "outside cone");
+      await update({ rotation: 180, "light.alpha": 0 });
+      const turned = await image();
+      assert.ok(await brightness(turned, 4, 3) > 170 && await brightness(turned, 4, 6.25) < 40,
+        "turning rotates the cone and zero alpha removes the tint");
+      await update({ "light.angle": 360, "light.attenuation": 1, "light.luminosity": 0 });
+      assert.ok(await brightness(await image(), 4, 1.5) < 130, "low luminosity with falloff dims the perimeter");
+      await update({ hidden: true }, 0);
+      assert.ok(await brightness(await image(), 4, 3) < 40, "hiding the last emitter clears its light");
+      await update({ hidden: false, "light.darkness.min": 0.4, "light.darkness.max": 0.75 }, 0);
+      // Cross both thresholds without any Token or Scene document updates.
+      for (const [darkness, lights] of [[0.7, 1], [0.3, 0], [0.5, 1], [1, 0]]) {
+        await page.evaluate(darknessLevel => {
+          canvas.environment.initialize({ environment: { darknessLevel } });
+        }, darkness);
+        await waitStats(page, `s => s.tokenLights === ${lights}`);
+      }
+      await update({ "light.darkness.min": 0, "light.darkness.max": 1 });
+      // A system can change the prepared source separately from TokenDocument.light.
+      for (const disabled of [true, false]) {
+        await page.evaluate(([id, disabled]) => {
+          canvas.scene.tokens.get(id).object.light.initialize({ disabled });
+          canvas.effects.refreshLighting();
+        }, [torch, disabled]);
+        await waitStats(page, `s => s.tokenLights === ${disabled ? 0 : 1}`);
+        await settle(page);
+        const level = await brightness(await image(), 4, 3);
+        assert.ok(disabled ? level < 40 : level > 100, `prepared disabled=${disabled}, luma ${level}`);
+      }
+      await update({ "light.negative": true }, 0);
+      await update({ "light.negative": false, "light.bright": 0 }, 0);
+      await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), viewer);
+      await waitStats(page, "s => s.mode === 'sight' && s.shown.length === 1");
+      const unseen = (await stageState(page)).stats.explored;
+      await update({ "light.dim": 15, "light.luminosity": 0.5 });
+      const ally = (await stageState(page)).stats;
+      assert.ok(ally.shown.includes(enemy) && ally.shown.includes(torch), "a zero-range ally sees the lit enemy");
+      assert.ok(ally.explored > unseen + 100, "lit ground in line of sight is explored");
+      await page.evaluate(id => canvas.scene.tokens.get(id).actor.toggleStatusEffect(CONFIG.specialStatusEffects.BURROW,
+        { active: true }), torch);
+      await waitStats(page, "s => s.tokenLights === 0 && s.shown.length === 1");
+      assert.equal((await stageState(page)).stats.explored, ally.explored, "explored terrain remains, the enemy does not");
+      await page.evaluate(id => canvas.scene.tokens.get(id).actor.toggleStatusEffect(CONFIG.specialStatusEffects.BURROW,
+        { active: false }), torch);
+      await waitStats(page, "s => s.tokenLights === 1");
+      await page.evaluate(() => canvas.tokens.releaseAll());
+      await update({ x: 1000, y: 500, "light.attenuation": 0 });
+      const moved = await image();
+      assert.ok(await brightness(moved, 4, 3) < 40 && await brightness(moved, 10, 7) > 100, "light follows the emitter");
+      await update({ "light.dim": 0 }, 0);
+      assert.ok(await brightness(await image(), 10, 7) < 40, "removing the last token light clears the lightmap");
+    });
+  });
+
+  await run("53. stable idle and footprint hits, door priority, and left-drag marquee selection", async () => {
+    await reset({ globalLight: true });
+    // A narrow sprite alternates between two disjoint silhouettes above the footprint.
+    const path = "isomap-tests/rest-pose.png";
+    publish(dataPath, path, spritesheet({
+      frame: [80, 80], anchor: [40, 80], facings: ["sw"], animations: { idle: { count: 2, fps: 3 } },
+    }, 2, 1, (col, row, x, y) => Math.abs(x - (col ? 58 : 22)) < 10 && Math.abs(y - 24) < 16
+      ? [0, 245, 250, 255] : [0, 0, 0, 0]));
+    await page.evaluate(async ({ id, path, flag }) => {
+      await game.settings.set("foundry-isomap", "flicker", false);
+      await canvas.scene.tokens.get(id).update({ [flag]: path });
+    }, { id: T.Hero, path, flag: FLAG });
+    await zoomAt(5, 5, 5);
+    const base = await cellPoint(page, 5, 5);
+    const z = (await stageState(page)).view.zoom;
+    const probe = { x: base.x - 18 * z, y: base.y - 56 * z };
+    const lowerEdge = [base.x - 35 * z, base.y + 12 * z, base.x + 35 * z, base.y + 34 * z];
+    const plain = await page.screenshot().then(decodeShot);
+    await moveTo(page, probe);
+    await waitStats(page, `s => s.hoverToken === "${T.Hero}"`);
+    const frames = new Set();
+    for (let i = 0; i < 8; i++) {
+      const img = await page.screenshot().then(decodeShot);
+      const cyan = x => {
+        const [r, g, b] = mean(img, x, probe.y);
+        return r < 50 && g > 190 && b > 190;
+      };
+      if (cyan(probe.x)) frames.add(0);
+      if (cyan(base.x + 18 * z)) frames.add(1);
+      assert.equal((await stageState(page)).stats.hoverToken, T.Hero, "the rest silhouette stays pickable");
+      assert.ok(difference(plain, img, ...lowerEdge) > 1, "the hover outline stays on the tile");
+      await page.waitForTimeout(100);
+    }
+    assert.equal(frames.size, 2, "both disjoint idle poses actually appeared");
+    const hold = () => waitStats(page, "s => s.gesture === 6");
+    // The visual center of this 80 px frame is 40 px above its feet, outside the
+    // 32 px half-height of the footprint. The box touches neither the rest sprite nor the tile.
+    await drag(page, { x: base.x + 60 * z, y: base.y - 48 * z },
+      { x: base.x - 3 * z, y: base.y - 37 * z }, { hold });
+    assert.deepEqual(await controlled(page), ["Hero"], "visual center alone is sufficient");
+    // Near the bottom-right corner of the bounding rectangle but not inside the diamond.
+    await drag(page, { x: base.x + 80 * z, y: base.y + 32 * z },
+      { x: base.x + 45 * z, y: base.y + 20 * z }, { hold });
+    assert.deepEqual(await controlled(page), [], "the diamond excludes the AABB corner");
+    const corner = async (x, y) => {
+      const point = await cellPoint(page, x, y);
+      await click(page, point);
+      assert.deepEqual(await controlled(page), ["Hero"], `selected at corner ${x},${y}`);
+      await click(page, point, { button: "right" });
+      await page.waitForSelector(`.isomap-token-hud[data-token-id="${T.Hero}"]:not([hidden])`);
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => canvas.tokens.releaseAll());
+      await waitStats(page, "s => s.controlled === 0");
+    };
+    await corner(5.44, 4.56);
+    await page.evaluate(id => canvas.scene.tokens.get(id).update({ width: 2, height: 2 }), T.Hero);
+    await settle(page);
+    await corner(6.41, 4.59);
+    await page.evaluate(async id => {
+      await canvas.scene.tokens.get(id).update({ width: 1, height: 1, x: 1000, y: 1000 }, { animate: false });
+      game.modules.get("foundry-isomap").api.stage.fitView();
+    }, T.Hero);
+    await settle(page);
+    const door = await cellPoint(page, 10.38, 10);
+    await moveTo(page, door);
+    await waitStats(page, "s => s.hoverDoor === 'library' && !s.hoverToken");
+    await click(page, door);
+    await waitStats(page, "s => s.doors.library === 'open' && s.controlled === 0");
+
+    await reset({ globalLight: true });
+    await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 700, y: 600 }, { animate: false }), T.Scout);
+    await settle(page);
+    const hero = await cellPoint(page, 5, 5);
+    const goblin = await cellPoint(page, 3, 6);
+    const scout = await cellPoint(page, 7, 6);
+    const from = { x: goblin.x - 50, y: goblin.y - 55 };
+    const to = { x: hero.x + 10, y: hero.y + 10 };
+    const beforeBox = await page.screenshot().then(decodeShot);
+    await drag(page, from, to, { hold: async () => {
+      await hold();
+      const box = await page.screenshot().then(decodeShot);
+      const gold = ([r, g, b]) => r > 195 && g > 145 && r > b + 65;
+      const top = [from.x + 4, from.y - 3, to.x - 4, from.y + 3];
+      assert.ok(count(box, ...top, gold) > count(beforeBox, ...top, gold) + (to.x - from.x) * 0.5,
+        "the marquee has a visible gold border");
+      assert.ok(difference(beforeBox, box, from.x + 5, from.y + 5, from.x + 30, to.y - 5) > 5,
+        "the marquee tints the area inside the border");
+    } });
+    assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
+    assert.deepEqual(await cellPoint(page, 5, 5), hero, "the marquee never pans");
+    await page.keyboard.down("Shift");
+    try {
+      await drag(page, { x: scout.x + 60, y: scout.y + 35 }, { x: hero.x - 5, y: hero.y - 15 }, { hold });
+    } finally {
+      await page.keyboard.up("Shift");
+    }
+    assert.deepEqual(await controlled(page), ["Goblin", "Hero", "Scout"], "Shift adds without toggling Hero");
+    await drag(page, from, to, { hold: async () => {
+      await hold();
+      await page.keyboard.press("Escape");
+      await waitStats(page, "s => s.gesture === 0");
+      await moveTo(page, { x: to.x - 45, y: to.y + 15 });
+      assert.equal((await stageState(page)).stats.gesture, 0);
+    } });
+    assert.deepEqual(await controlled(page), ["Goblin", "Hero", "Scout"], "Escape cancels through release");
+    const empty = p => drag(p, { x: 430, y: 520 }, { x: 500, y: 550 },
+      { hold: () => waitStats(p, "s => s.gesture === 6") });
+    await empty(page);
+    assert.deepEqual(await controlled(page), [], "GM can clear selection with an empty box");
+    // At the right tip of the footprint, a box missing the sprite and center still selects the Hero.
+    const tip = await cellPoint(page, 5.46, 4.54);
+    await drag(page, { x: tip.x + 30, y: tip.y + 12 }, tip, { hold });
+    assert.deepEqual(await controlled(page), ["Hero"]);
+    const player = await join(browser, "Player One");
+    try {
+      const p = player.page;
+      await waitStage(p, ids.iso);
+      await waitStats(p, "s => s.controlled === 1");
+      await page.evaluate(({ player, goblin }) => game.actors.get(goblin).update({
+        [`ownership.${player}`]: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER,
+      }), ids);
+      await waitStats(p, "s => s.owned === 2 && s.shown.length === 3 && s.controlled === 1");
+      const a = await cellPoint(p, 3, 6);
+      const b = await cellPoint(p, 7, 6);
+      await drag(p, { x: a.x - 50, y: a.y - 55 }, { x: b.x + 50, y: b.y + 40 });
+      assert.deepEqual(await controlled(p), ["Goblin", "Hero"], "both owned tokens, not the unowned Scout");
+      await empty(p);
+      assert.deepEqual(await controlled(p), ["Goblin", "Hero"], "empty box preserves the entire player selection");
+    } finally {
+      await player.context.close();
+      await page.evaluate(({ player, goblin }) => game.actors.get(goblin).update({
+        [`ownership.${player}`]: new foundry.data.operators.ForcedDeletion(),
+      }), ids);
+    }
+
+    await withFixtureScene("stacked-selection", stackedDungeonFixture(), 16, 14, async () => {
+      // As in test 37, the catwalk at (8,7) covers this pawn's center on the step below.
+      await page.evaluate(async id => {
+        const level = canvas.level.id;
+        const goblin = await game.actors.get(id).getTokenDocument({ x: 600, y: 500, level,
+          flags: { "foundry-isomap": { surface: { levelId: level, band: "base" } } } });
+        await canvas.scene.createEmbeddedDocuments("Token", [goblin.toObject()]);
+        canvas.tokens.releaseAll();
+      }, ids.goblin);
+      await waitStats(page, "s => s.shown.length === 1 && s.plane === '' && !s.controlled");
+      const boxOverStep = async () => {
+        const c = await cellPoint(page, 6, 5, -32);
+        await drag(page, { x: c.x - 85, y: c.y - 70 }, { x: c.x + 85, y: c.y + 65 }, { hold });
+      };
+      await boxOverStep();
+      assert.deepEqual(await controlled(page), [], "the upper deck prevents selection");
+      await page.click('.isomap-surface-btn[data-surface="base"]');
+      await waitStats(page, "s => s.plane === 'base'");
+      await boxOverStep();
+      assert.deepEqual(await controlled(page), ["Goblin"], "the same box selects the uncovered pawn");
+    });
+  });
+
+  await run("54. Ctrl+Left/Right steps through every authored pose, including rapid taps", async () => {
+    await reset({ globalLight: true });
+    const path = "isomap-tests/four-poses.png";
+    const colors = [[235, 15, 20], [15, 235, 20], [20, 15, 235], [230, 225, 15]];
+    publish(dataPath, path, spritesheet({
+      frame: [48, 72], anchor: [24, 72], facings: ["sw", "se", "nw", "ne"],
+    }, 1, 4, (_, row) => [...colors[row], 255]));
+    await page.evaluate(([id, flag, path]) => canvas.scene.tokens.get(id).update({
+      [flag]: path, rotation: 0, lockRotation: true,
+    }, { animate: false }), [T.Hero, FLAG, path]);
+    // Start from the persisted pose, not the last animated step of a preceding test's walk.
+    await viewScene(page, ids.plain);
+    await viewScene(page, ids.iso);
+    await waitStage(page, ids.iso);
+    await select_("Hero");
+    await zoomAt(5, 5, 4);
+    const pose = async (rotation, x = 5, y = 5) => {
+      await page.waitForFunction(([id, rotation]) => canvas.scene.tokens.get(id).rotation === rotation,
+        [T.Hero, rotation], { timeout: 4000 });
+      const actual = await colorAt(decodeShot(await page.screenshot()), x, y, 36);
+      const expected = colors[[0, 2, 3, 1][rotation / 90]];
+      assert.ok(actual.every((v, i) => Math.abs(v - expected[i]) < 25),
+        `${rotation}° must display ${expected}, saw ${actual.map(Math.round)}`);
+    };
+    await pose(0);
+    for (const [key, angles] of [["ArrowRight", [90, 180, 270, 0]], ["ArrowLeft", [270, 180, 90, 0]]]) {
+      for (const angle of angles) {
+        await page.keyboard.press(`Control+${key}`);
+        await pose(angle);
+      }
+    }
+    await page.keyboard.down("Control");
+    try {
+      for (let i = 0; i < 7; i++) await page.keyboard.press("ArrowRight");
+    } finally {
+      await page.keyboard.up("Control");
+    }
+    await settle(page);
+    await pose(270);
+    assert.equal((await tokenData(page, T.Hero)).lockRotation, true);
+
+    // The corridor runs straight along +y. While Foundry is tweening its own canvas,
+    // turn twice on separate walking frames. Neither tap should start another move.
+    await page.evaluate(async id => {
+      game.modules.get("foundry-isomap").api.stage.fitView();
+      await canvas.scene.tokens.get(id).update({ x: 600, y: 500, rotation: 0 }, { animate: false });
+    }, T.Hero);
+    await settle(page);
+    await page.evaluate(id => {
+      const token = canvas.scene.tokens.get(id);
+      token.move({ x: 600, y: 1300, action: "walk", snapped: true }, {
+        autoRotate: false, showRuler: false, animation: { movementSpeed: 2 },
+      });
+    }, T.Hero);
+    await waitStats(page, "s => s.moving");
+    await page.waitForFunction(id => {
+      const t = canvas.scene.tokens.get(id);
+      return t._source.y === 1300 && t.y < 1300;
+    }, T.Hero, { timeout: 2000 });
+    for (const angle of [90, 180]) {
+      assert.equal((await stageState(page)).stats.moving, true, "turn before arrival");
+      await page.keyboard.press("Control+ArrowRight");
+      await page.waitForFunction(([id, angle]) => canvas.scene.tokens.get(id)._source.rotation === angle,
+        [T.Hero, angle], { timeout: 3000 });
+    }
+    await settle(page);
+    await waitTokenCell(page, T.Hero, 6, 13);
+    await zoomAt(6, 13, 4);
+    await pose(180, 6, 13);
+  });
 
   await reset();
   await gm.context.close();

@@ -30,7 +30,7 @@ function graphicsQualityOf() {
 /** Document hooks after which the snapshot differs (updateToken, deleteToken, moveToken wired separately). */
 const CHANGE_HOOKS = [
   "controlToken", "createToken", "updateScene", "updateActor", "updateUser",
-  "activateSceneControls", "renderSceneControls", "lightingRefresh",
+  "activateSceneControls", "renderSceneControls",
   "createActiveEffect", "deleteActiveEffect", "updateActiveEffect",
   "createRegion", "updateRegion", "deleteRegion", "pauseGame",
 ];
@@ -220,8 +220,35 @@ function sightOf(document, distance) {
   // `Token#getLightRadius`: 0 is 0; otherwise the range plus half the Token's smaller side.
   let radius = -1;
   if (range === 0) radius = 0;
-  else if (Number.isFinite(range)) radius = (range / distance) + (Math.min(document.width, document.height) / 2);
+  else if (Number.isFinite(range)) radius = (range / distance) + (Math.min(document._source.width, document._source.height) / 2);
   return { sees, radius, angle: sight.angle, visionMode: sight.visionMode, attenuation: sight.attenuation };
+}
+
+/**
+ * Positive light emitted by `document` at the Scene's current darkness level, in grid cells,
+ * mirroring Foundry V14 `Token#emitsLight` and `Token#getLightRadius`. Returns null when inactive.
+ */
+function lightOf(document, scene, distance) {
+  const light = document.light;
+  if (!light || document.hidden || light.negative || !(light.bright > 0 || light.dim > 0)) return null;
+  if (CONFIG.specialStatusEffects?.BURROW && document.hasStatusEffect(CONFIG.specialStatusEffects.BURROW)) {
+    return null;
+  }
+  const source = document.object?.light;
+  if (source?.data?.disabled === true || source?.active === false) return null;
+  const darkness = scene.environment?.darknessLevel ?? 0;
+  const { min = 0, max = 1 } = light.darkness ?? {};
+  if (darkness < min || darkness > max) return null;
+  const half = Math.min(document._source.width, document._source.height) / 2;
+  const bright = light.bright > 0 ? (light.bright / distance) + half : 0;
+  const dim = light.dim > 0 ? (light.dim / distance) + half : 0;
+  const radius = Math.max(bright, dim);
+  const { angle, attenuation, alpha, luminosity } = light;
+  const hasColor = light.color != null;
+  const color = packRGBA(light.color, 0xffffff, 255);
+  const animType = light.animation?.type;
+  const flicker = animType === "torch" || animType === "flame" || animType === "pulse";
+  return { bright, dim, radius, angle, attenuation, alpha, luminosity, color, tinted: hasColor, flicker };
 }
 
 /** Visible status-effect icons on `document`, mirroring Foundry V14 `Token#_drawEffects`. */
@@ -279,11 +306,13 @@ export class Bridge {
     this.listener = null;
     this.disposed = false;
     this.selecting = false;
+    this.selectionQueued = false;
     this.lastOwnedTokenId = null;
     /** Loaded bundle schema version (1 or 2), set from `publish("map", ...)` before first snapshot. */
     this.mapVersion = 1;
     /** Committed Foundry movement correlation per Token id: `{ id, x, y, teleport }`. */
     this.lastMoves = new Map();
+    this.turns = new Map();
     // Pin Scene and Level at construction so async FogExploration flushes and map/template writes
     // always target the exact Level this bridge mounted for.
     this.sceneId = scene.id;
@@ -315,10 +344,12 @@ export class Bridge {
       if (document.parent?.id === this.sceneId) this.lastMoves.delete(document.id);
       this.changed("deleteToken");
     })]);
-    // Foundry prepares vision sources after the document hooks: blindness it decides there
-    // shows on its next sight refresh.
+    // Foundry prepares vision and lighting sources after document hooks: blindness or disabled
+    // token lights decided there show on the next refresh.
     this.blindKey = "";
+    this.lightingKey = null;
     this.hooks.push(["sightRefresh", Hooks.on("sightRefresh", () => this.checkBlindness())]);
+    this.hooks.push(["lightingRefresh", Hooks.on("lightingRefresh", () => this.checkTokenLights())]);
     // Clear movement tallies automatically on Combat turn/round change or combat end (active GM).
     this.hooks.push(["updateCombat", Hooks.on("updateCombat", (combat, changed) => {
       if (game.users.activeGM !== game.user || !combat.started) return;
@@ -379,7 +410,8 @@ export class Bridge {
     }
     if (!movement?.id || !movement.passed?.waypoints?.length) return false;
     const prev = this.lastMoves.get(document.id);
-    if (prev && prev.id === movement.id && prev.x === document.x && prev.y === document.y) return false;
+    const { x, y } = document._source;
+    if (prev && prev.id === movement.id && prev.x === x && prev.y === y) return false;
     let isTeleport = false;
     if (operation?.isomapMove === "teleport") {
       isTeleport = true;
@@ -390,12 +422,7 @@ export class Bridge {
       const cfg = lastAction ? CONFIG.Token.movement?.actions?.[lastAction] : null;
       isTeleport = Boolean(cfg?.teleport && cfg?.visualize !== false);
     }
-    this.lastMoves.set(document.id, {
-      id: movement.id,
-      x: document.x,
-      y: document.y,
-      teleport: isTeleport,
-    });
+    this.lastMoves.set(document.id, { id: movement.id, x, y, teleport: isTeleport });
     return true;
   }
 
@@ -407,6 +434,18 @@ export class Bridge {
     this.changed("sightRefresh");
   }
 
+  /** Darkness previews and prepared light changes need not fire any document hooks. */
+  checkTokenLights() {
+    let key = String(this.scene.environment.darknessLevel);
+    for (const token of this.scene.tokens) {
+      const source = token.object?.light;
+      if (source) key += `|${token.id}:${source.data.disabled ? "disabled" : source.active ? "active" : "inactive"}`;
+    }
+    if (key === this.lightingKey) return;
+    this.lightingKey = key;
+    this.changed("lightingRefresh");
+  }
+
   /** Sends the renderer an event (see `watch` in bridge.d.ts); resolves once it handled it. */
   send(name, payload) {
     return this.listener?.call(name, payload).catch(() => {}) ?? Promise.resolve();
@@ -414,9 +453,20 @@ export class Bridge {
 
   /** Tells the renderer the snapshot changed. */
   changed(reason) {
-    if (reason === "controlToken" || reason === "createToken" || reason === "deleteToken") {
-      queueMicrotask(() => this.ensurePlayerSelection());
+    if (reason === "controlToken") {
+      // Foundry fires this synchronously inside the Wasm control/release bindings. Notify
+      // once after the batch, outside the binding, so the renderer can take a fresh snapshot.
+      if (!this.selectionQueued) {
+        this.selectionQueued = true;
+        queueMicrotask(() => {
+          this.ensurePlayerSelection();
+          this.selectionQueued = false;
+          this.send("change", reason);
+        });
+      }
+      return;
     }
+    if (reason === "createToken" || reason === "deleteToken") queueMicrotask(() => this.ensurePlayerSelection());
     if (reason === "updateToken" || reason === "deleteToken" || reason === "updateActor"
         || reason === "createActiveEffect" || reason === "updateActiveEffect" || reason === "deleteActiveEffect") {
       this.onHudRefresh?.();
@@ -468,7 +518,7 @@ export class Bridge {
     this.send("nudge", `${dx},${dy}`);
   }
 
-  /** Cycles controlled Token facings by `delta` 45-degree steps (-1 or +1). */
+  /** Cycles controlled Tokens by one authored pose (-1 or +1). */
   rotate(delta) {
     this.send("rotate", String(delta < 0 ? -1 : 1));
   }
@@ -618,16 +668,15 @@ export class Bridge {
       const sheet = spritesheetOf(document);
       const movementAction = document.movementAction ?? defaultAction;
       const lastMove = this.lastMoves.get(document.id) ?? null;
+      // Foundry tweens the public fields in place after updateToken. Use the committed
+      // footprint and angle for sight, light and picking; Titan animates the drawing.
+      const { x, y, width, height, elevation, rotation } = document._source;
       tokens.push({
         id: document.id,
         name: nameVisible(document) ? document.name : "",
-        x: document.x,
-        y: document.y,
-        width: document.width,
-        height: document.height,
-        elevation: document.elevation ?? 0,
+        x, y, width, height, elevation, rotation,
         surface: isV2 ? surfaceOf(document, this.levelId) : "",
-        rotation: document.rotation,
+        pose: this.turns.get(document.id),
         lockRotation: document.lockRotation,
         hidden: document.hidden,
         disposition: document.disposition,
@@ -636,8 +685,8 @@ export class Bridge {
         movementAction,
         isTeleport: Boolean(actions[movementAction]?.teleport),
         moveId: lastMove?.id ?? "",
-        moveX: lastMove?.x ?? document.x,
-        moveY: lastMove?.y ?? document.y,
+        moveX: lastMove?.x ?? x,
+        moveY: lastMove?.y ?? y,
         moveTeleport: Boolean(lastMove?.teleport),
         effects: effectsOf(document),
         statuses: Array.from(document.actor?.statuses ?? []),
@@ -646,6 +695,7 @@ export class Bridge {
         controlled: document.object?.controlled === true,
         located: !level || document.locatedInLevel(level),
         sight: sightOf(document, distance),
+        light: lightOf(document, scene, distance),
         moved: (document.isOwner || game.user.isGM) ? Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0) : 0,
       });
     }
@@ -660,6 +710,7 @@ export class Bridge {
       tokenVision: scene.tokenVision,
       darkness: scene.environment?.darknessLevel ?? 0,
       globalLight: globalLight(scene),
+      gmGlobalLight: game.user.isGM && Boolean(game.settings.get(MODULE_ID, "gmGlobalLight")),
       grid: { size: scene.grid.size, distance, units: scene.grid.units ?? "",
               diagonals: diagonals !== CONST.GRID_DIAGONALS.ILLEGAL, diagonalRule: diagonals },
       originX: dimensions.sceneX,
@@ -691,9 +742,44 @@ export class Bridge {
     }
   }
 
+  /** Controls a marquee batch of Tokens from JSON array `idsJson` without toggling already-controlled ones off. */
+  controlTokens(idsJson, additive) {
+    const targets = new Set();
+    for (const id of JSON.parse(idsJson)) {
+      const doc = this.token(id);
+      if (doc?.object && (doc.isOwner || game.user.isGM)) targets.add(doc.object);
+    }
+    if (!targets.size && (additive || !game.user.isGM)) return;
+    if (!canvas.tokens.active) canvas.tokens.activate();
+    if (!additive) {
+      for (const token of canvas.tokens.controlled) if (!targets.has(token)) token.release();
+    }
+    for (const token of targets) if (!token.controlled) token.control({ releaseOthers: false });
+  }
+
   releaseTokens() {
     if (!game.user.isGM) return;
     canvas.tokens.releaseAll();
+  }
+
+  /** Keep the latest pose while Foundry commits. A rapid full turn can end back at the
+   * current document angle before the first write lands, so compare only after it settles. */
+  async turn(document, rotation) {
+    const id = document.id;
+    const busy = this.turns.has(id);
+    this.turns.set(id, rotation);
+    if (busy) return;
+    try {
+      do {
+        rotation = this.turns.get(id);
+        if (rotation !== document._source.rotation) await document.update({ rotation }, { animate: false });
+      } while (!this.disposed && this.turns.get(id) !== rotation);
+    } catch (error) {
+      console.error(`${MODULE_ID} |`, error);
+    } finally {
+      this.turns.delete(id);
+      this.changed("rotation");
+    }
   }
 
   moveToken(id, x, y, rotation, moved = 0, teleport = false, surface = "") {
@@ -703,15 +789,18 @@ export class Bridge {
       ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
       return;
     }
-    let nx = document.x;
-    let ny = document.y;
-    if (x !== document.x || y !== document.y) {
+    // Match the snapshot, not Foundry's in-flight canvas tween. A turn must never
+    // resubmit a committed movement destination as a new snapped move.
+    const { x: currentX, y: currentY } = document._source;
+    let nx = x;
+    let ny = y;
+    if (x !== currentX || y !== currentY) {
       // Where Foundry would put the Token's corner on its grid.
       const snapped = document.getSnappedPosition({ x, y });
       nx = snapped.x;
       ny = snapped.y;
     }
-    const posChanged = nx !== document.x || ny !== document.y;
+    const posChanged = nx !== currentX || ny !== currentY;
     const targetSurface = (this.mapVersion >= 2 && typeof surface === "string" && surface !== "" && isSafeId(surface))
       ? surface : "";
     const prevSurface = this.mapVersion >= 2 ? surfaceOf(document, this.levelId) : "";
@@ -719,8 +808,8 @@ export class Bridge {
 
     const extra = {};
     if (rotation >= 0) {
-      const norm = ((rotation % 360) + 360) % 360;
-      if (norm !== document.rotation) extra.rotation = norm;
+      rotation = ((rotation % 360) + 360) % 360;
+      if (rotation !== document._source.rotation) extra.rotation = rotation;
     }
     if (supportChanged) {
       extra[`flags.${MODULE_ID}.${SURFACE_FLAG}`] = { levelId: this.levelId, band: targetSurface };
@@ -750,8 +839,8 @@ export class Bridge {
       // Same-XY vertical support transfer: authorized atomic update, no fake XY nudge or teleport.
       document.update(extra, { isomapMove: "transfer" })
         .catch(error => console.error(`${MODULE_ID} |`, error));
-    } else if (Object.keys(extra).length) {
-      document.update(extra).catch(error => console.error(`${MODULE_ID} |`, error));
+    } else if (rotation >= 0) {
+      this.turn(document, rotation);
     }
   }
 
@@ -909,6 +998,7 @@ export class Bridge {
         setTimeout(() => this.deliverLoad(), 0);
       },
       controlToken: (id, additive) => this.controlToken(id, additive),
+      controlTokens: (idsJson, additive) => this.controlTokens(idsJson, additive),
       releaseTokens: () => this.releaseTokens(),
       moveToken: (id, x, y, rotation, moved, teleport, surface) =>
         this.moveToken(id, x, y, rotation, moved, teleport, surface),

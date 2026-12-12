@@ -114,9 +114,21 @@ function control_token(id: string, additive: boolean)
   __dts_discard(__dts_cached_binding("controlToken"):call(__dts_a1, __dts_a2))
 end
 
+--- Controls a batch of Tokens from a JSON array of Token IDs (box-select marquee).
+-- When `additive` (Shift) is false, replaces the current selection (releasing all for GM if empty;
+-- keeping selection for non-GM players if empty). When `additive` is true, adds all listed owned
+-- Tokens without toggling already-controlled ones off.
+-- Corresponds to `declare function controlTokens(idsJson: string, additive: boolean): void` from `isomap/bridge.d.ts:48`, and calls custom binding `controlTokens`.
+-- @dts_origin bridge.d.ts:48:18:31
+function control_tokens(ids_json: string, additive: boolean)
+  const __dts_a1 = browser.BrowserValue.is_string(ids_json)
+  const __dts_a2 = browser.BrowserValue.is_boolean(additive)
+  __dts_discard(__dts_cached_binding("controlTokens"):call(__dts_a1, __dts_a2))
+end
+
 --- Releases every controlled Token (`TokenLayer#releaseAll`).
--- Corresponds to `declare function releaseTokens(): void` from `isomap/bridge.d.ts:43`, and calls custom binding `releaseTokens`.
--- @dts_origin bridge.d.ts:43:18:31
+-- Corresponds to `declare function releaseTokens(): void` from `isomap/bridge.d.ts:51`, and calls custom binding `releaseTokens`.
+-- @dts_origin bridge.d.ts:51:18:31
 function release_tokens()
   __dts_discard(__dts_cached_binding("releaseTokens"):call())
 end
@@ -129,8 +141,8 @@ end
 -- Foundry V14 `"blink"` teleport action correlated on all clients. On v2 maps, non-empty `surface`
 -- commits Level-qualified `flags.foundry-isomap.surface` atomically; pass `""` on every v1 or
 -- rotation-only call to leave support unchanged.
--- Corresponds to `declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number, teleport: boolean, surface: string): void` from `isomap/bridge.d.ts:55`, and calls custom binding `moveToken`.
--- @dts_origin bridge.d.ts:55:18:27
+-- Corresponds to `declare function moveToken(id: string, x: number, y: number, rotation: number, moved: number, teleport: boolean, surface: string): void` from `isomap/bridge.d.ts:64`, and calls custom binding `moveToken`.
+-- @dts_origin bridge.d.ts:64:18:27
 function move_token(id: string, x: float, y: float, rotation: float, moved: float, teleport: boolean, surface: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   const __dts_a2 = browser.BrowserValue.is_float(x)
@@ -144,32 +156,32 @@ end
 
 --- Clears the movement tally flag on Token `id`, or on the controlled Tokens (or all Tokens on the
 -- Scene for a Gamemaster when none are controlled) when `id` is "".
--- Corresponds to `declare function resetMovement(id: string): void` from `isomap/bridge.d.ts:69`, and calls custom binding `resetMovement`.
--- @dts_origin bridge.d.ts:69:18:31
+-- Corresponds to `declare function resetMovement(id: string): void` from `isomap/bridge.d.ts:78`, and calls custom binding `resetMovement`.
+-- @dts_origin bridge.d.ts:78:18:31
 function reset_movement(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("resetMovement"):call(__dts_a1))
 end
 
 --- Opens (or toggles closed) the simplified Token HUD for Token `id`, or closes it when `id` is "".
--- Corresponds to `declare function openTokenHud(id: string): void` from `isomap/bridge.d.ts:72`, and calls custom binding `openTokenHud`.
--- @dts_origin bridge.d.ts:72:18:30
+-- Corresponds to `declare function openTokenHud(id: string): void` from `isomap/bridge.d.ts:81`, and calls custom binding `openTokenHud`.
+-- @dts_origin bridge.d.ts:81:18:30
 function open_token_hud(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("openTokenHud"):call(__dts_a1))
 end
 
 --- Opens the sheet of the Actor of Token `id`, if it has one.
--- Corresponds to `declare function openActorSheet(id: string): void` from `isomap/bridge.d.ts:75`, and calls custom binding `openActorSheet`.
--- @dts_origin bridge.d.ts:75:18:32
+-- Corresponds to `declare function openActorSheet(id: string): void` from `isomap/bridge.d.ts:84`, and calls custom binding `openActorSheet`.
+-- @dts_origin bridge.d.ts:84:18:32
 function open_actor_sheet(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("openActorSheet"):call(__dts_a1))
 end
 
 --- Opens the Token configuration sheet of Token `id`.
--- Corresponds to `declare function openTokenSheet(id: string): void` from `isomap/bridge.d.ts:78`, and calls custom binding `openTokenSheet`.
--- @dts_origin bridge.d.ts:78:18:32
+-- Corresponds to `declare function openTokenSheet(id: string): void` from `isomap/bridge.d.ts:87`, and calls custom binding `openTokenSheet`.
+-- @dts_origin bridge.d.ts:87:18:32
 function open_token_sheet(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("openTokenSheet"):call(__dts_a1))
@@ -177,8 +189,8 @@ end
 
 --- Fetches and rasterizes a status-effect icon (SVG, WebP, PNG, etc.) into a `size` x `size`
 -- straight RGBA byte buffer (`size * size * 4` bytes, or empty on failure). Cached by URL and size.
--- Corresponds to `declare function loadIcon(url: string, size: TitanInt): Promise<Uint8Array>` from `isomap/bridge.d.ts:84`, and calls custom binding `loadIcon`.
--- @dts_origin bridge.d.ts:84:18:26
+-- Corresponds to `declare function loadIcon(url: string, size: TitanInt): Promise<Uint8Array>` from `isomap/bridge.d.ts:93`, and calls custom binding `loadIcon`.
+-- @dts_origin bridge.d.ts:93:18:26
 function load_icon(url: string, size: integer): string
   local __dts_settled = browser.BrowserValue.is_nil()
   local __dts_rejected: string? = nil
@@ -213,24 +225,24 @@ function load_icon(url: string, size: integer): string
 end
 
 --- Places a spell area template (JSON `{kind, x, y, distance, angle, width, rotation, color?, surface?}`).
--- Corresponds to `declare function addTemplate(templateJson: string): void` from `isomap/bridge.d.ts:89`, and calls custom binding `addTemplate`.
--- @dts_origin bridge.d.ts:89:18:29
+-- Corresponds to `declare function addTemplate(templateJson: string): void` from `isomap/bridge.d.ts:98`, and calls custom binding `addTemplate`.
+-- @dts_origin bridge.d.ts:98:18:29
 function add_template(template_json: string)
   const __dts_a1 = browser.BrowserValue.is_string(template_json)
   __dts_discard(__dts_cached_binding("addTemplate"):call(__dts_a1))
 end
 
 --- Removes a placed spell area template by `id` (GM: any; player: own only).
--- Corresponds to `declare function removeTemplate(id: string): void` from `isomap/bridge.d.ts:92`, and calls custom binding `removeTemplate`.
--- @dts_origin bridge.d.ts:92:18:32
+-- Corresponds to `declare function removeTemplate(id: string): void` from `isomap/bridge.d.ts:101`, and calls custom binding `removeTemplate`.
+-- @dts_origin bridge.d.ts:101:18:32
 function remove_template(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("removeTemplate"):call(__dts_a1))
 end
 
 --- Clears placed spell area templates on the viewed Level (GM: all; player: own only).
--- Corresponds to `declare function clearTemplates(): void` from `isomap/bridge.d.ts:95`, and calls custom binding `clearTemplates`.
--- @dts_origin bridge.d.ts:95:18:32
+-- Corresponds to `declare function clearTemplates(): void` from `isomap/bridge.d.ts:104`, and calls custom binding `clearTemplates`.
+-- @dts_origin bridge.d.ts:104:18:32
 function clear_templates()
   __dts_discard(__dts_cached_binding("clearTemplates"):call())
 end
@@ -238,8 +250,8 @@ end
 --- Asks the active GM (`foundry-isomap.mapAction`) to change door `id` to `state`
 -- ("open", "closed", "locked", or GM-only "secret"), checked against `expected` current state
 -- (`""` if unspecified; GM reveal sends `state="closed"`, `expected="secret"`).
--- Corresponds to `declare function setDoor(id: string, state: string, expected: string): void` from `isomap/bridge.d.ts:102`, and calls custom binding `setDoor`.
--- @dts_origin bridge.d.ts:102:18:25
+-- Corresponds to `declare function setDoor(id: string, state: string, expected: string): void` from `isomap/bridge.d.ts:111`, and calls custom binding `setDoor`.
+-- @dts_origin bridge.d.ts:111:18:25
 function set_door(id: string, state: string, expected: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   const __dts_a2 = browser.BrowserValue.is_string(state)
@@ -249,8 +261,8 @@ end
 
 --- The length, in the Scene's grid units, of the path through `waypoints`: a JSON array
 -- [x0, y0, x1, y1, ...] of Scene pixel coordinates (`BaseGrid#measurePath`).
--- Corresponds to `declare function measurePath(waypoints: string): number` from `isomap/bridge.d.ts:108`, and calls custom binding `measurePath`.
--- @dts_origin bridge.d.ts:108:18:29
+-- Corresponds to `declare function measurePath(waypoints: string): number` from `isomap/bridge.d.ts:117`, and calls custom binding `measurePath`.
+-- @dts_origin bridge.d.ts:117:18:29
 function measure_path(waypoints: string): float
   const __dts_a1 = browser.BrowserValue.is_string(waypoints)
   return __dts_expect_float(__dts_cached_binding("measurePath"):call(__dts_a1))
@@ -260,8 +272,8 @@ end
 -- `[x0, y0, elevation0, x1, y1, elevation1, ...]` of Scene pixel `(x, y)` and Scene grid-unit
 -- `elevation` (`z_cells * grid.distance`) triples, passed to `BaseGrid#measurePath` with
 -- `elevation` on every waypoint including waypoint 0.
--- Corresponds to `declare function measureRoute(pointsJson: string): number` from `isomap/bridge.d.ts:116`, and calls custom binding `measureRoute`.
--- @dts_origin bridge.d.ts:116:18:30
+-- Corresponds to `declare function measureRoute(pointsJson: string): number` from `isomap/bridge.d.ts:125`, and calls custom binding `measureRoute`.
+-- @dts_origin bridge.d.ts:125:18:30
 function measure_route(points_json: string): float
   const __dts_a1 = browser.BrowserValue.is_string(points_json)
   return __dts_expect_float(__dts_cached_binding("measureRoute"):call(__dts_a1))
@@ -271,8 +283,8 @@ end
 -- `{request, policy: {version, bands, doors, features} | null, error?}` (`request = 0` for the
 -- live mounted GM stage; positive request ID for the off-scene `--policy` GM service). Ignored
 -- for non-GM clients and never published to `stage.state` or `isomapState`.
--- Corresponds to `declare function setMapPolicy(json: string): void` from `isomap/bridge.d.ts:124`, and calls custom binding `setMapPolicy`.
--- @dts_origin bridge.d.ts:124:18:30
+-- Corresponds to `declare function setMapPolicy(json: string): void` from `isomap/bridge.d.ts:133`, and calls custom binding `setMapPolicy`.
+-- @dts_origin bridge.d.ts:133:18:30
 function set_map_policy(json: string)
   const __dts_a1 = browser.BrowserValue.is_string(json)
   __dts_discard(__dts_cached_binding("setMapPolicy"):call(__dts_a1))
@@ -280,8 +292,8 @@ end
 
 --- Suspends the GM-only `--policy` Wasm service loop waiting for the next off-scene lookup job
 -- JSON (`{request, url}` using a GM-local bundle URL) or `""` to shut down cleanly.
--- Corresponds to `declare function nextPolicyRequest(): Promise<string>` from `isomap/bridge.d.ts:130`, and calls custom binding `nextPolicyRequest`.
--- @dts_origin bridge.d.ts:130:18:35
+-- Corresponds to `declare function nextPolicyRequest(): Promise<string>` from `isomap/bridge.d.ts:139`, and calls custom binding `nextPolicyRequest`.
+-- @dts_origin bridge.d.ts:139:18:35
 function next_policy_request(): string
   local __dts_settled = browser.BrowserValue.is_nil()
   local __dts_rejected: string? = nil
@@ -315,8 +327,8 @@ end
 
 --- Replies to a `watch("drop", {request, x, y})` request with the inverted cell coordinates
 -- `(gx, gy)`, resolved support `band`, and whether the landing is valid (`ok`).
--- Corresponds to `declare function resolveDrop(request: TitanInt, gx: number, gy: number, band: string, ok: boolean): void` from `isomap/bridge.d.ts:136`, and calls custom binding `resolveDrop`.
--- @dts_origin bridge.d.ts:136:18:29
+-- Corresponds to `declare function resolveDrop(request: TitanInt, gx: number, gy: number, band: string, ok: boolean): void` from `isomap/bridge.d.ts:145`, and calls custom binding `resolveDrop`.
+-- @dts_origin bridge.d.ts:145:18:29
 function resolve_drop(request: integer, gx: float, gy: float, band: string, ok: boolean)
   const __dts_a1 = browser.BrowserValue.safe_int(request)
   const __dts_a2 = browser.BrowserValue.is_float(gx)
@@ -328,8 +340,8 @@ end
 
 --- Updates the open authorized Token HUD anchor for Token `id` (`snapshot.hudTokenId`) using
 -- ground cell center `(gx, gy)`, total map-pixel `lift`, and whether it is visible (`!occluded`).
--- Corresponds to `declare function setHudAnchor(id: string, gx: number, gy: number, lift: number, visible: boolean): void` from `isomap/bridge.d.ts:142`, and calls custom binding `setHudAnchor`.
--- @dts_origin bridge.d.ts:142:18:30
+-- Corresponds to `declare function setHudAnchor(id: string, gx: number, gy: number, lift: number, visible: boolean): void` from `isomap/bridge.d.ts:151`, and calls custom binding `setHudAnchor`.
+-- @dts_origin bridge.d.ts:151:18:30
 function set_hud_anchor(id: string, gx: float, gy: float, lift: float, visible: boolean)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   const __dts_a2 = browser.BrowserValue.is_float(gx)
@@ -341,8 +353,8 @@ end
 
 --- Updates the client-local View surface selector UI on stacked v2 maps with JSON
 -- `{stacked, selected, choices: [{id, label?}], traverse?: [{band, label?}]}` (or `""` to hide).
--- Corresponds to `declare function setSurfaceChoices(json: string): void` from `isomap/bridge.d.ts:148`, and calls custom binding `setSurfaceChoices`.
--- @dts_origin bridge.d.ts:148:18:35
+-- Corresponds to `declare function setSurfaceChoices(json: string): void` from `isomap/bridge.d.ts:157`, and calls custom binding `setSurfaceChoices`.
+-- @dts_origin bridge.d.ts:157:18:35
 function set_surface_choices(json: string)
   const __dts_a1 = browser.BrowserValue.is_string(json)
   __dts_discard(__dts_cached_binding("setSurfaceChoices"):call(__dts_a1))
@@ -350,16 +362,16 @@ end
 
 --- What the user's Tokens have explored of the viewed Scene, as the renderer last stored it with
 -- `saveExplored` ("" when nothing is stored, or not loaded yet: `event("fog", "load")` follows).
--- Corresponds to `declare function explored(): string` from `isomap/bridge.d.ts:154`, and calls custom binding `explored`.
--- @dts_origin bridge.d.ts:154:18:26
+-- Corresponds to `declare function explored(): string` from `isomap/bridge.d.ts:163`, and calls custom binding `explored`.
+-- @dts_origin bridge.d.ts:163:18:26
 function explored(): string
   return __dts_expect_string(__dts_cached_binding("explored"):call())
 end
 
 --- Stores what the user's Tokens have explored of the viewed Scene (the user's FogExploration);
 -- `event("fog", "saved REVISION")` or `"failed REVISION"` answers.
--- Corresponds to `declare function saveExplored(record: string, revision: number): void` from `isomap/bridge.d.ts:160`, and calls custom binding `saveExplored`.
--- @dts_origin bridge.d.ts:160:18:30
+-- Corresponds to `declare function saveExplored(record: string, revision: number): void` from `isomap/bridge.d.ts:169`, and calls custom binding `saveExplored`.
+-- @dts_origin bridge.d.ts:169:18:30
 function save_explored(record_: string, revision: float)
   const __dts_a1 = browser.BrowserValue.is_string(record_)
   const __dts_a2 = browser.BrowserValue.is_float(revision)
@@ -367,8 +379,8 @@ function save_explored(record_: string, revision: float)
 end
 
 --- The localized text `ISOMAP.<key>`, with `{name}` placeholders filled from `data` (a JSON object).
--- Corresponds to `declare function localize(key: string, data: string): string` from `isomap/bridge.d.ts:163`, and calls custom binding `localize`.
--- @dts_origin bridge.d.ts:163:18:26
+-- Corresponds to `declare function localize(key: string, data: string): string` from `isomap/bridge.d.ts:172`, and calls custom binding `localize`.
+-- @dts_origin bridge.d.ts:172:18:26
 function localize(key: string, data: string): string
   const __dts_a1 = browser.BrowserValue.is_string(key)
   const __dts_a2 = browser.BrowserValue.is_string(data)
@@ -376,8 +388,8 @@ function localize(key: string, data: string): string
 end
 
 --- Shows a Foundry notification; `level` is "info", "warn" or "error".
--- Corresponds to `declare function notify(level: string, message: string): void` from `isomap/bridge.d.ts:166`, and calls custom binding `notify`.
--- @dts_origin bridge.d.ts:166:18:24
+-- Corresponds to `declare function notify(level: string, message: string): void` from `isomap/bridge.d.ts:175`, and calls custom binding `notify`.
+-- @dts_origin bridge.d.ts:175:18:24
 function notify(level: string, message: string)
   const __dts_a1 = browser.BrowserValue.is_string(level)
   const __dts_a2 = browser.BrowserValue.is_string(message)
@@ -387,8 +399,8 @@ end
 --- Publishes renderer state to the page as JSON under `topic`: "phase" (loading progress and
 -- failures), "map" (the bundle's name and size) and "view" (the projection, for mapping page
 -- coordinates to Scene coordinates).
--- Corresponds to `declare function publish(topic: string, payload: string): void` from `isomap/bridge.d.ts:173`, and calls custom binding `publish`.
--- @dts_origin bridge.d.ts:173:18:25
+-- Corresponds to `declare function publish(topic: string, payload: string): void` from `isomap/bridge.d.ts:182`, and calls custom binding `publish`.
+-- @dts_origin bridge.d.ts:182:18:25
 function publish(topic: string, payload: string)
   const __dts_a1 = browser.BrowserValue.is_string(topic)
   const __dts_a2 = browser.BrowserValue.is_string(payload)
