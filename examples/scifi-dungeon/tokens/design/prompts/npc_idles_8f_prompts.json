@@ -1,0 +1,130 @@
+{
+  "group": "npc-idles-flair-8f",
+  "owner": "artist-props",
+  "idle_frames": 8,
+  "grid": "4x2",
+  "fps": 6,
+  "count": 8,
+  "strips": [
+    {
+      "id": "smoca_sw_idle",
+      "character": "smoca",
+      "strip": "sw_idle",
+      "beat": "The Apologetic '?' Shrug",
+      "output_path": "raw/smoca/sw_idle.png",
+      "guide_path": "guides/guide_grid_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_4x2_idle.png",
+        "raw/smoca/sw_idle.png",
+        "raw/smoca/turnaround.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric animation spritesheet (exact 16:9 aspect ratio, 8 equal cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of SMOCA the polite retro-industrial maintenance android performing a LIVELY, EXPRESSIVE 8-frame looping IDLE animation ('The Apologetic ? Shrug') strictly aligned to Reference 1 (guide_grid_4x2_idle.png). CRITICAL FACING & CONTINUITY LOCK: EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE DOWN-LEFT (SW, Front 3/4 view toward bottom-left corner) matching Reference 2 (sw_idle.png) and Reference 3 (character turnaround reference) 100% \u2014 NEVER turn right (SE) or away in any frame! Keep SMOCA standing upright on bipedal android legs (NO office chair!), mechanical feet solidly planted at the EXACT SAME spot on the magenta baseline in all 8 cells, identical character scale, chipped cream-white enamel armor, bold mustard-yellow rectangular lower-abdomen panel and wrist cuffs, exposed dark gunmetal waist hydraulics, twin recessed circular camera-lens eyes, and heavy articulated dark-steel pneumatic clamp hands. MAKE THE MOTION UNMISTAKABLY LIVELY & READABLE AT GAME ZOOM (NOT tiny 1px shifts \u2014 big clear expressive posture, head-tilt, arm gesture, and glowing lens pulses!): Top Row: [0] polite relaxed upright stance, both dark clamp arms resting slightly open at waist level, normal warm optical lens eyes; [1] gentle mechanical chassis dip (knees/waist compress slightly) as rounded head starts tilting inquisitively left; [2] distinct QUIZZICAL HEAD-TILT left with circular camera-lens eyes visibly BRIGHTENING golden-white (90% sRGB optical ring glow) while both forearms begin lifting upward; [3] PEAK APOLOGETIC '?' SHRUG \u2014 both oversized dark pneumatic clamp hands lifted noticeably chest-high palms-open, shoulders hiked politely, warm camera lenses gleaming bright! Bottom Row (EXACT SAME DOWN-LEFT SW FACING!): [4] friendly courteous WAVE/GESTURE \u2014 right dark clamp arm lifts noticeably higher near head-height in a polite little wave while head tilts smoothly across center to the right; [5] curious head-tilt RIGHT holding expressive open-palm gesture, warm camera-lens eyes pulsing softly; [6] both articulated clamp arms lowering smoothly back toward waist height, head leveling straight; [7] android chassis and arms settling cleanly back into [0] for a seamless 8-frame loop. Gritty realistic hard-sci-fi painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO magenta/green/amber guide lines, NO ground shadows, NO checkerboard, NO text/numbers). Keep every limb strictly inside its own cell with ZERO cross-cell bleed."
+    },
+    {
+      "id": "smoca_nw_idle",
+      "character": "smoca",
+      "strip": "nw_idle",
+      "beat": "The Apologetic '?' Shrug",
+      "output_path": "raw/smoca/nw_idle.png",
+      "guide_path": "guides/guide_grid_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_4x2_idle.png",
+        "raw/smoca/nw_idle.png",
+        "raw/smoca/nw_run.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric animation spritesheet (exact 16:9 aspect ratio, 8 equal cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of SMOCA the polite retro-industrial maintenance android performing a LIVELY, EXPRESSIVE 8-frame looping IDLE animation ('The Apologetic ? Shrug') strictly aligned to Reference 1 (guide_grid_4x2_idle.png). CRITICAL BACK-VIEW FACING LOCK (ZERO EXCEPTIONS!): EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE AWAY FROM THE CAMERA TOWARD THE UPPER-LEFT CORNER (NW, Back 3/4 rear view) \u2014 EXACTLY MATCHING Reference 2 (nw_idle.png) and Reference 3 (nw_run.png)! ALWAYS show the rear of SMOCA's rounded chipped cream-white head with yellow side ear-stripes, rear diagnostic back-plate access hatch, exposed dark waist hydraulic cabling, yellow wrist cuffs, dark pneumatic clamp hands, and bipedal metal legs (NO office chair!) \u2014 NEVER turn around to face the camera or turn right (NE) in ANY frame! Keep mechanical feet planted at the EXACT SAME spot on the magenta baseline in all 8 cells. MAKE THE SILHOUETTE MOTION UNMISTAKABLY LIVELY & READABLE AT GAME ZOOM: Top Row: [0] polite relaxed upright rear stance, arms down slightly away from hips; [1] gentle mechanical chassis bob dip (knees/waist compress slightly) as rear head starts tilting curiously left; [2] distinct QUIZZICAL HEAD-TILT left while both yellow-cuffed forearms rise visibly out to the sides; [3] PEAK APOLOGETIC '?' SHRUG \u2014 both oversized dark pneumatic clamp hands raised noticeably shoulder-high out to the sides in a wide expressive shrug, shoulders hiked up! Bottom Row (EXACT SAME AWAY UP-LEFT NW BACK VIEW!): [4] polite rear WAVE \u2014 right dark clamp hand lifts noticeably higher near head-height in a courteous wave while rear head tilts smoothly across center to the right; [5] curious head-tilt RIGHT holding wide open-clamp gesture; [6] both articulated clamp arms lowering cleanly back down toward hip height, rear head leveling straight; [7] chassis settling smoothly back into [0] for a seamless loop. Gritty realistic painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO checkerboard, NO text/numbers). Keep every raised hand strictly inside its own cell with ZERO cross-cell bleed."
+    },
+    {
+      "id": "sparky_sw_idle",
+      "character": "sparky",
+      "strip": "sw_idle",
+      "beat": "Eager Fetch Play-Bounce & Tail Whip",
+      "output_path": "raw/sparky/sw_idle.png",
+      "guide_path": "guides/guide_grid_quadruped_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_quadruped_4x2_idle.png",
+        "raw/sparky/sw_idle.png",
+        "raw/sparky/turnaround.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric quadruped animation spritesheet (exact 16:9 aspect ratio, 8 equal wide cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of Sparky the giant 4-meter three-eyed mutant sewer rat performing a LIVELY, PLAYFUL 8-frame looping IDLE animation ('Eager Fetch Play-Bounce & Tail Whip') strictly aligned to Reference 1 (guide_grid_quadruped_4x2_idle.png). CRITICAL FACING, ANATOMY & PROPS LOCK: EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE DOWN-LEFT (SW, Front 3/4 view toward bottom-left corner) matching Reference 2 (sw_idle.png) and Reference 3 (character turnaround reference) \u2014 NEVER turn right (SE) or away in any frame! Keep exact giant 4-legged mud-caked gray-brown mutant RAT anatomy (matted wet brown-gray fur, THREE glossy dark-amber eyes with third centered on forehead, tattered notched pink-gray ears, damp pink nose, yellow incisors, stained brown leather belt buckled around neck with dangling scratched galvanized metal tag, broad clawed paws, thick segmented scaly pink-brown rat tail \u2014 CRITICAL: JAWS COMPLETELY EMPTY, ZERO TRACTOR TIRE, ZERO MUD FLOOR!). Keep paws anchored cleanly near the magenta baseline and keep whiskers AND whipping scaly tail strictly inside each cell's cyan safe-box with ZERO cross-cell bleed! MAKE THE MOTION UNMISTAKABLY LIVELY & READABLE AT GAME ZOOM: Top Row: [0] heavy panting quadruped crouch, scaly pink-brown tail curled low on right; [1] furry ribcage/chest visibly expanding in a heavy pant, head dipping slightly forward as scaly tail begins sweeping upward; [2] EAGER FETCH PLAY-BOW \u2014 forequarters dip noticeably low on bent front elbows while furry haunches stay high, tattered notched ears perking straight up, brown leather belt & metal collar tag swinging forward, scaly tail whipping high to the right! [3] PLAYFUL UPWARD SNIFF BOUNCE \u2014 whiskered snout and head lift briskly upward-left sniffing eagerly, all 3 glossy amber eyes bright, scaly tail arched high! Bottom Row (EXACT SAME DOWN-LEFT SW FACING!): [4] eager playful front-paw bounce (near front clawed paw tapping/lifting slightly off baseline!), metal collar tag swinging visibly, tail sweeping smoothly mid-height; [5] playful tilted head-cock down-left with panting rodent grin (empty jaws!), notched ears flattening slightly back, scaly tail whipping wide low-right; [6] weight rocking back onto muscular haunches with deep panting breath, ears perking half-up, tail curling back inward; [7] settles smoothly back into [0] heavy crouch for a seamless 8-frame loop. Gritty realistic painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO tire, NO checkerboard, NO text)."
+    },
+    {
+      "id": "sparky_nw_idle",
+      "character": "sparky",
+      "strip": "nw_idle",
+      "beat": "Eager Fetch Play-Bounce & Tail Whip",
+      "output_path": "raw/sparky/nw_idle.png",
+      "guide_path": "guides/guide_grid_quadruped_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_quadruped_4x2_idle.png",
+        "raw/sparky/nw_idle.png",
+        "raw/sparky/nw_run.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric quadruped animation spritesheet (exact 16:9 aspect ratio, 8 equal wide cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of Sparky the giant 4-meter mutant sewer rat performing a LIVELY, PLAYFUL 8-frame looping IDLE animation ('Eager Fetch Play-Bounce & Tail Whip') strictly aligned to Reference 1 (guide_grid_quadruped_4x2_idle.png). CRITICAL BACK-VIEW FACING LOCK (ZERO EXCEPTIONS!): EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE AWAY FROM THE CAMERA TOWARD THE UPPER-LEFT CORNER (NW, Back 3/4 rear view) \u2014 EXACTLY MATCHING Reference 2 (nw_idle.png) and Reference 3 (nw_run.png)! ALWAYS show his muscular hunched mud-caked gray-brown furred haunches, rear clawed paws, brown leather neck collar behind tattered notched pink-gray ears, and thick naked segmented scaly pink-brown rat tail pointing toward bottom-right \u2014 NEVER turn around to face the camera or turn right (NE) in ANY frame! ZERO tractor tire! Keep paws anchored on the magenta baseline and keep whiskers AND whipping scaly tail strictly inside each cell's cyan safe-box with ZERO cross-cell bleed! MAKE THE MOTION UNMISTAKABLY LIVELY & READABLE AT GAME ZOOM: Top Row: [0] panting quadruped rear crouch with scaly tail curled low on right; [1] furry ribs/back visibly swelling in a heavy pant as scaly tail begins lifting upward; [2] EAGER FETCH PLAY-BOW \u2014 shoulders and head dip noticeably low toward upper-left while hunched furry haunches stay elevated high, notched ears perked tall, scaly tail whipping sharply UPWARD! [3] PLAYFUL UPWARD SNIFF \u2014 head and notched ears lift high toward upper-left sniffing eagerly, scaly tail arched high to the right! Bottom Row (EXACT SAME AWAY UP-LEFT NW BACK VIEW!): [4] eager playful front-paw bounce/shift toward upper-left while scaly tail sweeps broad mid-height; [5] playful shoulder wiggle & head cock with ears flicking slightly back, scaly tail whipping cleanly downward-right; [6] muscular haunches settling back with heavy panting breath, tail curling smoothly inward; [7] settles cleanly back into [0] rear crouch for a seamless 8-frame loop. Gritty realistic painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO tire, NO checkerboard, NO text)."
+    },
+    {
+      "id": "preserved_sw_idle",
+      "character": "preserved",
+      "strip": "sw_idle",
+      "beat": "Marionette Neck-Jerk & Silver Tendril Writhe",
+      "output_path": "raw/preserved/sw_idle.png",
+      "guide_path": "guides/guide_grid_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_4x2_idle.png",
+        "raw/preserved/sw_idle.png",
+        "raw/preserved/turnaround.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric animation spritesheet (exact 16:9 aspect ratio, 8 equal cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of the Preserved waterlogged undead miner performing an UNCANNY, LIVELY 8-frame looping IDLE animation ('Marionette Neck-Jerk & Silver Tendril Writhe') strictly aligned to Reference 1 (guide_grid_4x2_idle.png). CRITICAL FACING & CONTINUITY LOCK: EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE DOWN-LEFT (SW, Front 3/4 view toward bottom-left corner) matching Reference 2 (sw_idle.png) and Reference 3 (character turnaround reference) 100% \u2014 NEVER turn right (SE) or away in any frame! Keep muddy black work boots planted solidly at the EXACT SAME spot on the magenta baseline in all 8 cells, identical character scale, soaked black-muck-stained mustard-ochre Corporate mining coveralls with dark knee pads, bloodless ashen gray corpse face with milky-white sightless eyes and wet matted dark hair, unarmed pale bare clutching hands, and fine metallic silver quicksilver wire filaments bristling from collar and cuffs (zero gore). MAKE THE UNDEAD PUPPET MOTION UNMISTAKABLY READABLE AT GAME ZOOM (clear eerie silhouette changes across all 8 cells!): Top Row: [0] unnaturally rigid hunched dead-puppet stance, pale clutching hands hanging low-outward at hips, wet sleeves glistening; [1] eerie waterlogged torso sway slightly forward-left with dark lake brine droplets visibly dripping off both soaked ochre cuffs; [2] SUDDEN SHARP MARIONETTE NECK-JERK \u2014 head snaps sharply cocked to the side and uneven right shoulder twitches upward as if yanked by invisible wire; [3] both bloodless gray GRASPING CLAWED HANDS jerk noticeably UPWARD to chest/shoulder height with hooked clutching fingers while glinting bright metallic silver quicksilver filaments at collar and wrists writhe and bristle noticeably wider! Bottom Row (EXACT SAME DOWN-LEFT SW FACING!): [4] PEAK PUPPET TENSION \u2014 rigid chest heaves upward, pale clawed hands spasm reaching outward down-left, jagged metallic silver filaments glinting vividly at neck & cuffs, dark brine drops falling mid-air; [5] second jarring puppet head-twitch snapping to the opposite tilted angle while raised claws tremble at chest level; [6] invisible puppet strings abruptly slacken \u2014 shoulders slump heavily downward, clutching hands drop back toward waist height as silver filaments retract closer; [7] eerie waterlogged sway settling seamlessly back into [0]. Gritty realistic hard-sci-fi horror painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO checkerboard, NO text). Keep every hand & filament strictly inside its own cell with ZERO cross-cell bleed."
+    },
+    {
+      "id": "preserved_nw_idle",
+      "character": "preserved",
+      "strip": "nw_idle",
+      "beat": "Marionette Neck-Jerk & Silver Tendril Writhe",
+      "output_path": "raw/preserved/nw_idle.png",
+      "guide_path": "guides/guide_grid_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_4x2_idle.png",
+        "raw/preserved/nw_idle.png",
+        "raw/preserved/nw_run.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric animation spritesheet (exact 16:9 aspect ratio, 8 equal cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of the Preserved waterlogged undead miner performing an UNCANNY, LIVELY 8-frame looping IDLE animation ('Marionette Neck-Jerk & Silver Tendril Writhe') strictly aligned to Reference 1 (guide_grid_4x2_idle.png). CRITICAL BACK-VIEW FACING LOCK (ZERO EXCEPTIONS!): EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE AWAY FROM THE CAMERA TOWARD THE UPPER-LEFT CORNER (NW, Back 3/4 rear view) \u2014 EXACTLY MATCHING Reference 2 (nw_idle.png) and Reference 3 (nw_run.png)! ALWAYS show the back of his wet dark-haired head, hunched soaked mustard-ochre coveralls, waist belt, muddy boots, bare grasping hands, and bristling silver collar/wrist filaments \u2014 NEVER turn around to face the camera or turn right (NE) in ANY frame! Keep muddy black boots planted solidly at the EXACT SAME spot on the magenta baseline in all 8 cells. MAKE THE UNDEAD PUPPET MOTION UNMISTAKABLY READABLE AT GAME ZOOM: Top Row: [0] unnaturally rigid hunched rear slouch, arms held stiffly low-outward; [1] eerie waterlogged sway slightly forward-left with dark lake brine drops dripping off soaked ochre sleeves; [2] SUDDEN SHARP MARIONETTE NECK-JERK \u2014 rear head snaps sharply tilted to one side while left shoulder jerks unevenly upward; [3] both clutching arms jerk noticeably UPWARD and outward to shoulder height with hooked pale fingers while bright metallic silver quicksilver wire filaments at rear collar and cuffs writhe and bristle noticeably wider! Bottom Row (EXACT SAME AWAY UP-LEFT NW BACK VIEW!): [4] PEAK PUPPET TENSION \u2014 hunched upper spine arches stiffly upward, raised pale claws spasming outward, silver neck filaments glinting vividly, dark brine drops falling mid-air; [5] second jarring rear head-twitch snapping to the opposite tilted angle while arms tremble mid-high; [6] puppet strings slacken abruptly \u2014 hunched shoulders slump downward, arms drop heavy back toward hip level; [7] eerie stiff rear sway settling cleanly back into [0] for a seamless loop. Gritty realistic painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO checkerboard, NO text). Keep every limb strictly inside its own cell with ZERO cross-cell bleed."
+    },
+    {
+      "id": "preserved_mercenary_sw_idle",
+      "character": "preserved_mercenary",
+      "strip": "sw_idle",
+      "beat": "Breaching Maul Heft & Undertow Clamp Snap",
+      "output_path": "raw/preserved_mercenary/sw_idle.png",
+      "guide_path": "guides/guide_grid_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_4x2_idle.png",
+        "raw/preserved_mercenary/sw_idle.png",
+        "raw/preserved_mercenary/turnaround.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric animation spritesheet (exact 16:9 aspect ratio, 8 equal cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of the armored Preserved Mercenary performing a MENACING, HIGH-WEIGHT 8-frame looping IDLE animation ('Breaching Maul Heft & Undertow Clamp Snap') strictly aligned to Reference 1 (guide_grid_4x2_idle.png). CRITICAL FACING & WEAPON-HAND LOCK (ZERO EXCEPTIONS!): EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE DOWN-LEFT (SW, Front 3/4 view toward bottom-left corner) matching Reference 2 (sw_idle.png) and Reference 3 (character turnaround reference) 100% \u2014 NEVER turn right (SE) or away in any frame! LOCK MAUL ORIENTATION: The massive corroded yellow-and-iron breaching maul head is ALWAYS on the RIGHT side of the cell (held by his left armored hand) and the long steel haft extends toward the LEFT side \u2014 NEVER flip the hammer head to the left! Keep heavy armored boots planted solidly at the EXACT SAME spot on the magenta baseline in all 8 cells, cracked-visor gunmetal helmet revealing sunken bloodless face, wet corroded gunmetal-and-ochre Corporate carapace with chest bullet holes leaking glinting silver filaments, and heavy servo-gauntlets. MAKE THE MOTION UNMISTAKABLY POWERFUL & READABLE AT GAME ZOOM: Top Row: [0] rigid braced juggernaut stance holding the massive breaching maul low diagonally across hips (maul head on right); [1] heavy armored shoulder & chest heave upward with slight knee bend gathering dead-weight leverage; [2] visibly HEFTS/HOISTS the heavy corroded breaching maul sharply UPWARD across chest toward his right-hand/left-shoulder high guard; [3] PEAK MAUL HOIST + UNDERTOW CLAMP OPEN \u2014 heavy breaching maul hoisted visibly shoulder-high on the right while his front armored servo-gauntlet (on the left side) releases the lower haft briefly and splays its heavy hydraulic metal fingers open wide! Bottom Row (EXACT SAME DOWN-LEFT SW FACING & MAUL HEAD ON RIGHT!): [4] UNDERTOW CLAMP SNAP \u2014 front armored servo-gauntlet visibly CLENCHES/SNAPS tightly into a crushing iron fist while cracked-visor helmet tilts menacingly down-left and fine metallic silver filaments bristle glinting vividly from chest bullet holes & neck seal! [5] menacing slow helmet tilt to the opposite angle while front gauntlet snaps back onto the maul haft held high; [6] lowers the massive breaching maul heavily back down toward hip level with dead armored weight; [7] broad armored shoulders and maul settle solidly back into [0] for a seamless loop. Gritty realistic painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO checkerboard, NO text). Keep the hoisted maul head strictly inside its own cell with ZERO cross-cell bleed."
+    },
+    {
+      "id": "preserved_mercenary_nw_idle",
+      "character": "preserved_mercenary",
+      "strip": "nw_idle",
+      "beat": "Breaching Maul Heft & Undertow Clamp Snap",
+      "output_path": "raw/preserved_mercenary/nw_idle.png",
+      "guide_path": "guides/guide_grid_4x2_idle.png",
+      "ref_paths": [
+        "guides/guide_grid_4x2_idle.png",
+        "raw/preserved_mercenary/nw_idle.png",
+        "raw/preserved_mercenary/nw_run.png"
+      ],
+      "aspect_ratio": "16:9",
+      "prompt": "4x2 isometric animation spritesheet (exact 16:9 aspect ratio, 8 equal cells: Top Row [0],[1],[2],[3], Bottom Row [4],[5],[6],[7]) of the armored Preserved Mercenary performing a MENACING, HIGH-WEIGHT 8-frame looping IDLE animation ('Breaching Maul Heft & Undertow Clamp Snap') strictly aligned to Reference 1 (guide_grid_4x2_idle.png). CRITICAL BACK-VIEW FACING & WEAPON LOCK (ZERO EXCEPTIONS!): EVERY SINGLE ONE OF THE 8 FRAMES ([0]..[7]) MUST STRICTLY FACE AWAY FROM THE CAMERA TOWARD THE UPPER-LEFT CORNER (NW, Back 3/4 rear view) \u2014 EXACTLY MATCHING Reference 2 (nw_idle.png) and Reference 3 (nw_run.png)! ALWAYS show his rear gunmetal helmet shell, corroded gunmetal-and-ochre armored backplate, utility belt pouches, silver neck filaments, and heavy greaves \u2014 NEVER turn around to face the camera or turn right (NE) in ANY frame! LOCK MAUL ORIENTATION: The massive corroded yellow-and-iron breaching maul head is ALWAYS held on the LEFT side of the cell (matching Reference 2 & Reference 3!) with the haft extending toward the right \u2014 NEVER swap the maul head to the right! Keep heavy armored boots planted solidly at the EXACT SAME spot on the magenta baseline in all 8 cells. MAKE THE MOTION UNMISTAKABLY POWERFUL & READABLE AT GAME ZOOM: Top Row: [0] heavy rigid rear juggernaut stance holding the massive breaching maul low on the left; [1] broad armored back & shoulder heave upward gathering weight; [2] visibly HEFTS/HOISTS the heavy corroded breaching maul sharply UPWARD toward his left shoulder! [3] PEAK MAUL HOIST + CLAMP OPEN \u2014 heavy breaching maul hoisted visibly shoulder-high on the left while his right armored servo-gauntlet (on the right side) lifts slightly off the haft end with metal fingers splayed open! Bottom Row (EXACT SAME AWAY UP-LEFT NW BACK VIEW & MAUL HEAD ON LEFT!): [4] CLAMP SNAP \u2014 right servo-gauntlet visibly clenches shut into a heavy metal fist while rear gunmetal helmet tilts menacingly left and glinting silver wire tendrils bristle sharply around the rear neck seal! [5] menacing rear helmet tilt to the opposite side as right hand re-grips the hoisted haft; [6] lowers the massive breaching maul heavily back down toward hip height on the left; [7] broad armored shoulders settle solidly back into [0] for a seamless loop. Gritty realistic painted sprite matching Reference 2 EXACTLY, exact 2:1 orthographic isometric pitch (~26.5 deg), neutral centered top-down diffuse lighting (flipX-safe), balanced mid-value albedo. 100% PURE TRANSPARENT RGBA background everywhere outside sprites (NO gray cell borders, NO cyan boxes, NO guide lines, NO ground shadows, NO checkerboard, NO text). Keep the hoisted maul head strictly inside its own cell with ZERO cross-cell bleed."
+    }
+  ]
+}

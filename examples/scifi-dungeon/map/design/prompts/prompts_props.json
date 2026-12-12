@@ -1,0 +1,45 @@
+{
+  "group": "props-overlays-v2",
+  "output_dir": "raw_tiles/props",
+  "tiles": [
+    {
+      "tile_id": "prop_cryopod_open",
+      "guide_path": "guides/guide_prop_center.png",
+      "style_refs": [
+        "raw_tiles/props/prop_cryopod_closed.png"
+      ],
+      "aspect_ratio": "1:1",
+      "prompt": "Isolated 2:1 orthographic isometric game prop sprite on a 100% PURE TRANSPARENT RGBA background (1:1 square canvas matching Reference 1's 512x512 framing). Reference 1 is the strict geometry placement wireframe ONLY (align the vertical cylindrical pod footprint to the centered cyan 2:1 diamond, open interior chamber matching the green rectangle, swung-open front glass door matching the salmon right-side hinged panel \u2014 DO NOT draw any cyan diamond, green/salmon rectangles, grid lines, or text!). Reference 2 (prop_cryopod_closed.png) is the EXACT same cryopod model BEFORE opening \u2014 you MUST match its exact octagonal riveted dark-steel floor drain grate base, weathered iron-oxide rusted steel and gunmetal top/bottom caps, side control box, bolt heads, pipes, painterly texture, scale, and neutral top-down diffuse lighting 100%! Subject: the breached OPEN state of this exact industrial Corporate cryopod after the Preserved corpse stepped out. The thick curved condensation-frosted pale cyan-gray glass front door is swung wide open on hinges to the lower-right, exposing a dark empty wet padded stasis chamber interior (COMPLETELY EMPTY \u2014 ZERO humanoid body inside!), dangling disconnected pale/metallic medical stasis hoses inside the chamber, slick glistening wet pale-cyan preservative slime/brine puddled across the octagonal steel floor drain grate, and the top warning beacon dome flashing bright urgent amber-orange (#ff8c24 to #fff0a8, 90-100% sRGB brightness with soft translucent outer glow). Balanced mid-value diffuse albedo (not crushed black), clean silhouette edges, zero drop shadow onto background, zero checkerboard, zero text, zero border."
+    },
+    {
+      "tile_id": "prop_winch_cable_ferry",
+      "guide_path": "guides/guide_prop_center.png",
+      "style_refs": [
+        "raw_tiles/props/prop_iron_cage.png",
+        "raw_tiles/props/prop_cargo_rigging_crates.png"
+      ],
+      "aspect_ratio": "1:1",
+      "prompt": "Isolated 2:1 orthographic isometric game prop sprite on a 100% PURE TRANSPARENT RGBA background (1:1 square canvas matching Reference 1's 512x512 framing). Reference 1 is the strict geometry placement wireframe ONLY (align the overhead taut twin haul cables straight along the upper-left NW to lower-right SE diagonal dark/orange guide lines, the pulley trolley wheel at the top amber circle, four suspension chains down the magenta diagonal lines, and the suspended rectangular cargo basket strictly inside the centered isometric cube above the cyan diamond \u2014 DO NOT draw any guide lines, diamond floor, colored boxes, or text!). References 2 & 3 are our approved v1 rusted iron-bar cage and Corporate rigging crate style anchors (match their exact corroded dark gunmetal/rust steel brushwork, worn yellow-black safety striping, braided steel cable detail, and neutral top-down diffuse lighting!). Subject: an improvised heavy-duty 500kg Corporate power-winch cable-ferry transfer basket suspended in mid-air over the Black Lake. Top: twin taut weathered braided steel haul cables spanning diagonally NW-to-SE with a heavy bolted iron pulley trolley riding at center. Middle: four taut rusted iron suspension chains descending to the four top corners of an open-frame riveted steel personnel/cargo transfer basket with a weathered diamond-plate iron floor deck, sturdy waist-high rusted tubular steel guardrails, chipped yellow-black hazard trim along the lower rim, and 100% PURE TRANSPARENT open space between all chains, bars, and railings so the subterranean water shows cleanly through! Neutral top-down diffuse lighting, balanced mid-value albedo, no floor tile underneath, no cast shadow onto background, no checkerboard, no text, no border."
+    },
+    {
+      "tile_id": "prop_door_trap_spar_sprung",
+      "guide_path": "guides/guide_prop_center.png",
+      "style_refs": [
+        "raw_tiles/props/prop_door_trap_spar.png",
+        "raw_tiles/props/overlay_blood_decal.png"
+      ],
+      "aspect_ratio": "1:1",
+      "prompt": "Isolated 2:1 orthographic isometric game prop sprite on a 100% PURE TRANSPARENT RGBA background (1:1 square canvas matching Reference 1's 512x512 framing). Reference 1 is the strict geometry placement wireframe ONLY (align the fallen heavy steel I-beam girder strictly along the low salmon diagonal bar and magenta centerline running NW-to-SE across the cyan diamond footprint, with the snapped recoiled tension wire springing upward along the dashed orange line on the upper-left \u2014 DO NOT draw any cyan floor diamond, salmon box, magenta/orange lines, or text!). Reference 2 (prop_door_trap_spar.png) is the EXACT same booby-trap steel spar BEFORE it fired \u2014 match its exact rusted jagged steel I-beam construction, dark dried rust-brown blood streaks, riveted bracket metal, and torn blue-gray corporate security fabric patch; Reference 3 locks our exact dried rust-brown blood patina and gritty industrial style. Subject: the SPRUNG and FALLEN state of the Area 10 swinging spar trap lying heavy and spent across the floor \u2014 the jagged sheared rusted steel I-beam girder (#4b3222 to #7a5239) lies angled low NW-to-SE with dried dark rust-brown blood smears and the ragged torn blue-gray security fabric scrap still snagged on its jagged right tip, a bent sheared steel wall-pivot bracket twisted at its upper-left end, and a snapped recoiled silver steel trigger wire coiled/springing loosely beside the upper-left bracket. ZERO concrete or metal floor slab painted underneath (100% transparent alpha around the girder and snapped wire so it sits cleanly onto corridor floor tiles!). Neutral top-down diffuse lighting, balanced mid-value albedo, no ground drop shadow outside silhouette, no checkerboard, no text, no border."
+    },
+    {
+      "tile_id": "prop_pylon_ladder",
+      "guide_path": "guides/guide_column.png",
+      "style_refs": [
+        "raw_tiles/props/prop_cistern_ladder_hoist.png",
+        "raw_tiles/terrain/floor_catwalk_grate.png"
+      ],
+      "aspect_ratio": "1:1",
+      "prompt": "Isolated 2:1 orthographic isometric game prop sprite on a 100% PURE TRANSPARENT RGBA background (1:1 square canvas matching Reference 1's 512x512 framing). Reference 1 is the strict vertical column placement wireframe ONLY (align the tall slim vertical steel support pylon and bolted climb ladder tightly to the upright cyan/salmon column centered at the top vertex, rising vertically cleanly to the amber top cap \u2014 DO NOT draw any cyan floor diamond, crosshair, colored column boxes, or text!). References 2 & 3 are our approved v1 rusted industrial ladder and catwalk steel girder style anchors (match their exact wet dark gunmetal iron, iron-oxide rust streaks, riveted brackets, and neutral top-down diffuse lighting!). Subject: a slim tall vertical wet dark riveted steel I-beam catwalk support pylon (#2b3136 wet iron with #593a27 to #8c5a3c rust and damp mineral water-line staining near the bottom) equipped with a bolted vertical rusted galvanized-steel industrial maintenance climb ladder running up its front face: thin bolted iron side rails, evenly spaced horizontal non-slip weathered steel climb rungs with clean transparent gaps between rungs and brackets, and curved top hand-grip grab hoops marked with chipped faded industrial yellow safety paint. Designed to rise cleanly out of subterranean Black Lake water up to the elevated catwalk deck \u2014 ZERO water ripples, ZERO floor tile or rock base beneath! Strictly neutral centered top-down diffuse lighting, balanced mid-value albedo, clean matte silhouette, no checkerboard, no text, no border."
+    }
+  ]
+}

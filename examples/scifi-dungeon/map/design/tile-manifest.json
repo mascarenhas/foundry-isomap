@@ -1,0 +1,3307 @@
+{
+  "format": "foundry-isomap-tile-manifest-v2",
+  "targetMapVersion": 2,
+  "name": "Sci-Fi Dungeon \u2014 Subterranean Utilities Deck (v2)",
+  "targetProjection": {
+    "tileWidth": 128,
+    "tileHeight": 64
+  },
+  "authoringCanvas": {
+    "scaleFactor": 2,
+    "slotSizePx": [
+      512,
+      512
+    ],
+    "groundAnchorPx": [
+      256,
+      352
+    ],
+    "diamondVerticesPx": {
+      "top": [
+        256,
+        288
+      ],
+      "right": [
+        384,
+        352
+      ],
+      "bottom": [
+        256,
+        416
+      ],
+      "left": [
+        128,
+        352
+      ]
+    },
+    "cardinalMidpointsPx": {
+      "gridN": [
+        320,
+        320
+      ],
+      "gridE": [
+        320,
+        384
+      ],
+      "gridS": [
+        192,
+        384
+      ],
+      "gridW": [
+        192,
+        320
+      ]
+    },
+    "downsampleFilter": "LANCZOS",
+    "sharedTilesheetPackaging": "Pack unique cropped 1x base sprites into <= 2048x2048 RGBA shared PNG tilesheets (sheets/terrain.png, sheets/props.png), ZIP_STORED uncompressed inside scifi-dungeon.zip. Derived flipX & anchorShift aliases share the exact physical rect with zero extra atlas pixels.",
+    "postFlipXAnchorRule": "CRITICAL (v2-format-pitfalls.md \u00a72.2): tiles.<name>.anchor is POST-flipX in the final displayed rectangle. For any tiles.<name> with flipX: true referencing rect [rx, ry, W, H] and unflipped anchor [ax, ay], emit anchor = [W - ax, ay] (+ optional shift)."
+  },
+  "summary": {
+    "reusedV1BaseTiles": 55,
+    "newV2BaseTiles": 18,
+    "totalBaseGeneratedTiles": 73,
+    "totalRuntimeTileKeys": 101,
+    "groupA_terrainArch_baseCount": 43,
+    "groupA_terrainArch_newV2Count": 14,
+    "groupA_terrainArch_runtimeCount": 65,
+    "groupB_propsOverlays_baseCount": 30,
+    "groupB_propsOverlays_newV2Count": 4,
+    "groupB_propsOverlays_runtimeCount": 36,
+    "sharedSheets": [
+      "sheets/terrain.png",
+      "sheets/props.png"
+    ],
+    "maxSheetDimension": "2048x2048 (well within 8192x8192 & 16,777,216 px caps; 5-level q=16 deep mip atlas)"
+  },
+  "baseTiles": [
+    {
+      "id": "floor_lake_deep",
+      "group": "terrain-arch",
+      "category": "floor_water",
+      "layer": "water",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        64
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        "L",
+        1,
+        5,
+        6,
+        7,
+        15
+      ],
+      "promptCue": "2:1 isometric flat diamond tile of deep obsidian-teal subterranean underground lake water (#041010 to #0d1d1b), oily subtle dark ripples, faint damp mist sheen, neutral top-down diffuse lighting, seamless edges, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_lake_caustic",
+      "group": "terrain-arch",
+      "category": "floor_water",
+      "layer": "water",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        64
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        "L",
+        5
+      ],
+      "promptCue": "2:1 isometric flat diamond tile of dark subterranean black-teal lake water with subtle electric cyan-teal ripple caustics (#133834 to #3b8a82) reflecting overhead power arcs, seamless edges, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_lake_shore",
+      "group": "terrain-arch",
+      "category": "floor_water",
+      "layer": "water",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        64
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        "L",
+        "I",
+        4
+      ],
+      "promptCue": "2:1 isometric flat diamond tile of shallow black-teal cave water lapping over submerged dark wet slate pebbles and ragged rock rubble (#191613 to #332e29), glossy wet mineral texture, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_cistern_wet",
+      "group": "terrain-arch",
+      "category": "floor_water",
+      "layer": "water",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        64
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        9
+      ],
+      "promptCue": "2:1 isometric flat diamond tile of slick dark poured-concrete cistern shaft floor (#221e19 to #3e342b) coated with shallow standing water puddles, rust streaks, and recessed floor drain seams, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_catwalk_grate",
+      "group": "terrain-arch",
+      "category": "floor_catwalk",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        92
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        1,
+        2,
+        5,
+        7,
+        9,
+        15
+      ],
+      "promptCue": "2:1 isometric industrial steel catwalk tile: top 128x64 diamond is rusted riveted open steel mesh grating (#593a27 to #9d6744) with gunmetal frame; below the two lower diamond edges hangs a dark rusted I-beam girder skirt and short steel pylon legs (~26px drop at 1x) casting depth over subterranean water below, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "catwalk"
+    },
+    {
+      "id": "floor_catwalk_solid",
+      "group": "terrain-arch",
+      "category": "floor_catwalk",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        90
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        1,
+        3,
+        5,
+        6,
+        8,
+        13,
+        15,
+        16
+      ],
+      "promptCue": "2:1 isometric industrial steel landing deck tile: top 128x64 diamond is scuffed rusted diamond-plate iron deck (#543928 to #8c5d3e) with bolted seams and faint worn hazard trim; dark riveted steel girder rim (~24px drop) hangs beneath the front edges, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "catwalk"
+    },
+    {
+      "id": "floor_catwalk_broken",
+      "group": "terrain-arch",
+      "category": "floor_catwalk",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        92
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        2,
+        5,
+        7,
+        15
+      ],
+      "promptCue": "2:1 isometric damaged sheared steel catwalk tile: half of the rusted steel grating diamond is ripped jaggedly away exposing bent steel beams, dangling broken rivets, and torn rebar overhanging dark empty space beneath, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "catwalk",
+      "broken": true
+    },
+    {
+      "id": "floor_industrial_tile",
+      "group": "terrain-arch",
+      "category": "floor_room",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        72
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        "1L",
+        1,
+        2,
+        8,
+        9,
+        10,
+        11,
+        12,
+        16,
+        "16L"
+      ],
+      "promptCue": "2:1 isometric industrial mining facility floor tile: bolted weathered steel and grimy dark concrete floor panels (#382c23 to #614b3c) with oil stains, recessed cable channels, and thin slab thickness, neutral diffuse lighting, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_podbay_grate",
+      "group": "terrain-arch",
+      "category": "floor_room",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        72
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        3
+      ],
+      "promptCue": "2:1 isometric scuffed industrial containment-bay concrete floor tile (#4b3a2e to #6b5647) with recessed steel slime-drainage grates, diagonal panel seams, and faint wet condensation sheen, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_cavern_mud",
+      "group": "terrain-arch",
+      "category": "floor_cave",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        72
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        2,
+        3,
+        4
+      ],
+      "promptCue": "2:1 isometric wet subterranean cave floor tile: slick brown-clay mud (#3f291b to #634430), damp slate pebbles, puddles, and organic uneven ground texture, seamless edges, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "floor_vent_duct",
+      "group": "terrain-arch",
+      "category": "floor_duct",
+      "layer": "floor",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        72
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        4,
+        9,
+        14
+      ],
+      "promptCue": "2:1 isometric cramped industrial air-duct / overflow-pipe interior floor tile: dusty ribbed galvanized sheet-metal plating (#3b3a36 to #5a544b) with rust streaks and damp grit, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "flat_diamond"
+    },
+    {
+      "id": "wall_cavern_rock_S",
+      "group": "terrain-arch",
+      "category": "wall_rock",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "wall_cavern_rock_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        84,
+        124
+      ],
+      "expected1xAnchor": [
+        18.0,
+        102.0
+      ],
+      "areas": [
+        3,
+        4,
+        7,
+        8,
+        9,
+        10,
+        14,
+        "L",
+        "I"
+      ],
+      "promptCue": "2:1 isometric back-right (S edge, y-0.5) jagged wet dark-slate subterranean cavern rock wall (#24201c to #4f4841), layered fractured stone strata with wet mineral sheen and subtle crevices, height ~88px at 1x, crisp bottom edge aligned to upper-right diamond side, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        220,
+        110,
+        386,
+        370
+      ]
+    },
+    {
+      "id": "wall_cavern_rock_N",
+      "group": "terrain-arch",
+      "category": "wall_rock",
+      "layer": "structure",
+      "uprightKind": "wall-n",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "wall_cavern_rock_W",
+          "uprightKind": "wall-w",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        84,
+        112
+      ],
+      "expected1xAnchor": [
+        66.0,
+        74.0
+      ],
+      "areas": [
+        3,
+        4,
+        7,
+        8,
+        9,
+        10,
+        14,
+        "L",
+        "I"
+      ],
+      "promptCue": "2:1 isometric front-left (N edge, y+0.5) cut-away dark slate cavern rock cliff wall (#1d1a16 to #453f39) with jagged top rim and wet rock strata, aligned to lower-left diamond side, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        126,
+        158,
+        292,
+        418
+      ]
+    },
+    {
+      "id": "wall_cavern_corner_S",
+      "group": "terrain-arch",
+      "category": "wall_rock",
+      "layer": "structure",
+      "uprightKind": "corner-s",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        128
+      ],
+      "expected1xAnchor": [
+        64.0,
+        104.0
+      ],
+      "areas": [
+        3,
+        4,
+        7,
+        8,
+        9,
+        10,
+        14,
+        "L"
+      ],
+      "promptCue": "2:1 isometric inner back corner (S+E edges meeting at top vertex) of jagged wet dark-slate cavern rock wall (#24201c to #4f4841), seamless rock join matching wall_cavern_rock_S, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        126,
+        110,
+        386,
+        370
+      ]
+    },
+    {
+      "id": "wall_cavern_overhang",
+      "group": "terrain-arch",
+      "category": "wall_rock",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        116,
+        124
+      ],
+      "expected1xAnchor": [
+        58.0,
+        92.0
+      ],
+      "areas": [
+        3,
+        4,
+        7,
+        8,
+        "L"
+      ],
+      "promptCue": "2:1 isometric protruding irregular jagged dark-slate rock bevel / leaning cavern overhang with damp stalactite nodules (#221e1a to #4d463f), used to break up straight grid walls and lean inward over Area 7 catwalk, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain"
+    },
+    {
+      "id": "wall_bulkhead_S",
+      "group": "terrain-arch",
+      "category": "wall_industrial",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "wall_bulkhead_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        17.0,
+        100.0
+      ],
+      "areas": [
+        "1L",
+        1,
+        2,
+        3,
+        6,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        16,
+        "16L"
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) riveted rusted Corporate industrial steel bulkhead wall (#38291f to #6e4e39) with steel I-beam ribs, horizontal cable conduit pipes, and faded yellow-black industrial caution stripe near base, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "wall_bulkhead_N",
+      "group": "terrain-arch",
+      "category": "wall_industrial",
+      "layer": "structure",
+      "uprightKind": "wall-n",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "wall_bulkhead_W",
+          "uprightKind": "wall-w",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        110
+      ],
+      "expected1xAnchor": [
+        65.0,
+        72.0
+      ],
+      "areas": [
+        "1L",
+        1,
+        2,
+        3,
+        6,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        16,
+        "16L"
+      ],
+      "promptCue": "2:1 isometric front-left (N edge) exterior riveted industrial steel bulkhead wall (#2d2119 to #5c402e) with dark structural ribbing and weathered top edge trim for cutaway clarity, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        128,
+        160,
+        288,
+        416
+      ]
+    },
+    {
+      "id": "wall_bulkhead_corner_S",
+      "group": "terrain-arch",
+      "category": "wall_industrial",
+      "layer": "structure",
+      "uprightKind": "corner-s",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        124
+      ],
+      "expected1xAnchor": [
+        64.0,
+        102.0
+      ],
+      "areas": [
+        "1L",
+        1,
+        2,
+        3,
+        6,
+        8,
+        11,
+        12,
+        13,
+        16
+      ],
+      "promptCue": "2:1 isometric inner back corner (S+E edges) of riveted rusted Corporate industrial steel bulkhead wall with corner steel stanchion and continuous conduit piping matching wall_bulkhead_S, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        128,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "wall_bulkhead_corner_N",
+      "group": "terrain-arch",
+      "category": "wall_industrial",
+      "layer": "structure",
+      "uprightKind": "corner-n",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        112
+      ],
+      "expected1xAnchor": [
+        64.0,
+        76.0
+      ],
+      "areas": [
+        2,
+        3,
+        6,
+        8,
+        11,
+        13,
+        16
+      ],
+      "promptCue": "2:1 isometric outer front corner (N+W edges) of riveted industrial steel bulkhead wall with reinforced iron corner plate matching wall_bulkhead_N, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        128,
+        160,
+        288,
+        416
+      ]
+    },
+    {
+      "id": "wall_bulkhead_column",
+      "group": "terrain-arch",
+      "category": "wall_industrial",
+      "layer": "structure",
+      "uprightKind": "column-top",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        34,
+        104
+      ],
+      "expected1xAnchor": [
+        17.0,
+        86.0
+      ],
+      "areas": [
+        1,
+        2,
+        3,
+        6,
+        8,
+        11,
+        13,
+        16
+      ],
+      "promptCue": "2:1 isometric vertical riveted rusted steel I-beam structural column post (#3b2b20 to #6b4c38) for joining open bulkhead corners and door jambs, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        288,
+        320
+      ]
+    },
+    {
+      "id": "wall_window_S",
+      "group": "terrain-arch",
+      "category": "wall_window",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "wall_window_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        },
+        {
+          "id": "wall_window_N",
+          "uprightKind": "wall-n",
+          "transform": "anchorShift(+64,-32)"
+        },
+        {
+          "id": "wall_window_W",
+          "uprightKind": "wall-w",
+          "transform": "flipX+anchorShift(-64,-32)"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        118
+      ],
+      "expected1xAnchor": [
+        17.0,
+        98.0
+      ],
+      "areas": [
+        6
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) riveted steel watchroom observation window bulkhead: waist-high steel lower wall with wide semi-transparent condensation-fogged reinforced glass viewport (#8ab8c4 at ~35% alpha) framed in bolted iron mullions so Area 5 harvesters remain clearly visible through it, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "catwalk_railing_S",
+      "group": "terrain-arch",
+      "category": "railing",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "catwalk_railing_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        },
+        {
+          "id": "catwalk_railing_N",
+          "uprightKind": "wall-n",
+          "transform": "anchorShift(+64,-32)"
+        },
+        {
+          "id": "catwalk_railing_W",
+          "uprightKind": "wall-w",
+          "transform": "flipX+anchorShift(-64,-32)"
+        }
+      ],
+      "expected1xSize": [
+        76,
+        66
+      ],
+      "expected1xAnchor": [
+        14.0,
+        52.0
+      ],
+      "areas": [
+        1,
+        5,
+        7,
+        15,
+        16
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) low waist-high rusted tubular steel industrial catwalk guardrail with vertical stanchions and wire kickplate (~24px tall at 1x), fully transparent gaps between bars so Black Lake shows through, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        244,
+        232,
+        386,
+        360
+      ],
+      "railingRelaxTop": true
+    },
+    {
+      "id": "stairs_industrial_S",
+      "group": "terrain-arch",
+      "category": "stairs",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "stairs_industrial_E",
+          "uprightKind": null,
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        128,
+        76
+      ],
+      "expected1xAnchor": [
+        64.0,
+        38.0
+      ],
+      "areas": [
+        1,
+        8,
+        15
+      ],
+      "promptCue": "2:1 isometric rusted steel industrial scaffolding steps descending along the NE-SW axis with grated metal treads, worn yellow non-slip tread strips, and side stringers, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain"
+    },
+    {
+      "id": "door_bulkhead_closed_S",
+      "group": "terrain-arch",
+      "category": "door",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "door_bulkhead_closed_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        17.0,
+        100.0
+      ],
+      "areas": [
+        "1L",
+        3,
+        6,
+        10,
+        11,
+        13,
+        15,
+        16
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) heavy 2.5m sealed Corporate industrial blast/bulkhead door set in riveted frame matching wall_bulkhead_S, scratched yellow-black frame stripes, keypad lock housing with glowing red status LED, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "door_bulkhead_open_S",
+      "group": "terrain-arch",
+      "category": "door",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "door_bulkhead_open_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        17.0,
+        100.0
+      ],
+      "areas": [
+        "1L",
+        3,
+        6,
+        10,
+        11,
+        13,
+        15,
+        16
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) open heavy Corporate industrial bulkhead doorway matching door_bulkhead_closed_S with heavy steel blast doors slid fully open into jamb pockets, clear transparent center opening, green status LED, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "door_pipe_hatch_closed_E",
+      "group": "terrain-arch",
+      "category": "door",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "door_pipe_hatch_closed_S",
+          "uprightKind": "wall-s",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        65.0,
+        100.0
+      ],
+      "areas": [
+        8,
+        9
+      ],
+      "promptCue": "2:1 isometric back-left (E edge) sealed heavy bolted hydraulic overflow pipe hatch & rectangular cargo service cover set in wet concrete/steel bulkhead, chipped red pressure seal wheel, faded crane stencil, red warning LED, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        128,
+        112,
+        288,
+        368
+      ]
+    },
+    {
+      "id": "door_pipe_hatch_open_E",
+      "group": "terrain-arch",
+      "category": "door",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "door_pipe_hatch_open_S",
+          "uprightKind": "wall-s",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        65.0,
+        100.0
+      ],
+      "areas": [
+        8,
+        9
+      ],
+      "promptCue": "2:1 isometric back-left (E edge) open heavy hydraulic overflow pipe / unbolted cargo service opening matching door_pipe_hatch_closed_E, swung/unbolted steel cover aside revealing open dark passage, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        128,
+        112,
+        348,
+        368
+      ]
+    },
+    {
+      "id": "door_secret_vent_closed_S",
+      "group": "terrain-arch",
+      "category": "door",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "door_secret_vent_closed_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        17.0,
+        100.0
+      ],
+      "areas": [
+        4,
+        8,
+        11,
+        14,
+        15
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) riveted industrial bulkhead wall blending with wall_bulkhead_S, featuring a low flush dirty sheet-metal ventilation louver grille with slightly loose unscrewed corner bolts (Area 14 concealed vent & 4<->8 narrow crack), transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "door_secret_vent_open_S",
+      "group": "terrain-arch",
+      "category": "door",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "door_secret_vent_open_E",
+          "uprightKind": "wall-e",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        82,
+        120
+      ],
+      "expected1xAnchor": [
+        17.0,
+        100.0
+      ],
+      "areas": [
+        4,
+        8,
+        11,
+        14,
+        15
+      ],
+      "promptCue": "2:1 isometric back-right (S edge) pried-open wall ventilation duct opening matching door_secret_vent_closed_S, bent sheet-metal louver grate leaning beside a dark crawlspace hole, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "terrain",
+      "calibration": "arch_box",
+      "canonicalBox2x": [
+        224,
+        112,
+        384,
+        368
+      ]
+    },
+    {
+      "id": "prop_lift_platform",
+      "group": "props-overlays",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        124,
+        120
+      ],
+      "expected1xAnchor": [
+        62.0,
+        86.0
+      ],
+      "areas": [
+        "1L",
+        "16L"
+      ],
+      "promptCue": "2:1 isometric heavy windowless industrial mine lift platform & steel cage frame (2.5m / 500kg capacity stencil), rusted manual handwheel, glowing red button and small green backup battery bar, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_intercom_anchor",
+      "group": "props-overlays",
+      "category": "prop_utility",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        74,
+        84
+      ],
+      "expected1xAnchor": [
+        37.0,
+        62.0
+      ],
+      "areas": [
+        1,
+        5,
+        15
+      ],
+      "promptCue": "2:1 isometric corroded industrial steel intercom speaker post with small amber status light next to bolted heavy steel mooring anchor rings and a 20m coiled braided safety rope, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_server_rack",
+      "group": "props-overlays",
+      "category": "prop_tech",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        96,
+        116
+      ],
+      "expected1xAnchor": [
+        48.0,
+        86.0
+      ],
+      "areas": [
+        2
+      ],
+      "promptCue": "2:1 isometric tall dark gunmetal sci-fi mining data server rack cabinet (#1d2124) with bright blinking cyan (#4bc8e8) and amber (#e89c38) indicator LEDs, louvered exhaust vents, and small attached glowing maintenance screen, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_jumpsuit_case",
+      "group": "props-overlays",
+      "category": "prop_tech",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        72,
+        114
+      ],
+      "expected1xAnchor": [
+        36.0,
+        86.0
+      ],
+      "areas": [
+        2
+      ],
+      "promptCue": "2:1 isometric tall steel-framed plexiglass memorial display cabinet with soft cool interior backlight holding a hanging bullet-shredded bloodstained orange-gray mining jumpsuit, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props",
+      "softAlpha": true
+    },
+    {
+      "id": "prop_cryopod_closed",
+      "group": "props-overlays",
+      "category": "prop_tech",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": true,
+      "derivedFlips": [],
+      "expected1xSize": [
+        88,
+        122
+      ],
+      "expected1xAnchor": [
+        44.0,
+        92.0
+      ],
+      "areas": [
+        3
+      ],
+      "promptCue": "2:1 isometric upright cylindrical rusted industrial Corporate cryopod tube mounted on a steel drainage grate pedestal, thick condensation-frosted pale cyan-gray glass cylinder obscuring an eerie dark humanoid silhouette inside, amber warning beacon on top, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props",
+      "softAlpha": true
+    },
+    {
+      "id": "prop_boulder_large",
+      "group": "props-overlays",
+      "category": "prop_natural",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "prop_boulder_2x2",
+          "uprightKind": "prop",
+          "transform": "anchorShift(0,-32)",
+          "note": "Zero-cost v2 alias centering prop_boulder_large on a 2x2 footprint (63..64, 34..35) without offset shift."
+        }
+      ],
+      "expected1xSize": [
+        132,
+        118
+      ],
+      "expected1xAnchor": [
+        66.0,
+        82.0
+      ],
+      "areas": [
+        3,
+        7
+      ],
+      "promptCue": "2:1 isometric massive jagged wet dark-slate subterranean boulder & roof-collapse rock mass (#25211d to #564f47) with wet mineral highlights and loose rubble shards at its base, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "overlay_laser_grid_NE",
+      "group": "props-overlays",
+      "category": "overlay_energy",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "overlay_laser_grid_NW",
+          "uprightKind": null,
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        128,
+        72
+      ],
+      "expected1xAnchor": [
+        64.0,
+        36.0
+      ],
+      "areas": [
+        3
+      ],
+      "promptCue": "2:1 isometric translucent energy overlay of razor-sharp bright glowing emerald-green security laser beams (#2eff6b core, #b8ffd0 hot center, soft green steam halo) crisscrossing diagonally at waist height over transparent background (painted bright high-value so linear lights illuminate cleanly).",
+      "origin": "v1-reused",
+      "sheet": "props",
+      "calibration": "seamless_curtain",
+      "curtain": {
+        "beamsDz2x": [
+          18.0,
+          45.0,
+          72.0
+        ],
+        "coreRgb": [
+          0.9,
+          1.0,
+          0.92
+        ],
+        "innerRgb": [
+          0.08,
+          0.86,
+          0.34
+        ],
+        "outerRgb": [
+          0.015,
+          0.24,
+          0.09
+        ],
+        "veilRgb": [
+          0.005,
+          0.068,
+          0.028
+        ],
+        "floorRgb": [
+          0.02,
+          0.26,
+          0.11
+        ]
+      }
+    },
+    {
+      "id": "prop_sparky_nest",
+      "group": "props-overlays",
+      "category": "prop_natural",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        126,
+        86
+      ],
+      "expected1xAnchor": [
+        63.0,
+        52.0
+      ],
+      "areas": [
+        4
+      ],
+      "promptCue": "2:1 isometric soggy yellow-gray shredded fiberglass insulation animal nest ringed with a giant chewed black rubber tractor tire, crushed metal ration tins, hopper shells, and scattered rat bones, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_harvester_coil_EW",
+      "group": "props-overlays",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "prop_harvester_coil_NS",
+          "uprightKind": "prop",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        116,
+        88
+      ],
+      "expected1xAnchor": [
+        58.0,
+        56.0
+      ],
+      "areas": [
+        5
+      ],
+      "promptCue": "2:1 isometric squat waist-high rusted industrial electromagnetic harvester machine oriented along E-W catwalk edge: heavy dark steel casing, exposed glowing copper induction coils, ceramic insulators, and faint electric cyan plasma crackle along tips, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "overlay_cyan_arc_EW",
+      "group": "props-overlays",
+      "category": "overlay_energy",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "overlay_cyan_arc_NS",
+          "uprightKind": null,
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        128,
+        74
+      ],
+      "expected1xAnchor": [
+        64.0,
+        37.0
+      ],
+      "areas": [
+        5
+      ],
+      "promptCue": "2:1 isometric translucent high-energy overlay of violent crackling electric blue-white lightning arcs (#69e8ff outer glow, #e6ffff jagged white-hot core) whipping across industrial grating along the E-W axis on fully transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props",
+      "softAlpha": true
+    },
+    {
+      "id": "prop_deadman_lever",
+      "group": "props-overlays",
+      "category": "prop_utility",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        54,
+        76
+      ],
+      "expected1xAnchor": [
+        27.0,
+        56.0
+      ],
+      "areas": [
+        3,
+        5,
+        8
+      ],
+      "promptCue": "2:1 isometric waist-high rusted industrial emergency shutdown dead-man lever pedestal with yellow-black hazard striping, chunky red pull handle, and small glowing amber/green status indicator lamp, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_control_console",
+      "group": "props-overlays",
+      "category": "prop_tech",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        108,
+        92
+      ],
+      "expected1xAnchor": [
+        54.0,
+        62.0
+      ],
+      "areas": [
+        6
+      ],
+      "promptCue": "2:1 isometric curved heavy steel industrial power control watchroom console bank with mechanical toggle isolator switches, glowing amber analog load gauge, secondary 06:00 reserve screen, and empty bolted battery cradle with capped cables, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_water_pump",
+      "group": "props-overlays",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": true,
+      "derivedFlips": [
+        {
+          "id": "prop_water_pump_2x1",
+          "uprightKind": "prop",
+          "transform": "anchorShift(-32,-16)",
+          "note": "Zero-cost v2 alias centering prop_water_pump across a 2x1 footprint (17..18, 48)."
+        }
+      ],
+      "expected1xSize": [
+        124,
+        118
+      ],
+      "expected1xAnchor": [
+        62.0,
+        84.0
+      ],
+      "areas": [
+        8
+      ],
+      "promptCue": "2:1 isometric massive dark weathered cast-iron industrial mine water pump turbine housing (#252a2e to #4f463d) with heavy riveted drum cylinder, bolted pressure flanges, and brass analog pressure gauge, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_valve_pipes",
+      "group": "props-overlays",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        118,
+        92
+      ],
+      "expected1xAnchor": [
+        59.0,
+        62.0
+      ],
+      "areas": [
+        8
+      ],
+      "promptCue": "2:1 isometric heavy rusted industrial steel water main pipe manifold junction with one large chipped red INFLOW handwheel valve and two smaller branching OUTFLOW valve wheels, damp condensation sheen, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_cistern_ladder_hoist",
+      "group": "props-overlays",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        92,
+        140
+      ],
+      "expected1xAnchor": [
+        46.0,
+        108.0
+      ],
+      "areas": [
+        9
+      ],
+      "promptCue": "2:1 isometric tall rusted vertical steel cistern shaft ladder with half-drawn concrete bolts alongside a heavy hanging 500kg manual ratchet chain hoist pulley hook suspended over a round steel drain rim, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_door_trap_spar",
+      "group": "props-overlays",
+      "category": "prop_trap",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        104,
+        108
+      ],
+      "expected1xAnchor": [
+        52.0,
+        78.0
+      ],
+      "areas": [
+        10
+      ],
+      "promptCue": "2:1 isometric rigged industrial booby trap: jagged rusted steel I-beam swinging spar tucked diagonally in an overhead steel pivot bracket with taut trigger wire and a snagged torn blue-gray security shoulder patch, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_rifle_rack",
+      "group": "props-overlays",
+      "category": "prop_loot",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        92,
+        98
+      ],
+      "expected1xAnchor": [
+        46.0,
+        70.0
+      ],
+      "areas": [
+        11
+      ],
+      "promptCue": "2:1 isometric weathered metal sci-fi security armory rack holding three sleek TL4 magnetic rifles, stacked ammo magazine tins, and a white-and-red emergency medkit case, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_cargo_rigging_crates",
+      "group": "props-overlays",
+      "category": "prop_loot",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        116,
+        92
+      ],
+      "expected1xAnchor": [
+        58.0,
+        62.0
+      ],
+      "areas": [
+        11
+      ],
+      "promptCue": "2:1 isometric stacked industrial Corporate yellow-gray sealed supply crates, a compact portable 500kg power winch with coiled steel cable, strapped 4m modular steel grating plates, and a glowing spare power grid battery cell, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_rhodium_cabinet",
+      "group": "props-overlays",
+      "category": "prop_loot",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        82,
+        106
+      ],
+      "expected1xAnchor": [
+        41.0,
+        76.0
+      ],
+      "areas": [
+        12
+      ],
+      "promptCue": "2:1 isometric brightly internally lit plexiglass museum showcase plinth displaying a gleaming fist-sized silver-white raw rhodium metal nugget on velvet, brass plaque on front, and a small yellow hazard-striped pressurized gas canister with thin hose tucked beneath plinth, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props",
+      "softAlpha": true
+    },
+    {
+      "id": "prop_monitor_crescent_S",
+      "group": "props-overlays",
+      "category": "prop_tech",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [
+        {
+          "id": "prop_monitor_crescent_E",
+          "uprightKind": "prop",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        118,
+        106
+      ],
+      "expected1xAnchor": [
+        59.0,
+        76.0
+      ],
+      "areas": [
+        13
+      ],
+      "promptCue": "2:1 isometric curved bank of scavenged starship bridge consoles and stacked CRT/LCD security monitors welded together, screens glowing bright cool cyan-blue (#5ec4e8) with multi-camera monochrome corridor feeds and one prominent pitch-black screen, maintenance drawer below, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_clearance_switch",
+      "group": "props-overlays",
+      "category": "prop_utility",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        52,
+        82
+      ],
+      "expected1xAnchor": [
+        26.0,
+        62.0
+      ],
+      "areas": [
+        13
+      ],
+      "promptCue": "2:1 isometric industrial steel switchbox pedestal with a prominent glowing bright red LIFT CLEARANCE toggle lever (#ff2820) and a silver steel locking maintenance pin dangling beside it on a fine chain, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_dead_mercs",
+      "group": "props-overlays",
+      "category": "overlay_story",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        116,
+        62
+      ],
+      "expected1xAnchor": [
+        58.0,
+        31.0
+      ],
+      "areas": [
+        14
+      ],
+      "promptCue": "2:1 isometric flat ground overlay of a desiccated dead sci-fi corporate mercenary in tattered dusty gray carapace armor lying folded in a cramped duct beside a dead metal flashlight and crumpled grease-pencil sketch paper, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_iron_cage",
+      "group": "props-overlays",
+      "category": "prop_utility",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        104,
+        108
+      ],
+      "expected1xAnchor": [
+        52.0,
+        76.0
+      ],
+      "areas": [
+        15
+      ],
+      "promptCue": "2:1 isometric empty 2m rusted iron bar transfer cage with open-view steel lattice bars, hinged front door with drop-pin latch, and top crane lifting eye, fully transparent interior between bars, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_cage_rail",
+      "group": "props-overlays",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        108,
+        96
+      ],
+      "expected1xAnchor": [
+        54.0,
+        64.0
+      ],
+      "areas": [
+        15
+      ],
+      "promptCue": "2:1 isometric folded industrial steel cage-transfer rail track mounted beside catwalk stairs with hand-crank chain winch assembly and worn yellow 500KG load stencil, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "prop_stalagmite_rubble",
+      "group": "props-overlays",
+      "category": "prop_natural",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        108,
+        98
+      ],
+      "expected1xAnchor": [
+        54.0,
+        68.0
+      ],
+      "areas": [
+        1,
+        2,
+        3,
+        4,
+        "I"
+      ],
+      "promptCue": "2:1 isometric cluster of wet dark-slate subterranean stalagmites, snapped rock spires, and jagged broken cavern debris (#24201c to #524b43), glossy damp edges, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props"
+    },
+    {
+      "id": "overlay_blood_decal",
+      "group": "props-overlays",
+      "category": "overlay_story",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "cutaway": false,
+      "derivedFlips": [],
+      "expected1xSize": [
+        104,
+        54
+      ],
+      "expected1xAnchor": [
+        52.0,
+        27.0
+      ],
+      "areas": [
+        7,
+        10,
+        11
+      ],
+      "promptCue": "2:1 isometric flat ground floor decal of dark dried brown-rust blood streaks, frantic scrape gouges, bullet pockmarks, and a single crushed combat boot lying flat on industrial decking, transparent background.",
+      "origin": "v1-reused",
+      "sheet": "props",
+      "softAlpha": true
+    },
+    {
+      "id": "wall_cavern_bevel_NW",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_rock_bevel",
+      "layer": "structure",
+      "uprightKind": "wall-nw",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_bevel_nw.png",
+      "canonicalBox2x": [
+        192,
+        144,
+        320,
+        344
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        64,
+        100
+      ],
+      "expected1xAnchor": [
+        32.0,
+        104.0
+      ],
+      "areas": [
+        4,
+        7,
+        9,
+        "L"
+      ],
+      "promptCue": "2:1 isometric pure horizontal (0 deg) back-facing 45-degree chamfered wet dark-slate subterranean cavern rock wall (#24201c to #4f4841), matching wall_cavern_rock_S material and fractured stone strata, flat horizontal ground baseline spanning 128px at 2x (64px at 1x), height 176px at 2x, transparent background, strictly follow guide_bevel_nw.png silhouette.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_cavern_bevel_SE",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_rock_bevel",
+      "layer": "structure",
+      "uprightKind": "wall-se",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_bevel_se.png",
+      "canonicalBox2x": [
+        192,
+        184,
+        320,
+        384
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        64,
+        100
+      ],
+      "expected1xAnchor": [
+        32.0,
+        84.0
+      ],
+      "areas": [
+        4,
+        7,
+        9,
+        "L"
+      ],
+      "promptCue": "2:1 isometric pure horizontal (0 deg) front cutaway 45-degree chamfered wet dark-slate subterranean cavern rock cliff wall (#1d1a16 to #453f39), jagged top rim matching wall_cavern_rock_N, horizontal ground baseline 128px at 2x (64px at 1x), transparent background, strictly follow guide_bevel_se.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_cavern_bevel_NE",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_rock_bevel",
+      "layer": "structure",
+      "uprightKind": "wall-ne",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_bevel_ne.png",
+      "canonicalBox2x": [
+        292,
+        144,
+        320,
+        384
+      ],
+      "derivedFlips": [
+        {
+          "id": "wall_cavern_bevel_SW",
+          "uprightKind": "wall-sw",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        18,
+        120
+      ],
+      "expected1xAnchor": [
+        -18.0,
+        104.0
+      ],
+      "areas": [
+        4,
+        7,
+        9,
+        "L"
+      ],
+      "promptCue": "2:1 isometric pure vertical edge-on (90 deg) right-side 45-degree chamfered wet dark-slate subterranean cavern rock wall blade (#24201c to #4f4841), showing weathered rocky end-cap and top ridge, narrow 28px horizontal thickness at 2x along vertical baseline, transparent background, strictly follow guide_bevel_ne.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_cavern_diag_LR_back",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_rock_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_diag_LR_back.png",
+      "canonicalBox2x": [
+        128,
+        176,
+        384,
+        376
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        100
+      ],
+      "expected1xAnchor": [
+        64.0,
+        88.0
+      ],
+      "areas": [
+        4,
+        9
+      ],
+      "promptCue": "2:1 isometric full-cell pure horizontal (0 deg, L-to-R 256px wide at 2x) back-facing wet dark-slate subterranean cavern rock wall (#24201c to #4f4841), fractured rock strata, mineral damp sheen and concrete cistern foundation seams near base, matching wall_cavern_rock_S, transparent background, strictly follow guide_diag_LR_back.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_cavern_diag_LR_front",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_rock_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_diag_LR_front.png",
+      "canonicalBox2x": [
+        128,
+        152,
+        384,
+        352
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        100
+      ],
+      "expected1xAnchor": [
+        64.0,
+        100.0
+      ],
+      "areas": [
+        4,
+        9
+      ],
+      "promptCue": "2:1 isometric full-cell pure horizontal (0 deg, L-to-R 256px wide at 2x) front cutaway dark-slate subterranean cavern rock cliff wall (#1d1a16 to #453f39), rough flat cutaway top rim for clear room sightlines, matching wall_cavern_rock_N, transparent background, strictly follow guide_diag_LR_front.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_cavern_diag_TB_right",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_rock_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_diag_TB_right.png",
+      "canonicalBox2x": [
+        228,
+        112,
+        256,
+        416
+      ],
+      "derivedFlips": [
+        {
+          "id": "wall_cavern_diag_TB_left",
+          "uprightKind": "wall-custom",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        18,
+        152
+      ],
+      "expected1xAnchor": [
+        14.0,
+        120.0
+      ],
+      "areas": [
+        4,
+        9
+      ],
+      "promptCue": "2:1 isometric full-cell pure vertical edge-on (90 deg, T-to-B 128px vertical base at 2x) wet dark-slate subterranean cavern rock wall blade (#24201c to #4f4841), narrow 28px width showing fractured stone top ridge and vertical front end-cap, matching wall_cavern_rock_S, transparent background, strictly follow guide_diag_TB_right.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_bulkhead_diag_LR_back",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_industrial_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_diag_LR_back.png",
+      "canonicalBox2x": [
+        128,
+        176,
+        384,
+        376
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        100
+      ],
+      "expected1xAnchor": [
+        64.0,
+        88.0
+      ],
+      "areas": [
+        3,
+        6,
+        13
+      ],
+      "promptCue": "2:1 isometric full-cell pure horizontal (0 deg, L-to-R 256px wide at 2x) back-facing riveted rusted Corporate industrial steel bulkhead wall (#38291f to #6e4e39), vertical steel I-beam ribs, horizontal conduit pipes, and faded yellow-black industrial caution stripe near base, seamless match to wall_bulkhead_S, transparent background, strictly follow guide_diag_LR_back.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_bulkhead_diag_LR_front",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_industrial_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_diag_LR_front.png",
+      "canonicalBox2x": [
+        128,
+        152,
+        384,
+        352
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        100
+      ],
+      "expected1xAnchor": [
+        64.0,
+        100.0
+      ],
+      "areas": [
+        3,
+        6,
+        13
+      ],
+      "promptCue": "2:1 isometric full-cell pure horizontal (0 deg, L-to-R 256px wide at 2x) front cutaway riveted rusted Corporate industrial steel bulkhead wall (#2d2119 to #5c402e), dark structural ribs and clean weathered top bevel cap, seamless match to wall_bulkhead_N, transparent background, strictly follow guide_diag_LR_front.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_bulkhead_diag_TB_right",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_industrial_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": true,
+      "guideImage": "v2/guides/guide_diag_TB_right.png",
+      "canonicalBox2x": [
+        228,
+        112,
+        256,
+        416
+      ],
+      "derivedFlips": [
+        {
+          "id": "wall_bulkhead_diag_TB_left",
+          "uprightKind": "wall-custom",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        18,
+        152
+      ],
+      "expected1xAnchor": [
+        14.0,
+        120.0
+      ],
+      "areas": [
+        3,
+        6,
+        13
+      ],
+      "promptCue": "2:1 isometric full-cell pure vertical edge-on (90 deg, T-to-B) riveted rusted Corporate industrial steel bulkhead wall blade (#38291f to #6e4e39), showing bolted steel top cap rail and narrow riveted front I-beam end-cap, seamless match to wall_bulkhead_S, transparent background, strictly follow guide_diag_TB_right.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_window_diag_LR_back",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_window_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_diag_LR_back.png",
+      "canonicalBox2x": [
+        128,
+        176,
+        384,
+        376
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        100
+      ],
+      "expected1xAnchor": [
+        64.0,
+        88.0
+      ],
+      "areas": [
+        6
+      ],
+      "promptCue": "2:1 isometric full-cell pure horizontal (0 deg, L-to-R) riveted rusted steel Control Tower observation window bulkhead: opaque waist-high rusted steel lower wall (~40% height) topped by wide semi-transparent condensation-fogged reinforced glass viewport (#8ab8c4 at ~35% alpha) with bolted iron mullions and steel header beam, seamless match to wall_window_S, transparent background, strictly follow guide_diag_LR_back.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "wall_window_diag_TB_right",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "wall_window_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_diag_TB_right.png",
+      "canonicalBox2x": [
+        228,
+        112,
+        256,
+        416
+      ],
+      "derivedFlips": [
+        {
+          "id": "wall_window_diag_TB_left",
+          "uprightKind": "wall-custom",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        18,
+        152
+      ],
+      "expected1xAnchor": [
+        14.0,
+        120.0
+      ],
+      "areas": [
+        6
+      ],
+      "promptCue": "2:1 isometric full-cell pure vertical edge-on (90 deg, T-to-B) steel-framed Control Tower observation window wall blade: opaque riveted steel lower sill, vertical steel stanchion post, slim translucent cyan-gray reinforced glass pane strip (#8ab8c4 at ~40% alpha), and steel top cap beam, seamless match to wall_window_S, transparent background, strictly follow guide_diag_TB_right.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "catwalk_railing_LR",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "railing_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_railing_LR.png",
+      "canonicalBox2x": [
+        128,
+        284,
+        384,
+        362
+      ],
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        39
+      ],
+      "expected1xAnchor": [
+        64.0,
+        34.0
+      ],
+      "areas": [
+        1,
+        5,
+        7,
+        15
+      ],
+      "promptCue": "2:1 isometric full-cell pure horizontal (0 deg, L-to-R 256px wide at 2x) waist-high rusted tubular steel industrial catwalk guardrail with vertical stanchions, mid-bar, and low toe-kickplate (~34px tall at 1x), fully transparent open gaps between bars, seamless match to catwalk_railing_S, transparent background, strictly follow guide_railing_LR.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "catwalk_railing_TB",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "railing_diag",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_railing_TB.png",
+      "canonicalBox2x": [
+        244,
+        220,
+        256,
+        416
+      ],
+      "derivedFlips": [
+        {
+          "id": "catwalk_railing_TB_left",
+          "uprightKind": "wall-custom",
+          "transform": "flipX"
+        }
+      ],
+      "expected1xSize": [
+        10,
+        98
+      ],
+      "expected1xAnchor": [
+        6.0,
+        66.0
+      ],
+      "areas": [
+        5,
+        7,
+        15
+      ],
+      "promptCue": "2:1 isometric full-cell pure vertical edge-on (90 deg, T-to-B) waist-high rusted tubular steel industrial catwalk guardrail seen along its length, thin steel top handrail, stanchion posts, and narrow toe-kickplate with open transparent gaps, seamless match to catwalk_railing_S, transparent background, strictly follow guide_railing_TB.png.",
+      "calibration": "bevel_box"
+    },
+    {
+      "id": "floor_modular_grating_bridge",
+      "origin": "v2-new",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "category": "floor_bridge",
+      "layer": "catwalk",
+      "uprightKind": null,
+      "cutaway": false,
+      "calibration": "flat_diamond",
+      "guideImage": "v2/guides/guide_bridge_grating.png",
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        64
+      ],
+      "expected1xAnchor": [
+        64.0,
+        32.0
+      ],
+      "areas": [
+        2,
+        3,
+        5,
+        7,
+        15
+      ],
+      "promptCue": "2:1 isometric flat diamond deployable modular emergency bridge deck tile: heavy bolted galvanized industrial steel grating panel (#5e6870 to #9aa5ad) with bright worn yellow-and-black hazard stripe clamping rails along opposite rims and heavy corner locking lugs, portable Corporate rigging-kit aesthetic distinct from permanent rusted catwalks, neutral top-down diffuse lighting, transparent background, strictly fit guide_bridge_grating.png diamond."
+    },
+    {
+      "id": "prop_cryopod_open",
+      "origin": "v2-new",
+      "group": "props-overlays",
+      "sheet": "props",
+      "category": "prop_scifi",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_prop_cryopod_open.png",
+      "derivedFlips": [],
+      "expected1xSize": [
+        96,
+        118
+      ],
+      "expected1xAnchor": [
+        44.0,
+        87.0
+      ],
+      "areas": [
+        3
+      ],
+      "promptCue": "2:1 isometric breached open industrial cylindrical stasis cryopod matching prop_cryopod_closed (#444c4f weathered gunmetal steel cylinder with amber warning rim), front curved frost-rimmed glass door swung wide open to lower-right revealing dark empty padded interior chamber, dangling medical hoses, and spilled frosty brine puddle at base, neutral diffuse lighting, transparent background, strictly follow guide_prop_cryopod_open.png.",
+      "calibration": "locked_scale",
+      "lockedScale": 0.6718,
+      "lockedBottom2x": 412.0
+    },
+    {
+      "id": "prop_winch_cable_ferry",
+      "origin": "v2-new",
+      "group": "props-overlays",
+      "sheet": "props",
+      "category": "prop_machinery",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_winch_ferry.png",
+      "derivedFlips": [],
+      "expected1xSize": [
+        128,
+        128
+      ],
+      "expected1xAnchor": [
+        64.0,
+        88.0
+      ],
+      "areas": [
+        5,
+        15
+      ],
+      "promptCue": "2:1 isometric improvised 500kg Corporate power-winch cable-ferry harness suspended over the Black Lake: weathered steel open-frame personnel/cargo transfer basket (#4e4842 to #8c6342) with worn yellow safety rail hanging by four steel chains from an overhead pulley trolley riding taut twin braided steel haul cables angled diagonally NW-to-SE, transparent background, strictly follow guide_winch_ferry.png."
+    },
+    {
+      "id": "prop_door_trap_spar_sprung",
+      "origin": "v2-new",
+      "group": "props-overlays",
+      "sheet": "props",
+      "category": "prop_trap",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "guideImage": "v2/guides/guide_prop_door_trap_sprung.png",
+      "derivedFlips": [],
+      "expected1xSize": [
+        110,
+        88
+      ],
+      "expected1xAnchor": [
+        55.0,
+        56.0
+      ],
+      "areas": [
+        10
+      ],
+      "promptCue": "2:1 isometric sprung/fallen industrial swinging steel spar trap lying heavy and angled across a concrete corridor floor: jagged rusted steel I-beam girder (#4b3222 to #7a5239) smeared with dried dark rust-brown blood streaks, snapped tension wire coiled beside it, sheared wall bracket embedded at one end, transparent background, strictly follow guide_prop_door_trap_sprung.png."
+    },
+    {
+      "id": "prop_pylon_ladder",
+      "origin": "v2-new",
+      "group": "props-overlays",
+      "sheet": "props",
+      "category": "prop_industrial",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "cutaway": false,
+      "guideImage": "guides/guide_column.png",
+      "derivedFlips": [],
+      "expected1xSize": [
+        52,
+        132
+      ],
+      "expected1xAnchor": [
+        26.0,
+        108.0
+      ],
+      "areas": [
+        1,
+        5,
+        7,
+        15
+      ],
+      "promptCue": "2:1 isometric vertical rusted galvanized steel industrial maintenance ladder bolted to a wet dark-steel catwalk support pylon rising out of subterranean black-teal lake water (#3b2b20 to #7d5940), slim bolted side rails, weathered non-slip rungs with faint yellow safety paint at top hand-grips, climbing vertically 110px at 1x, transparent background."
+    }
+  ],
+  "runtimeTileIndex": {
+    "floor_lake_deep": {
+      "source": "floor_lake_deep",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "water",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_lake_caustic": {
+      "source": "floor_lake_caustic",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "water",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_lake_shore": {
+      "source": "floor_lake_shore",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "water",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_cistern_wet": {
+      "source": "floor_cistern_wet",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "water",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_catwalk_grate": {
+      "source": "floor_catwalk_grate",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_catwalk_solid": {
+      "source": "floor_catwalk_solid",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_catwalk_broken": {
+      "source": "floor_catwalk_broken",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_industrial_tile": {
+      "source": "floor_industrial_tile",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_podbay_grate": {
+      "source": "floor_podbay_grate",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_cavern_mud": {
+      "source": "floor_cavern_mud",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "floor_vent_duct": {
+      "source": "floor_vent_duct",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "wall_cavern_rock_S": {
+      "source": "wall_cavern_rock_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "wall_cavern_rock_E": {
+      "source": "wall_cavern_rock_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "wall_cavern_rock_N": {
+      "source": "wall_cavern_rock_N",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-n",
+      "origin": "v1-reused"
+    },
+    "wall_cavern_rock_W": {
+      "source": "wall_cavern_rock_N",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-w",
+      "origin": "v1-reused"
+    },
+    "wall_cavern_corner_S": {
+      "source": "wall_cavern_corner_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "corner-s",
+      "origin": "v1-reused"
+    },
+    "wall_cavern_overhang": {
+      "source": "wall_cavern_overhang",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_S": {
+      "source": "wall_bulkhead_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_E": {
+      "source": "wall_bulkhead_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_N": {
+      "source": "wall_bulkhead_N",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-n",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_W": {
+      "source": "wall_bulkhead_N",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-w",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_corner_S": {
+      "source": "wall_bulkhead_corner_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "corner-s",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_corner_N": {
+      "source": "wall_bulkhead_corner_N",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "corner-n",
+      "origin": "v1-reused"
+    },
+    "wall_bulkhead_column": {
+      "source": "wall_bulkhead_column",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "column-top",
+      "origin": "v1-reused"
+    },
+    "wall_window_S": {
+      "source": "wall_window_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "wall_window_E": {
+      "source": "wall_window_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "wall_window_N": {
+      "source": "wall_window_S",
+      "transform": "anchorShift(+48,-24)",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-n",
+      "origin": "v1-reused"
+    },
+    "wall_window_W": {
+      "source": "wall_window_S",
+      "transform": "flipX+anchorShift(-48,-24)",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-w",
+      "origin": "v1-reused"
+    },
+    "catwalk_railing_S": {
+      "source": "catwalk_railing_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "catwalk_railing_E": {
+      "source": "catwalk_railing_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "catwalk_railing_N": {
+      "source": "catwalk_railing_S",
+      "transform": "anchorShift(+64,-32)",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-n",
+      "origin": "v1-reused"
+    },
+    "catwalk_railing_W": {
+      "source": "catwalk_railing_S",
+      "transform": "flipX+anchorShift(-64,-32)",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-w",
+      "origin": "v1-reused"
+    },
+    "stairs_industrial_S": {
+      "source": "stairs_industrial_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "stairs_industrial_E": {
+      "source": "stairs_industrial_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "door_bulkhead_closed_S": {
+      "source": "door_bulkhead_closed_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "door_bulkhead_closed_E": {
+      "source": "door_bulkhead_closed_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "door_bulkhead_open_S": {
+      "source": "door_bulkhead_open_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "door_bulkhead_open_E": {
+      "source": "door_bulkhead_open_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "door_pipe_hatch_closed_E": {
+      "source": "door_pipe_hatch_closed_E",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "door_pipe_hatch_closed_S": {
+      "source": "door_pipe_hatch_closed_E",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "door_pipe_hatch_open_E": {
+      "source": "door_pipe_hatch_open_E",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "door_pipe_hatch_open_S": {
+      "source": "door_pipe_hatch_open_E",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "door_secret_vent_closed_S": {
+      "source": "door_secret_vent_closed_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "door_secret_vent_closed_E": {
+      "source": "door_secret_vent_closed_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "door_secret_vent_open_S": {
+      "source": "door_secret_vent_open_S",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-s",
+      "origin": "v1-reused"
+    },
+    "door_secret_vent_open_E": {
+      "source": "door_secret_vent_open_S",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "doors",
+      "uprightKind": "wall-e",
+      "origin": "v1-reused"
+    },
+    "prop_lift_platform": {
+      "source": "prop_lift_platform",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_intercom_anchor": {
+      "source": "prop_intercom_anchor",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_server_rack": {
+      "source": "prop_server_rack",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_jumpsuit_case": {
+      "source": "prop_jumpsuit_case",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_cryopod_closed": {
+      "source": "prop_cryopod_closed",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_boulder_large": {
+      "source": "prop_boulder_large",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_boulder_2x2": {
+      "source": "prop_boulder_large",
+      "transform": "anchorShift(0,-32)",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v2-alias"
+    },
+    "overlay_laser_grid_NE": {
+      "source": "overlay_laser_grid_NE",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "overlay_laser_grid_NW": {
+      "source": "overlay_laser_grid_NE",
+      "transform": "flipX",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "prop_sparky_nest": {
+      "source": "prop_sparky_nest",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_harvester_coil_EW": {
+      "source": "prop_harvester_coil_EW",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_harvester_coil_NS": {
+      "source": "prop_harvester_coil_EW",
+      "transform": "flipX",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "overlay_cyan_arc_EW": {
+      "source": "overlay_cyan_arc_EW",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "overlay_cyan_arc_NS": {
+      "source": "overlay_cyan_arc_EW",
+      "transform": "flipX",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "prop_deadman_lever": {
+      "source": "prop_deadman_lever",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_control_console": {
+      "source": "prop_control_console",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_water_pump": {
+      "source": "prop_water_pump",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_water_pump_2x1": {
+      "source": "prop_water_pump",
+      "transform": "anchorShift(-32,-16)",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v2-alias"
+    },
+    "prop_valve_pipes": {
+      "source": "prop_valve_pipes",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_cistern_ladder_hoist": {
+      "source": "prop_cistern_ladder_hoist",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_door_trap_spar": {
+      "source": "prop_door_trap_spar",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_rifle_rack": {
+      "source": "prop_rifle_rack",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_cargo_rigging_crates": {
+      "source": "prop_cargo_rigging_crates",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_rhodium_cabinet": {
+      "source": "prop_rhodium_cabinet",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_monitor_crescent_S": {
+      "source": "prop_monitor_crescent_S",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_monitor_crescent_E": {
+      "source": "prop_monitor_crescent_S",
+      "transform": "flipX",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_clearance_switch": {
+      "source": "prop_clearance_switch",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_dead_mercs": {
+      "source": "prop_dead_mercs",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "prop_iron_cage": {
+      "source": "prop_iron_cage",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_cage_rail": {
+      "source": "prop_cage_rail",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "prop_stalagmite_rubble": {
+      "source": "prop_stalagmite_rubble",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v1-reused"
+    },
+    "overlay_blood_decal": {
+      "source": "overlay_blood_decal",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "floor_overlays",
+      "uprightKind": null,
+      "origin": "v1-reused"
+    },
+    "wall_cavern_bevel_NW": {
+      "source": "wall_cavern_bevel_NW",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-nw",
+      "origin": "v2-new"
+    },
+    "wall_cavern_bevel_SE": {
+      "source": "wall_cavern_bevel_SE",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-se",
+      "origin": "v2-new"
+    },
+    "wall_cavern_bevel_NE": {
+      "source": "wall_cavern_bevel_NE",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-ne",
+      "origin": "v2-new"
+    },
+    "wall_cavern_bevel_SW": {
+      "source": "wall_cavern_bevel_NE",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-sw",
+      "origin": "v2-new"
+    },
+    "wall_cavern_diag_LR_back": {
+      "source": "wall_cavern_diag_LR_back",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_cavern_diag_LR_front": {
+      "source": "wall_cavern_diag_LR_front",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_cavern_diag_TB_right": {
+      "source": "wall_cavern_diag_TB_right",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_cavern_diag_TB_left": {
+      "source": "wall_cavern_diag_TB_right",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_bulkhead_diag_LR_back": {
+      "source": "wall_bulkhead_diag_LR_back",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_bulkhead_diag_LR_front": {
+      "source": "wall_bulkhead_diag_LR_front",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_bulkhead_diag_TB_right": {
+      "source": "wall_bulkhead_diag_TB_right",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_bulkhead_diag_TB_left": {
+      "source": "wall_bulkhead_diag_TB_right",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_window_diag_LR_back": {
+      "source": "wall_window_diag_LR_back",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_window_diag_TB_right": {
+      "source": "wall_window_diag_TB_right",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "wall_window_diag_TB_left": {
+      "source": "wall_window_diag_TB_right",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "catwalk_railing_LR": {
+      "source": "catwalk_railing_LR",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "catwalk_railing_TB": {
+      "source": "catwalk_railing_TB",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "catwalk_railing_TB_left": {
+      "source": "catwalk_railing_TB",
+      "transform": "flipX",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "structure",
+      "uprightKind": "wall-custom",
+      "origin": "v2-new"
+    },
+    "floor_modular_grating_bridge": {
+      "source": "floor_modular_grating_bridge",
+      "transform": "identity",
+      "group": "terrain-arch",
+      "sheet": "terrain",
+      "layer": "catwalk",
+      "uprightKind": null,
+      "origin": "v2-new"
+    },
+    "prop_cryopod_open": {
+      "source": "prop_cryopod_open",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v2-new"
+    },
+    "prop_winch_cable_ferry": {
+      "source": "prop_winch_cable_ferry",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v2-new"
+    },
+    "prop_door_trap_spar_sprung": {
+      "source": "prop_door_trap_spar_sprung",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v2-new"
+    },
+    "prop_pylon_ladder": {
+      "source": "prop_pylon_ladder",
+      "transform": "identity",
+      "group": "props-overlays",
+      "sheet": "props",
+      "layer": "structure",
+      "uprightKind": "prop",
+      "origin": "v2-new"
+    }
+  },
+  "defaultOverrides": {
+    "prop_lift_platform": {
+      "scale": 1.22
+    }
+  },
+  "derivedScaledProps": [
+    {
+      "id": "prop_boulder_2x2",
+      "source": "prop_boulder_large",
+      "targetWidth1x": 220,
+      "bottomInset1x": 56.0,
+      "footprintOffsetY1x": 32.0,
+      "sheet": "props"
+    }
+  ]
+}

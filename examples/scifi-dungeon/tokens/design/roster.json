@@ -1,0 +1,375 @@
+{
+  "format": "foundry-isomap-token-roster",
+  "license": "CC0-1.0",
+  "characters": [
+    {
+      "id": "wraith",
+      "name": "Wraith",
+      "tier": "pc_full",
+      "grid_size": 1,
+      "frame": [
+        192,
+        224
+      ],
+      "anchor": [
+        96.0,
+        184.0
+      ],
+      "tile_size": 259,
+      "target_idle_h": 150.0,
+      "target_idle_w": 172.0,
+      "quadruped": false,
+      "placeholder_color": [
+        38,
+        44,
+        54,
+        255
+      ],
+      "placeholder_accent": [
+        220,
+        32,
+        42,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (Wraith)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 8,
+          "fps": 12,
+          "loop": true
+        },
+        "jump": {
+          "start": 16,
+          "count": 4,
+          "fps": 10,
+          "loop": false
+        },
+        "prone": {
+          "start": 20,
+          "count": 1,
+          "fps": 1,
+          "loop": true
+        },
+        "unconscious": {
+          "start": 21,
+          "count": 1,
+          "fps": 1,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "duster",
+      "name": "Duster",
+      "tier": "pc_full",
+      "grid_size": 1,
+      "frame": [
+        192,
+        224
+      ],
+      "anchor": [
+        96.0,
+        184.0
+      ],
+      "tile_size": 246,
+      "target_idle_h": 150.0,
+      "target_idle_w": 176.0,
+      "quadruped": false,
+      "placeholder_color": [
+        46,
+        36,
+        40,
+        255
+      ],
+      "placeholder_accent": [
+        185,
+        34,
+        42,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (Duster)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 8,
+          "fps": 12,
+          "loop": true
+        },
+        "jump": {
+          "start": 16,
+          "count": 4,
+          "fps": 10,
+          "loop": false
+        },
+        "prone": {
+          "start": 20,
+          "count": 1,
+          "fps": 1,
+          "loop": true
+        },
+        "unconscious": {
+          "start": 21,
+          "count": 1,
+          "fps": 1,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "doc",
+      "name": "Doc",
+      "tier": "pc_full",
+      "grid_size": 1,
+      "frame": [
+        192,
+        224
+      ],
+      "anchor": [
+        96.0,
+        184.0
+      ],
+      "tile_size": 249,
+      "target_idle_h": 150.0,
+      "target_idle_w": 172.0,
+      "quadruped": false,
+      "placeholder_color": [
+        74,
+        92,
+        62,
+        255
+      ],
+      "placeholder_accent": [
+        56,
+        235,
+        118,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (Doc)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 8,
+          "fps": 12,
+          "loop": true
+        },
+        "jump": {
+          "start": 16,
+          "count": 4,
+          "fps": 10,
+          "loop": false
+        },
+        "prone": {
+          "start": 20,
+          "count": 1,
+          "fps": 1,
+          "loop": true
+        },
+        "unconscious": {
+          "start": 21,
+          "count": 1,
+          "fps": 1,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "preserved",
+      "name": "Preserved",
+      "tier": "npc_simple",
+      "grid_size": 1,
+      "frame": [
+        192,
+        224
+      ],
+      "anchor": [
+        96.0,
+        184.0
+      ],
+      "tile_size": 278,
+      "target_idle_h": 150.0,
+      "target_idle_w": 170.0,
+      "quadruped": false,
+      "placeholder_color": [
+        128,
+        96,
+        38,
+        255
+      ],
+      "placeholder_accent": [
+        175,
+        186,
+        192,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (Preserved)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 8,
+          "fps": 12,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "preserved_mercenary",
+      "name": "Preserved Mercenary",
+      "tier": "npc_simple",
+      "grid_size": 1,
+      "frame": [
+        192,
+        224
+      ],
+      "anchor": [
+        96.0,
+        184.0
+      ],
+      "tile_size": 237,
+      "target_idle_h": 150.0,
+      "target_idle_w": 172.0,
+      "quadruped": false,
+      "placeholder_color": [
+        82,
+        88,
+        92,
+        255
+      ],
+      "placeholder_accent": [
+        178,
+        128,
+        44,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (Preserved Mercenary)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 8,
+          "fps": 12,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "sparky",
+      "name": "Sparky (2x2)",
+      "tier": "npc_simple",
+      "grid_size": 2,
+      "frame": [
+        224,
+        168
+      ],
+      "anchor": [
+        112.0,
+        128.0
+      ],
+      "tile_size": 256,
+      "target_idle_h": 122.0,
+      "target_idle_w": 204.0,
+      "quadruped": true,
+      "placeholder_color": [
+        84,
+        68,
+        56,
+        255
+      ],
+      "placeholder_accent": [
+        165,
+        112,
+        92,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (Sparky 2x2)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 6,
+          "fps": 12,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "smoca",
+      "name": "SMOCA",
+      "tier": "npc_simple",
+      "grid_size": 1,
+      "frame": [
+        192,
+        224
+      ],
+      "anchor": [
+        96.0,
+        184.0
+      ],
+      "tile_size": 267,
+      "target_idle_h": 150.0,
+      "target_idle_w": 170.0,
+      "quadruped": false,
+      "placeholder_color": [
+        196,
+        188,
+        166,
+        255
+      ],
+      "placeholder_accent": [
+        188,
+        142,
+        42,
+        255
+      ],
+      "credits": "CC0 1.0 Universal - foundry-isomap examples/scifi-dungeon (SMOCA)",
+      "animations": {
+        "idle": {
+          "start": 0,
+          "count": 8,
+          "fps": 6,
+          "loop": true
+        },
+        "run": {
+          "start": 8,
+          "count": 8,
+          "fps": 12,
+          "loop": true
+        }
+      }
+    }
+  ]
+}

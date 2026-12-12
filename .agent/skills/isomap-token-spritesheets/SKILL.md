@@ -1,0 +1,118 @@
+---
+name: isomap-token-spritesheets
+description: >-
+  Creates animated isometric token spritesheets for foundry-isomap (Foundry VTT V14)
+  from character reference art and personality or lore notes across any tabletop genre.
+  Use when authoring 8-facing hero/PC tokens, 4-facing NPC tokens, or multi-cell
+  quadruped and large creature spritesheets with Preston Blair color-coded gait
+  templates, expressive lore-driven idle loops, embedded PNG tEXt isomap metadata,
+  and automated gait-alternation QC.
+---
+
+# Isometric Token Spritesheets (`foundry-isomap`)
+
+Author, animate, validate, and deploy multi-facing isometric token spritesheets for **`foundry-isomap`** across any tabletop genre (fantasy, sci-fi, cyberpunk, gothic, modern, or wilderness). Each compiled token is a single **8-bit non-interlaced straight-alpha RGBA PNG** carrying an uncompressed **`tEXt`** metadata chunk (`isomap`) that automatically rescales cleanly across `128×64` and `256×128` isometric maps.
+
+## References and Bundled Scripts
+
+Read reference files on demand; run every script with `--help` to inspect options before invoking.
+
+| Resource | Purpose |
+|---|---|
+| [Spritesheet Contract & Sizing](./references/spritesheet-contract-and-sizing.md) | `tEXt` `isomap` JSON schema, `facings` orders & `flipX` mirrors, `v0.3.1` frame-0 picking & angular pose cycling, `tile_size` scaling, `resample.MAX_OUTPUT_PIXELS <= 8,388,608` guardrail, and Foundry Actor snapshot safety. |
+| [Gait & Animation Playbook](./references/gait-and-animation-playbook.md) | Character brief extraction, single-facing hero-pose locks, 8-frame lore-driven idles, Preston Blair color-coded stick-figure gait guides, prompt anti-patterns, detached VFX thresholds, and visual QC criteria. |
+| [Engine Format Spec](../../../doc/spritesheet-format.md) | Authoritative `foundry-isomap` PNG/JSON specification and Foundry V14 status/movement playback priority. |
+| [make_sprite_guides.py](./scripts/make_sprite_guides.py) | Generates canonical transparent RGBA turnaround guides, `4×2` idle guides (humanoid & quadruped), `3×2` jump/status guides, and the **5 directional color-coded Preston Blair `4×2` gait guides** (`SW`, `NW`, `W`, `S`, `N`). |
+| [generate_assets_gemini.py](./scripts/generate_assets_gemini.py) | Optional Gemini API batch image runner reading `GEMINI_API_KEY` from environment/`.env` (never print or log credentials). Use your built-in image-generation harness first when available. |
+| [check_gait.py](./scripts/check_gait.py) | Standalone gait and hygiene auditor measuring half-cycle `leg_IoU`, `shin_IoU`, `rgb_diff`, foot drift (`dy1`), and cross-cell bleed on raw strips or compiled PNGs. |
+| [compile_spritesheets.py](./scripts/compile_spritesheets.py) | Roster-driven compiler that slices grids, normalizes per-facing height, mirrors derived facings, preserves detached VFX (`keep_thresh=0.003`), embeds `tEXt` `isomap`, checks `resample` caps & gait alternation, and renders QC sheets. |
+| [CC0 Sci-Fi Dungeon Token Example](../../../examples/scifi-dungeon/tokens/) | Complete reproducible CC0 1.0 token workspace (`duster`, `wraith`, `doc` 8-facing PCs + 4 NPCs including a `2×2` quadruped). |
+
+---
+
+## Token Tiers and Grid Layouts
+
+Select a tier per character before generating guides or prompts. See [Spritesheet Contract & Sizing](./references/spritesheet-contract-and-sizing.md) for exact `tile_size` and pixel-budget math.
+
+| Tier | Token Size | Authored Base Facings → Final Rows | Columns & Animations (`2×` HiDPI frame) |
+|---|---|---|---|
+| **Full Hero / PC** | `1×1` | `5` (`sw`, `nw`, `s`, `w`, `n`) → **`8` rows** (`se=flipX(sw)`, `e=flipX(w)`, `ne=flipX(nw)`) | **`22×8`** (`192×224`, `anchor [96, 184]`): `idle` `8f @ 6 fps`, `run` `8f @ 12 fps`, `jump` `4f @ 10 fps (loop: false)`, `prone` `1f`, `unconscious` `1f`. |
+| **Simplified Bipedal NPC** | `1×1` | `2` (`sw`, `nw`) → **`4` rows** (`["sw", "se", "nw", "ne"]`) | **`16×4`** (`192×224`, `anchor [96, 184]`): `idle` `8f @ 6 fps`, `run` `8f @ 12 fps`. |
+| **Quadruped / Large Beast** | `2×2`+ | `2` (`sw`, `nw`) → **`4` rows** (`["sw", "se", "nw", "ne"]`) | **`14×4`** (`224×168`, `anchor [112, 128]`, `tile_size: 256`): `idle` `8f @ 6 fps`, `run` `6f @ 12 fps` bounding gallop. |
+
+> **Critical rules:**
+> - **Never author a `"dead"` animation** — `foundry-isomap` renders its integrated animated ground bloodsplat for defeated tokens.
+> - **Multi-cell (`2×2`+) creatures MUST be authored at 1-cell `tile_size`** (e.g., `256` for `2×` HiDPI or `128` for `1×`), because the engine automatically multiplies drawn size by `max(token.width, token.height)`. Authoring a `2×2` creature at double `frame` dimensions without keeping `1`-cell `tile_size` produces a `4×4` giant!
+
+---
+
+## End-to-End Workflow
+
+### 1. Build the Character Briefs and Roster
+Inspect existing character portraits, character sheets, and campaign/session notes (see [Gait & Animation Playbook §1](./references/gait-and-animation-playbook.md#1-character-brief-extraction-and-lore-research)):
+- Record canonical silhouette, armor/clothing palette, exact equipped weapons (resolving stale portrait contradictions), and a concrete **8-frame personality idle beat** grounded in how the character actually behaves in play.
+- Keep bipedal walkers standing on their feet (no chairs/desks baked in) and keep beast jaws/paws free of stationary den props so locomotion reads cleanly anywhere.
+- Write `design/character-briefs.json` and `design/roster.json` (modeled on `examples/scifi-dungeon/tokens/design/`).
+
+### 2. Generate Canonical Wireframe & Gait Guides
+Generate all layout and Preston Blair gait guides into `guides/`:
+```sh
+python3 .agent/skills/isomap-token-spritesheets/scripts/make_sprite_guides.py --out-dir <project>/guides
+```
+Verify the 5 directional stick-figure guides (`guide_run_4x2_{sw,nw,w,s,n}.png`) visually: **BRIGHT CYAN** = Left leg/arm (Top Row `F1..F4` lead), **BRIGHT ORANGE** = Right leg/arm (Bottom Row `F5..F8` lead), **MAGENTA** = torso/head bounce & facing arrow.
+
+### 3. Stage 1 — Turnarounds & Single-Facing Hero Poses
+Generate `2:1` (`16:9` API aspect) `SW`/`NW` turnarounds (plus optional `S`/`W`/`N` 3-panel cardinal turnarounds for 8-facing PCs) using **neutral centered top-down diffuse lighting** and **balanced mid-value diffuse albedo** (`+15–25%` brighter than moody portraits so dark gear never crushes to flat ink under Foundry dynamic lighting).
+- Visually inspect every turnaround on a dark checkerboard (`corners_a == [0,0,0,0]`, zero matte halo, exact `2:1` isometric `~26.5°` pitch, zero guide lines).
+- **Extract isolated single-facing hero poses** (one clean pose PNG per facing) before Stage 2. Never pass a multi-angle turnaround or front-facing portrait into a `NW`/`N`/`W` action strip prompt — conflicting angles cause mid-strip facing flips!
+
+### 4. Stage 2 — Action Strips (Idles, Preston Blair Runs, Jump/Status)
+Author prompt manifests with **at most 3 references per strip** (matching guide + single-facing hero pose + same-facing secondary ref — **never** reference an old broken run strip!). Follow [Gait & Animation Playbook §4–§6](./references/gait-and-animation-playbook.md) strictly:
+- **8-frame `idle` (`4×2`, `16:9`):** Keep `F1` (`idle` frame 0) a clean, centered, upright rest pose solidly planted on `anchor` (`foundry-isomap` `v0.3.1` samples frame 0 for stationary pointer picking), keep feet steady (`dy1 <= 6px`), and choreograph a bold 3-act character beat (`F1–F2` breath → `F3–F5` signature flourish/power surge/gesture → `F6–F8` seamless return to `F1`).
+- **8-frame bipedal `run` (`4×2`, `16:9`):** Trace the stick-figure's cyan/orange legs and vertical bounce in `guide_run_4x2_<dir>.png`, override empty pumping fists with a steady combat-sprint weapon carry across **all 8/8 cells** (especially `F4` and `F8`), and lock uniform costume colors so guide cyan/orange never leaks onto sleeves or armor.
+- **6-frame quadruped `run` (`3×2`, `3:2`):** Use a full reach → gather → coiled → drive → stretch → land gallop sequence inside `guide_grid_quadruped_3x2_run.png`.
+- **Jump & status (`3×2`, `3:2`, PCs):** Top row `crouch → takeoff → airborne apex`; bottom row `land → alert conscious prone (weapon ready, optics lit) → limp collapsed unconscious (weapon dropped, optics dim)`.
+- Generate using your image-generation harness first, or via:
+  ```sh
+  python3 .agent/skills/isomap-token-spritesheets/scripts/generate_assets_gemini.py --manifest <prompts.json>
+  ```
+
+### 5. Visual and Automated Gait QC (Gate Before Compile)
+Before compiling, inspect dark-checkerboard labeled grids for **every strip** and run automated gait/bleed checks:
+```sh
+python3 .agent/skills/isomap-token-spritesheets/scripts/check_gait.py <raw_or_compiled_path>
+```
+Reject and targeted-reroll any strip with:
+- Mid-cycle facing flips or face visible on `NW`/`N` rear rows.
+- Duplicated half-cycle legs / one-legged hop (`leg_IoU >= 0.70` or same lead leg on Top & Bottom rows).
+- Vanishing/teleporting weapons on `F3–F5` (`W` profile) or `F4`/`F8` (`Flight`).
+- Leaked cyan/orange/magenta stick-figure limbs, armor color leaks, opaque corners, or cross-cell bleed (`bleed_px > 0`).
+
+### 6. Compile, Validate Caps, and Inspect Scale Lineup
+Compile all sheets and enforce binary PNG, `tEXt`, gait-alternation, and `resample` caps:
+```sh
+python3 .agent/skills/isomap-token-spritesheets/scripts/compile_spritesheets.py \
+  --roster <project>/design/roster.json \
+  --raw-dir <project>/raw \
+  --out-dir <project>/build
+```
+Confirm:
+- `0` errors across PNG IHDR (`8-bit RGBA non-interlaced`), uncompressed `tEXt` `isomap` read-back, hard gait-alternation checks, and `resample.MAX_OUTPUT_PIXELS <= 8,388,608` at the target map's `tileWidth` (for `22×8` PCs on `256×128` maps, keep `tile_size >= 246`).
+- Detached VFX islands (thrown blades, sparks, magical embers, water drops) survived cleanly (`keep_thresh=0.003`).
+- Visually inspect the generated QC strips and proportional scale lineup (`all_spritesheets_qc.png` / `scale_lineup.png`).
+
+### 7. Deploy to Foundry VTT V14
+1. Copy final `<slug>.png` files to `<foundrydata>/Data/tokens/isomap/<slug>.png`.
+2. Set each Actor's **`prototypeToken.flags["foundry-isomap"].spritesheet`** (and any already-placed `TokenDocument`'s `flags["foundry-isomap"].spritesheet`) to the Data-relative path `"tokens/isomap/<slug>.png"` (no leading `#` or `/`).
+3. When updating an existing PNG in place (even changing frame counts or `fps`), **no Actor flag edit is needed** — `foundry-isomap` reads animation descriptors straight from the PNG's `tEXt` chunk. Hard-reload (`Ctrl+Shift+R`) if serving behind a caching proxy.
+4. Before running automated live verification against a real campaign World, follow [Spritesheet Contract & Sizing §4](./references/spritesheet-contract-and-sizing.md#4-foundry-vtt-wiring-cache-revalidation-and-live-test-safety) (dedicated `active: false` test Scene + World Actor `toObject()` snapshot/restore to guard against system HP auto-roll hooks).
+
+---
+
+## Final Ship Gate Checklist
+
+- [ ] Every facing row plays with **zero** mid-cycle facing flips and **zero** weapon flicker across all frames.
+- [ ] Every bipedal `run` strip passes `check_gait.py` true L/R leg alternation (no one-legged hops).
+- [ ] Every `idle` strip starts on a clean, centered, upright `F1` rest pose on `anchor` (`v0.3.1` picking stability), keeps feet planted (`dy1 <= 6px`), shows unmistakable character motion at game zoom, and closes `F8→F1` smoothly.
+- [ ] All PNGs are native straight-alpha 8-bit non-interlaced RGBA (`alpha == 0` pixels RGB-zeroed), pass `resample.MAX_OUTPUT_PIXELS <= 8,388,608` at target map scale, and pack within `4096×4096`.
+- [ ] Multi-cell (`2×2`+) creatures use `1`-cell `tile_size` so they render at true tabletop scale alongside `1×1` humanoids.

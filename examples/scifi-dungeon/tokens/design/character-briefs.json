@@ -1,0 +1,328 @@
+{
+  "format": "foundry-isomap-character-briefs",
+  "campaign": "Sci-Fi Dungeon \u2014 Sci-Fi Dungeon \u2014 Utilities Deck (Utilities)",
+  "deployPathTemplate": "raw turnaround reference",
+  "foundryFlagPathTemplate": "tokens/isomap/<id>.png",
+  "artStyleBaseline": {
+    "aesthetic": "Gritty hard sci-fi industrial subterranean realism matching Sci-Fi Dungeon \u2014 Utilities Deck tileset and campaign session illustrations (dark weathered metals, matte tactical textiles, realistic proportions, crisp readable isometric silhouettes \u2014 never cartoon or chibi).",
+    "lighting": "Neutral top-down diffuse studio lighting (no strong directional left/right shadows) at balanced mid-value albedo so foundry-isomap dynamic lighting illuminates tokens cleanly from any facing.",
+    "projection": "2:1 orthographic isometric perspective matching 128x64 floor diamond, isolated full-body sprites on pure transparent RGBA background (zero drop shadows, zero text, zero circular token rims).",
+    "recommendedFacings": [
+      "sw",
+      "se",
+      "nw",
+      "ne"
+    ],
+    "tileSize": 128,
+    "tierFrameSpecs": {
+      "pc_full": {
+        "frame": [
+          96,
+          112
+        ],
+        "anchor": [
+          48.0,
+          92.0
+        ],
+        "animations": [
+          "idle",
+          "run",
+          "jump",
+          "prone",
+          "unconscious"
+        ]
+      },
+      "npc_simple_1x1": {
+        "frame": [
+          88,
+          100
+        ],
+        "anchor": [
+          44.0,
+          86.0
+        ],
+        "animations": [
+          "idle",
+          "run"
+        ]
+      },
+      "npc_simple_2x2": {
+        "frame": [
+          112,
+          84
+        ],
+        "anchor": [
+          56.0,
+          64.0
+        ],
+        "animations": [
+          "idle",
+          "run"
+        ],
+        "scalingNote": "Author at 1-cell 128px scale; engine multiplies by max(width,height)=2.0 automatically in both v0.1.0 and v0.2.0 to render at exact 224x168 (4m)!"
+      }
+    }
+  },
+  "characters": [
+    {
+      "id": "wraith",
+      "name": "Wraith",
+      "foundryActorName": "Wraith",
+      "foundryActorType": "character",
+      "actorLink": true,
+      "tier": "pc_full",
+      "animations": [
+        "idle",
+        "run",
+        "jump",
+        "prone",
+        "unconscious"
+      ],
+      "gridSize": 1,
+      "referenceImages": [
+        "raw/wraith/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/wraith/turnaround.png",
+      "canonCorrections": "CRITICAL: Older circular token character turnaround reference erroneously showed glowing blue lightsabers. Per Wraith.md and recent session art (campaign concept reference, campaign concept reference), Wraith wields PHYSICAL SOLID-METAL pretech steel blades (curved metallic katana + solid metallic throwing knife), NEVER plasma or lightsaber blades.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Lean, athletic, predatory human infiltrator/assassin (~1.8m), low crouched agile combat stance.",
+        "headAndFace": "Fully concealed under a matte charcoal-black tactical hood pulled over a dark segmented gunmetal respirator helmet/faceplate with sharp angular glowing crimson-red V-shaped visor lenses. Zero exposed skin.",
+        "outfitAndArmor": "Form-fitting matte charcoal-black segmented combat stealth armor (Ghost Mantle, #1b1e22 to #343940) with sculpted shoulder pauldrons, ribbed chest and abdominal plates, armored forearm bracers and gauntlets, heavy thigh armor panels with subtle crimson-red accent hash stripes, tactical utility belt with pouches/grenades, and reinforced matte-black combat boots.",
+        "palette": [
+          "#181a1e (matte stealth black)",
+          "#2e333a (gunmetal armor plates)",
+          "#d91e28 (glowing red V-visor & subtle thigh stripes)",
+          "#aeb6be (burnished metallic steel blades)"
+        ],
+        "signatureGearAndWeapons": "Dual-wields a solid metallic curved katana (Espada do Adepto, dark wrapped hilt, burnished silver-steel blade) in right hand and a solid metallic tactical throwing knife (Faca do Adepto) in left hand.",
+        "animationNotes": {
+          "idle": "Low predatory ready stance, metallic katana angled low-forward, knife held ready in off-hand, angular red visor glowing cleanly.",
+          "run": "Fast forward-leaning infiltrator sprint, hood trailing, metallic katana and knife swept back for aerodynamic balance.",
+          "jump": "Compact mid-air acrobatic vault/leap with knees drawn up, hood trailing, both steel blades tucked close.",
+          "prone": "Sprawled face-down/sideways unconscious on floor in black hooded stealth suit with red visor dimmed and katana dropped beside him (matches foreground of campaign concept reference)."
+        }
+      }
+    },
+    {
+      "id": "duster",
+      "name": "Duster",
+      "foundryActorName": "Duster",
+      "foundryActorType": "character",
+      "actorLink": true,
+      "tier": "pc_full",
+      "animations": [
+        "idle",
+        "run",
+        "jump",
+        "prone",
+        "unconscious"
+      ],
+      "gridSize": 1,
+      "referenceImages": [
+        "raw/duster/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/duster/turnaround.png",
+      "canonCorrections": "Older circular token character turnaround reference showed a glowing red lightsaber; per Duster.json (Large advanced weapon [adepto]), Duster.md, and recent session art (campaign concept reference, campaign concept reference), Duster wields a heavy solid-steel futuristic two-handed broadsword/combat blade (NO lightsaber blade), while subtle crimson psychic/kinetic energy crackles around his armored left forearm/gauntlet.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Tall, wiry-muscular frontline human brawler (~1.85m) with an unmistakable sweeping long trench-coat silhouette.",
+        "headAndFace": "Pale, intense young adult man with wild, windswept shoulder-length jet-black hair framing a sharp face and unmistakably glowing bright crimson-red eyes.",
+        "outfitAndArmor": "Long battered weathered black leather trench coat (#1c1a1b to #343032) with upturned collar and deep crimson-red inner coat lining (#6e181d) visible as the coattails flare; worn open over a distressed charcoal-gray V-neck shirt (#4d4b4a), dark gray tactical cargo pants, sturdy utility belt with holstered pistol/knife, dark metallic armored forearm bracers/gauntlets, and heavy laced dark combat boots.",
+        "palette": [
+          "#1c1a1c (weathered black leather trench coat)",
+          "#7a191f (crimson coat lining)",
+          "#4b4a4a (charcoal shirt & trousers)",
+          "#ff2428 (glowing red eyes & forearm sparks)",
+          "#9ea5ad (heavy steel broadsword)"
+        ],
+        "signatureGearAndWeapons": "Heavy solid-steel two-handed futuristic broadsword/combat blade (thick utilitarian metallic blade, wrapped grip, simple steel crossguard) + faint crackling crimson-red psychic sparks around his armored left hand/forearm.",
+        "animationNotes": {
+          "idle": "Aggressive upright brawler stance holding his heavy steel broadsword diagonally or at side, crimson coat lining peeking beneath black leather hem, faint crimson sparks on left gauntlet.",
+          "run": "Charging forward sprint with black/crimson-lined trench coat and long jet-black hair billowing dramatically behind him.",
+          "jump": "Dynamic forward-lunging leap with trench coat flaring wide and heavy steel broadsword drawn back.",
+          "prone": "Collapsed unconscious on his back/side in his rumpled black trench coat with long dark hair splayed and red eye-glow faded (matches right foreground of campaign concept reference)."
+        }
+      }
+    },
+    {
+      "id": "doc",
+      "name": "Doc",
+      "foundryActorName": "Doc",
+      "foundryActorType": "character",
+      "actorLink": true,
+      "tier": "pc_full",
+      "animations": [
+        "idle",
+        "run",
+        "jump",
+        "prone",
+        "unconscious"
+      ],
+      "gridSize": 1,
+      "referenceImages": [
+        "raw/doc/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/doc/turnaround.png",
+      "canonCorrections": "Exclude archival pencil sketch SW/Art/doc.jpeg from style reference (predates current campaign Polyplast Carapace + Shear Rifle look). Keep Doc's exact olive tactical armor, white/red-cross medkit hip pouch, silver toothed forehead circlet with glowing blue gem, wild curly dark-brown hair, blank white eyes, and black Shear Rifle with neon-green accents.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Broad-shouldered, sturdy human combat-medic soldier (~1.85m) in bulky olive military armor with voluminous wild curly dark-brown hair.",
+        "headAndFace": "Battle-hardened face with thin scar on left cheek, eerie blank pale-white glowing eyes, framed by thick long wild curly dark-brown hair spilling over his shoulders. Wears an unmistakable spiked/toothed brushed-silver metallic circlet/tiara across his forehead set with a central glowing cyan-blue sensor gem.",
+        "outfitAndArmor": "Rugged olive-drab military tactical combat armor (Polyplast Carapace, #3e4a35 to #5b6a4d) with segmented shoulder pauldrons, tactical chest rig with metallic central buckle and straps, olive forearm armor, matching cargo pants with reinforced dark knee pads, utility belt featuring a prominent white medical pouch stamped with a red cross (+), dark gloves, and heavy olive-brown laced combat boots.",
+        "palette": [
+          "#47563c (olive-drab tactical carapace)",
+          "#3c271c (voluminous curly dark-brown hair)",
+          "#b8c3cc (silver spiked forehead circlet)",
+          "#48c8f5 (central blue circlet gem)",
+          "#24282b (black Shear Rifle)",
+          "#2eff6b (neon-green rifle energy vents)",
+          "#d9322c (medkit red cross on white pouch)"
+        ],
+        "signatureGearAndWeapons": "Two-handed matte-black futuristic Shear Rifle with top optical scope, box magazine, and vivid glowing neon-green energy cells/vents near the foregrip and muzzle; hip medkit pouch with red cross.",
+        "animationNotes": {
+          "idle": "Tactical low-ready soldier stance cradling his black-and-neon-green Shear Rifle across his chest, silver tiara and blue sensor gem clearly visible against curly brown hair.",
+          "run": "Purposeful armored combat jog keeping the Shear Rifle leveled forward, curly brown hair trailing behind shoulders.",
+          "jump": "Sturdy armored vault/hop with knees tucked and Shear Rifle gripped tightly across chest.",
+          "prone": "Fallen sideways/sprawled unconscious on the ground in olive carapace armor with his Shear Rifle resting beside him and curly brown hair spread around the silver circlet."
+        }
+      }
+    },
+    {
+      "id": "preserved",
+      "name": "Preserved",
+      "foundryActorName": "Preserved",
+      "foundryActorType": "npc",
+      "actorLink": false,
+      "tier": "npc_simple",
+      "animations": [
+        "idle",
+        "run"
+      ],
+      "gridSize": 1,
+      "referenceImages": [
+        "raw/preserved/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/preserved/turnaround.png",
+      "canonCorrections": "None \u2014 character turnaround reference (1254x1254) is the exact full-body canonical Floor 4 portrait.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Gaunt, stiff-limbed reanimated dead human miner (~1.8m) with unnerving marionette-like rigid posture and outstretched clutching pale hands.",
+        "headAndFace": "Ashen bloodless gray-pale corpse face (#8e948f), wet matted short dark hair, milky-white sightless dead eyes, slack half-open mouth, with hair-thin metallic silver quicksilver wire tendrils bristling out from around his open collar and neck.",
+        "outfitAndArmor": "Soaked, grimy dark mustard-ochre / weathered yellow-brown Corporate industrial mining coveralls (#6d521e to #9a7328) darkened and glistening with black lake grime, buckled waist belt, dark reinforced knee pads, and muddy black rubber work boots.",
+        "palette": [
+          "#7f6023 (wet grimy ochre mining coveralls)",
+          "#3a3226 (black lake muck & knee pads)",
+          "#9aa09a (bloodless pale-gray dead skin)",
+          "#d8e0e6 (fine metallic silver quicksilver filaments)"
+        ],
+        "signatureGearAndWeapons": "Unarmed \u2014 fights with bare clutching pale-gray clawed hands with glinting silver quicksilver filaments sprouting from both wrists and collar.",
+        "animationNotes": {
+          "idle": "Eerie stiff puppet-like standing sway, head slightly tilted up, bare pale grasping hands twitching outward at waist level with silver wire filaments catching light.",
+          "run": "Jerky, relentless lurching zombie/puppet shamble leaning forward with pale grasping hands reaching out to drag victims into the Black Lake."
+        }
+      }
+    },
+    {
+      "id": "preserved_mercenary",
+      "name": "Preserved Mercenary",
+      "foundryActorName": "Preserved Mercenary",
+      "foundryActorType": "npc",
+      "actorLink": false,
+      "tier": "npc_simple",
+      "animations": [
+        "idle",
+        "run"
+      ],
+      "gridSize": 1,
+      "referenceImages": [
+        "raw/preserved_mercenary/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/preserved_mercenary/turnaround.png",
+      "canonCorrections": "None \u2014 character turnaround reference (1024x1024) and campaign concept reference match 100%.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Bulky, broad-shouldered heavy-armored reanimated corporate security contractor (~1.9m) carrying a massive two-handed breaching sledgehammer.",
+        "headAndFace": "Sealed in a scuffed gunmetal-gray rounded tactical space/security helmet with a spiderweb-cracked clear visor revealing a sunken, bloodless pale-gray dead face with milky dead eyes; fine silver quicksilver wire filaments jutting out from the neck seal.",
+        "outfitAndArmor": "Wet, corroded gunmetal-gray and weathered ochre-yellow Corporate corporate combat carapace armor (#4e5356 plates with #a87c2b shoulder, chest, and thigh trim) over black undersuit, punctured by jagged bullet holes across the chest plate leaking glinting silver filaments; heavy servo-gauntlets (Undertow Clamp), tactical belt pouches, armored greaves, and heavy mud-slick boots.",
+        "palette": [
+          "#4d5256 (gunmetal carapace & helmet)",
+          "#a87b29 (weathered corporate ochre-yellow trim)",
+          "#232527 (black undersuit & cracked visor frame)",
+          "#9aa09c (bloodless face & silver filaments)",
+          "#7d5b2d (rusted breaching maul head)"
+        ],
+        "signatureGearAndWeapons": "Massive two-handed corroded industrial steel-and-yellow breaching maul (long weathered steel haft with heavy blocky rust-stained yellow-and-iron sledgehammer head).",
+        "animationNotes": {
+          "idle": "Heavy, rigid armored stance gripping the giant rusted breaching maul across his front/hips with subtle marionette-like weight shift.",
+          "run": "Heavy, relentless armored advance leaning forward, carrying the massive breaching maul raised/angled at the ready to smash and clamp foes."
+        }
+      }
+    },
+    {
+      "id": "sparky",
+      "name": "Sparky",
+      "foundryActorName": "Sparky",
+      "foundryActorType": "npc",
+      "actorLink": true,
+      "tier": "npc_simple",
+      "animations": [
+        "idle",
+        "run"
+      ],
+      "gridSize": 2,
+      "referenceImages": [
+        "raw/sparky/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/sparky/turnaround.png",
+      "canonCorrections": "Keep jaws free of the tractor tire during mobile token frames (Sparky's nest/tire is already a separate Area 4 map prop!) so Sparky reads cleanly as a 4m (2x2) roaming quadruped beast while preserving his exact three eyes, matted wet fur, and leather belt collar with metal tag.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Massive, low-slung, muscular 4-meter giant subterranean mutant rat (2x2 Foundry token \u2014 twice the width/length of humanoids!) with heavy hunched haunches, broad clawed rodent paws, pointed whiskered snout, and long thick trailing tail.",
+        "headAndFace": "Bristling whiskered rodent snout with damp pink-gray nose, tattered notched rounded pink-gray ears, yellow protruding incisors, and THREE large glossy dark-amber/brown eyes (two normal lateral eyes plus a prominent third eye centered high on his forehead).",
+        "outfitAndArmor": "Matted, mud-caked, grease-streaked coarse dark gray-brown fur (#3b2f26 to #6c5c4e), thick segmented naked pinkish-brown scaly rat tail curling behind, wearing a stained brown leather man's belt buckled loosely around his neck as a collar with a scratched rectangular galvanized sheet-metal dog tag dangling under his throat.",
+        "palette": [
+          "#4a3c32 (matted mud-caked brown-gray fur)",
+          "#2c221b (wet dark fur shadows)",
+          "#7f5547 (naked scaly tail, ears & nose)",
+          "#6e4422 (brown leather belt collar)",
+          "#7d8285 (scratched sheet-metal collar tag)",
+          "#2a180d (three glossy dark-amber eyes)"
+        ],
+        "signatureGearAndWeapons": "Natural weapons (crushing yellow incisors and heavy clawed paws) + iconic leather belt collar with sheet-metal SPARKY tag.",
+        "animationNotes": {
+          "idle": "Low crouched quadruped sniffing/breathing posture filling the 2x2 footprint cleanly, three glossy eyes alert, leather belt tag swaying under throat, thick tail twitching behind.",
+          "run": "Fast bounding quadruped rodent gallop/scuttle on all four heavy clawed paws with hunched spine flexing and long scaly tail streaming out behind."
+        }
+      }
+    },
+    {
+      "id": "smoca",
+      "name": "SMOCA",
+      "foundryActorName": "SMOCA",
+      "foundryActorType": "npc",
+      "actorLink": true,
+      "tier": "npc_simple",
+      "animations": [
+        "idle",
+        "run"
+      ],
+      "gridSize": 1,
+      "referenceImages": [
+        "raw/smoca/turnaround.png"
+      ],
+      "primaryReferenceForGeneration": "raw/smoca/turnaround.png",
+      "canonCorrections": "None \u2014 character turnaround reference (1254x1254) is the exact canonical Floor 4 portrait. Depict standing upright on bipedal android legs (not glued to an office chair) so idle and run animations traverse Floor 4 naturally while retaining his unmistakable quizzical head-tilt and polite open-palm gesture.",
+      "visualDescription": {
+        "silhouetteAndProportions": "Slender-to-medium bipedal retro-industrial utility maintenance android (~1.8m) with narrow articulated mechanical waist, rounded humanoid head tilted slightly quizzically, and expressive oversized pneumatic hands.",
+        "headAndFace": "Rounded, heavily scratched and oil-streaked off-white / cream painted metal humanoid head (#ccc4b0 to #9b927d) with weathered yellow side ear-band markings, two large expressive recessed circular camera-lens eyes with warm pale optical rings, small horizontal vent-slot mouth, and exposed dark neck cabling.",
+        "outfitAndArmor": "Chipped, weathered cream-white and industrial mustard-yellow painted metal chassis plating (#c9c0aa chest, shoulder pauldrons, and thigh plates; bold ochre-yellow rectangular front abdomen panel and yellow forearm wrist cuffs #b48b28) mounted over exposed dark gunmetal skeletal struts, flexible hydraulic cables at waist and elbows, heavy articulated dark-steel pneumatic maintenance clamp hands, and utilitarian metal legs/feet.",
+        "palette": [
+          "#c7beaa (chipped weathered cream chassis)",
+          "#b48a26 (industrial mustard-yellow chest panel & cuffs)",
+          "#2f3235 (exposed gunmetal frame, hoses & clamp hands)",
+          "#e2d4a6 (subtle warm optical eye lens glint)"
+        ],
+        "signatureGearAndWeapons": "Integrated heavy articulated dark-steel pneumatic maintenance clamp hands (no carried weapons \u2014 fights only in self-defense or to protect Sparky).",
+        "animationNotes": {
+          "idle": "Polite, gently tilted-head upright android stance with both articulated hands raised slightly palms-open in his signature deadpan quizzical gesture ('?'), subtle mechanical idle breath/sway.",
+          "run": "Brisk, slightly stiff bipedal mechanical maintenance jog/walk with crisp servo arm swing and steady upright torso."
+        }
+      }
+    }
+  ]
+}
