@@ -10,7 +10,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.2.0).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.3.0).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -20,11 +20,19 @@ illumination, doors, templates, and fog.
 ## Highlights
 
 **Rendering, spritesheets, and effects**
-- **Map bundles (`.zip`):** Any Scene whose viewed Level uses a `#path/to/map.zip` background
-  renders isometrically from the bundle's tiles, layers, walls, doors, and lights
+- **Map bundles (`.zip`, v1 & v2):** Any Scene whose viewed Level uses a `#path/to/map.zip`
+  background renders isometrically from the bundle's tiles, layers, walls, doors, and lights.
+  Opt-in **`version: 2`** bundles add signed multi-elevation floors and up to four surface bands
+  including `base` (at most three stacked `passUnder` decks), diagonal bevels and `twoSided`
+  interior partitions, emissive/unlit/additive materials, per-light flicker and halo controls,
+  shared tilesheet sub-rects and `flipX`, secret doors, toggleable map features, richer terrain
+  (`~` water, `_` open drops, `"walk"` low railings), and up to 5-level map mipmaps
   ([format reference](doc/map-format.md)).
-- **Dynamic linear lighting and soft shadows:** Map lights are disc-sampled for soft shadow
-  penumbras, animated flame flicker, and linear-space sprite lighting.
+- **Dynamic linear lighting, soft shadows, and Graphics quality presets:** Map lights are
+  disc-sampled for soft shadow penumbras, incremental per-door light invalidation, optional flame
+  flicker, and linear-space sprite lighting. Client **Graphics quality** (`Low` / `Medium` /
+  `High`) scales 3D viewport DPR, ground-map resolution, and v2 soft-shadow budgets while keeping
+  text and overlays HiDPI-sharp.
 - **Wall cutaway and exact silhouettes:** Tall walls and props near a selected token fade where
   they cover the token or ground it sees, tapering smoothly with distance. Occluded tokens behind
   opaque tiles show through as pixel-exact stencil silhouettes in their disposition color.
@@ -33,6 +41,12 @@ illumination, doors, templates, and fog.
   animations (`fly`, `jump`, `teleport`, `stunned`, `prone`, `unconscious`, and custom keys), and
   optional `tile_size` auto-rescaling—or fall back to a directional pawn in the token's
   disposition color ([format reference](doc/spritesheet-format.md)).
+- **Persistent OPFS atlas cache and spritesheet preloading:** Decoded token spritesheets and
+  packed map bundle atlases (keyed by exact fetched bytes) plus procedural bloodsplat atlases
+  (keyed by tier and GPU texture limit) cache locally in the browser's Origin Private File System
+  (OPFS), while initial token spritesheets pre-warm concurrently before the first frame to avoid
+  placeholder-pawn flashes on normal loads (falling back silently to an ephemeral in-memory
+  runtime when OPFS is busy or unavailable).
 - **Integrated animated dead bloodsplats:** Tokens marked dead/defeated splash into procedural
   ground bloodsplats (three size tiers, three organic variants, 7-frame one-shot animation)
   layered beneath living tokens and restored immediately on revive.
@@ -43,20 +57,29 @@ illumination, doors, templates, and fog.
 - **Foundry stays the source of truth:** Sightlines read `TokenDocument.sight` (enabled, range,
   angle, vision mode, and blindness) together with the token's rotation, elevation, and Level;
   measurements use `scene.grid` and diagonal rules read the world's `core.gridDiagonals` setting;
-  global illumination reads `scene.environment`; and every move commits through
-  `TokenDocument#move`.
+  global illumination reads `scene.environment`; XY position changes commit through
+  `TokenDocument#move`, while same-XY band-only surface transfers and rotation-only changes use
+  `TokenDocument#update`.
 - **True diagonal movement and Foundry V14 diagonal rules:** Full-footprint A* routing, keyboard
   chords (100 ms window + Numpad diagonals), and distance measurement honor all seven Foundry V14
   `GRID_DIAGONALS` rules (`EQUIDISTANT`, `EXACT`, `APPROXIMATE`, `RECTILINEAR`,
   `ALTERNATING_1/2`, and `ILLEGAL`).
-- **Simplified right-click Token HUD:** Right-clicking a token opens an inline HUD anchored clear
-  of Foundry chrome with Token Configuration, Actor Sheet, a Status Effects palette, and Foundry
-  V14's native Movement Mode picker.
-- **Teleportation, semi-ghost movement, and facing persistence:** Teleport via `Ctrl+Left-Drag`,
-  formation-preserving `Ctrl+X`/`Ctrl+V`, or HUD `blink` mode with two-phase animation; enable
-  **Semi-Ghost Movement** on large tokens to pass interior props and narrow doorways while
-  respecting walls and closed doors; cycle 45° facings with `Ctrl+Left`/`Ctrl+Right` with final
-  facing persisted even when `lockRotation` is set.
+- **Simplified right-click Token HUD and multi-band surface controls:** Right-clicking a token
+  opens an inline HUD anchored clear of Foundry chrome with Token Configuration, Actor Sheet, a
+  Status Effects palette, and Foundry V14's native Movement Mode picker. On stacked v2 maps, a
+  floating **Surface** selector switches between **Top**, **Base**, and named decks (with
+  same-cell vertical link buttons) while keeping hidden decks and covered tokens non-interactive.
+- **GM Map Features & Secret Doors:** On v2 maps that declare toggleable features or secret
+  doors, a Gamemaster toolbar button opens **Map Features & Secret Doors** to switch encounter
+  elements (retractable bridges, barriers, lights, cell overrides) and reveal or re-conceal
+  secret doors via authenticated active-GM `User#query` requests, suppressing all unrevealed
+  secret-door gameplay/UI affordances for non-GM players (the `.zip` bundle itself is still
+  fetched by clients for local rendering).
+- **Teleportation, semi-ghost movement, and facing persistence:** Teleport (including across
+  stacked v2 surfaces) via `Ctrl+Left-Drag`, formation-preserving `Ctrl+X`/`Ctrl+V`, or HUD
+  `blink` mode with two-phase animation; enable **Semi-Ghost Movement** on large tokens to pass
+  interior props and narrow doorways while respecting walls and closed doors; cycle 45° facings
+  with `Ctrl+Left`/`Ctrl+Right` with final facing persisted even when `lockRotation` is set.
 - **Spell area templates:** Place Circle, Cone, and Line overlays (level-scoped via authenticated
   `User#query`), project visible read-only V14 non-behavior Regions, and clip templates
   pixel-exactly against Token Vision fog.
@@ -68,11 +91,15 @@ illumination, doors, templates, and fog.
 |---|---|
 | ![Walls near the selected Hero fade while far walls stay solid](shots/10-cutaway-falloff.png) | ![The selected Goblin stands behind an opaque wall and renders as a red silhouette](shots/17-selected-silhouette-cutaway-off.png) |
 
+| Stacked v2 catwalk over sunken lake | GM Map Features & Secret Doors |
+|---|---|
+| ![Multi-elevation v2 catwalk suspended over a sunken lake with Surface selector](shots/37-stacked-dungeon.png) | ![GM Map Features and Secret Doors dialog toggling a retractable bridge](shots/40-secret-features.png) |
+
 | Simplified Token HUD and condition icons | Spell area templates clipped against fog |
 |---|---|
 | ![Simplified right-click Token HUD with the Status Effects palette open](shots/29-token-hud-conditions.png) | ![Spell area template clipped strictly to seen cells at a closed door](shots/35-templates-fog-clipped.png) |
 
-Browse all 66 end-to-end screenshots in [the visual gallery](shots/README.md).
+Browse all 70 end-to-end screenshots in [the visual gallery](shots/README.md).
 
 ## Installing
 
@@ -132,9 +159,9 @@ always selects the living token first.
 | Double-click a token | Open its Actor sheet (requires at least *Limited* Actor permission) |
 | Right-click a token | Open (or toggle closed) the simplified Token HUD (owners and Gamemaster) |
 | Left-drag a token | Preview its routed path and distance; release to move there and add to its movement tally |
-| `Ctrl` + left-drag a token | Preview a straight violet teleport line to any valid floor cell; release to teleport there, adding `0` to the movement tally (leaving any existing tally unchanged) |
+| `Ctrl` + left-drag a token | Preview a straight violet teleport line to any valid floor cell (including across stacked v2 surfaces on the active view plane); release to teleport there, adding `0` to the movement tally (leaving any existing tally unchanged) |
 | Right-click the floor | Move every selected token there and add to each token's movement tally; notifies once if any selected token cannot reach it |
-| Left-click a door | Open or close an unlocked door; Gamemaster unlocks a locked door (blocked for players while paused) |
+| Left-click a door | Open or close an unlocked door; Gamemaster unlocks a locked door or reveals a visible secret door (`secret → closed`); blocked for players while paused |
 | Right-click a door | Gamemaster locks or unlocks the door (players receive a notice) |
 | Left-drag empty floor | Pan the camera |
 | Right-drag or middle-drag anywhere | Pan the camera—even when starting on a token or door—without changing the selection or opening the HUD |
@@ -178,9 +205,17 @@ to Foundry's own bindings.
   containing four buttons: **Token Configuration**, **Actor Sheet** (when *Limited*+ permission
   applies), **Status Effects** (left-click toggles a condition; right-click toggles it as an
   overlay), and **Movement Mode** (exposes Foundry V14's native **Default (`<inferred>`)** mode
-  plus all selectable movement actions from `CONFIG.Token.movement.actions`). The HUD clamps
-  automatically inside the unobstructed stage area clear of `#sidebar` (flipping to the token's
+  plus all selectable movement actions from `CONFIG.Token.movement.actions`). The HUD tracks the
+  token's true v2 surface lift, hides automatically if the token becomes occluded behind an upper
+  deck, and clamps inside the unobstructed stage area clear of `#sidebar` (flipping to the token's
   left near the sidebar), `#scene-controls`, and `#hotbar`.
+- **Multi-band Surface selector (stacked v2 maps):** On v2 maps with active `passUnder` decks, a
+  client-local **Surface** bar lets you switch between **Top** (all bands), **Base**, and named
+  decks without mutating Foundry state or clearing selection. Hiding upper decks also hides their
+  pieces, tokens, icons, halos, doors, and click targets so tokens below remain playable (under
+  Token Vision, underside inspection requires a controlled viewer with access to that band). When
+  a selected token stands on a same-cell vertical link (such as a pylon ladder), **Go: `<target>`**
+  buttons appear on the bar to climb or descend in place.
 - **Condition icons:** Up to `16` active effects matching Foundry V14's `Token#_drawEffects`
   (`ALWAYS`, or `CONDITIONAL` when temporary) are collected per token and rendered as tinted
   badges at the token's top-left corner (`4` per row, up to `8` slots; when more than `8` are
@@ -201,29 +236,45 @@ to Foundry's own bindings.
   | `RECTILINEAR` | 4-way orthogonal only (no diagonal steps, jumps, or smoothing) | Orthogonal only |
   | `ILLEGAL` | 4-way orthogonal only (no diagonal steps, jumps, or smoothing) | Orthogonal only |
 
-  Walls, closed doors, and void corners always block diagonal cuts; normal walking may step
-  diagonally past a single interior occupied prop (`x`) when the opposite orthogonal cell is
-  walkable (`#`). Every move persists its final facing to `TokenDocument.rotation` even when
-  `lockRotation` is enabled.
-- **Semi-ghost vs. Fly vs. Jump:**
+  Walls, movement-blocking doors (closed/locked v1 doors, or v2 doors with `blockMove` active —
+  `blockMove: false` remains passable), and void corners always block diagonal cuts; normal
+  walking may step diagonally past a single interior occupied prop (`x`) when the opposite
+  orthogonal cell is walkable (`#` or `~`). Every move persists its final facing to
+  `TokenDocument.rotation` even when `lockRotation` is enabled.
+- **Semi-ghost, Fly, Jump, Swim, and v2 terrain:**
   - **Semi-Ghost Movement** (`flags.foundry-isomap.semiGhost`, in Token Configuration and Prototype
     Token Configuration **Appearance**): routes a token using a single grid-aligned anchor cell so
     large tokens ignore interior room props (`x`) and narrow 1-cell doorways/passages while
-    remaining blocked by movement walls, closed doors, and map void. When enabled, Semi-Ghost
-    overrides `fly` and `jump` collision rules (teleport/`blink` and GM Unconstrained Movement
-    still take precedence).
-  - **Fly** (`movementAction: "fly"`): passes over interior props (`x`), but still enforces the
-    token's full `width × height` footprint against walls, closed doors, and passage width.
-  - **Jump** (`movementAction: "jump"`): leaps directly over interior props (`x`) onto walkable
-    floor (`#`) when line-of-sight is free of walls, closed doors, and void (orthogonal only under
-    `ILLEGAL`/`RECTILINEAR`), falling back to normal routing otherwise.
-- **Teleport gestures:** All teleports dispatch through Foundry V14's `TokenDocument#move` with
-  action `"blink"` and play a synchronized two-phase animation across clients (forward departure
-  at origin, reverse arrival at destination using the sheet's `"teleport"` animation or a
-  `0.22 s`-per-phase vanish-and-materialize fallback, with fog visibility tested at the active
-  visual position):
-  - **`Ctrl+Left-Drag`:** Teleports a single token directly to any valid floor cell and adds **`0`**
-    to its movement tally (leaving any existing tally unchanged).
+    remaining blocked by movement walls, movement-blocking doors, and map void. When enabled,
+    Semi-Ghost overrides `fly` and `jump` collision rules (teleport/`blink` and GM Unconstrained
+    Movement still take precedence).
+  - **Fly** (`movementAction: "fly"`): passes over interior props (`x`), water (`~`), open drops
+    (`_`), and v2 low railings (`"move": "walk"`), while still enforcing the token's full
+    `width × height` footprint against full walls, movement-blocking doors, and passage width.
+  - **Jump** (`movementAction: "jump"`): leaps directly over interior props (`x`), open drops
+    (`_`), and v2 low railings (`"move": "walk"`) onto `#` or `~` when line-of-sight is free of
+    full walls, movement-blocking doors, and void (orthogonal only under `ILLEGAL`/`RECTILINEAR`),
+    falling back to normal routing otherwise.
+  - **Swim (`movementAction: "swim"`) and water (`~`):** On v2 maps, normal walking and semi-ghost
+    movement apply an internal `+8`-step A* penalty to `~` water cells so auto-routing prefers dry
+    walkways unless targeting water directly (without inflating measured distances); `swim` pays
+    zero water penalty and prefers lower water on untagged stacked cells.
+  - **3D elevation & multi-band movement (v2):** Walking tokens step automatically across heights
+    up to `maxStep` (default `0.5` cells) and cross larger drops or stacked decks via authored
+    `links[]` (stairs, ramps, ladders, lifts). Routes measure true 3D XYZ distance via Foundry V14
+    `BaseGrid#measurePath` and persist the active band in level-qualified
+    `flags.foundry-isomap.surface` while preserving `TokenDocument.elevation` as a signed fly/dive
+    offset from the Level base.
+- **Teleport gestures:** XY position teleports dispatch through Foundry V14's `TokenDocument#move`
+  with action `"blink"` and play a synchronized two-phase animation across clients (forward
+  departure at origin, reverse arrival at destination using the sheet's `"teleport"` animation or
+  a `0.22 s`-per-phase vanish-and-materialize fallback, with fog visibility tested at the active
+  visual position). Changing only a token's v2 support band at the same `(x, y)` commits through
+  `TokenDocument#update` with `isomapMove: "transfer"` and smoothly shifts height rather than
+  playing a `"blink"` teleport, even when triggered with `Ctrl`:
+  - **`Ctrl+Left-Drag`:** Teleports a single token directly to any valid floor cell (or transfers
+    band at the same `(x, y)`) and adds **`0`** to its movement tally (leaving any existing tally
+    unchanged).
   - **HUD `blink` mode:** Normal drag, right-click move, or keyboard step teleports directly and
     **adds measured distance** to the movement tally.
   - **`Ctrl+X` / `Ctrl+V`:** Teleports one or more cut tokens as a rigid formation centered at the
@@ -266,22 +317,41 @@ to Foundry's own bindings.
   zero fill, stroke, or label pixels leak into unseen fog; in `MODE_BLANK` (player with no active
   sightlines), templates are suppressed completely.
 
-### Client settings and toolbar
+### Client settings, toolbar, and Map Features
 
 - **Client settings** (**Configure Settings → Isometric Maps**):
-  - **Wall cutaway** (default: on): fades walls and tall furniture near selected tokens where
-    they hide a token or ground it sees. Takes effect immediately.
+  - **Graphics quality** (default: **Medium**; choices: **Low**, **Medium**, **High**): adjusts
+    3D viewport DPR cap (`0.85` / `1.0` / `2.0`), ground lightmap/sightmap long-side cap (`1,024`
+    / `1,280` / `2,048` px), v2 soft-shadow light budget (`256` / `480` / `640` samples), viewer
+    soft-shadow samples (`6` / `8` / `12` on v2; `6` / `12` / `12` on v1), and pauses the flame
+    flicker clock during active pan, zoom/inertia, and token or template drags on **Low** and
+    **Medium** to reduce per-frame lighting work on large dungeons and integrated GPUs. Text,
+    condition icons, and overlays always remain HiDPI-sharp. Takes effect immediately.
   - **Flickering lights** (default: on): animates flame flicker on map lights. Takes effect
     immediately.
+  - **Wall cutaway** (default: on): fades walls and tall furniture near selected tokens where
+    they hide a token or ground it sees (scoped to the selected token's support band on stacked v2
+    maps). Takes effect immediately.
 - **Scene controls:** On an isometric Scene, only the **Tokens** control group is shown (walls,
   lighting, regions, templates, tiles, drawings, sounds, and notes controls are hidden). Inside
   **Tokens**, the active tools are **Select**, **Measure Distance** (Ruler), **Unconstrained
   Movement** (GM), **Spell template: Circle**, **Spell template: Cone**, **Spell template: Line**,
-  **Clear spell templates**, **Show the whole isometric map**, **Reset movement tally**, and
+  **Clear spell templates**, **Map features & secret doors** (GM, shown on v2 maps that declare
+  features or secret doors), **Show the whole isometric map**, **Reset movement tally**, and
   **Reset Fog of War** (GM); the **Target** tool is removed. Movement tallies also clear
   automatically when a Foundry Combat advances turn or round, or ends. Creating `Wall`,
   `AmbientLight`, or `Region` documents on an isometric Scene (including from macros or other
   modules) is refused because the map bundle defines them.
+- **GM Map Features & Secret Doors dialog:** Opens a native Foundry dialog listing every named v2
+  feature switch (showing **Default** vs. **Override** state, plus **Reset all to defaults**) and
+  every authored secret door (**Reveal** / **Re-conceal**). All door and feature writes go through
+  the authenticated active-GM `CONFIG.queries["foundry-isomap.mapAction"]` handler (the client
+  exposes hover/click affordances only on visible non-secret doors; the GM handler enforces Scene
+  and Level access, unpaused state, unlocked non-secret `open ↔ closed` transitions, `QUERY_USER`
+  permission, and—under Token Vision—an eligible owned sight-capable token on the Level rather
+  than re-computing per-door LOS). Gamemasters can also script individual changes via
+  `game.modules.get("foundry-isomap").api.setFeature(id, active)` and
+  `api.revealDoor(id, conceal)`.
 - **Player selection & blank-map prompts:** On a Token Vision Scene, non-GM players automatically
   select an owned token on load and keep at least one owned token selected when clicking empty floor.
   When a player has no active sightlines (owns no token in the Scene, or their selected token cannot
@@ -307,7 +377,9 @@ centered error card over the stage whose text can be selected and copied.
 ## Limits
 
 - **Browser:** Requires Chrome or a Chromium-based browser with WebAssembly JSPI and WebGL2.
-- **Map size and grid:** Square grids up to **200 × 200** cells (`40,000` floor tiles).
+- **Map size, projection, and stacking:** Square grids up to **200 × 200** cells (`40,000` floor
+  tiles); tile projection up to `4,096` px per side and `4,194,304` px area (`tileWidth * tileHeight`);
+  up to **4** surface bands (`base` + 3 `passUnder` decks) per v2 Level.
 - **Token sizing and routing:** Tokens scale by `max(width, height)` grid spaces and route with
   full-footprint A* around walls, closed doors, and occupied props (or via single-cell anchor
   routing when **Semi-Ghost Movement** is enabled).
@@ -320,9 +392,10 @@ centered error card over the stage whose text can be selected and copied.
   non-`gridBased` circles, round cones, or lines (hidden Regions remain visible to the GM when
   their visibility setting permits).
 - **Levels:** Only the currently viewed Level of a Scene is drawn isometrically.
-- **Bundle-defined geometry:** Doors, walls, and lights come exclusively from the bundle;
-  Foundry walls, lights, tiles, drawings, notes, and behavior Regions are not rendered, and
-  Foundry secret doors are not supported.
+- **Bundle-defined geometry:** Doors (including v2 bundle secret doors), walls, and lights come
+  exclusively from the bundle; Foundry walls, lights, tiles, drawings, notes, and behavior Regions
+  are not rendered. Stacked v2 `passUnder` decks share the viewed Level's projected XY sight and
+  fog; use separate Foundry Levels for completely independent multi-story sight and fog.
 - **Fog exploration:** Remembered per user; Foundry's *Shared* fog mode behaves like
   *Individual* exploration.
 
@@ -332,11 +405,13 @@ centered error card over the stage whose text can be selected and copied.
 Foundry VTT page                                      WebAssembly (Titan)
 ┌─────────────────────────────────────────┐          ┌──────────────────────────────────────────┐
 │ scripts/isomap.mjs        hooks, keys   │          │ src/main/           view, input, overlay │
-│ scripts/scene.mjs         controls, UI  │  bridge  │ src/isomap/model    map.json, A* routing │
-│ scripts/stage.mjs         canvas, WebGL │◄────────►│ src/isomap/         zip, png, resample   │
-│ scripts/bridge.mjs        Foundry API   │          │ src/isomap/         lighting, sight, fog │
-│ scripts/hud.mjs           HUD, tpl pill │          │ src/isomap/         sheet, bloodsplat    │
-│ scripts/token-config.mjs  token flags   │          │ src/isomap/renderer single-pass, stencil │
+│ scripts/scene.mjs         controls, UI  │  bridge  │ src/isomap/         model, geometry,     │
+│ scripts/stage.mjs         canvas, WebGL │◄────────►│                     terrain, tilesheet   │
+│ scripts/wasm-runtime.mjs  Wasm, OPFS    │          │ src/isomap/         zip, png, resample   │
+│ scripts/bridge.mjs        Foundry API   │          │ src/isomap/         cache, atlascodec    │
+│ scripts/map-actions.mjs   GM queries    │          │ src/isomap/         lighting, sight, fog │
+│ scripts/hud.mjs           HUD, surface  │          │ src/isomap/         sheet, bloodsplat    │
+│ scripts/token-config.mjs  token flags   │          │ src/isomap/renderer per-band, stencil    │
 └─────────────────────────────────────────┘          └──────────────────────────────────────────┘
 ```
 
@@ -350,18 +425,40 @@ Foundry VTT page                                      WebAssembly (Titan)
   boundary, compiled to Titan bindings via `titan-dts-gen`. The renderer reads the Scene as a
   JSON snapshot and sends user actions (`controlToken`, `releaseTokens`, `moveToken`,
   `resetMovement`, `openTokenHud`, `openActorSheet`, `openTokenSheet`, `loadIcon`, `addTemplate`,
-  `removeTemplate`, `clearTemplates`, `setDoor`, `measurePath`, `saveExplored`, `localize`,
-  `notify`, `publish`) back to Foundry.
-- **Bundle decoding and spritesheet resampling:** Pure-Titan ZIP, DEFLATE, and PNG decoders unpack
-  `map.json`, tile PNGs, and spritesheets in WebAssembly, optionally resampling spritesheets in
-  linear premultiplied RGBA (Lanczos-3 / Mitchell-Netravali) and packing them into mipmapped
-  texture atlases with transparent gutters between sprites.
-- **Single-pass linear lighting and stencil silhouettes:** Ground-space light, sight, and seen
-  maps are computed from disc-sampled visibility polygons (giving soft penumbra shadows) and
-  sampled directly in a single linear-light sprite pass, avoiding alpha-squaring artifacts. A
-  D24S8 stencil pass marks exact pixels where opaque upright tiles cover tokens—including
-  selected tokens when cutaway is off—and draws disposition-colored silhouettes only on those
-  pixels.
+  `removeTemplate`, `clearTemplates`, `setDoor`, `measurePath`, `measureRoute`, `setMapPolicy`,
+  `nextPolicyRequest`, `resolveDrop`, `setHudAnchor`, `setSurfaceChoices`, `saveExplored`,
+  `localize`, `notify`, `publish`) back to Foundry.
+- **Bundle decoding, spritesheet resampling, and OPFS atlas cache:** Pure-Titan ZIP, DEFLATE, and
+  PNG decoders unpack `map.json`, shared tilesheet sub-rects (deduplicated by path and rect), and
+  spritesheets in WebAssembly, optionally resampling spritesheets in linear premultiplied RGBA
+  (Lanczos-3 / Mitchell-Netravali) and packing them into mipmapped texture atlases (up to 5 levels
+  on v2 maps with `16 → 8 → 4` px safe fallback). Live stages mount a single Titan-side OPFS
+  directory (`foundry-isomap.cache` at `/cache`, backed by one `isomap.worker.mjs` Web Worker and
+  a `160 MiB` hydration ceiling; no JS IndexedDB, SQLite binary, or COOP/COEP headers) storing CPU
+  base-level `atlas.Layout` slots—encoded per slot as raw premultiplied RGBA8 or transparent-zero
+  RLE, whichever is smaller (`ISOC` v1 with 64-bit FNV-1a keys, independent fingerprints, and
+  payload checksums)—across three hard-partitioned LRU buckets (**124 MiB** total: `96 MiB` / up
+  to `256` token spritesheets, `24 MiB` / up to `32` map atlases with `map.json` still parsed
+  fresh, and `4 MiB` / up to `6` entries across bloodsplat tiers `1..3`); reduced GPU mipmaps are
+  still generated on upload via `HALVE_FS`. Spritesheet and map-bundle fetches use `no-cache`
+  conditional revalidation and hash exact fetched bytes so edited PNGs or `.zip` bundles rebuild
+  automatically, while procedural bloodsplats are keyed by tier, GPU texture limit, and
+  codec/algorithm revision with no source file. Before reporting ready, live stages pre-warm
+  unique initial token spritesheets concurrently using up to `4` cooperative Titan Tasks under a
+  bounded `2,250 ms` preload wait (not a total startup cap—sheets still in flight past `2,250 ms`
+  may briefly show placeholder pawns and swap in as soon as ready) while skipping hidden unowned
+  tokens for non-GM clients. Ineligible contexts (such as insecure non-`localhost` HTTP origins or
+  missing OPFS/Worker APIs) skip OPFS outright; in eligible contexts, an exclusive-lock collision
+  from another live tab (`OPFSStoreBusyError`), blocked worker/CSP, wrong-kind OPFS entry,
+  over-cap hydration, or `2 s` storage-start stall retries once silently without VFS. Same-tab
+  scene switches release the lock on unmount (`dispose()`), and the off-scene GM `--policy` Wasm
+  instance never mounts OPFS or spawns the storage worker.
+- **Per-band linear lighting and stencil silhouettes:** Ground-space light, sight, and seen maps
+  are computed from disc-sampled visibility polygons (giving soft penumbra shadows) and sampled
+  directly in one linear-light sprite pass per visible support band, avoiding alpha-squaring
+  artifacts. Each band uses a fresh D24S8 stencil pass to mark exact pixels where opaque upright
+  tiles cover tokens on that band—including selected tokens when cutaway is off—and draws
+  disposition-colored silhouettes only on those pixels before rendering higher decks.
 - **Exploration:** Whenever a viewer's authoritative Foundry position or sight changes, its
   visibility polygon is scan-filled into an explored-ground bitmask where lit and persisted as a
   run-length encoded flag on the user's `FogExploration` document.
@@ -395,8 +492,10 @@ make package      # creates build/release/foundry-isomap.zip and build/release/m
 ```
 
 `make build` strips the `sourceMappingURL` section from the staged `module/wasm/isomap.wasm`
-using `tools/strip_source_map.py` and keeps `.wasm.map` and `.titan-build.lock` inside
-`build/wasm/`. `module/wasm/` is a build product and is not committed.
+using `tools/strip_source_map.py`, stages the Titan VFS worker (`module/wasm/isomap.worker.mjs`)
+alongside `isomap.{mjs,wasm,wasm.trace}` and `*.bindings.mjs`, and keeps `.wasm.map` and
+`.titan-build.lock` inside `build/wasm/` (with zero `.sqlite3.wasm` or `capture.bindings.mjs`).
+`module/wasm/` is a build product and is not committed.
 
 ## Testing
 
@@ -405,8 +504,9 @@ npm install
 TITAN_CHROME=/path/to/chrome make test    # or: TITAN_CHROME=... node tests/run.mjs [filter]
 ```
 
-The end-to-end suite (`42` tests) starts a scratch Foundry VTT **V14** server on port `30614`
-(override with `ISOMAP_FOUNDRY_PORT`) using:
+The end-to-end suite (`57` tests across `tests/run.mjs`, `tests/lib/v2-tests.mjs`, and
+`tests/lib/cache-tests.mjs`, including the native `tests/cache_unit_test.titan` unit suite) starts
+a scratch Foundry VTT **V14** server on port `30614` (override with `ISOMAP_FOUNDRY_PORT`) using:
 - `TITAN_CHROME` — path to Chrome or `chrome-headless-shell` (required).
 - `FOUNDRY_ROOT` — local Foundry VTT V14 install (default: `~/foundryvtt`, read-only).
 - `FOUNDRY_LICENSE` — Foundry license file (default: `~/foundrydata/Config/license.json`,
@@ -415,8 +515,8 @@ The end-to-end suite (`42` tests) starts a scratch Foundry VTT **V14** server on
   host GPU.
 
 Every full, unfiltered run verifies Foundry document state and rendered pixels on the real module,
-sample map, and sample spritesheet, and refreshes all 66 screenshots in `shots/`
-([gallery](shots/README.md)).
+sample map, sample spritesheet, and synthetic v2 dungeon fixtures, and refreshes all 70
+screenshots in `shots/` ([gallery](shots/README.md)).
 
 ## Credits
 

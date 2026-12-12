@@ -8,7 +8,9 @@
 -- One `Plan` precomputes the 1D tap tables and allocates a single reusable intermediate float
 -- buffer shared across every frame of a spritesheet.
 -- @module isomap.resample
+local async = import "async"
 local math = import "math"
+local timer = import "timer"
 local inflate = import "isomap.inflate"
 local png = import "isomap.png"
 
@@ -278,27 +280,14 @@ function Plan.new(src_w: integer, src_h: integer, dst_w: integer, dst_h: integer
   }
 end
 
---- Resamples one `(src_w, src_h)` image into `(dst_w, dst_h)` using this plan's tap tables and
--- reusable buffers. Input and output are byte-space premultiplied sRGB RGBA (`png.Image`).
-function Plan:resize(image: png.Image): png.Image
-  const sw, sh, dw, dh = self.src_w, self.src_h, self.dst_w, self.dst_h
-  if image.width ~= sw or image.height ~= sh then
-    raise "isomap.resample: frame size mismatch"
-  end
-  if sw == dw and sh == dh then
-    return png.Image { width = sw, height = sh, pixels = image.pixels, text = {} }
-  end
-  if #image.pixels < sw * sh * 4 then
-    raise "isomap.resample: pixel buffer too short"
-  end
-
-  const src_ptr: foreign const *char = image.pixels
-  const scratch: foreign *float = self.scratch
-  const xt = self.x_taps
+-- Pass 1 stripe helper (horizontal `sw x sh -> dw x sh`); keeps raw `foreign *` pointers strictly
+-- out of `Plan:resize` so zero raw pointers live across cooperative `async.yield()`.
+local function resample_pass_h(pixels: string, sw: integer, dw: integer, y0: integer, y1: integer,
+                               xt: AxisTaps, scratch_arr: owned float[])
+  const src_ptr: foreign const *char = pixels
+  const scratch: foreign *float = scratch_arr
   const x_first, x_count, x_off, x_w = xt.first, xt.count, xt.offset, xt.weights
-
-  -- Pass 1: horizontal (sw x sh -> dw x sh) in linear-light premultiplied RGBA.
-  for y = 0, sh - 1 do
+  for y = y0, y1 do
     const row_src = y * sw * 4
     const row_dst = y * dw * 4
     for dx = 0, dw - 1 do
@@ -340,13 +329,16 @@ function Plan:resize(image: png.Image): png.Image
       scratch[o + 3] = a as foreign float
     end
   end
+end
 
-  -- Pass 2: vertical (dw x sh -> dw x dh), re-encoding to sRGB premultiplied bytes.
-  const out_ptr: foreign *unsigned char = self.out_buf
-  const yt = self.y_taps
+-- Pass 2 stripe helper (vertical `dw x sh -> dw x dh`, sRGB premultiplied byte re-encoding).
+local function resample_pass_v(dw: integer, dy0: integer, dy1: integer, yt: AxisTaps,
+                               scratch_arr: owned float[], out_arr: inflate.Bytes)
+  const scratch: foreign *float = scratch_arr
+  const out_ptr: foreign *unsigned char = out_arr
   const y_first, y_count, y_off, y_w = yt.first, yt.count, yt.offset, yt.weights
   const stride_f = dw * 4
-  for dy = 0, dh - 1 do
+  for dy = dy0, dy1 do
     const k = dy + 1
     const s0 = y_first[k]
     const n = y_count[k]
@@ -389,21 +381,80 @@ function Plan:resize(image: png.Image): png.Image
       end
     end
   end
+end
+
+local function stripe_rows_for(dw: integer): integer
+  const s = 16384 // dw
+  if s < 1 then return 1 end
+  if s > 64 then return 64 end
+  return s
+end
+
+--- Resamples one `(src_w, src_h)` image into `(dst_w, dst_h)` using this plan's tap tables and
+-- reusable buffers. Input and output are byte-space premultiplied sRGB RGBA (`png.Image`).
+-- Optional `yield_ns` (`> 0`) yields cooperatively between row stripes (default `0` = never yield).
+function Plan:resize(image: png.Image, yield_ns: integer?): png.Image
+  const sw, sh, dw, dh = self.src_w, self.src_h, self.dst_w, self.dst_h
+  if image.width ~= sw or image.height ~= sh then
+    raise "isomap.resample: frame size mismatch"
+  end
+  if sw == dw and sh == dh then
+    return png.Image { width = sw, height = sh, pixels = image.pixels, text = {} }
+  end
+  if #image.pixels < sw * sh * 4 then
+    raise "isomap.resample: pixel buffer too short"
+  end
+
+  const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
+  if budget <= 0 then
+    resample_pass_h(image.pixels, sw, dw, 0, sh - 1, self.x_taps, self.scratch)
+    resample_pass_v(dw, 0, dh - 1, self.y_taps, self.scratch, self.out_buf)
+  else
+    const step = stripe_rows_for(dw)
+    local ly = timer.monotonic_ns()
+    local y = 0
+    while y < sh do
+      local y1 = y + step - 1
+      if y1 >= sh then y1 = sh - 1 end
+      resample_pass_h(image.pixels, sw, dw, y, y1, self.x_taps, self.scratch)
+      y = y1 + 1
+      const now = timer.monotonic_ns()
+      if now - ly >= budget then
+        async.yield()
+        ly = timer.monotonic_ns()
+      end
+    end
+    local dy = 0
+    while dy < dh do
+      local dy1 = dy + step - 1
+      if dy1 >= dh then dy1 = dh - 1 end
+      resample_pass_v(dw, dy, dy1, self.y_taps, self.scratch, self.out_buf)
+      dy = dy1 + 1
+      if dy < dh then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
+      end
+    end
+  end
 
   return png.Image { width = dw, height = dh, pixels = inflate.text_of(self.out_buf, 0, dw * dh * 4), text = {} }
 end
 
---- Resizes a single image to `(dst_w, dst_h)`.
-function resize(image: png.Image, dst_w: integer, dst_h: integer): png.Image
+--- Resizes a single image to `(dst_w, dst_h)`. Optional `yield_ns` enables cooperative yielding.
+function resize(image: png.Image, dst_w: integer, dst_h: integer, yield_ns: integer?): png.Image
   if image.width == dst_w and image.height == dst_h then
     return png.Image { width = dst_w, height = dst_h, pixels = image.pixels, text = {} }
   end
   const plan = Plan(image.width, image.height, dst_w, dst_h)
-  return plan:resize(image)
+  return plan:resize(image, yield_ns)
 end
 
 --- Resizes a batch of same-sized frames to `(dst_w, dst_h)` using one shared `Plan`.
-function resize_batch(frames: {png.Image}, dst_w: integer, dst_h: integer): {png.Image}
+-- Optional `yield_ns` (`> 0`) yields cooperatively within and between frames.
+function resize_batch(frames: {png.Image}, dst_w: integer, dst_h: integer, yield_ns: integer?): {png.Image}
   const n = #frames
   const out: {png.Image} = {}
   if n == 0 then return out end
@@ -413,7 +464,18 @@ function resize_batch(frames: {png.Image}, dst_w: integer, dst_h: integer): {png
     return out
   end
   const plan = Plan(first.width, first.height, dst_w, dst_h)
-  for i = 1, n do out[i] = plan:resize(frames[i]) end
+  const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
+  local ly = (budget > 0) and timer.monotonic_ns() or 0
+  for i = 1, n do
+    out[i] = plan:resize(frames[i], budget)
+    if budget > 0 and i < n then
+      const now = timer.monotonic_ns()
+      if now - ly >= budget then
+        async.yield()
+        ly = timer.monotonic_ns()
+      end
+    end
+  end
   return out
 end
 

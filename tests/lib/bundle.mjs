@@ -88,15 +88,44 @@ export function zip(files) {
   return Buffer.concat([...locals, directory, end]);
 }
 
+/** A whole cell's diamond of `color` ([r, g, b, a], straight alpha), `tileWidth` x `tileHeight`. */
+export function diamondSized(tileWidth, tileHeight, color, border = null) {
+  const hw = tileWidth / 2;
+  const hh = tileHeight / 2;
+  return png(tileWidth, tileHeight, (x, y) => {
+    const d = Math.abs(x + 0.5 - hw) / hw + Math.abs(y + 0.5 - hh) / hh;
+    if (d > 1) return [0, 0, 0, 0];
+    if (border && d > 0.88) return border;
+    return color;
+  });
+}
+
 /** A whole cell's diamond of `color` ([r, g, b, a], straight alpha), 128 x 64. */
 export function diamond(color) {
-  return png(128, 64, (x, y) => (Math.abs(x + 0.5 - 64) / 64 + Math.abs(y + 0.5 - 32) / 32 <= 1 ? color : [0, 0, 0, 0]));
+  return diamondSized(128, 64, color);
+}
+
+/** A solid RGBA rectangle PNG (`width` x `height`), optionally inset with transparent `pad` px. */
+export function rectPng(width, height, color, pad = 0) {
+  return png(width, height, (x, y) =>
+    (x >= pad && x < width - pad && y >= pad && y < height - pad ? color : [0, 0, 0, 0]));
 }
 
 /**
- * A map bundle: `cols` x `rows` floor cells, the ground tiles `floor` lists ({tile, x, y}) and
- * the further `layers`, from the images `tiles` (name -> PNG Buffer, anchored at their center);
- * no walls, doors or lights.
+ * An upright wall/door/prop panel PNG (`width` x `height`), opaque from `marginX`..`width-marginX`
+ * and `topPad`..`height-bottomPad`, with an optional contrasting `capColor` strip along the top.
+ */
+export function panelPng(width, height, color, { marginX = 4, topPad = 4, bottomPad = 4, capColor = null } = {}) {
+  return png(width, height, (x, y) => {
+    if (x < marginX || x >= width - marginX || y < topPad || y >= height - bottomPad) return [0, 0, 0, 0];
+    if (capColor && y < topPad + Math.max(4, Math.floor(height * 0.12))) return capColor;
+    return color;
+  });
+}
+
+/**
+ * A v1 map bundle (kept 100% backward-compatible for all 42 v1/v0.2 tests): `cols` x `rows` floor
+ * cells, ground tiles `floor`, further `layers`, from `tiles` (name -> PNG Buffer, anchored at center).
  */
 export function mapBundle({ name, cols, rows, tiles, floor, layers = [], cells = null, walls = [], doors = [], lights = [] }) {
   const files = {};
@@ -110,6 +139,72 @@ export function mapBundle({ name, cols, rows, tiles, floor, layers = [], cells =
     tiles: defs, cells: cells ?? Array.from({ length: rows }, () => "#".repeat(cols)),
     layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: floor }, ...layers], walls, doors, lights,
   };
+  return zip({ "map.json": JSON.stringify(map), ...files });
+}
+
+/**
+ * Flexible map bundle builder for `version: 2` (and custom/legacy/malformed test bundles).
+ * - `images`: archive-relative PNG path -> Buffer (e.g. `{ "sheets/atlas.png": buf }`)
+ * - `tiles`: logical tile key -> `{ image?, png?, anchor, rect?, flipX?, ... }`; if `png` is
+ *   supplied without `image`, the Buffer is stored at `tiles/<key>.png` automatically.
+ * - `extra`: optional top-level fields merged into `map.json` (useful for malformed or legacy cases).
+ */
+export function v2Bundle({
+  name,
+  cols,
+  rows,
+  version = 2,
+  tileWidth = 128,
+  tileHeight = 64,
+  maxStep,
+  images = {},
+  tiles = {},
+  cells = null,
+  layers = [],
+  walls = [],
+  doors = [],
+  lights = [],
+  features,
+  cellOverrides,
+  links,
+  extra = {},
+}) {
+  const files = { ...images };
+  const defs = {};
+  for (const [key, def] of Object.entries(tiles)) {
+    if (Buffer.isBuffer(def)) {
+      const imgPath = `tiles/${key}.png`;
+      files[imgPath] = def;
+      defs[key] = { image: imgPath, anchor: [tileWidth / 2, tileHeight / 2] };
+      continue;
+    }
+    const { png: pngBuf, ...rest } = def;
+    const entry = { ...rest };
+    if (pngBuf !== undefined) {
+      const imgPath = entry.image ?? `tiles/${key}.png`;
+      files[imgPath] = pngBuf;
+      entry.image = imgPath;
+    }
+    defs[key] = entry;
+  }
+  const map = {
+    format: "foundry-isomap",
+    version,
+    name,
+    grid: { cols, rows },
+    projection: { tileWidth, tileHeight },
+    tiles: defs,
+    cells: cells ?? Array.from({ length: rows }, () => "#".repeat(cols)),
+    layers,
+    walls,
+    doors,
+    lights,
+    ...extra,
+  };
+  if (maxStep !== undefined) map.maxStep = maxStep;
+  if (features !== undefined) map.features = features;
+  if (cellOverrides !== undefined) map.cellOverrides = cellOverrides;
+  if (links !== undefined) map.links = links;
   return zip({ "map.json": JSON.stringify(map), ...files });
 }
 

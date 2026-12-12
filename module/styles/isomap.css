@@ -62,7 +62,8 @@
   user-select: none;
 }
 #isomap-stage > .isomap-token-hud[hidden],
-#isomap-stage > .isomap-template-options[hidden] {
+#isomap-stage > .isomap-template-options[hidden],
+#isomap-stage > .isomap-surface-bar[hidden] {
   display: none;
 }
 .isomap-hud-bar {
@@ -235,6 +236,125 @@
   background: rgb(255 214 120 / 26%);
   border-color: #ffd678;
   color: #ffe8a8;
+}
+
+/* Client-local View surface selector & same-cell link traverse bar (stacked v2 maps). */
+#isomap-stage > .isomap-surface-bar {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgb(11 12 16 / 90%);
+  border: 1px solid rgb(255 255 255 / 18%);
+  color: #f0ede4;
+  font-size: 12px;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 50%);
+  pointer-events: auto;
+  user-select: none;
+}
+.isomap-surface-label {
+  color: #c8c4b8;
+  margin-right: 2px;
+}
+.isomap-surface-btn,
+.isomap-surface-traverse {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  margin: 0;
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 6%);
+  color: #f0ede4;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.isomap-surface-btn:hover,
+.isomap-surface-traverse:hover {
+  background: rgb(255 255 255 / 16%);
+}
+.isomap-surface-btn.active {
+  background: rgb(255 214 120 / 26%);
+  border-color: #ffd678;
+  color: #ffe8a8;
+}
+.isomap-surface-divider {
+  width: 1px;
+  height: 16px;
+  background: rgb(255 255 255 / 20%);
+  margin: 0 2px;
+}
+.isomap-surface-traverse {
+  background: rgb(116 184 255 / 18%);
+  border-color: rgb(116 184 255 / 55%);
+  color: #d6ebff;
+}
+.isomap-surface-traverse:hover {
+  background: rgb(116 184 255 / 30%);
+}
+
+/* Lightweight GM Map Features & Secret Doors dialog. */
+.isomap-features-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 280px;
+}
+.isomap-features-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.isomap-features-section > h3 {
+  margin: 0;
+  font-size: 13px;
+  border-bottom: 1px solid rgb(255 255 255 / 16%);
+  padding-bottom: 4px;
+}
+.isomap-features-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.isomap-feature-row,
+.isomap-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 4%);
+}
+.isomap-feature-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.isomap-feature-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 10%);
+  color: #c8c4b8;
+}
+.isomap-feature-badge.overridden {
+  background: rgb(255 214 120 / 24%);
+  color: #ffe8a8;
+}
+.isomap-feature-reset {
+  align-self: flex-start;
+  margin-top: 4px;
 }
 
 /* Foundry's own canvas stays alive (its Token objects hold the selection) but out of sight. */

@@ -19,6 +19,7 @@ local function View:move_mode(t: state.Token, force_teleport: boolean): integer
   if t.semi_ghost then return model.MOVE_SEMI_GHOST end
   if t.movement_action == "fly" then return model.MOVE_FLY end
   if t.movement_action == "jump" then return model.MOVE_JUMP end
+  if self.map.version >= 2 and t.movement_action == "swim" then return model.MOVE_SWIM end
   return model.MOVE_NORMAL
 end
 
@@ -87,7 +88,7 @@ local function View:format_template_label(kind: string, distance: float, width: 
   return d_text
 end
 
--- Encodes ground waypoint pairs as Scene pixel JSON and asks Foundry for their length.
+-- Encodes ground waypoint pairs as Scene pixel JSON and asks Foundry for their length (v1 2D).
 local function View:measure_points(coords: {float}): float
   const points = strings.writer()
   points:write("[")
@@ -100,99 +101,209 @@ local function View:measure_points(coords: {float}): float
   return bridge.measure_path(points:drain())
 end
 
+-- Encodes v2 3D route triples `[x, y, elevation, ...]` (including waypoint 0) and asks Foundry
+-- V14 `canvas.grid.measurePath` for their 3D grid distance.
+local function View:measure_route_points(coords: {float}, lifts: {float}): float
+  const s = self.snap
+  const tile_h = math.max(self.map.half_h * 2.0, 1.0)
+  const points = strings.writer()
+  points:write("[")
+  const count = #coords // 2
+  for k = 1, count do
+    const px, py = self:scene_point(coords[2 * k - 1], coords[2 * k])
+    const lift = (k <= #lifts) and lifts[k] or 0.0
+    const elev = (lift / tile_h) * s.grid_distance
+    if k > 1 then points:write(",") end
+    points:write(strings.format("%.2f,%.2f,%.4f", px, py, elev))
+  end
+  points:write("]")
+  return bridge.measure_route(points:drain())
+end
+
 -- Asks Foundry to move `t` so that its center is at ground point (gx, gy), facing the move
 -- direction (always persisting `rotation` even when `lock_rotation` is true), adds `moved`
--- (Scene grid units) to its movement tally when positive, and dispatches as a Foundry V14
--- `"blink"` teleport when `teleport` is true.
+-- (Scene grid units) to its movement tally when positive, dispatches as a Foundry V14 `"blink"`
+-- teleport when `teleport` is true, and commits v2 support `dest_band` (`""` on v1).
 local function View:request_move(t: state.Token, gx: float, gy: float, from_x: float, from_y: float, moved: float,
-                                 teleport: boolean)
+                                 teleport: boolean, dest_band: integer)
   const s = self.snap
   const x = s.origin_x + (gx + 0.5 - t.width * 0.5) * s.grid_size
   const y = s.origin_y + (gy + 0.5 - t.height * 0.5) * s.grid_size
   local rotation = -1.0
   if gx ~= from_x or gy ~= from_y then rotation = rotation_of(gx - from_x, gy - from_y) end
-  bridge.move_token(t.id, x, y, rotation, moved, teleport)
+  const surface = (self.map.version >= 2 and dest_band >= 1) and self.map:band_name(dest_band) or ""
+  bridge.move_token(t.id, x, y, rotation, moved, teleport, surface)
 end
 
 -- The length of `self.path` in the Scene's grid units, as Foundry measures it (asked again only
--- when the waypoints or the grid's measures change).
+-- when the waypoints or the grid's measures change). Keeps v1 `measure_path` byte-identical and
+-- uses 3D `measure_route` (including waypoint 0 elevation) on v2.
 local function View:measure()
   if #self.path < 4 then
     self.path_distance = 0.0
     self.path_label = ""
     self.label_key = ""
+    self.measure_gen = self.path_gen
     return
   end
+  const s = self.snap
+  if self.measure_gen == self.path_gen and self.measure_grid_size == s.grid_size
+     and self.measure_grid_dist == s.grid_distance and self.measure_grid_units == s.grid_units
+     and self.measure_origin_x == s.origin_x and self.measure_origin_y == s.origin_y
+     and self.measure_diag_rule == s.diagonal_rule then
+    return
+  end
+  self.measure_gen = self.path_gen
+  self.measure_grid_size = s.grid_size
+  self.measure_grid_dist = s.grid_distance
+  self.measure_grid_units = s.grid_units
+  self.measure_origin_x = s.origin_x
+  self.measure_origin_y = s.origin_y
+  self.measure_diag_rule = s.diagonal_rule
   const points = strings.writer()
   points:write("[")
-  for i = 1, #self.path, 2 do
-    const px, py = self:scene_point(self.path[i], self.path[i + 1])
-    if i > 1 then points:write(",") end
-    points:write(strings.format("%.2f,%.2f", px, py))
+  if self.map.version >= 2 then
+    const tile_h = math.max(self.map.half_h * 2.0, 1.0)
+    const count = #self.path // 2
+    for k = 1, count do
+      const px, py = self:scene_point(self.path[2 * k - 1], self.path[2 * k])
+      const lift = (k <= #self.path_lifts) and self.path_lifts[k] or 0.0
+      const elev = (lift / tile_h) * s.grid_distance
+      if k > 1 then points:write(",") end
+      points:write(strings.format("%.2f,%.2f,%.4f", px, py, elev))
+    end
+  else
+    for i = 1, #self.path, 2 do
+      const px, py = self:scene_point(self.path[i], self.path[i + 1])
+      if i > 1 then points:write(",") end
+      points:write(strings.format("%.2f,%.2f", px, py))
+    end
   end
   points:write("]")
   const waypoints = points:drain()
-  const s = self.snap
-  const key = strings.format("%s|%g|%s|%d", waypoints, s.grid_distance, s.grid_units, s.diagonal_rule)
+  const key = strings.format("%d|%s|%g|%s|%d", self.map.version, waypoints, s.grid_distance, s.grid_units,
+                             s.diagonal_rule)
   if key == self.label_key then return end
   self.label_key = key
-  const length = bridge.measure_path(waypoints)
+  const length = (self.map.version >= 2) and bridge.measure_route(waypoints) or bridge.measure_path(waypoints)
   self.path_distance = length
   self.path_label = format_distance(length, s.grid_units)
 end
 
--- The path token `t` (now at ground (sx, sy)) takes to stand at (ex, ey): `path` and `path_ok`.
--- Shares the exact `model.Map:route_token` movement policy used by stepping and animation.
-local function View:plan(t: state.Token, sx: float, sy: float, ex: float, ey: float, force_teleport: boolean)
+-- Resolves the destination band when targeting picked surface `(pband, phit)` on the active plane.
+-- On v2, a pick miss (`not phit`) NEVER fabricates a support for constrained moves (returns `-1`);
+-- only explicit GM unconstrained moves may target raw unlifted coordinates on a miss.
+local function View:target_band_for(pband: integer, phit: boolean, fallback_band: integer, mode: integer): integer
+  if self.map.version < 2 then return 1 end
+  if phit and pband >= 1 then return pband end
+  if mode == model.MOVE_UNCONSTRAINED then
+    const ep = self:effective_plane()
+    return (ep >= 1) and ep or fallback_band
+  end
+  return -1
+end
+
+-- The path token `t` (standing at `(sx, sy, sband, slift)`) takes to reach `(ex, ey, tband)`:
+-- populates `path`, `path_bands`, `path_lifts`, `path_target_band`, and `path_ok`.
+local function View:plan(t: state.Token, sx: float, sy: float, sband: integer, slift: float, ex: float, ey: float,
+                         tband: integer, force_teleport: boolean)
   const s = self.snap
   const mode = self:move_mode(t, force_teleport)
+  const swimming = t.movement_action == "swim"
   const is_tp = force_teleport or t.is_teleport
-  const key = strings.format("%g,%g,%g,%g,%d,%d,%d,%d,%d,%g,%g", sx, sy, ex, ey, self.map.revision, mode,
-                             is_tp and 1 or 0, s.diagonals and 1 or 0, s.diagonal_rule, t.width, t.height)
+  const key = strings.format("%g,%g,%d,%g,%g,%d,%d,%d,%d,%d,%d,%d,%g,%g", sx, sy, sband, ex, ey, tband,
+                             self.map.revision, mode, swimming and 1 or 0, is_tp and 1 or 0, s.diagonals and 1 or 0,
+                             s.diagonal_rule, t.width, t.height)
   if key == self.plan_key then
-    -- The same path: its length still follows the grid's measures.
+    self.path_offset_lift = self:offset_lift(t)
     self:measure()
     return
   end
   self.plan_key = key
   self.path_teleport = is_tp
+  self.path_offset_lift = self:offset_lift(t)
   const path: {float} = { sx, sy }
+  const bands: {integer} = { sband }
+  const lifts: {float} = { slift }
   local ok = false
-  const route? = self.map:route_token(sx, sy, ex, ey, t.width, t.height, mode)
-  if route ~= nil then
-    ok = true
-    for i = 1, #route do path[2 + i] = route[i] end
-  else
+  local dest_band = (tband >= 1) and tband or sband
+  if self.map.version >= 2 and tband < 0 and mode ~= model.MOVE_UNCONSTRAINED then
     path[3], path[4] = ex, ey
+    bands[2] = dest_band
+    lifts[2] = 0.0
+  else
+    const route? = self.map:route_surface(sx, sy, sband, ex, ey, tband, t.width, t.height, mode, swimming)
+    if route ~= nil then
+      ok = true
+      const npts = #route.xy // 2
+      for k = 1, npts do
+        path[2 + 2 * k - 1] = route.xy[2 * k - 1]
+        path[2 + 2 * k] = route.xy[2 * k]
+        const wb = (k <= #route.bands) and route.bands[k] or dest_band
+        const wl = (k <= #route.lifts) and route.lifts[k] or slift
+        bands[1 + k] = wb
+        lifts[1 + k] = wl
+      end
+      if npts > 0 then dest_band = bands[1 + npts] end
+    else
+      path[3], path[4] = ex, ey
+      const eax, eay, _, _ = model.anchor_of(t.width, t.height, ex, ey)
+      local es: model.Surface? = nil
+      if tband >= 1 then
+        es = self.map:surface_at(eax, eay, tband)
+      elseif self.map.version < 2 then
+        es = self.map:resolve_surface(eax, eay, 0, swimming)
+      end
+      bands[2] = (es ~= nil) and es.band or dest_band
+      lifts[2] = (es ~= nil) and es.lift or slift
+      dest_band = bands[2]
+    end
   end
   self.path = path
+  self.path_bands = bands
+  self.path_lifts = lifts
+  self.path_target_band = dest_band
   self.path_ok = ok
+  self.path_gen = self.path_gen + 1
   self:measure()
 end
 
--- A measurement from cell (cx, cy) to cell (ex, ey), straight.
-local function View:plan_ruler(cx: integer, cy: integer, ex: integer, ey: integer)
+-- A straight ruler measurement from `(cx, cy, sband, slift)` to `(ex, ey, eband, elift)`.
+local function View:plan_ruler(cx: integer, cy: integer, sband: integer, slift: float, ex: integer, ey: integer,
+                               eband: integer, elift: float)
   self.path = { cx * 1.0, cy * 1.0, ex * 1.0, ey * 1.0 }
+  self.path_bands = { sband, eband }
+  self.path_lifts = { slift, elift }
+  self.path_target_band = eband
+  self.path_offset_lift = 0.0
   self.path_ok = true
   self.path_teleport = false
   self.plan_key = ""
+  self.path_gen = self.path_gen + 1
   self:measure()
 end
 
 local function View:clear_path()
   self.path = {}
+  self.path_bands = {}
+  self.path_lifts = {}
+  self.path_target_band = 1
+  self.path_offset_lift = 0.0
   self.path_ok = false
   self.path_teleport = false
   self.path_distance = 0.0
   self.path_label = ""
   self.plan_key = ""
   self.label_key = ""
+  self.path_gen = self.path_gen + 1
+  self.measure_gen = self.path_gen
 end
 
 local function View:clear_template_preview()
   if self.tpl_active or self.tpl_label ~= "" then self.needs_redraw = true end
   self.tpl_active = false
   self.tpl_kind = ""
+  self.tpl_surface = ""
   self.tpl_label = ""
 end
 
@@ -212,11 +323,15 @@ local function View:token_at(cx: float, cy: float): string
   if sc == nil then return "" end
   const px, py = self:iso_point(cx, cy)
   const r = PICK_SLOP / self.zoom
+  const plane = self:effective_plane()
   const drawn = sc.drawn
   for n = #drawn, 1, -1 do
     const k = drawn[n]
     const fg? = self.figures[k]
-    if fg ~= nil and fg.alpha > 0.0 and hits(sc, fg, px, py, r) then return self.figure_ids[k] end
+    if fg ~= nil and fg.alpha > 0.0 and not (self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane))
+       and hits(sc, fg, px, py, r) then
+      return self.figure_ids[k]
+    end
   end
   return ""
 end
@@ -230,25 +345,51 @@ local function pill_at(pills: {PillBox}, cx: float, cy: float): string
   return ""
 end
 
--- The removable spell template under canvas point (mx, my), honoring `MODE_BLANK` and `MODE_SIGHT`
--- visibility boundaries (including zoom-safe inset clipping); "" when none.
+-- The removable spell template under canvas point (mx, my), honoring `MODE_BLANK`, `MODE_SIGHT`
+-- zoom-safe inset clipping, view plane, and upper-deck occlusion; "" when none.
 local function View:template_at(mx: float, my: float): string
   if self.mode == renderer.MODE_BLANK then return "" end
   const pill = pill_at(self.template_pills, mx, my)
   if pill ~= "" then return pill end
-  const gx, gy = self:ground_at(mx, my)
+  const m = self.map
+  const plane = self:effective_plane()
+  const gx, gy, pband, plift, phit = self:pick_at(mx, my)
   const cx, cy = model.cell_of(gx, gy)
-  if self.mode == renderer.MODE_SIGHT then
+  if m.version >= 2 then
+    if not phit or pband < 1 then return "" end
+    const sc? = self.scene
+    if sc ~= nil and self:band_has_visible_upper(pband) then
+      const px, py = self:iso_point(mx, my)
+      if sc:deck_covers(px, py, pband, plane)
+         or self:cell_deck_occluded(sc, cx, cy, pband, plift, plane) then
+        return ""
+      end
+    end
+    if self.mode == renderer.MODE_SIGHT then
+      if not self:knows_cell_on_band(cx, cy, pband) then return "" end
+      const ok, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y =
+        self:sight_cell_quad_for(cx, cy, pband, plift, plane, self:sight_fog_inset())
+      if not ok or not point_in_quad(gx, gy, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y) then return "" end
+    end
+  elseif self.mode == renderer.MODE_SIGHT then
     if not self:knows_cell(cx, cy) then return "" end
-    const ok, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y = self:sight_cell_quad(cx, cy, self:sight_fog_inset())
+    const ok, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y =
+      self:sight_cell_quad_for(cx, cy, 1, 0.0, 0, self:sight_fog_inset())
     if not ok or not point_in_quad(gx, gy, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y) then return "" end
   end
   const templates = self.snap.templates
   for i = #templates, 1, -1 do
     const tpl = templates[i]
-    if tpl.owner and tpl.id ~= ""
-       and template_covers_cell(tpl.kind, tpl.x, tpl.y, tpl.distance, tpl.angle, tpl.width, tpl.rotation, cx, cy) then
-      return tpl.id
+    if tpl.owner and tpl.id ~= "" then
+      local band_ok = true
+      if m.version >= 2 and tpl.surface ~= "" then
+        const tb = m:band_of(tpl.surface)
+        band_ok = tb == pband and (plane == 0 or tb <= plane)
+      end
+      if band_ok and template_covers_cell(tpl.kind, tpl.x, tpl.y, tpl.distance, tpl.angle, tpl.width, tpl.rotation,
+                                          cx, cy) then
+        return tpl.id
+      end
     end
   end
   return ""
@@ -265,13 +406,23 @@ local function View:nudge(dx: integer, dy: integer)
       const a? = self.actors[t.id]
       if a ~= nil then
         const mode = self:move_mode(t, false)
-        if self.map:can_step(a.tx, a.ty, t.width, t.height, dx, dy, mode) then
+        const dest_band = self.map:step_surface(a.tx, a.ty, a.tband, t.width, t.height, dx, dy, mode,
+                                                t.movement_action == "swim")
+        if dest_band ~= 0 then
           const ex, ey = a.tx + dx * 1.0, a.ty + dy * 1.0
-          const dist = self:measure_points({ a.tx, a.ty, ex, ey })
-          self:request_move(t, ex, ey, a.tx, a.ty, dist, t.is_teleport)
+          local dist = 0.0
+          if self.map.version >= 2 then
+            const eax, eay, _, _ = model.anchor_of(t.width, t.height, ex, ey)
+            const es? = self.map:surface_at(eax, eay, dest_band)
+            const elift = (es ~= nil) and es.lift or a.tlift
+            dist = self:measure_route_points({ a.tx, a.ty, ex, ey }, { a.tlift, elift })
+          else
+            dist = self:measure_points({ a.tx, a.ty, ex, ey })
+          end
+          self:request_move(t, ex, ey, a.tx, a.ty, dist, t.is_teleport, dest_band)
         else
           -- Blocked: turn to face the wall (persisting facing even when lockRotation is set).
-          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0), 0.0, false)
+          bridge.move_token(t.id, t.x, t.y, rotation_of(dx * 1.0, dy * 1.0), 0.0, false, "")
         end
       end
     end
@@ -298,13 +449,13 @@ local function View:rotate_step(delta: integer)
       const cur = math.tointeger(math.floor(base_rot / 45.0 + 0.5)) or 0
       const next_step = ((cur + delta) % 8 + 8) % 8
       const r = next_step * 45.0
-      bridge.move_token(t.id, t.x, t.y, r, 0.0, false)
+      bridge.move_token(t.id, t.x, t.y, r, 0.0, false, "")
     end
   end
 end
 
 -- Captures all controlled movable tokens into the cut-for-teleport buffer (does not delete them),
--- remembering each token's original cell position and footprint so relative offsets stay exact.
+-- remembering each token's original cell position, band, and footprint so offsets stay exact.
 local function View:cut_selection()
   const had = #self.cut_tokens > 0
   const cut = self.cut_tokens
@@ -315,7 +466,7 @@ local function View:cut_selection()
     const t = tokens[i]
     const a? = self.actors[t.id]
     if t.controlled and self:may_move(t) and a ~= nil then
-      cut[#cut + 1] = CutItem { id = t.id, x = a.tx, y = a.ty, width = t.width, height = t.height }
+      cut[#cut + 1] = CutItem { id = t.id, x = a.tx, y = a.ty, band = a.tband, width = t.width, height = t.height }
       sum_x = sum_x + a.tx
       sum_y = sum_y + a.ty
     end
@@ -331,9 +482,9 @@ local function View:cut_selection()
   self:notify("info", self:text("Teleport.Cut", json.encode({ ["count"] = #cut } as {string: value})))
 end
 
--- Prevalidates the entire cut formation rigidly via `Map:shift_group` using the recorded cut
--- offsets and teleports it to the cell under the pointer; rejects and clears the whole buffer if
--- any member disappeared, lost move permission, or changed size (never partially pastes).
+-- Prevalidates the entire cut formation rigidly via `Map:shift_group_surface` using the recorded
+-- cut offsets/bands and teleports it to the cell under the pointer; rejects and clears the whole
+-- buffer if any member disappeared, lost move permission, or changed size (never partially pastes).
 local function View:paste_selection()
   const cut = self.cut_tokens
   if #cut == 0 then return end
@@ -345,8 +496,11 @@ local function View:paste_selection()
   const actors: {Actor} = {}
   const xs: {float} = {}
   const ys: {float} = {}
+  const bands: {integer} = {}
   const ws: {float} = {}
   const hs: {float} = {}
+  local same_band = true
+  const first_band = cut[1].band
   for i = 1, #cut do
     const item = cut[i]
     const t? = self:token(item.id)
@@ -358,11 +512,32 @@ local function View:paste_selection()
     end
     movable[i] = t
     actors[i] = a
-    xs[i], ys[i], ws[i], hs[i] = item.x, item.y, item.width, item.height
+    xs[i], ys[i], bands[i], ws[i], hs[i] = item.x, item.y, item.band, item.width, item.height
+    if item.band ~= first_band then same_band = false end
   end
-  const tx, ty = self:ground_at(self.last_x, self.last_y)
-  const ok, dx, dy = self.map:shift_group(xs, ys, ws, hs, self.cut_anchor_x, self.cut_anchor_y, tx, ty,
-                                          self.snap.unconstrained)
+  const tx, ty, pband, _, phit = self:pick_at(self.last_x, self.last_y)
+  local target_band = 1
+  if self.map.version >= 2 then
+    if not phit and not self.snap.unconstrained then
+      self:notify("warn", self:text("Teleport.InvalidPaste"))
+      return
+    end
+    const ep = self:effective_plane()
+    if phit and pband >= 1 then
+      if ep >= 1 then
+        target_band = ep
+      elseif same_band then
+        target_band = pband
+      else
+        target_band = 0
+      end
+    elseif self.snap.unconstrained then
+      target_band = (ep >= 1) and ep or first_band
+    end
+  end
+  const ok, dx, dy, dest_bands = self.map:shift_group_surface(xs, ys, bands, ws, hs, self.cut_anchor_x,
+                                                              self.cut_anchor_y, tx, ty, target_band,
+                                                              self.snap.unconstrained)
   if not ok then
     self:notify("warn", self:text("Teleport.InvalidPaste"))
     return
@@ -374,11 +549,13 @@ local function View:paste_selection()
     const a = actors[i]
     const nx = xs[i] + dx * 1.0
     const ny = ys[i] + dy * 1.0
-    if nx ~= a.tx or ny ~= a.ty then
+    const nb = dest_bands[i]
+    if nx ~= a.tx or ny ~= a.ty or nb ~= a.tband then
       const sx = s.origin_x + (nx + 0.5 - t.width * 0.5) * s.grid_size
       const sy = s.origin_y + (ny + 0.5 - t.height * 0.5) * s.grid_size
+      const surface = (self.map.version >= 2 and nb >= 1) and self.map:band_name(nb) or ""
       -- Preserve each token's existing facing (`rotation = -1.0`), 0 movement tally, teleport = true.
-      bridge.move_token(t.id, sx, sy, -1.0, 0.0, true)
+      bridge.move_token(t.id, sx, sy, -1.0, 0.0, true, surface)
     end
   end
   self:clear_cut()
@@ -391,19 +568,110 @@ local function View:door(id: string): model.Door?
   return nil
 end
 
+-- Whether door `d` is currently active, allowed for this user (non-GM never sees unrevealed
+-- `SECRET` doors), within the visible plane, and visible in `MODE_SIGHT`.
+local function View:door_eligible(d: model.Door): boolean
+  if not d.active then return false end
+  if d.state == model.SECRET and not self.snap.is_gm then return false end
+  if self.mode == renderer.MODE_BLANK then return false end
+  const m = self.map
+  const plane = self:effective_plane()
+  if m.version >= 2 and plane >= 1 and d.band > plane then return false end
+  if self.mode == renderer.MODE_SIGHT then
+    const mx, my = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
+    const global = self.snap.global_light
+    if m.version >= 2 then
+      const nx, ny = geometry.segment_normal_toward(d.ax, d.ay, d.bx, d.by, d.x * 1.0, d.y * 1.0)
+      if not (self.light:sees(m, mx + nx * 0.25, my + ny * 0.25, global)
+              or self.light:sees(m, mx - nx * 0.25, my - ny * 0.25, global)) then
+        return false
+      end
+    else
+      if not (self.light:sees(m, mx + 0.25, my + 0.25, global)
+              or self.light:sees(m, mx - 0.25, my - 0.25, global)) then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+-- Calibrated frontmost eligible door under canvas point `(mx, my)`, or "".
+-- Skips inactive doors and non-GM hidden secret doors BEFORE nearest-door ranking.
+local function View:door_at(mx: float, my: float): string
+  if self.mode == renderer.MODE_BLANK then return "" end
+  const m = self.map
+  if m.version < 2 then
+    for lift = 0, 2 do
+      const dx, dy = self:ground_at(mx, my + lift * 30.0 * self.zoom)
+      const d? = m:door_near(dx, dy, 0.42)
+      if d ~= nil and self:door_eligible(d) then return d.id end
+    end
+    return ""
+  end
+  const px, py = self:iso_point(mx, my)
+  const plane = self:effective_plane()
+  const sc? = self.scene
+  const step = math.max(0.95 * m.half_h, 1.0)
+  local best_id = ""
+  local best_band = -1
+  local best_depth = -1.0e18
+  local best_d2 = 1.0e18
+  for i = 1, #m.doors do
+    const d = m.doors[i]
+    if self:door_eligible(d) then
+      local occluded = false
+      if sc ~= nil and self:band_has_visible_upper(d.band) and sc:deck_covers(px, py, d.band, plane) then
+        occluded = true
+      end
+      if not occluded then
+        const alpha_hit = sc ~= nil and sc:door_hit(d, px, py)
+        const tile = m.tiles[d.piece.tile]
+        const top_h = math.max(m.half_h * 2.0, tile.anchor_y)
+        local h = 0.0
+        local min_d2 = 1.0e18
+        while true do
+          const gx, gy = m:ground(px, py + d.lift + h)
+          const d2 = geometry.point_segment_dist_sq(gx, gy, d.ax, d.ay, d.bx, d.by)
+          if d2 < min_d2 then min_d2 = d2 end
+          if h >= top_h then break end
+          h = h + step
+          if h > top_h then h = top_h end
+        end
+        if alpha_hit or min_d2 <= 0.42 * 0.42 then
+          const depth = d.piece.depth
+          const better = best_id == "" or d.band > best_band
+            or (d.band == best_band and (depth > best_depth + 1.0e-5
+                or (math.abs(depth - best_depth) <= 1.0e-5 and min_d2 < best_d2)))
+          if better then
+            best_id = d.id
+            best_band = d.band
+            best_depth = depth
+            best_d2 = min_d2
+          end
+        end
+      end
+    end
+  end
+  return best_id
+end
+
 local function View:click_door(id: string)
   const d? = self:door(id)
-  if d == nil then return end
-  if d.state == model.LOCKED then
+  if d == nil or not self:door_eligible(d) then return end
+  if d.state == model.SECRET then
+    -- GM-only reveal: `secret -> closed` without opening.
+    if self.snap.is_gm then bridge.set_door(id, model.CLOSED, model.SECRET) end
+  elseif d.state == model.LOCKED then
     if self.snap.is_gm then
-      bridge.set_door(id, model.CLOSED)
+      bridge.set_door(id, model.CLOSED, model.LOCKED)
     else
       self:notify("info", self:text("DoorLocked"))
     end
   elseif d.state == model.CLOSED then
-    bridge.set_door(id, model.OPEN)
+    bridge.set_door(id, model.OPEN, model.CLOSED)
   else
-    bridge.set_door(id, model.CLOSED)
+    bridge.set_door(id, model.CLOSED, model.OPEN)
   end
 end
 
@@ -481,31 +749,45 @@ local function View:right_click(cx: float, cy: float)
   bridge.open_token_hud("")
   if self.hover_door ~= "" then
     const d? = self:door(self.hover_door)
-    if not snap.is_gm then
-      self:notify("info", self:text("DoorGmOnly"))
-    elseif d ~= nil then
-      bridge.set_door(d.id, (d.state == model.LOCKED) and model.CLOSED or model.LOCKED)
+    if d ~= nil and self:door_eligible(d) then
+      if d.state == model.SECRET then return end
+      if not snap.is_gm then
+        self:notify("info", self:text("DoorGmOnly"))
+      else
+        bridge.set_door(d.id, (d.state == model.LOCKED) and model.CLOSED or model.LOCKED, d.state)
+      end
+      return
     end
-    return
   end
-  const gx, gy = self:ground_at(cx, cy)
+  const gx, gy, pband, _, phit = self:pick_at(cx, cy)
   local blocked = 0
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
     const a? = self.actors[t.id]
     if t.controlled and self:may_move(t) and a ~= nil then
       const mode = self:move_mode(t, false)
-      const ex, ey = self.map:destination(t.width, t.height, gx, gy, mode)
-      self:plan(t, a.tx, a.ty, ex, ey, false)
-      if self.path_ok then
-        if ex ~= a.tx or ey ~= a.ty then
-          const n = #self.path
-          local fx, fy = a.tx, a.ty
-          if n >= 4 then fx, fy = self.path[n - 3], self.path[n - 2] end
-          self:request_move(t, ex, ey, fx, fy, self.path_distance, t.is_teleport)
-        end
-      else
+      const dest_b = self:target_band_for(pband, phit, a.tband, mode)
+      if self.map.version >= 2 and dest_b < 0 then
         blocked = blocked + 1
+      else
+        const ex, ey = self.map:destination_surface(t.width, t.height, gx, gy, dest_b, mode)
+        self:plan(t, a.tx, a.ty, a.tband, a.tlift, ex, ey, dest_b, false)
+        if self.path_ok then
+          const final_band = self.path_target_band
+          if ex ~= a.tx or ey ~= a.ty or final_band ~= a.tband then
+            const n = #self.path
+            local fx, fy = a.tx, a.ty
+            for k = n - 3, 1, -2 do
+              if self.path[k] ~= ex or self.path[k + 1] ~= ey then
+                fx, fy = self.path[k], self.path[k + 1]
+                break
+              end
+            end
+            self:request_move(t, ex, ey, fx, fy, self.path_distance, t.is_teleport, final_band)
+          end
+        else
+          blocked = blocked + 1
+        end
       end
     end
   end
@@ -513,13 +795,79 @@ local function View:right_click(cx: float, cy: float)
   if blocked > 0 then self:notify("warn", self:text("NoPath")) end
 end
 
--- Whether the user may see what is at cell (x, y) now or remembers it.
-local function View:knows_cell(x: integer, y: integer): boolean
-  if not self.map:is_floor(x, y) then return false end
+-- Lazily invalidates the flat `cols * rows` seen/remembered cache whenever sight, lights, fog
+-- memory, sight walls, mode, or global light changes (O(1) stamp bump, zero per-frame allocs).
+local function View:ensure_seen_cache()
+  const lrev = self.light.revision
+  const llrev = self.light.light_revision
+  const mrev = self.memory.revision
+  const srev = self.map.sight_revision
+  const mode = self.mode
+  const global = self.snap.global_light
+  const fog = self.snap.fog
+  if self.seen_lrev == lrev and self.seen_llrev == llrev and self.seen_mrev == mrev
+     and self.seen_srev == srev and self.seen_mode == mode and self.seen_global == global
+     and self.seen_fog == fog then
+    return
+  end
+  self.seen_lrev = lrev
+  self.seen_llrev = llrev
+  self.seen_mrev = mrev
+  self.seen_srev = srev
+  self.seen_mode = mode
+  self.seen_global = global
+  self.seen_fog = fog
+  const total = self.map.cols * self.map.rows
+  if #self.seen_cell_stamp < total then
+    for i = #self.seen_cell_stamp + 1, total do
+      self.seen_cell_stamp[i] = 0
+      self.seen_grid[i] = false
+    end
+  end
+  self.seen_stamp = self.seen_stamp + 1
+  self:invalidate_pills()
+end
+
+-- Whether cell `(x, y)` is currently seen or remembered (independent of band floor check),
+-- memoized per `(x, y)` across the frame and across unchanged frames.
+local function View:sees_or_remembers(x: integer, y: integer): boolean
+  const m = self.map
+  if not m:in_bounds(x, y) then return false end
   if self.mode == renderer.MODE_FULL then return true end
   if self.mode == renderer.MODE_BLANK then return false end
-  if self.light:sees(self.map, x * 1.0, y * 1.0, self.snap.global_light) then return true end
-  return self.snap.fog and self.memory:at(x * 1.0, y * 1.0)
+  self:ensure_seen_cache()
+  const idx = y * m.cols + x + 1
+  if self.seen_cell_stamp[idx] == self.seen_stamp then return self.seen_grid[idx] end
+  const seen = self.light:sees(m, x * 1.0, y * 1.0, self.snap.global_light)
+    or (self.snap.fog and self.memory:at(x * 1.0, y * 1.0))
+  self.seen_cell_stamp[idx] = self.seen_stamp
+  self.seen_grid[idx] = seen
+  return seen
+end
+
+-- Whether the user may see what is at cell (x, y) now or remembers it (v1 / band 1 floor check).
+local function View:knows_cell(x: integer, y: integer): boolean
+  if not self.map:is_floor(x, y) then return false end
+  return self:sees_or_remembers(x, y)
+end
+
+-- Whether cell `(x, y)` on v2 `band` (`0` = any active floor band within effective plane) is
+-- present (`#`, `x`, or `~` — excludes `.` void and `_` pit) and seen or remembered.
+local function View:knows_cell_on_band(x: integer, y: integer, band: integer): boolean
+  const m = self.map
+  if m.version < 2 then return self:knows_cell(x, y) end
+  if not self:sees_or_remembers(x, y) then return false end
+  if band >= 1 then
+    const s? = m:surface_at(x, y, band)
+    return s ~= nil and s.terrain ~= model.CELL_VOID and s.terrain ~= model.CELL_PIT
+  end
+  const ep = self:effective_plane()
+  const max_b = (ep >= 1 and ep <= m.band_count) and ep or m.band_count
+  for b = max_b, 1, -1 do
+    const s? = m:surface_at(x, y, b)
+    if s ~= nil and s.terrain ~= model.CELL_VOID and s.terrain ~= model.CELL_PIT then return true end
+  end
+  return false
 end
 
 -- Hover: the cell, the token, the door, and any pill under the pointer (only what the user sees).
@@ -528,7 +876,7 @@ local function View:hover(mx: float, my: float, inside: boolean)
   self.hover_door = ""
   self.hover_tally = ""
   self.hover_template = ""
-  self.hover_x, self.hover_y = -1, -1
+  self.hover_x, self.hover_y, self.hover_lift = -1, -1, 0.0
   if not inside or not self.pointer_inside then return end
   const tool = self.snap.tool
   const tpl_tool = is_template_tool(tool)
@@ -546,28 +894,20 @@ local function View:hover(mx: float, my: float, inside: boolean)
       end
     end
   end
-  const gx, gy = self:ground_at(mx, my)
+  const gx, gy, hband, hlift, hhit = self:pick_at(mx, my)
   const hx, hy = model.cell_of(gx, gy)
-  if self:knows_cell(hx, hy) then self.hover_x, self.hover_y = hx, hy end
+  if self.map.version < 2 then
+    if self:knows_cell(hx, hy) then
+      self.hover_x, self.hover_y, self.hover_lift = hx, hy, self.map:floor_lift(hx, hy)
+    end
+  elseif hhit and hband >= 1 and self:knows_cell_on_band(hx, hy, hband) then
+    self.hover_x, self.hover_y, self.hover_lift = hx, hy, hlift
+  end
   -- With the ruler or template tools, only the cell (plus template delete pill above).
   if tool == "ruler" or tpl_tool then return end
   self.hover_token = self:token_at(mx, my)
   if self.hover_token ~= "" or self.mode == renderer.MODE_BLANK then return end
-  -- A door is pointed at on its threshold or anywhere up its panel; with sightlines, only one a
-  -- viewer sees.
-  for lift = 0, 2 do
-    const dx, dy = self:ground_at(mx, my + lift * 30.0 * self.zoom)
-    const d? = self.map:door_near(dx, dy, 0.42)
-    if d ~= nil then
-      const cx, cy = (d.ax + d.bx) * 0.5, (d.ay + d.by) * 0.5
-      const global = self.snap.global_light
-      if self.mode ~= renderer.MODE_SIGHT or self.light:sees(self.map, cx + 0.25, cy + 0.25, global)
-         or self.light:sees(self.map, cx - 0.25, cy - 0.25, global) then
-        self.hover_door = d.id
-        return
-      end
-    end
-  end
+  self.hover_door = self:door_at(mx, my)
 end
 
 -- Shift or Ctrl with the wheel turns the controlled tokens (15 degrees; 45 with Shift), as on
@@ -584,7 +924,7 @@ local function View:rotate(ui: cui.Context, wheel: float): boolean
       local r = t.rotation + (wheel > 0.0 and -step or step)
       r = math.floor(r / step + 0.5) * step
       r = r - math.floor(r / 360.0) * 360.0
-      bridge.move_token(t.id, t.x, t.y, r, 0.0, false)
+      bridge.move_token(t.id, t.x, t.y, r, 0.0, false, "")
     end
   end
   return any
@@ -597,14 +937,26 @@ local function View:update_template_preview(mx: float, my: float, shift: boolean
     self:clear_template_preview()
     return
   end
-  const raw_ox, raw_oy = self:ground_at(self.press_x, self.press_y)
+  const raw_ox, raw_oy, oband, olift, ohit = self:pick_at(self.press_x, self.press_y)
+  if self.map.version >= 2 and (not ohit or oband < 1) then
+    self:clear_template_preview()
+    return
+  end
   local ox, oy = math.floor(raw_ox + 0.5), math.floor(raw_oy + 0.5)
   if shift then
     ox, oy = math.floor(raw_ox) + 0.5, math.floor(raw_oy) + 0.5
   end
   ox = clamp(ox, -0.5, self.map.cols - 0.5)
   oy = clamp(oy, -0.5, self.map.rows - 0.5)
-  const gx, gy = self:ground_at(mx, my)
+  local tpl_surface = ""
+  local gx, gy = 0.0, 0.0
+  if self.map.version >= 2 then
+    tpl_surface = self.map:band_name(oband)
+    const px, py = self:iso_point(mx, my)
+    gx, gy = self.map:ground(px, py + olift)
+  else
+    gx, gy = self:ground_at(mx, my)
+  end
   const dx, dy = gx - ox, gy - oy
   const raw_dist = math.sqrt(dx * dx + dy * dy)
   const min_dist = (kind == "circle") and 0.5 or 1.0
@@ -621,6 +973,7 @@ local function View:update_template_preview(mx: float, my: float, shift: boolean
   end
   self.tpl_active = true
   self.tpl_kind = kind
+  self.tpl_surface = tpl_surface
   self.tpl_x, self.tpl_y = ox, oy
   self.tpl_distance = dist
   self.tpl_angle = angle
@@ -676,14 +1029,19 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
     self.gesture = PRESSED
     self.button = right_pressed and 2 or 3
     self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
-    self.pan_vx, self.pan_vy = 0.0, 0.0
+    self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
   elseif self.button ~= 1 and self.gesture ~= IDLE then
     if other then
       if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
         self.gesture = PANNING
+        self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
       end
     else
-      if self.gesture == PRESSED and self.button == 2 then self:right_click(mx, my) end
+      if self.gesture == PRESSED and self.button == 2 then
+        self:right_click(mx, my)
+      elseif self.gesture == PANNING then
+        self:decay_pan_release()
+      end
       self.gesture = IDLE
       self.button = 0
     end
@@ -712,13 +1070,16 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
       self.gesture = PRESSED
       self.button = 1
       self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
+      const _, _, pb, pl, ph = self:pick_at(mx, my)
+      self.press_band = (ph and pb >= 1) and pb or 1
+      self.press_lift = ph and pl or 0.0
       self.press_template = (snap.tool == "ruler" or self.mode == renderer.MODE_BLANK) and ""
         or pill_at(self.template_pills, mx, my)
       self.press_tally = (snap.tool == "ruler" or tpl_tool or self.press_template ~= "") and ""
         or pill_at(self.tally_pills, mx, my)
       self.press_token = (snap.tool == "ruler" or tpl_tool or self.press_template ~= "" or self.press_tally ~= "") and ""
         or self:token_at(mx, my)
-      self.pan_vx, self.pan_vy = 0.0, 0.0
+      self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
       if snap.tool == "ruler" then self:clear_path() end
     elseif self.button == 1 and self.gesture ~= IDLE then
       if left then
@@ -736,13 +1097,26 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
     const dx, dy = (mx - self.last_x) / self.zoom, (my - self.last_y) / self.zoom
     self.cam_x, self.cam_y = self.cam_x - dx, self.cam_y - dy
     self.zoom_target = self.zoom
-    if dt > 0.0 then
-      const k = math.min(1.0, dt * 20.0)
-      self.pan_vx = self.pan_vx + (-dx / dt - self.pan_vx) * k
-      self.pan_vy = self.pan_vy + (-dy / dt - self.pan_vy) * k
+    const span = math.max(self.ambient_time - self.pan_time, dt)
+    if span > 0.0 then
+      const k = 1.0 - math.exp(-span * 20.0)
+      self.pan_vx = self.pan_vx + (-dx / span - self.pan_vx) * k
+      self.pan_vy = self.pan_vy + (-dy / span - self.pan_vy) * k
     end
+    self.pan_time = self.ambient_time
   end
   self.last_x, self.last_y = mx, my
+end
+
+-- Decays stale pan velocity over any unclamped hold interval before button release (keeps quick
+-- flicks gliding while preventing phantom inertia launches when no frames ran during a pause).
+local function View:decay_pan_release()
+  const idle = math.max(0.0, self.ambient_time - self.pan_time)
+  if idle > 0.0 then
+    const decay = math.exp(-idle * 20.0)
+    self.pan_vx = self.pan_vx * decay
+    self.pan_vy = self.pan_vy * decay
+  end
 end
 
 -- The left button held at (mx, my): a drag places a template, measures, moves/teleports a token, or pans.
@@ -760,14 +1134,19 @@ local function View:left_drag(ui: cui.Context, mx: float, my: float)
       if not t.controlled then bridge.control_token(t.id, false) end
     else
       self.gesture = PANNING
+      self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
     end
   end
   if self.gesture == MEASURING then
-    const sx, sy = self:ground_at(self.press_x, self.press_y)
+    const sx, sy, sb, sl, sh = self:pick_at(self.press_x, self.press_y)
     const cx, cy = model.cell_of(sx, sy)
-    const gx, gy = self:ground_at(mx, my)
+    const gx, gy, eb, el, eh = self:pick_at(mx, my)
     const ex, ey = model.cell_of(gx, gy)
-    self:plan_ruler(cx, cy, ex, ey)
+    const b0 = sh and sb or self.press_band
+    const l0 = sh and sl or self.press_lift
+    const b1 = eh and eb or b0
+    const l1 = eh and el or l0
+    self:plan_ruler(cx, cy, b0, l0, ex, ey, b1, l1)
   elseif self.gesture == GESTURE_TEMPLATE then
     self:update_template_preview(mx, my, self:shift_down(ui))
   elseif self.gesture == DRAGGING_TOKEN then
@@ -776,9 +1155,16 @@ local function View:left_drag(ui: cui.Context, mx: float, my: float)
     if t ~= nil and a ~= nil then
       const ctrl = self:ctrl_down(ui)
       const mode = self:move_mode(t, ctrl)
-      const gx, gy = self:ground_at(mx, my)
-      const ex, ey = self.map:destination(t.width, t.height, gx, gy, mode)
-      self:plan(t, a.tx, a.ty, ex, ey, ctrl)
+      const gx, gy, pband, _, phit = self:pick_at(mx, my)
+      const dest_b = self:target_band_for(pband, phit, a.tband, mode)
+      local ex, ey = 0.0, 0.0
+      if self.map.version >= 2 and dest_b < 0 then
+        const rcx, rcy = model.cell_of(gx, gy)
+        ex, ey = rcx * 1.0, rcy * 1.0
+      else
+        ex, ey = self.map:destination_surface(t.width, t.height, gx, gy, dest_b, mode)
+      end
+      self:plan(t, a.tx, a.ty, a.tband, a.tlift, ex, ey, dest_b, ctrl)
     end
   end
 end
@@ -788,14 +1174,16 @@ end
 local function View:left_release(ui: cui.Context, mx: float, my: float)
   if self.gesture == PRESSED then
     self:click(ui, mx, my)
+  elseif self.gesture == PANNING then
+    self:decay_pan_release()
   elseif self.gesture == GESTURE_TEMPLATE then
     self:update_template_preview(mx, my, self:release_shift_down(ui))
     if self.tpl_active and self.mode ~= renderer.MODE_BLANK then
-      const payload = json.encode({
+      const fields: {string: value} = {
         ["kind"] = self.tpl_kind, ["x"] = self.tpl_x, ["y"] = self.tpl_y, ["distance"] = self.tpl_distance,
-        ["angle"] = self.tpl_angle, ["width"] = self.tpl_width, ["rotation"] = self.tpl_rotation,
-      } as {string: value})
-      bridge.add_template(payload)
+        ["angle"] = self.tpl_angle, ["width"] = self.tpl_width, ["rotation"] = self.tpl_rotation }
+      if self.map.version >= 2 and self.tpl_surface ~= "" then fields["surface"] = self.tpl_surface end
+      bridge.add_template(json.encode(fields))
     end
     self:clear_template_preview()
   elseif self.gesture == DRAGGING_TOKEN then
@@ -804,19 +1192,32 @@ local function View:left_release(ui: cui.Context, mx: float, my: float)
     if t ~= nil and a ~= nil and self:may_move(t) and self.snap.tool == "select" then
       const ctrl = self:release_ctrl_down(ui)
       const mode = self:move_mode(t, ctrl)
-      const gx, gy = self:ground_at(mx, my)
-      const ex, ey = self.map:destination(t.width, t.height, gx, gy, mode)
-      self:plan(t, a.tx, a.ty, ex, ey, ctrl)
+      const gx, gy, pband, _, phit = self:pick_at(mx, my)
+      const dest_b = self:target_band_for(pband, phit, a.tband, mode)
+      local ex, ey = 0.0, 0.0
+      if self.map.version >= 2 and dest_b < 0 then
+        const rcx, rcy = model.cell_of(gx, gy)
+        ex, ey = rcx * 1.0, rcy * 1.0
+      else
+        ex, ey = self.map:destination_surface(t.width, t.height, gx, gy, dest_b, mode)
+      end
+      self:plan(t, a.tx, a.ty, a.tband, a.tlift, ex, ey, dest_b, ctrl)
       const n = #self.path
       if self.path_ok and n >= 4 then
         const is_tp = ctrl or t.is_teleport
-        local fx, fy = a.tx, a.ty
-        if n >= 6 then fx, fy = self.path[n - 3], self.path[n - 2] end
+        const final_band = self.path_target_band
         const px, py = self.path[n - 1], self.path[n]
+        local fx, fy = a.tx, a.ty
+        for k = n - 3, 1, -2 do
+          if self.path[k] ~= px or self.path[k + 1] ~= py then
+            fx, fy = self.path[k], self.path[k + 1]
+            break
+          end
+        end
         -- PO #4: Ctrl+Left-Drag reposition adds 0 to movement tally; HUD blink mode counts distance.
         local dist = 0.0
-        if not ctrl and (px ~= a.tx or py ~= a.ty) then dist = self.path_distance end
-        self:request_move(t, px, py, fx, fy, dist, is_tp)
+        if not ctrl and (px ~= a.tx or py ~= a.ty or final_band ~= a.tband) then dist = self.path_distance end
+        self:request_move(t, px, py, fx, fy, dist, is_tp, final_band)
       end
     end
     self:clear_path()

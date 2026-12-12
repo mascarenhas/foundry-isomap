@@ -20,9 +20,11 @@
 -- chunk (or with invalid core fields) falls back to a single frame standing on its bottom center.
 -- Malformed optional animation entries are skipped without breaking `idle`/`run`.
 -- @module isomap.sheet
+local async = import "async"
 local iteration = import "iteration"
 local math = import "math"
 local strings = import "string"
+local timer = import "timer"
 local atlas = import "isomap.atlas"
 local jsonutil = import "isomap.jsonutil"
 local png = import "isomap.png"
@@ -39,7 +41,11 @@ record Anim
 end
 
 record Sheet
-  const image: png.Image
+  --- Original source PNG dimensions (pixels).
+  const orig_w: integer
+  const orig_h: integer
+  --- Raw `isomap` PNG `tEXt` chunk string (`""` when absent).
+  const meta_text: string
   const frame_w: integer
   const frame_h: integer
   const anchor_x: float
@@ -55,6 +61,8 @@ record Sheet
   rescaled: boolean
   --- Whether `pack` had to clamp or ignore `tile_size` due to preflight limits.
   clamped: boolean
+  -- Optional source PNG (present for `Sheet(image)`, `nil` for `Sheet.from_meta` / warm cache hits).
+  local const image: png.Image?
   -- The row of each facing (1 .. 8).
   local const rows: {integer}
   -- Named animations; always contains `"idle"` and `"run"`.
@@ -74,14 +82,15 @@ catch
   return nil
 end
 
-local function single(image: png.Image): Sheet
+local function single(width: integer, height: integer, meta_text: string, image: png.Image?): Sheet
   const idle = Anim { start = 0, count = 1, fps = 1.0, loop = true }
   const anims: {string: Anim} = { ["idle"] = idle, ["run"] = idle }
   return {
-    image = image, frame_w = image.width, frame_h = image.height,
-    anchor_x = image.width * 0.5, anchor_y = image.height * 1.0,
+    orig_w = width, orig_h = height, meta_text = meta_text,
+    frame_w = width, frame_h = height,
+    anchor_x = width * 0.5, anchor_y = height * 1.0,
     columns = 1, lines = 1, tile_size = 0.0, effective_scale = 1.0, rescaled = false, clamped = false,
-    rows = { 0, 0, 0, 0, 0, 0, 0, 0 }, anims = anims,
+    image = image, rows = { 0, 0, 0, 0, 0, 0, 0, 0 }, anims = anims,
   }
 end
 
@@ -164,16 +173,18 @@ local function parse_tile_size(doc: {string: value}): float
   return ts
 end
 
---- Reads the layout of `image`. Never raises: a chunk it cannot use makes a single frame.
-function Sheet.new(image: png.Image): Sheet
-  const meta? = image.text["isomap"]
-  if meta == nil then return single(image) end
-  const doc? = decode_meta(meta)
-  if doc == nil then return single(image) end
+local function build_sheet(width: integer, height: integer, text: string?, image: png.Image?): Sheet
+  if width < 1 or height < 1 then
+    raise "isomap.sheet: invalid sheet dimensions " .. width .. " x " .. height
+  end
+  const raw_meta = text or ""
+  if #raw_meta == 0 then return single(width, height, raw_meta, image) end
+  const doc? = decode_meta(raw_meta)
+  if doc == nil then return single(width, height, raw_meta, image) end
   const frame = jsonutil.list_or_empty(doc["frame"])
   const fw, fh = jsonutil.whole_or(frame[1], 0), jsonutil.whole_or(frame[2], 0)
-  if #frame ~= 2 or fw < 1 or fh < 1 or fw > image.width or fh > image.height then return single(image) end
-  const columns, lines = image.width // fw, image.height // fh
+  if #frame ~= 2 or fw < 1 or fh < 1 or fw > width or fh > height then return single(width, height, raw_meta, image) end
+  const columns, lines = width // fw, height // fh
   const anchor = jsonutil.list_or_empty(doc["anchor"])
   local ax, ay = jsonutil.number_or(anchor[1], fw * 0.5), jsonutil.number_or(anchor[2], fh * 1.0)
   if not is_finite(ax) then ax = fw * 0.5 end
@@ -186,13 +197,13 @@ function Sheet.new(image: png.Image): Sheet
   local idle = Anim { start = 0, count = 1, fps = 6.0, loop = true }
   if animations["idle"] ~= nil then
     const parsed? = parse_anim(animations["idle"], columns, 6.0, true, true)
-    if parsed == nil then return single(image) end
+    if parsed == nil then return single(width, height, raw_meta, image) end
     idle = parsed
   end
   local run = idle
   if animations["run"] ~= nil then
     const parsed? = parse_anim(animations["run"], columns, 12.0, true, true)
-    if parsed == nil then return single(image) end
+    if parsed == nil then return single(width, height, raw_meta, image) end
     run = parsed
   end
 
@@ -208,16 +219,29 @@ function Sheet.new(image: png.Image): Sheet
 
   const tile_size = parse_tile_size(doc)
   return {
-    image = image, frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay,
+    orig_w = width, orig_h = height, meta_text = raw_meta,
+    frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay,
     columns = columns, lines = lines, tile_size = tile_size,
     effective_scale = 1.0, rescaled = false, clamped = false,
-    rows = rows, anims = anims,
+    image = image, rows = rows, anims = anims,
   }
 end
 
--- Extracts frame `(col, row)` (0-based) as a standalone `png.Image`.
-local function Sheet:slice_frame(col: integer, row: integer): png.Image
-  const im = self.image
+--- Builds a runtime `Sheet` metadata/animation descriptor from source dimensions and optional raw
+-- `isomap` `tEXt` chunk without retaining or constructing a `png.Image` (used on warm cache hits
+-- and memory-lean cold decodes). Raises only on non-positive dimensions; invalid chunks fall back
+-- to a single frame identically to `Sheet(image)`.
+function Sheet.from_meta(width: integer, height: integer, text: string?): Sheet
+  return build_sheet(width, height, text, nil)
+end
+
+--- Reads the layout of `image`. Never raises on valid images: an unusable chunk makes a single frame.
+function Sheet.new(image: png.Image): Sheet
+  return build_sheet(image.width, image.height, image.text["isomap"], image)
+end
+
+-- Extracts frame `(col, row)` (0-based) from `im` as a standalone `png.Image`.
+local function Sheet:slice_frame_of(im: png.Image, col: integer, row: integer): png.Image
   const fw, fh = self.frame_w, self.frame_h
   if col == 0 and row == 0 and im.width == fw and im.height == fh then
     return png.Image { width = fw, height = fh, pixels = im.pixels, text = {} }
@@ -230,29 +254,49 @@ local function Sheet:slice_frame(col: integer, row: integer): png.Image
   return png.Image { width = fw, height = fh, pixels = w:drain(), text = {} }
 end
 
---- Every frame of the grid as its own image, row by row (frame `(column, row)` is number
--- `row * columns + column + 1`), each with the sheet's anchor (`x`, `y` pairs in `anchors`).
-function Sheet:frames(anchors: {float}): {png.Image}
+local function Sheet:frames_of(im: png.Image, anchors: {float}, budget: integer): {png.Image}
+  if im.width ~= self.orig_w or im.height ~= self.orig_h then
+    raise "isomap.sheet: source image size mismatch"
+  end
   const total = self.columns * self.lines
   if total > resample.MAX_FRAMES then
     raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. resample.MAX_FRAMES
   end
   const out: {png.Image} = {}
+  local ly = (budget > 0) and timer.monotonic_ns() or 0
   for row = 0, self.lines - 1 do
     for col = 0, self.columns - 1 do
       const n = #out + 1
-      out[n] = self:slice_frame(col, row)
+      out[n] = self:slice_frame_of(im, col, row)
       anchors[2 * n - 1], anchors[2 * n] = self.anchor_x, self.anchor_y
+      if budget > 0 and n < total then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
+      end
     end
   end
   return out
 end
 
---- Preflights, then slices/resamples (streaming one frame at a time when rescaling) and packs all
--- frames into an `atlas.Layout` fitting within `limit`. Rejects demonstrably un-packable layouts
--- (including frame counts above `resample.MAX_FRAMES`) before slicing any frames, while preserving
--- legitimate downscales whose target fits even if unscaled source dimensions do not.
-function Sheet:pack(target_tile_w: float, limit: integer): atlas.Layout
+--- Every frame of the grid as its own image, row by row (frame `(column, row)` is number
+-- `row * columns + column + 1`), each with the sheet's anchor (`x`, `y` pairs in `anchors`).
+function Sheet:frames(anchors: {float}): {png.Image}
+  const im? = self.image
+  if im == nil then raise "isomap.sheet: frames() requires a Sheet constructed with an image" end
+  return self:frames_of(im, anchors, 0)
+end
+
+--- Preflights, slices/resamples (streaming one frame at a time when rescaling), and packs all
+-- frames of `image` into an `atlas.Layout` fitting within `limit`. Optional `yield_ns` (`> 0`)
+-- yields cooperatively between frames and resample stripes (default `0` = never yield).
+function Sheet:pack_image(image: png.Image, target_tile_w: float, limit: integer, yield_ns: integer?): atlas.Layout
+  if image.width ~= self.orig_w or image.height ~= self.orig_h then
+    raise "isomap.sheet: source image size mismatch"
+  end
+  const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
   const total = self.columns * self.lines
   self.effective_scale = 1.0
   self.rescaled = false
@@ -273,17 +317,25 @@ function Sheet:pack(target_tile_w: float, limit: integer): atlas.Layout
         const anchors: {float} = {}
         const ax = self.anchor_x * (nw / (self.frame_w * 1.0))
         const ay = self.anchor_y * (nh / (self.frame_h * 1.0))
+        local ly = (budget > 0) and timer.monotonic_ns() or 0
         for row = 0, self.lines - 1 do
           for col = 0, self.columns - 1 do
             const n = #frames + 1
-            frames[n] = plan:resize(self:slice_frame(col, row))
+            frames[n] = plan:resize(self:slice_frame_of(image, col, row), budget)
             anchors[2 * n - 1], anchors[2 * n] = ax, ay
+            if budget > 0 and n < total then
+              const now = timer.monotonic_ns()
+              if now - ly >= budget then
+                async.yield()
+                ly = timer.monotonic_ns()
+              end
+            end
           end
         end
         return atlas.pack(frames, anchors, limit)
       end
       const anchors: {float} = {}
-      const frames = self:frames(anchors)
+      const frames = self:frames_of(image, anchors, budget)
       return atlas.pack(frames, anchors, limit)
     end
     self.clamped = true
@@ -293,8 +345,84 @@ function Sheet:pack(target_tile_w: float, limit: integer): atlas.Layout
           .. " do not fit in a " .. limit .. " x " .. limit .. " atlas"
   end
   const anchors: {float} = {}
-  const frames = self:frames(anchors)
+  const frames = self:frames_of(image, anchors, budget)
   return atlas.pack(frames, anchors, limit)
+end
+
+--- Preflights, slices/resamples, and packs all frames of `self.image` into an `atlas.Layout`.
+function Sheet:pack(target_tile_w: float, limit: integer, yield_ns: integer?): atlas.Layout
+  const im? = self.image
+  if im == nil then raise "isomap.sheet: pack() requires a Sheet constructed with an image" end
+  return self:pack_image(im, target_tile_w, limit, yield_ns)
+end
+
+--- Cold-path helper: decodes `raw_png`, builds a source-free runtime `Sheet` (never retaining the
+-- full uncompressed source PNG after packing), and packs it into an `atlas.Layout`.
+function decode_pack(raw_png: string, target_tile_w: float, limit: integer, yield_ns: integer?): (Sheet, atlas.Layout)
+  const im = png.decode(raw_png, yield_ns)
+  const s = Sheet.from_meta(im.width, im.height, im.text["isomap"])
+  const layout = s:pack_image(im, target_tile_w, limit, yield_ns)
+  return s, layout
+end
+
+--- Warm-cache validator/constructor: builds a source-free `Sheet` from cached metadata and verifies
+-- exact consistency of `columns * lines`, frame dimensions, anchors, `tile_size` rescaling/clamping
+-- flags, and GPU `limit` against `layout`. Returns `nil` on any discrepancy.
+function restore_cached(orig_w: integer, orig_h: integer, text: string?, effective_scale: float,
+                        rescaled: boolean, clamped: boolean, layout: atlas.Layout,
+                        target_tile_w: float, limit: integer): Sheet?
+  if orig_w < 1 or orig_h < 1 or orig_w > png.MAX_SIDE or orig_h > png.MAX_SIDE then return nil end
+  if orig_w * orig_h > png.MAX_PIXELS then return nil end
+  if not is_finite(effective_scale) or effective_scale <= 0.0
+     or effective_scale > resample.MAX_EFFECTIVE_SCALE then
+    return nil
+  end
+  if layout.level_count ~= atlas.MIN_LEVELS or layout.width > limit or layout.height > limit then return nil end
+  const s = Sheet.from_meta(orig_w, orig_h, text)
+  const total = s.columns * s.lines
+  if total < 1 or total > resample.MAX_FRAMES or layout:slot_count() ~= total then return nil end
+
+  local exp_fw = s.frame_w
+  local exp_fh = s.frame_h
+  local exp_ax = s.anchor_x
+  local exp_ay = s.anchor_y
+  local exp_eff = 1.0
+  local exp_rescaled = false
+  local exp_clamped = false
+
+  if s.tile_size > 0.0 then
+    const nw, nh, eff, ok = resample.plan_scale(s.frame_w, s.frame_h, total, s.tile_size, target_tile_w, limit)
+    if ok then
+      exp_eff = eff
+      exp_rescaled = true
+      exp_clamped = math.abs(eff - 1.0) > 1.0e-4
+      if nw ~= s.frame_w or nh ~= s.frame_h then
+        exp_fw = nw
+        exp_fh = nh
+        exp_ax = s.anchor_x * (nw / (s.frame_w * 1.0))
+        exp_ay = s.anchor_y * (nh / (s.frame_h * 1.0))
+      end
+    else
+      exp_clamped = true
+      if not resample.fits_pack(s.frame_w, s.frame_h, total, limit) then return nil end
+    end
+  else
+    if not resample.fits_pack(s.frame_w, s.frame_h, total, limit) then return nil end
+  end
+
+  if rescaled ~= exp_rescaled or clamped ~= exp_clamped then return nil end
+  if math.abs(effective_scale - exp_eff) > 1.0e-9 then return nil end
+
+  for i = 1, total do
+    const _, _, sw, sh, sax, say, _ = layout:slot_at(i)
+    if sw ~= exp_fw or sh ~= exp_fh then return nil end
+    if math.abs(sax - exp_ax) > 1.0e-6 or math.abs(say - exp_ay) > 1.0e-6 then return nil end
+  end
+
+  s.effective_scale = effective_scale
+  s.rescaled = rescaled
+  s.clamped = clamped
+  return s
 end
 
 --- Draw-time scale multiplier per grid space (multiply by `max(token.width, token.height)`).

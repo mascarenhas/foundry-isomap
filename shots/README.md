@@ -1,9 +1,10 @@
 # Visual Gallery
 
-All 66 screenshots captured by the end-to-end suite (`node tests/run.mjs`) against Foundry VTT
-V14 in headless Chrome with hardware WebGL2, rendering `modules/foundry-isomap/maps/arcane-library.zip`
-and `modules/foundry-isomap/tokens/kenney-adventurer.png`. Each full, unfiltered test run refreshes
-every image.
+All 70 screenshots captured by the end-to-end suite (`node tests/run.mjs`) against Foundry VTT
+V14 in headless Chrome (hardware WebGL2 by default, plus dedicated SwiftShader software-WebGL2
+and no-WebGL2 cases), rendering `modules/foundry-isomap/maps/arcane-library.zip`,
+`modules/foundry-isomap/tokens/kenney-adventurer.png`, and synthetic `version: 1` and `version: 2`
+test bundles. Each full, unfiltered test run refreshes every image.
 Sample art is from [Kenney](https://www.kenney.nl) (CC0 1.0).
 
 ## 1. WebGL2 renderer lifecycle and acceleration notices
@@ -337,3 +338,37 @@ cell-by-cell to known (seen or explored) cells with inward screen margins so zer
 into unseen fog.
 
 ![Green circular spell templates clipped strictly to seen corridor cells at a closed door](35-templates-fog-clipped.png)
+
+## 18. Multi-elevation stacked surfaces (`version: 2`)
+
+A `version: 2` stacked dungeon showing a `+1.5`-cell `passUnder` catwalk suspended over a `-1.5`-cell
+sunken blue lake, with the Hero standing on the catwalk above the Goblin on the base surface,
+signed-elevation stairs/dais/cistern, and the client-local **Surface** selector bar.
+
+![Multi-elevation v2 stacked catwalk over sunken lake with Hero above Goblin and Surface selector](37-stacked-dungeon.png)
+
+## 19. Emissive, unlit, and premultiplied additive materials (`version: 2`)
+
+Zoomed Gamemaster view of a dark room under Token Vision with zero local lights: an ordinary
+beacon stays dark beside `emissive: 0.5` and `unlit: true` beacons and premultiplied
+`blend: "additive"` white and green energy strips (the GM retains faint ghost illumination
+outside the room, while the separate player sight test verifies byte-black occlusion behind the
+sight wall).
+
+![Dark room comparing ordinary, emissive, unlit beacons and additive energy strips under Token Vision](39-bevel-emissive.png)
+
+## 20. Secret doors and GM Map Features (`version: 2`)
+
+The Gamemaster's **Map Features & Secret Doors** dialog toggling `bridgeSwitch` active—extending
+the green retractable bridge over the pit at `(11, 6)` so the Hero stands on it, swapping the
+console sprite, activating the feature-gated door, and managing the revealed secret door.
+
+![GM Map Features and Secret Doors dialog open with active retractable bridge and revealed secret door](40-secret-features.png)
+
+## 21. Large-map stress and adaptive lighting (`76 × 54`, `version: 2`)
+
+A `76 × 54` `version: 2` multi-room dungeon with 448 walls, 12 doors, and 40 dynamic lights
+rendered at the default **Medium** Graphics quality preset (12 soft-shadow samples per light,
+16 texels per cell, and 5-level map mipmaps).
+
+![76 by 54 version 2 dungeon with 448 walls, 12 doors, and 40 dynamic lights](43-stress-76x54.png)

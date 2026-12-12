@@ -4,6 +4,8 @@
 -- spritesheets keep their frame layout.
 -- @module isomap.png
 foreign import "string.h"
+local async = import "async"
+local timer = import "timer"
 local inflate = import "isomap.inflate"
 
 --- The largest image: a side of 8192 pixels, and 16,777,216 pixels in all (64 MiB of RGBA).
@@ -44,12 +46,11 @@ local function paeth(a: integer, b: integer, c: integer): integer
   return c
 end
 
--- Undoes the scanline filters in place: `raw` holds `height` rows of 1 filter byte + `stride`.
--- (Through a plain pointer: the bounds are those of `raw`, checked by the caller's sizes.)
-local function unfilter(raw: inflate.Bytes, height: integer, stride: integer, bpp: integer)
-  if #raw < height * (stride + 1) then fail("the image data is too short") end
+-- Undoes scanline filters for rows `y0 .. y1` in place. Kept separate from `unfilter` so zero raw
+-- `foreign *` pointers are live across any cooperative `async.yield()`.
+local function unfilter_rows(raw: inflate.Bytes, y0: integer, y1: integer, stride: integer, bpp: integer)
   const r: foreign *unsigned char = raw
-  for y = 0, height - 1 do
+  for y = y0, y1 do
     const row = y * (stride + 1) + 1
     const up = row - (stride + 1)
     const kind = r[row - 1] as integer
@@ -86,6 +87,41 @@ local function unfilter(raw: inflate.Bytes, height: integer, stride: integer, bp
   end
 end
 
+local function row_step_for(row_bytes: integer): integer
+  if row_bytes <= 0 then return 64 end
+  const s = 65536 // row_bytes
+  if s < 1 then return 1 end
+  if s > 64 then return 64 end
+  return s
+end
+
+-- Undoes the scanline filters in place: `raw` holds `height` rows of 1 filter byte + `stride`.
+local function unfilter(raw: inflate.Bytes, height: integer, stride: integer, bpp: integer,
+                        budget: integer, last_yield_ns: integer): integer
+  if #raw < height * (stride + 1) then fail("the image data is too short") end
+  if budget <= 0 then
+    unfilter_rows(raw, 0, height - 1, stride, bpp)
+    return last_yield_ns
+  end
+  const step = row_step_for(stride + 1)
+  local ly = last_yield_ns
+  local y = 0
+  while y < height do
+    local y1 = y + step - 1
+    if y1 >= height then y1 = height - 1 end
+    unfilter_rows(raw, y, y1, stride, bpp)
+    y = y1 + 1
+    if y < height then
+      const now = timer.monotonic_ns()
+      if now - ly >= budget then
+        async.yield()
+        ly = timer.monotonic_ns()
+      end
+    end
+  end
+  return ly
+end
+
 -- Writes premultiplied (r, g, b, a) at byte `o` of `out`.
 local function put(out: inflate.Bytes, o: integer, r: integer, g: integer, b: integer, a: integer)
   if a < 255 then
@@ -101,12 +137,15 @@ local function put(out: inflate.Bytes, o: integer, r: integer, g: integer, b: in
 end
 
 -- The unfiltered scanlines to premultiplied RGBA. `pal` and `alpha` are the offsets in `d` of
--- the palette and of the `tRNS` body (-1: none).
+-- the palette and of the `tRNS` body (-1: none). Uses only managed `inflate.Bytes` (zero raw
+-- pointers) so optional scanline-stripe yields are safe.
 local function convert(d: inflate.Bytes, width: integer, height: integer, color: integer, pal: integer,
                        pal_size: integer, alpha: integer, alpha_size: integer, raw: inflate.Bytes,
-                       channels: integer): inflate.Bytes
+                       channels: integer, budget: integer, last_yield_ns: integer): inflate.Bytes
   const stride = width * channels
   const out = inflate.bytes(width * height * 4)
+  const step = row_step_for(width * 4)
+  local ly = last_yield_ns
   local o = 0
   if color == 6 then
     for y = 0, height - 1 do
@@ -115,6 +154,13 @@ local function convert(d: inflate.Bytes, width: integer, height: integer, color:
         put(out, o, raw[i] as integer, raw[i + 1] as integer, raw[i + 2] as integer, raw[i + 3] as integer)
         i = i + 4
         o = o + 4
+      end
+      if budget > 0 and (y + 1) % step == 0 and y + 1 < height then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
       end
     end
   elseif color == 3 then
@@ -131,6 +177,13 @@ local function convert(d: inflate.Bytes, width: integer, height: integer, color:
         i = i + 1
         o = o + 4
       end
+      if budget > 0 and (y + 1) % step == 0 and y + 1 < height then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
+      end
     end
   elseif color == 2 then
     -- A 16-bit key per channel; at 8 bits only keys up to 255 can match.
@@ -146,6 +199,13 @@ local function convert(d: inflate.Bytes, width: integer, height: integer, color:
         i = i + 3
         o = o + 4
       end
+      if budget > 0 and (y + 1) % step == 0 and y + 1 < height then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
+      end
     end
   elseif color == 4 then
     for y = 0, height - 1 do
@@ -155,6 +215,13 @@ local function convert(d: inflate.Bytes, width: integer, height: integer, color:
         put(out, o, v, v, v, raw[i + 1] as integer)
         i = i + 2
         o = o + 4
+      end
+      if budget > 0 and (y + 1) % step == 0 and y + 1 < height then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
       end
     end
   else
@@ -170,9 +237,30 @@ local function convert(d: inflate.Bytes, width: integer, height: integer, color:
         i = i + 1
         o = o + 4
       end
+      if budget > 0 and (y + 1) % step == 0 and y + 1 < height then
+        const now = timer.monotonic_ns()
+        if now - ly >= budget then
+          async.yield()
+          ly = timer.monotonic_ns()
+        end
+      end
     end
   end
   return out
+end
+
+local function join_idat(d: inflate.Bytes, idat: {integer}, packed_size: integer): inflate.Bytes
+  const z = inflate.bytes(packed_size)
+  const dst: foreign *unsigned char = z
+  const src: foreign *unsigned char = d
+  local w = 0
+  for k = 1, #idat, 2 do
+    const from: integer = idat[k]
+    const len: integer = idat[k + 1]
+    if len > 0 then ffi.memcpy(dst + w, src + from, len as foreign size_t) end
+    w = w + len
+  end
+  return z
 end
 
 -- The channels per pixel of PNG color type `color`.
@@ -186,9 +274,10 @@ local function channels_of(color: integer): integer
 end
 
 --- Decodes the PNG file in `data[offset .. offset + length - 1]`, reading the image data in place
--- when it is one `IDAT` chunk (as most encoders write it). Raises `isomap.png: ...` on files it
--- cannot read.
-function decode_bytes(d: inflate.Bytes, offset: integer, length: integer): Image
+-- when it is one `IDAT` chunk (as most encoders write it). When `yield_ns` is positive,
+-- cooperatively yields during inflate, scanline unfiltering, and premultiplication (default `0` =
+-- never yield). Raises `isomap.png: ...` on files it cannot read.
+function decode_bytes(d: inflate.Bytes, offset: integer, length: integer, yield_ns: integer?): Image
   if offset < 0 or length < 0 or offset + length > #d then fail("byte range outside the buffer") end
   const n = offset + length
   if length < 33 or inflate.text_of(d, offset, 8) ~= "\x89PNG\r\n\x1a\n" then fail("not a PNG file") end
@@ -253,29 +342,23 @@ function decode_bytes(d: inflate.Bytes, offset: integer, length: integer): Image
   local z = d
   local zat = idat[1]
   if #idat > 2 then
-    z = inflate.bytes(packed_size)
+    z = join_idat(d, idat, packed_size)
     zat = 0
-    const dst: foreign *unsigned char = z
-    const src: foreign *unsigned char = d
-    local w = 0
-    for k = 1, #idat, 2 do
-      const from: integer = idat[k]
-      const len: integer = idat[k + 1]
-      if len > 0 then ffi.memcpy(dst + w, src + from, len as foreign size_t) end
-      w = w + len
-    end
   end
   -- 2 header bytes, DEFLATE data, 4 checksum bytes.
   const cmf, flg = z[zat] as integer, z[zat + 1] as integer
   if cmf & 0x0F ~= 8 or cmf >> 4 > 7 or (cmf * 256 + flg) % 31 ~= 0 then fail("the image data is not a zlib stream") end
   if flg & 0x20 ~= 0 then fail("the image data uses a preset dictionary") end
-  const raw = inflate.inflate(z, zat + 2, packed_size - 6, height * (stride + 1))
-  unfilter(raw, height, stride, channels)
-  const out = convert(d, width, height, color, palette, palette_size, alpha, alpha_size, raw, channels)
+  const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
+  const raw = inflate.inflate(z, zat + 2, packed_size - 6, height * (stride + 1), budget)
+  local ly = (budget > 0) and timer.monotonic_ns() or 0
+  ly = unfilter(raw, height, stride, channels, budget, ly)
+  const out = convert(d, width, height, color, palette, palette_size, alpha, alpha_size, raw, channels, budget, ly)
   return Image { width = width, height = height, pixels = inflate.text_of(out, 0, width * height * 4), text = text }
 end
 
---- Decodes the PNG file in `data`. Raises `isomap.png: ...` on files it cannot read.
-function decode(data: string): Image
-  return decode_bytes(inflate.bytes_of(data), 0, #data)
+--- Decodes the PNG file in `data`. Optional `yield_ns` enables cooperative yielding when `> 0`.
+-- Raises `isomap.png: ...` on files it cannot read.
+function decode(data: string, yield_ns: integer?): Image
+  return decode_bytes(inflate.bytes_of(data), 0, #data, yield_ns)
 end

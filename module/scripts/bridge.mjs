@@ -3,23 +3,29 @@
 // documents or goes through their own APIs (Token#control, TokenDocument#move, TokenDocument#update,
 // sheets, BaseGrid#measurePath, FogExploration, CONFIG.queries), and each change reaches the
 // renderer back as an event.
-import { MODULE_ID, bundlePath } from "./scene.mjs";
+import {
+  SURFACE_FLAG, TEMPLATES_FLAG, dispatchTemplateOp, doorStates, doorStatesV2, featureOverridesV2,
+  isSafeId, packRGBA, pausedForUser, requestDoor, surfaceOf,
+} from "./map-actions.mjs";
+import { MODULE_ID } from "./scene.mjs";
 import { semiGhostOf, spritesheetOf } from "./token-config.mjs";
 
-const DOOR_STATES = new Set(["open", "closed", "locked"]);
+export { doorStates };
+
 const EXPLORED_FLAG = "explored";
 /** A FogExploration needs an image; Foundry's own fog replaces this empty one when it saves. */
 const NO_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
-const DOORS_FLAG = "doors";
 const MOVED_FLAG = "moved";
-const TEMPLATES_FLAG = "templates";
-const SOCKET = `module.${MODULE_ID}`;
-const TEMPLATE_QUERY = `${MODULE_ID}.template`;
 const TEMPLATE_KINDS = new Set(["circle", "cone", "line"]);
-const MAX_TEMPLATES_PER_LEVEL = 32;
-const MAX_TEMPLATES_PER_PLAYER = 8;
 const MAX_EFFECT_ICONS = 16;
 const MAX_ICON_CACHE = 256;
+const QUALITY_LEVELS = { low: 0, medium: 1, high: 2 };
+
+/** Maps the client `graphicsQuality` setting to 0 (low), 1 (medium, default), or 2 (high). */
+function graphicsQualityOf() {
+  const raw = game.settings.get(MODULE_ID, "graphicsQuality");
+  return Object.prototype.hasOwnProperty.call(QUALITY_LEVELS, raw) ? QUALITY_LEVELS[raw] : 1;
+}
 
 /** Document hooks after which the snapshot differs (updateToken, deleteToken, moveToken wired separately). */
 const CHANGE_HOOKS = [
@@ -29,45 +35,8 @@ const CHANGE_HOOKS = [
   "createRegion", "updateRegion", "deleteRegion", "pauseGame",
 ];
 
-/** Active-GM serialization queues for template writes, keyed by `sceneId\0levelId`. */
-const templateQueues = new Map();
-
 /** Cached rasterized status-effect RGBA icon promises, keyed by `size\0url`. */
 const iconCache = new Map();
-
-/** Parses a Foundry Color, hex string, or integer into a 24-bit RGB integer. */
-function parseRgb24(value, fallback = 0xffffff) {
-  if (value == null) return fallback;
-  if (typeof value === "object" && typeof value.valueOf === "function") {
-    if (value.valid === true) return Number(value) & 0xffffff;
-    value = String(value);
-  }
-  if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffff) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    const m6 = /^#?([0-9a-f]{6})$/i.exec(trimmed);
-    if (m6) return parseInt(m6[1], 16);
-    const m3 = /^#?([0-9a-f]{3})$/i.exec(trimmed);
-    if (m3) {
-      const [r, g, b] = m3[1];
-      return parseInt(`${r}${r}${g}${g}${b}${b}`, 16);
-    }
-  }
-  return fallback;
-}
-
-/** Packs a color into an unsigned 32-bit `0xRRGGBBAA` integer (matching `cui.rgba`). */
-function packRGBA(value, fallbackRgb = 0xffffff, alpha = 255) {
-  return (((parseRgb24(value, fallbackRgb) << 8) | (alpha & 0xff)) >>> 0);
-}
-
-/** Normalizes a color value to a strict `#rrggbb` string. */
-function normalizeHexColor(value, fallback = "#ff6b35") {
-  const rgb = parseRgb24(value, parseRgb24(fallback, 0xff6b35));
-  return `#${rgb.toString(16).padStart(6, "0")}`;
-}
 
 /** Whether the Scene's global light applies at its darkness level. */
 function globalLight(scene) {
@@ -76,249 +45,6 @@ function globalLight(scene) {
   const darkness = scene.environment.darknessLevel ?? 0;
   const { min = 0, max = 1 } = light.darkness ?? {};
   return (darkness >= min) && (darkness <= max);
-}
-
-/** The states of the map's doors that the Scene has stored (door id -> state). */
-export function doorStates(scene) {
-  const stored = scene.getFlag(MODULE_ID, DOORS_FLAG);
-  const doors = {};
-  for (const [id, state] of Object.entries(stored ?? {})) {
-    if (DOOR_STATES.has(state)) doors[id] = state;
-  }
-  return doors;
-}
-
-/** Whether the user may not change doors now: players cannot while the game is paused. */
-function pausedForUser(user) {
-  return game.paused && !user.isGM;
-}
-
-/**
- * Stores door `id` of `scene` as `state`. Players cannot write Scene flags, so they ask the
- * active GM's client, which applies what a player may do: open and close unlocked doors, while
- * the game runs.
- */
-export function requestDoor(scene, id, state) {
-  if (!DOOR_STATES.has(state)) return;
-  if (pausedForUser(game.user)) {
-    ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
-    return;
-  }
-  if (scene.canUserModify(game.user, "update")) {
-    scene.setFlag(MODULE_ID, DOORS_FLAG, { [id]: state });
-  } else if (game.users.activeGM) {
-    game.socket.emit(SOCKET, { action: "door", scene: scene.id, id, state, user: game.user.id });
-  } else {
-    ui.notifications.warn(game.i18n.localize("ISOMAP.DoorDenied"));
-  }
-}
-
-/** The GM side of `requestDoor` (registered once, at `ready`). */
-export function registerDoorSocket() {
-  game.socket.on(SOCKET, (request, userId) => {
-    if (request?.action !== "door" || game.users.activeGM !== game.user) return;
-    const user = game.users.get(userId ?? request.user);
-    if (!user || pausedForUser(user)) return;
-    const scene = game.scenes.get(request.scene);
-    if (!scene || !DOOR_STATES.has(request.state) || request.state === "locked") return;
-    if (doorStates(scene)[request.id] === "locked") return;
-    scene.setFlag(MODULE_ID, DOORS_FLAG, { [request.id]: request.state });
-  });
-}
-
-/** Serializes template validation + Scene write per `(sceneId, levelId)` on the active GM. */
-function enqueueTemplateOp(sceneId, levelId, fn) {
-  const key = `${sceneId}\0${levelId ?? ""}`;
-  const prev = templateQueues.get(key) ?? Promise.resolve();
-  const next = prev.then(fn);
-  // Store a settled tail so rejected writes never raise unhandledrejection and later ops still run.
-  const tail = next.then(() => {}, () => {}).finally(() => {
-    if (templateQueues.get(key) === tail) templateQueues.delete(key);
-  });
-  templateQueues.set(key, tail);
-  return next;
-}
-
-/**
- * Authorizes `user` to perform a template operation on `(scene, levelId)`.
- * Mirrors Foundry V14 `SceneNavigation` (`scene-navigation.mjs:86`),
- * `Scene#_getAvailableLevels` (`scene.mjs:459-471`), and `Canvas._determineInitialLevel`
- * (`board.mjs:1421-1435`), and always checks the requested Level's own bundle source.
- */
-function authorizeTemplateCaller(scene, levelId, user) {
-  if (!(user instanceof foundry.documents.User)) return { ok: false, code: "denied" };
-  if (game.paused && !user.isGM) return { ok: false, code: "paused" };
-  if (!scene) return { ok: false, code: "denied" };
-
-  const canAccessScene = user.isGM
-    || scene.active
-    || (scene.navigation && scene.testUserPermission(user, CONST.DOCUMENT_OWNERSHIP_LEVELS.LIMITED));
-  if (!canAccessScene) return { ok: false, code: "denied" };
-
-  const hasLevels = (scene.levels?.size ?? 0) > 0;
-  if (hasLevels) {
-    if (typeof levelId !== "string" || !scene.levels.has(levelId)) return { ok: false, code: "denied" };
-    const level = scene.levels.get(levelId);
-    if (bundlePath(level?.background?.src) === null) return { ok: false, code: "denied" };
-    if (!user.isGM && scene.tokenVision) {
-      const available = new Set();
-      for (const token of scene.tokens) {
-        if (!token.testUserPermission(user, CONST.DOCUMENT_OWNERSHIP_LEVELS.OBSERVER)) continue;
-        const tokLevel = scene.levels.get(token._source?.level);
-        if (tokLevel) available.add(tokLevel.id);
-      }
-      if (available.size > 0) {
-        if (!available.has(level.id)) return { ok: false, code: "denied" };
-      } else {
-        const initialId = scene.initialLevel?.id ?? scene.firstLevel?.id ?? null;
-        if (level.id !== initialId) return { ok: false, code: "denied" };
-      }
-    }
-    return { ok: true, levelId: level.id };
-  }
-
-  if (levelId !== null && levelId !== "") return { ok: false, code: "denied" };
-  if (bundlePath(scene.background?.src) === null) return { ok: false, code: "denied" };
-  return { ok: true, levelId: null };
-}
-
-/** Validates and applies one template mutation on `scene` for authenticated caller `user`. */
-async function applyTemplateOp(scene, user, request) {
-  if (game.users.activeGM !== game.user) return { ok: false, code: "noGM" };
-  const auth = authorizeTemplateCaller(scene, request?.levelId ?? null, user);
-  if (!auth.ok) return auth;
-  const levelId = auth.levelId;
-  const stored = scene.getFlag(MODULE_ID, TEMPLATES_FLAG);
-  const entries = (stored && typeof stored === "object") ? Object.entries(stored) : [];
-  const onLevel = entries.filter(([, v]) => v && typeof v === "object" && (v.levelId ?? null) === levelId);
-
-  if (request?.op === "add") {
-    if (onLevel.length >= MAX_TEMPLATES_PER_LEVEL) return { ok: false, code: "limit" };
-    if (!user.isGM) {
-      const ownCount = onLevel.filter(([, v]) => v.author === user.id).length;
-      if (ownCount >= MAX_TEMPLATES_PER_PLAYER) return { ok: false, code: "limit" };
-    }
-    const raw = request.template;
-    if (!raw || typeof raw !== "object" || !TEMPLATE_KINDS.has(raw.kind)) {
-      return { ok: false, code: "denied" };
-    }
-    const gridSize = scene.grid?.size || 100;
-    const cols = Math.max(1, Math.ceil((scene.width || gridSize) / gridSize));
-    const rows = Math.max(1, Math.ceil((scene.height || gridSize) / gridSize));
-    const x = Number(raw.x);
-    const y = Number(raw.y);
-    const distance = Number(raw.distance);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || x < -1 || x > cols || y < -1 || y > rows) {
-      return { ok: false, code: "denied" };
-    }
-    if (!Number.isFinite(distance) || distance < 0.5 || distance > 100) {
-      return { ok: false, code: "denied" };
-    }
-    let angle = 0;
-    if (raw.kind === "cone") {
-      angle = Number(raw.angle);
-      if (!Number.isFinite(angle) || angle < 5 || angle > 360) return { ok: false, code: "denied" };
-    }
-    let width = 0;
-    if (raw.kind === "line") {
-      width = Number(raw.width);
-      if (!Number.isFinite(width) || width < 0.5 || width > 20) return { ok: false, code: "denied" };
-    }
-    const rawRot = raw.rotation === undefined ? 0 : Number(raw.rotation);
-    if (!Number.isFinite(rawRot)) return { ok: false, code: "denied" };
-    const rotation = ((rawRot % 360) + 360) % 360;
-    const defaultColor = user.color?.css || "#ff6b35";
-    const color = normalizeHexColor(raw.color ?? defaultColor, defaultColor);
-    const id = foundry.utils.randomID();
-    const record = {
-      levelId,
-      kind: raw.kind,
-      x: Math.round(x * 1000) / 1000,
-      y: Math.round(y * 1000) / 1000,
-      distance: Math.round(distance * 1000) / 1000,
-      angle: Math.round(angle * 100) / 100,
-      width: Math.round(width * 1000) / 1000,
-      rotation: Math.round(rotation * 100) / 100,
-      color,
-      author: user.id,
-    };
-    await scene.update({ [`flags.${MODULE_ID}.${TEMPLATES_FLAG}.${id}`]: record });
-    return { ok: true, id };
-  }
-
-  if (request?.op === "delete") {
-    const id = request.id;
-    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return { ok: false, code: "denied" };
-    const existing = stored?.[id];
-    if (!existing || typeof existing !== "object") return { ok: false, code: "missing" };
-    if ((existing.levelId ?? null) !== levelId) return { ok: false, code: "denied" };
-    if (!user.isGM && existing.author !== user.id) return { ok: false, code: "denied" };
-    await scene.update({ [`flags.${MODULE_ID}.${TEMPLATES_FLAG}.${id}`]: new foundry.data.operators.ForcedDeletion() });
-    return { ok: true };
-  }
-
-  if (request?.op === "clear") {
-    const updates = {};
-    for (const [id, t] of onLevel) {
-      if (user.isGM || t.author === user.id) {
-        updates[`flags.${MODULE_ID}.${TEMPLATES_FLAG}.${id}`] = new foundry.data.operators.ForcedDeletion();
-      }
-    }
-    const removed = Object.keys(updates).length;
-    if (removed > 0) await scene.update(updates);
-    return { ok: true, removed };
-  }
-
-  return { ok: false, code: "denied" };
-}
-
-/** Registers the authenticated V14 `User#query` handler for spell templates (called once in `init`). */
-export function registerTemplateQuery() {
-  CONFIG.queries[TEMPLATE_QUERY] = async (request, context) => {
-    if (game.users.activeGM !== game.user) return { ok: false, code: "noGM" };
-    const user = context?.user;
-    if (!(user instanceof foundry.documents.User)) return { ok: false, code: "denied" };
-    const scene = typeof request?.scene === "string" ? game.scenes.get(request.scene) : null;
-    const levelId = request?.levelId ?? null;
-    return enqueueTemplateOp(scene?.id ?? "", levelId, () => applyTemplateOp(scene, user, request));
-  };
-}
-
-/** Dispatches a template operation through the active GM's serialized queue (`User#query` for non-active-GM clients). */
-async function dispatchTemplateOp(scene, levelId, op, extra = {}) {
-  const payload = { op, scene: scene.id, levelId: levelId ?? null, ...extra };
-  if (game.paused && !game.user.isGM) {
-    ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
-    return { ok: false, code: "paused" };
-  }
-  let result;
-  if (game.users.activeGM === game.user) {
-    result = await enqueueTemplateOp(scene.id, payload.levelId, () => applyTemplateOp(scene, game.user, payload));
-  } else {
-    const gm = game.users.activeGM;
-    if (!gm) {
-      ui.notifications.warn(game.i18n.localize("ISOMAP.Templates.NoGM"));
-      return { ok: false, code: "noGM" };
-    }
-    if (!game.user.hasPermission("QUERY_USER")) {
-      ui.notifications.warn(game.i18n.localize("ISOMAP.Templates.NoPermission"));
-      return { ok: false, code: "noPermission" };
-    }
-    try {
-      result = await gm.query(TEMPLATE_QUERY, payload, { timeout: 10000 });
-    } catch (error) {
-      console.error(`${MODULE_ID} |`, error);
-      ui.notifications.warn(game.i18n.localize("ISOMAP.Templates.NoGM"));
-      return { ok: false, code: "error" };
-    }
-  }
-  if (result && !result.ok) {
-    if (result.code === "paused") ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
-    else if (result.code === "limit") ui.notifications.warn(game.i18n.localize("ISOMAP.Templates.LimitReached"));
-    else if (result.code === "denied") ui.notifications.warn(game.i18n.localize("ISOMAP.Templates.Denied"));
-    else if (result.code === "noGM") ui.notifications.warn(game.i18n.localize("ISOMAP.Templates.NoGM"));
-  }
-  return result;
 }
 
 /** Mirrors Foundry V14 `Region#isVisible` (`region.mjs:78-96`), omitting Region-layer-only visibilities. */
@@ -338,7 +64,7 @@ function regionVisible(region) {
  * Collects level-scoped spell templates from `flags.foundry-isomap.templates` plus read-only
  * visible V14 non-behavior `RegionDocument` circle/cone/line shapes on the viewed Level.
  */
-function templatesOf(scene, level, levelId) {
+function templatesOf(scene, level, levelId, mapVersion) {
   const out = [];
   const stored = scene.getFlag(MODULE_ID, TEMPLATES_FLAG);
   if (stored && typeof stored === "object") {
@@ -358,6 +84,7 @@ function templatesOf(scene, level, levelId) {
         rotation: Number(t.rotation) || 0,
         color: packRGBA(t.color, 0xff6b35, 255),
         owner: game.user.isGM || (t.author === game.user.id),
+        surface: mapVersion >= 2 && isSafeId(t.surface) ? t.surface : "",
       });
     }
   }
@@ -396,6 +123,7 @@ function templatesOf(scene, level, levelId) {
         rotation,
         color,
         owner: false,
+        surface: "",
       });
     }
   }
@@ -526,30 +254,57 @@ export class Bridge {
   /**
    * @param {Scene} scene
    * @param {(topic: string, payload: object) => void} onPublish  Renderer state, as it changes.
-   * @param {{openTokenHud?: (id: string) => void, onHudRefresh?: () => void}} [uiHooks]
+   * @param {{
+   *   openTokenHud?: (id: string) => void,
+   *   onHudRefresh?: () => void,
+   *   getHudTokenId?: () => string,
+   *   onMapPolicy?: (json: string) => void,
+   *   onResolveDrop?: (request: number, gx: number, gy: number, band: string, ok: boolean) => void,
+   *   onHudAnchor?: (id: string, gx: number, gy: number, lift: number, visible: boolean) => void,
+   *   onSurfaceChoices?: (json: string) => void,
+   *   onSceneGeometryChange?: () => void,
+   * }} [uiHooks]
    */
   constructor(scene, onPublish, uiHooks = {}) {
     this.scene = scene;
     this.onPublish = onPublish;
     this.onOpenTokenHud = uiHooks.openTokenHud ?? null;
     this.onHudRefresh = uiHooks.onHudRefresh ?? null;
+    this.getHudTokenId = uiHooks.getHudTokenId ?? null;
+    this.onMapPolicy = uiHooks.onMapPolicy ?? null;
+    this.onResolveDrop = uiHooks.onResolveDrop ?? null;
+    this.onHudAnchor = uiHooks.onHudAnchor ?? null;
+    this.onSurfaceChoices = uiHooks.onSurfaceChoices ?? null;
+    this.onSceneGeometryChange = uiHooks.onSceneGeometryChange ?? null;
     this.listener = null;
     this.disposed = false;
     this.selecting = false;
     this.lastOwnedTokenId = null;
+    /** Loaded bundle schema version (1 or 2), set from `publish("map", ...)` before first snapshot. */
+    this.mapVersion = 1;
     /** Committed Foundry movement correlation per Token id: `{ id, x, y, teleport }`. */
     this.lastMoves = new Map();
-    // Pin Scene and Level at construction so async FogExploration flushes and template writes
+    // Pin Scene and Level at construction so async FogExploration flushes and map/template writes
     // always target the exact Level this bridge mounted for.
     this.sceneId = scene.id;
     this.levelId = (canvas.level?.parent === scene ? canvas.level.id : null) ?? scene._view ?? null;
     this.userId = game.user.id;
     this.generation = 0;
 
-    this.hooks = CHANGE_HOOKS.map(name => [name, Hooks.on(name, () => this.changed(name))]);
+    this.hooks = CHANGE_HOOKS.map(name => [name, Hooks.on(name, doc => {
+      if (name === "updateScene" && doc?.id === this.sceneId) this.onSceneGeometryChange?.();
+      this.changed(name);
+    })]);
     this.hooks.push(["updateToken", Hooks.on("updateToken", (document, changed, options) => {
       if (document.parent?.id !== this.sceneId) return;
-      this.recordMove(document, options?._movement?.[document.id], options);
+      const movement = options?._movement?.[document.id];
+      if (movement) {
+        this.recordMove(document, movement, options);
+      } else if (options?.isomapMove === "transfer"
+          || changed?.flags?.[MODULE_ID]?.[SURFACE_FLAG] !== undefined) {
+        // Same-XY vertical support transfers invalidate any stale prior teleport correlation.
+        this.lastMoves.delete(document.id);
+      }
       this.changed("updateToken");
     })]);
     this.hooks.push(["moveToken", Hooks.on("moveToken", (document, movement, operation) => {
@@ -602,6 +357,11 @@ export class Bridge {
     queueMicrotask(() => this.ensurePlayerSelection());
   }
 
+  /** Sets the loaded map bundle version (`1` or `2`), called from `publish("map", ...)`. */
+  setMapVersion(version) {
+    this.mapVersion = Number(version) >= 2 ? 2 : 1;
+  }
+
   dispose() {
     this.disposed = true;
     for (const [name, id] of this.hooks) Hooks.off(name, id);
@@ -613,6 +373,10 @@ export class Bridge {
 
   /** Records a committed Foundry movement operation for local/remote teleport correlation. */
   recordMove(document, movement, operation) {
+    if (operation?.isomapMove === "transfer") {
+      this.lastMoves.delete(document.id);
+      return false;
+    }
     if (!movement?.id || !movement.passed?.waypoints?.length) return false;
     const prev = this.lastMoves.get(document.id);
     if (prev && prev.id === movement.id && prev.x === document.x && prev.y === document.y) return false;
@@ -728,6 +492,17 @@ export class Bridge {
     this.send("templateConfig", JSON.stringify(cfg));
   }
 
+  /** Switches the client-local View surface plane (`""` = Top, `"base"`, or named deck). */
+  surface(bandName) {
+    this.send("surface", bandName ?? "");
+  }
+
+  /** Triggers an explicit same-cell vertical link transfer toward `bandName`. */
+  traverse(bandName) {
+    if (!bandName) return;
+    this.send("traverse", bandName);
+  }
+
   /**
    * Asks the renderer to store what is still unsaved, and waits until Foundry has it: after the
    * stored record has been read and merged (before, the renderer has nothing it may store).
@@ -748,9 +523,12 @@ export class Bridge {
     return this.scene.tokenVision && (this.scene.fog.mode > CONST.FOG_EXPLORATION_MODES.DISABLED);
   }
 
-  /** The Level being viewed (null before the canvas has one). */
+  /** The pinned Level this bridge mounted for (null when a Scene has no Levels). */
   get level() {
-    return (canvas.level?.parent === this.scene) ? canvas.level : null;
+    if (canvas.level?.parent === this.scene && (!this.levelId || canvas.level.id === this.levelId)) {
+      return canvas.level;
+    }
+    return this.levelId ? (this.scene.levels?.get(this.levelId) ?? null) : null;
   }
 
   /**
@@ -832,6 +610,7 @@ export class Bridge {
     const distance = scene.grid.distance || 1;
     const actions = CONFIG.Token.movement?.actions ?? {};
     const defaultAction = CONFIG.Token.movement?.defaultAction ?? "walk";
+    const isV2 = this.mapVersion >= 2;
     const tokens = [];
     for (const document of scene.tokens) {
       // Only the Tokens of the viewed Level and those it sees from below or above.
@@ -847,6 +626,7 @@ export class Bridge {
         width: document.width,
         height: document.height,
         elevation: document.elevation ?? 0,
+        surface: isV2 ? surfaceOf(document, this.levelId) : "",
         rotation: document.rotation,
         lockRotation: document.lockRotation,
         hidden: document.hidden,
@@ -872,8 +652,11 @@ export class Bridge {
     const diagonals = canvas.grid?.diagonals ?? game.settings.get("core", "gridDiagonals");
     return JSON.stringify({
       scene: scene.id,
+      levelId: this.levelId ?? "",
+      levelBase: level?.elevation?.base ?? 0,
       isGM: game.user.isGM,
       paused: Boolean(game.paused),
+      hudTokenId: this.getHudTokenId?.() ?? "",
       tokenVision: scene.tokenVision,
       darkness: scene.environment?.darknessLevel ?? 0,
       globalLight: globalLight(scene),
@@ -885,10 +668,12 @@ export class Bridge {
       fog: this.remembers,
       cutaway: game.settings.get(MODULE_ID, "cutaway"),
       flicker: game.settings.get(MODULE_ID, "flicker"),
+      quality: graphicsQualityOf(),
       unconstrained: game.user.isGM && tokenTools && controls.control.tools.unconstrainedMovement?.active === true,
       userColor: packRGBA(game.user.color, 0xff6b35, 255),
-      doors: doorStates(scene),
-      templates: templatesOf(scene, level, this.levelId),
+      doors: isV2 ? doorStatesV2(scene, this.levelId) : doorStates(scene),
+      features: isV2 ? featureOverridesV2(scene, this.levelId) : {},
+      templates: templatesOf(scene, level, this.levelId, this.mapVersion),
       tokens,
     });
   }
@@ -911,10 +696,10 @@ export class Bridge {
     canvas.tokens.releaseAll();
   }
 
-  moveToken(id, x, y, rotation, moved = 0, teleport = false) {
+  moveToken(id, x, y, rotation, moved = 0, teleport = false, surface = "") {
     const document = this.token(id);
     if (!document?.canUserModify(game.user, "update")) return;
-    if (game.paused && !game.user.isGM) {
+    if (pausedForUser(game.user)) {
       ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
       return;
     }
@@ -927,12 +712,20 @@ export class Bridge {
       ny = snapped.y;
     }
     const posChanged = nx !== document.x || ny !== document.y;
+    const targetSurface = (this.mapVersion >= 2 && typeof surface === "string" && surface !== "" && isSafeId(surface))
+      ? surface : "";
+    const prevSurface = this.mapVersion >= 2 ? surfaceOf(document, this.levelId) : "";
+    const supportChanged = targetSurface !== "" && targetSurface !== prevSurface;
+
     const extra = {};
     if (rotation >= 0) {
       const norm = ((rotation % 360) + 360) % 360;
       if (norm !== document.rotation) extra.rotation = norm;
     }
-    if (posChanged && moved > 0) {
+    if (supportChanged) {
+      extra[`flags.${MODULE_ID}.${SURFACE_FLAG}`] = { levelId: this.levelId, band: targetSurface };
+    }
+    if ((posChanged || supportChanged) && moved > 0) {
       const prev = Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0);
       extra[`flags.${MODULE_ID}.${MOVED_FLAG}`] = Math.round((prev + moved) * 100) / 100;
     }
@@ -953,6 +746,10 @@ export class Bridge {
           isomapMove: teleport ? "teleport" : "move",
         },
       ).catch(error => console.error(`${MODULE_ID} |`, error));
+    } else if (supportChanged) {
+      // Same-XY vertical support transfer: authorized atomic update, no fake XY nudge or teleport.
+      document.update(extra, { isomapMove: "transfer" })
+        .catch(error => console.error(`${MODULE_ID} |`, error));
     } else if (Object.keys(extra).length) {
       document.update(extra).catch(error => console.error(`${MODULE_ID} |`, error));
     }
@@ -1034,8 +831,9 @@ export class Bridge {
       .catch(error => console.error(`${MODULE_ID} |`, error));
   }
 
-  setDoor(id, state) {
-    requestDoor(this.scene, id, state);
+  setDoor(id, state, expected = "") {
+    requestDoor(this.scene, this.levelId, id, state, expected)
+      .catch(error => console.error(`${MODULE_ID} |`, error));
   }
 
   measurePath(waypoints) {
@@ -1044,6 +842,47 @@ export class Bridge {
     for (let i = 0; i + 1 < flat.length; i += 2) points.push({ x: flat[i], y: flat[i + 1] });
     if (points.length < 2) return 0;
     return canvas.grid.measurePath(points).distance;
+  }
+
+  /** Measures a v2 3D route `[x0, y0, elev0, x1, y1, elev1, ...]` with elevation on every point including 0. */
+  measureRoute(pointsJson) {
+    let flat;
+    try {
+      flat = JSON.parse(pointsJson);
+    } catch {
+      return 0;
+    }
+    if (!Array.isArray(flat) || flat.length < 6) return 0;
+    const points = [];
+    for (let i = 0; i + 2 < flat.length; i += 3) {
+      const x = Number(flat[i]);
+      const y = Number(flat[i + 1]);
+      const elevation = Number(flat[i + 2]);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(elevation)) return 0;
+      points.push({ x, y, elevation });
+    }
+    if (points.length < 2) return 0;
+    return canvas.grid.measurePath(points).distance;
+  }
+
+  setMapPolicy(json) {
+    this.onMapPolicy?.(json);
+  }
+
+  nextPolicyRequest() {
+    return Promise.resolve("");
+  }
+
+  resolveDrop(request, gx, gy, band, ok) {
+    this.onResolveDrop?.(request, gx, gy, band, ok);
+  }
+
+  setHudAnchor(id, gx, gy, lift, visible) {
+    this.onHudAnchor?.(id, gx, gy, lift, visible);
+  }
+
+  setSurfaceChoices(json) {
+    this.onSurfaceChoices?.(json);
   }
 
   notify(level, message) {
@@ -1071,7 +910,8 @@ export class Bridge {
       },
       controlToken: (id, additive) => this.controlToken(id, additive),
       releaseTokens: () => this.releaseTokens(),
-      moveToken: (id, x, y, rotation, moved, teleport) => this.moveToken(id, x, y, rotation, moved, teleport),
+      moveToken: (id, x, y, rotation, moved, teleport, surface) =>
+        this.moveToken(id, x, y, rotation, moved, teleport, surface),
       resetMovement: id => this.resetMovement(id),
       openTokenHud: id => this.openTokenHud(id),
       openActorSheet: id => this.openActorSheet(id),
@@ -1080,8 +920,14 @@ export class Bridge {
       addTemplate: templateJson => this.addTemplate(templateJson),
       removeTemplate: id => this.removeTemplate(id),
       clearTemplates: () => this.clearTemplates(),
-      setDoor: (id, state) => this.setDoor(id, state),
+      setDoor: (id, state, expected) => this.setDoor(id, state, expected),
       measurePath: waypoints => this.measurePath(waypoints),
+      measureRoute: pointsJson => this.measureRoute(pointsJson),
+      setMapPolicy: json => this.setMapPolicy(json),
+      nextPolicyRequest: () => this.nextPolicyRequest(),
+      resolveDrop: (request, gx, gy, band, ok) => this.resolveDrop(request, gx, gy, band, ok),
+      setHudAnchor: (id, gx, gy, lift, visible) => this.setHudAnchor(id, gx, gy, lift, visible),
+      setSurfaceChoices: json => this.setSurfaceChoices(json),
       notify: (level, message) => this.notify(level, message),
       localize: (key, data) => this.localize(key, data),
       explored: () => this.explored(),

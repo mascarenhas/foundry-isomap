@@ -1,0 +1,1063 @@
+--- Native unit test gate for `isomap.atlascodec`, `isomap.cache`, `isomap.atlas` restore/validation,
+-- `isomap.sheet` cached restore/rescale/padding, v2 `isomap.tilesheet` alias packing, `isomap.bloodsplat`,
+-- and opt-in cooperative `yield_ns` concurrency.
+--
+-- Built and executed by `tests/lib/cache-tests.mjs` via `titanc --test --tree 'src;tests'`.
+local async = import "async"
+local fs = import "fs"
+local math = import "math"
+local os = import "os"
+local strings = import "string"
+local test = import "test"
+local atlas = import "isomap.atlas"
+local atlascodec = import "isomap.atlascodec"
+local bloodsplat = import "isomap.bloodsplat"
+local cache = import "isomap.cache"
+local model = import "isomap.model"
+local pawn = import "isomap.pawn"
+local png = import "isomap.png"
+local resample = import "isomap.resample"
+local sheets = import "isomap.sheet"
+local tilesheet = import "isomap.tilesheet"
+local zip = import "isomap.zip"
+
+-- IEEE CRC-32 + stored zlib/PNG/ZIP helpers for deterministic self-contained fixtures ----------
+
+local const CRC_TABLE: {integer} = {}
+
+local function crc32(s: string): integer
+  local c = 0xFFFFFFFF
+  for i = 1, #s do
+    const b = strings.byte(s, i) or 0
+    c = CRC_TABLE[((c ~ b) & 0xFF) + 1] ~ ((c >> 8) & 0x00FFFFFF)
+  end
+  return (c ~ 0xFFFFFFFF) & 0xFFFFFFFF
+end
+
+local function adler32(s: string): integer
+  local s1, s2 = 1, 0
+  for i = 1, #s do
+    s1 = (s1 + (strings.byte(s, i) or 0)) % 65521
+    s2 = (s2 + s1) % 65521
+  end
+  return ((s2 << 16) | s1) & 0xFFFFFFFF
+end
+
+local function zlib_stored(raw: string): string
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.char(0x78, 0x01))
+  local pos = 1
+  const n = #raw
+  if n == 0 then
+    out:write(strings.pack("<BI2I2", 1, 0, 0xFFFF))
+  else
+    while pos <= n do
+      local chunk_len = n - pos + 1
+      if chunk_len > 65535 then chunk_len = 65535 end
+      const bfinal = (pos + chunk_len > n) and 1 or 0
+      out:write(strings.pack("<BI2I2", bfinal, chunk_len, (~chunk_len) & 0xFFFF))
+      out:write(strings.sub(raw, pos, pos + chunk_len - 1))
+      pos = pos + chunk_len
+    end
+  end
+  out:write(strings.pack(">I4", adler32(raw)))
+  return out:drain()
+end
+
+local function png_chunk(kind: string, body: string): string
+  const payload = kind .. body
+  return strings.pack(">I4", #body) .. payload .. strings.pack(">I4", crc32(payload))
+end
+
+local function make_png_rgba(width: integer, height: integer, rgba: string, isomap_meta: string?): string
+  const raw = strings.writer()
+  defer raw:close()
+  const row_bytes = width * 4
+  for y = 0, height - 1 do
+    raw:write(strings.char(0))
+    raw:write(strings.sub(rgba, y * row_bytes + 1, (y + 1) * row_bytes))
+  end
+  const out = strings.writer()
+  defer out:close()
+  out:write("\137PNG\13\10\26\10")
+  out:write(png_chunk("IHDR", strings.pack(">I4I4BBBBB", width, height, 8, 6, 0, 0, 0)))
+  if isomap_meta ~= nil then
+    out:write(png_chunk("tEXt", "isomap\0" .. isomap_meta))
+  end
+  out:write(png_chunk("IDAT", zlib_stored(raw:drain())))
+  out:write(png_chunk("IEND", ""))
+  return out:drain()
+end
+
+local function make_zip(names: {string}, datas: {string}): string
+  const locals = strings.writer()
+  defer locals:close()
+  const central = strings.writer()
+  defer central:close()
+  local offset = 0
+  for i = 1, #names do
+    const name, data = names[i], datas[i]
+    const c = crc32(data)
+    const dlen = #data
+    const nlen = #name
+    locals:write(strings.pack("<I4I2I2I2I2I2I4I4I4I2I2",
+                              0x04034B50, 20, 0, 0, 0, 0, c, dlen, dlen, nlen, 0))
+    locals:write(name)
+    locals:write(data)
+    central:write(strings.pack("<I4I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4",
+                               0x02014B50, 20, 20, 0, 0, 0, 0, c, dlen, dlen, nlen, 0, 0, 0, 0, 0, offset))
+    central:write(name)
+    offset = offset + 30 + nlen + dlen
+  end
+  const cdir = central:drain()
+  const out = strings.writer()
+  defer out:close()
+  out:write(locals:drain())
+  out:write(cdir)
+  out:write(strings.pack("<I4I2I2I2I2I4I4I2", 0x06054B50, 0, 0, #names, #names, #cdir, offset, 0))
+  return out:drain()
+end
+
+-- Exact `ISOC` checksum helper so adversarial mutation tests bypass checksum and hit validators.
+local const FNV_PRIME: integer = 0x100000001b3
+local const CSUM_BASIS: integer = 0x517cc1b727220a95
+local const MIX_A: integer = 0xbf58476d1ce4e5b9
+local const MIX_B: integer = 0x94d049bb133111eb
+
+local function rechecksum(data: string): string
+  local h = CSUM_BASIS
+  for i = 1, 56 do
+    h = (h ~ (strings.byte(data, i) or 0)) * FNV_PRIME
+  end
+  for i = 65, #data do
+    h = (h ~ (strings.byte(data, i) or 0)) * FNV_PRIME
+  end
+  local x = (h ~ (h >> 30)) * MIX_A
+  x = (x ~ (x >> 27)) * MIX_B
+  const csum = x ~ (x >> 31)
+  return strings.sub(data, 1, 56) .. strings.pack("<i8", csum) .. strings.sub(data, 65)
+end
+
+local function patch_bytes(data: string, off0: integer, replacement: string): string
+  return strings.sub(data, 1, off0) .. replacement .. strings.sub(data, off0 + #replacement + 1)
+end
+
+local function make_solid_image(w: integer, h: integer, r: integer, g: integer, b: integer, a: integer): png.Image
+  const px = strings.rep(strings.char(r, g, b, a), w * h)
+  return png.Image { width = w, height = h, pixels = px, text = {} }
+end
+
+local function assert_layouts_equal(a: atlas.Layout, b: atlas.Layout, label: string)
+  test.assert(a.width == b.width and a.height == b.height, label .. ": atlas dims match")
+  test.assert(a.level_count == b.level_count, label .. ": level_count match")
+  test.assert(a:slot_count() == b:slot_count(), label .. ": slot_count match")
+  for i = 1, a:slot_count() do
+    const ax, ay, aw, ah, aox, aoy, apix = a:slot_at(i)
+    const bx, by, bw, bh, box, boy, bpix = b:slot_at(i)
+    test.assert(ax == bx and ay == by and aw == bw and ah == bh, label .. ": slot rect match " .. i)
+    test.assert(math.abs(aox - box) <= 1.0e-6 and math.abs(aoy - boy) <= 1.0e-6, label .. ": anchor match " .. i)
+    test.assert(apix == bpix, label .. ": exact pixel bytes match " .. i)
+  end
+end
+
+local function set_mode(target: string, mode: string)
+  const p = os.spawn("chmod", { mode, target }, os.with_parent_stdin, os.with_parent_stdout, os.with_parent_stderr)
+  test.assert(p:wait().code == 0, "chmod " .. mode .. " failed on " .. target)
+end
+
+local function make_temp_dir(context: test.Context, tag: string): string
+  const marker = fs.tmpname()
+  fs.unlink(marker)
+  const dir = marker .. "-" .. tag
+  fs.mkdir(dir)
+  context:cleanup(function ()
+    do
+      const p = os.spawn("chmod", { "0755", dir }, os.with_parent_stdin, os.with_parent_stdout, os.with_parent_stderr)
+      p:wait()
+    catch
+    end
+    const entries = fs.list(dir)
+    for i = 1, #entries do
+      const full = dir .. "/" .. entries[i]
+      const st? = fs.lstat(full)
+      if st ~= nil and st.kind == "directory" then
+        fs.rmdir(full)
+      else
+        fs.unlink(full)
+      end
+    catch
+    end
+    fs.rmdir(dir)
+  catch
+  end)
+  return dir
+end
+
+-- 1. Zero-RLE & raw fallback patterns + max_file_bytes exact boundary -------------------------
+
+function test_zero_rle_and_raw_patterns(_: test.Context)
+  const lim = 4096
+
+  -- 1a. All-zero transparent image -> MODE_ZERO_RLE, exact 0-alpha round-trip.
+  const zero_im = make_solid_image(16, 16, 0, 0, 0, 0)
+  const zero_lay = atlas.pack({ zero_im }, { 8.0, 8.0 }, lim)
+  const h1, fp1 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "zero16", 128.0, lim, 0)
+  const enc_z? = atlascodec.encode(atlascodec.KIND_SHEET, h1, fp1, 6, zero_lay, "meta", 1024 * 1024)
+  test.assert(enc_z ~= nil, "all-zero encode succeeds")
+  const ez = enc_z as string
+  const z_mode = strings.byte(ez, atlascodec.HEADER_SIZE + 4 + 28 + 1) or -1
+  test.assert(z_mode == atlascodec.MODE_ZERO_RLE, "all-zero uses MODE_ZERO_RLE")
+  const dec_z? = atlascodec.decode(ez, atlascodec.KIND_SHEET, h1, fp1, 6, lim)
+  test.assert(dec_z ~= nil, "all-zero decode succeeds")
+  assert_layouts_equal(zero_lay, (dec_z as atlascodec.Decoded).layout, "all-zero")
+  test.assert((dec_z as atlascodec.Decoded).meta == "meta", "all-zero meta round-trips")
+
+  -- 1b. Long zero run > MAX_RLE_RUN (32,768): 256 x 200 = 51,200 all-zero pixels.
+  const big_zero = make_solid_image(256, 200, 0, 0, 0, 0)
+  const big_zero_lay = atlas.pack({ big_zero }, { 128.0, 100.0 }, lim)
+  const h2, fp2 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "bigzero", 128.0, lim, 0)
+  const enc_bz? = atlascodec.encode(atlascodec.KIND_SHEET, h2, fp2, 7, big_zero_lay, "", 1024 * 1024)
+  test.assert(enc_bz ~= nil, "long zero run encode succeeds")
+  const ebz = enc_bz as string
+  test.assert(#ebz < 200, "51,200-pixel zero run compresses to < 200 bytes (got " .. #ebz .. ")")
+  test.assert((strings.byte(ebz, atlascodec.HEADER_SIZE + 28 + 1) or -1) == atlascodec.MODE_ZERO_RLE,
+              "long zero run selects MODE_ZERO_RLE")
+  const dec_bz? = atlascodec.decode(ebz, atlascodec.KIND_SHEET, h2, fp2, 7, lim)
+  test.assert(dec_bz ~= nil, "long zero run decode succeeds")
+  assert_layouts_equal(big_zero_lay, (dec_bz as atlascodec.Decoded).layout, "long-zero")
+
+  -- 1c. Long literal non-zero run > 32,768 pixels: 256 x 200 = 51,200 opaque pixels -> MODE_RAW.
+  const lit_w = strings.writer()
+  defer lit_w:close()
+  for i = 0, 51199 do
+    lit_w:write(strings.char((i * 7 + 13) & 0xFF, (i * 11 + 5) & 0xFF, (i * 3 + 19) & 0xFF, 255))
+  end
+  const big_lit = png.Image { width = 256, height = 200, pixels = lit_w:drain(), text = {} }
+  const big_lit_lay = atlas.pack({ big_lit }, { 128.0, 100.0 }, lim)
+  const h3, fp3 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "biglit", 128.0, lim, 0)
+  const enc_bl? = atlascodec.encode(atlascodec.KIND_SHEET, h3, fp3, 6, big_lit_lay, "", 1024 * 1024)
+  test.assert(enc_bl ~= nil, "long literal encode succeeds")
+  const ebl = enc_bl as string
+  test.assert((strings.byte(ebl, atlascodec.HEADER_SIZE + 28 + 1) or -1) == atlascodec.MODE_RAW,
+              "dense 51,200-pixel literal falls back to MODE_RAW")
+  const dec_bl? = atlascodec.decode(ebl, atlascodec.KIND_SHEET, h3, fp3, 6, lim)
+  test.assert(dec_bl ~= nil, "long literal decode succeeds")
+  assert_layouts_equal(big_lit_lay, (dec_bl as atlascodec.Decoded).layout, "long-literal")
+
+  -- 1d. Strictly alternating 0 / non-zero pixels (1 zero + 1 lit = 8 B == raw) -> MODE_RAW fallback.
+  const alt_w = strings.writer()
+  defer alt_w:close()
+  for i = 0, 1023 do
+    if (i & 1) == 0 then
+      alt_w:write(strings.char(0, 0, 0, 0))
+    else
+      alt_w:write(strings.char(90, 45, 15, 180))
+    end
+  end
+  const alt_im = png.Image { width = 32, height = 32, pixels = alt_w:drain(), text = {} }
+  const alt_lay = atlas.pack({ alt_im }, { 16.0, 30.0 }, lim)
+  const h4, fp4 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "alt", 128.0, lim, 0)
+  const enc_alt? = atlascodec.encode(atlascodec.KIND_SHEET, h4, fp4, 3, alt_lay, "", 1024 * 1024)
+  test.assert(enc_alt ~= nil, "strict alternating encode succeeds")
+  const ealt = enc_alt as string
+  test.assert((strings.byte(ealt, atlascodec.HEADER_SIZE + 28 + 1) or -1) == atlascodec.MODE_RAW,
+              "strict 1-pixel alternating falls back to MODE_RAW")
+  const dec_alt? = atlascodec.decode(ealt, atlascodec.KIND_SHEET, h4, fp4, 3, lim)
+  test.assert(dec_alt ~= nil, "strict alternating decode succeeds")
+  assert_layouts_equal(alt_lay, (dec_alt as atlascodec.Decoded).layout, "strict-alternating")
+
+  -- 1d2. 2D checkerboard (row-boundary length-2 runs save bytes -> MODE_ZERO_RLE) + exact alpha.
+  const chk_w = strings.writer()
+  defer chk_w:close()
+  for y = 0, 31 do
+    for x = 0, 31 do
+      if ((x + y) & 1) == 0 then
+        chk_w:write(strings.char(0, 0, 0, 0))
+      else
+        chk_w:write(strings.char(90, 45, 15, 180))
+      end
+    end
+  end
+  const chk_im = png.Image { width = 32, height = 32, pixels = chk_w:drain(), text = {} }
+  const chk_lay = atlas.pack({ chk_im }, { 16.0, 30.0 }, lim)
+  const h4b, fp4b = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "chk", 128.0, lim, 0)
+  const enc_chk? = atlascodec.encode(atlascodec.KIND_SHEET, h4b, fp4b, 3, chk_lay, "", 1024 * 1024)
+  test.assert(enc_chk ~= nil, "2D checkerboard encode succeeds")
+  const echk = enc_chk as string
+  test.assert((strings.byte(echk, atlascodec.HEADER_SIZE + 28 + 1) or -1) == atlascodec.MODE_ZERO_RLE,
+              "2D checkerboard with row-boundary pairs uses MODE_ZERO_RLE")
+  const dec_chk? = atlascodec.decode(echk, atlascodec.KIND_SHEET, h4b, fp4b, 3, lim)
+  test.assert(dec_chk ~= nil, "2D checkerboard decode succeeds")
+  assert_layouts_equal(chk_lay, (dec_chk as atlascodec.Decoded).layout, "2d-checkerboard")
+
+  -- 1e. Mixed sparse sprite (64x64 with 16x16 semi-transparent premultiplied core) -> MODE_ZERO_RLE.
+  const mix_w = strings.writer()
+  defer mix_w:close()
+  for y = 0, 63 do
+    for x = 0, 63 do
+      if x >= 24 and x < 40 and y >= 24 and y < 40 then
+        mix_w:write(strings.char(120, 60, 30, 200))
+      else
+        mix_w:write(strings.char(0, 0, 0, 0))
+      end
+    end
+  end
+  const mix_im = png.Image { width = 64, height = 64, pixels = mix_w:drain(), text = {} }
+  const mix_lay = atlas.pack({ mix_im }, { 32.0, 60.0 }, lim)
+  const h5, fp5 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "mix", 128.0, lim, 0)
+  const enc_mix? = atlascodec.encode(atlascodec.KIND_SHEET, h5, fp5, 3, mix_lay, "", 1024 * 1024)
+  test.assert(enc_mix ~= nil, "mixed sprite encode succeeds")
+  const emix = enc_mix as string
+  test.assert((strings.byte(emix, atlascodec.HEADER_SIZE + 28 + 1) or -1) == atlascodec.MODE_ZERO_RLE,
+              "mixed sparse sprite selects MODE_ZERO_RLE")
+  test.assert(#emix < 64 * 64 * 4 // 4, "mixed sparse sprite compresses strongly")
+  const dec_mix? = atlascodec.decode(emix, atlascodec.KIND_SHEET, h5, fp5, 3, lim)
+  test.assert(dec_mix ~= nil, "mixed sprite decode succeeds")
+  assert_layouts_equal(mix_lay, (dec_mix as atlascodec.Decoded).layout, "mixed-sparse")
+
+  -- 1f. Exact `max_file_bytes` boundary: `#emix - 1` returns `nil`, `#emix` succeeds.
+  test.assert(atlascodec.encode(atlascodec.KIND_SHEET, h5, fp5, 3, mix_lay, "", #emix - 1) == nil,
+              "encode returns nil when 1 byte over max_file_bytes")
+  test.assert(atlascodec.encode(atlascodec.KIND_SHEET, h5, fp5, 3, mix_lay, "", #emix) ~= nil,
+              "encode succeeds at exact max_file_bytes")
+end
+
+-- 2. Padded sheet, named animations, rescale/clamp warnings, restore_cached & real Kenney PNG -
+
+function test_sheet_padded_anims_rescale_and_clamp(_: test.Context)
+  const lim = 4096
+
+  -- 2a. 5x2 padded PNG with frame [2, 2] -> 2 columns x 1 row, rightmost column is magenta padding.
+  -- Col 0 = red/green/blue/yellow, Col 1 = cyan/white/orange/violet, Pad x=4 = magenta (must NOT bleed).
+  const pad_rows = strings.writer()
+  defer pad_rows:close()
+  -- Row y=0: (0,0)R, (1,0)G, (2,0)C, (3,0)W, (4,0)PAD
+  pad_rows:write(strings.char(255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255))
+  -- Row y=1: (0,1)B, (1,1)Y, (2,1)O, (3,1)V, (4,1)PAD
+  pad_rows:write(strings.char(0, 0, 255, 255, 255, 255, 0, 255, 255, 128, 0, 255, 128, 0, 255, 255, 255, 0, 255, 255))
+  const pad_meta = '{"frame":[2,2],"anchor":[1,2],"tile_size":64,"facings":["s"],"animations":'
+                   .. '{"idle":{"start":0,"count":1,"fps":4},"run":{"start":0,"count":2,"fps":10},'
+                   .. '"fly":{"start":1,"count":1,"fps":8},"jump":{"start":0,"count":2,"fps":12,"loop":false},'
+                   .. '"stunned":{"start":1,"count":1,"fps":3},"prone":{"start":1,"count":1,"fps":2,"loop":false},'
+                   .. '"unconscious":{"start":1,"count":1,"fps":1}}}'
+  const pad_png = make_png_rgba(5, 2, pad_rows:drain(), pad_meta)
+
+  const s1, lay1 = sheets.decode_pack(pad_png, 128.0, lim, 0)
+  test.assert(s1.orig_w == 5 and s1.orig_h == 2, "padded sheet records original dims")
+  test.assert(s1.columns == 2 and s1.lines == 1, "padded sheet slices 2x1 grid ignoring right pad")
+  test.assert(s1.rescaled and not s1.clamped and math.abs(s1.effective_scale - 1.0) <= 1.0e-9,
+              "tile_size=64 -> 128 rescales cleanly without clamping")
+  test.assert(lay1:slot_count() == 2, "2 rescaled frames packed")
+  const _, _, fw0, fh0, ax0, ay0, pix0 = lay1:slot_at(1)
+  test.assert(fw0 == 4 and fh0 == 4, "2x2 frame rescaled to 4x4")
+  test.assert(math.abs(ax0 - 2.0) <= 1.0e-6 and math.abs(ay0 - 4.0) <= 1.0e-6, "anchor scaled 2x")
+  -- Top-right corner of rescaled frame 0 must remain green (no magenta padding bleed!).
+  const tr = 3 * 4
+  test.assert((strings.byte(pix0, tr + 1) or 0) < 40 and (strings.byte(pix0, tr + 2) or 0) > 200
+              and (strings.byte(pix0, tr + 3) or 0) < 40, "zero magenta padding bleed into frame 0")
+
+  const k1 = cache.key(cache.KIND_SHEET, pad_png, 128.0, lim, 0)
+  const enc_m1 = atlascodec.encode_sheet_meta(s1.orig_w, s1.orig_h, s1.effective_scale,
+                                              s1.rescaled, s1.clamped, s1.meta_text)
+  const bin1? = atlascodec.encode(cache.KIND_SHEET, k1.hash, k1.fingerprint, k1.source_len, lay1, enc_m1, 1024 * 1024)
+  test.assert(bin1 ~= nil, "padded sheet encodes")
+  const dec1? = atlascodec.decode(bin1 as string, cache.KIND_SHEET, k1.hash, k1.fingerprint, k1.source_len, lim)
+  test.assert(dec1 ~= nil, "padded sheet decodes")
+  const sm1? = atlascodec.decode_sheet_meta((dec1 as atlascodec.Decoded).meta)
+  test.assert(sm1 ~= nil, "sheet meta decodes")
+  const m1 = sm1 as atlascodec.SheetMeta
+  const r1? = sheets.restore_cached(m1.orig_w, m1.orig_h, m1.text, m1.effective_scale, m1.rescaled, m1.clamped,
+                                    (dec1 as atlascodec.Decoded).layout, 128.0, lim)
+  test.assert(r1 ~= nil, "restore_cached succeeds for valid padded sheet")
+  const sr1 = r1 as sheets.Sheet
+  test.assert(sr1:has("fly") and sr1:has("jump") and sr1:has("stunned") and sr1:has("prone") and sr1:has("unconscious"),
+              "restored sheet preserves all named animations")
+  const jump_a? = sr1:anim("jump")
+  test.assert(jump_a ~= nil and not jump_a.loop and jump_a.count == 2, "restored jump loop=false preserved")
+  test.assert(math.abs(sr1:draw_scale(64.0) - 1.0) <= 1.0e-9, "restored draw_scale matches")
+  -- Mismatched target_tile_w or flipped clamp flag MUST be rejected by restore_cached.
+  test.assert(sheets.restore_cached(m1.orig_w, m1.orig_h, m1.text, m1.effective_scale, m1.rescaled, true,
+                                    (dec1 as atlascodec.Decoded).layout, 128.0, lim) == nil,
+              "restore_cached rejects mismatched clamped flag")
+  test.assert(sheets.restore_cached(m1.orig_w, m1.orig_h, m1.text, m1.effective_scale, m1.rescaled, m1.clamped,
+                                    (dec1 as atlascodec.Decoded).layout, 256.0, lim) == nil,
+              "restore_cached rejects mismatched target_tile_w")
+
+  -- 2b. Clamped rescale warning preservation (`tile_size: 4` -> `target_tile_w: 128` under `limit: 128`).
+  const clamp_meta = '{"frame":[16,16],"anchor":[8,14],"tile_size":4,"facings":["s"],"animations":{"idle":{"start":0,"count":1,"fps":1},"run":{"start":0,"count":1,"fps":1}}}'
+  const clamp_png = make_png_rgba(16, 16, strings.rep(strings.char(40, 180, 220, 255), 16 * 16), clamp_meta)
+  const sc, layc = sheets.decode_pack(clamp_png, 128.0, 128, 0)
+  test.assert(sc.clamped and sc.rescaled and sc.effective_scale > 1.0,
+              "tight limit clamps rescale and records residual effective_scale > 1")
+  const kc = cache.key(cache.KIND_SHEET, clamp_png, 128.0, 128, 0)
+  const enc_mc = atlascodec.encode_sheet_meta(sc.orig_w, sc.orig_h, sc.effective_scale,
+                                              sc.rescaled, sc.clamped, sc.meta_text)
+  const binc? = atlascodec.encode(cache.KIND_SHEET, kc.hash, kc.fingerprint, kc.source_len, layc, enc_mc, 1024 * 1024)
+  test.assert(binc ~= nil, "clamped sheet encodes")
+  const decc? = atlascodec.decode(binc as string, cache.KIND_SHEET, kc.hash, kc.fingerprint, kc.source_len, 128)
+  test.assert(decc ~= nil, "clamped sheet decodes")
+  const smc? = atlascodec.decode_sheet_meta((decc as atlascodec.Decoded).meta)
+  test.assert(smc ~= nil and (smc as atlascodec.SheetMeta).clamped, "clamped flag persists in SheetMeta")
+  const mc = smc as atlascodec.SheetMeta
+  const rc? = sheets.restore_cached(mc.orig_w, mc.orig_h, mc.text, mc.effective_scale, mc.rescaled, mc.clamped,
+                                    (decc as atlascodec.Decoded).layout, 128.0, 128)
+  test.assert(rc ~= nil and (rc as sheets.Sheet).clamped
+              and math.abs((rc as sheets.Sheet).effective_scale - sc.effective_scale) <= 1.0e-9,
+              "warm restore preserves clamped warning & residual draw_scale")
+
+  -- 2c. Real repo asset `module/tokens/kenney-adventurer.png` round-trip + strong zero-RLE ratio.
+  const repo_root = os.getenv("ISOMAP_REPO") or "."
+  const kenney_path = repo_root .. "/module/tokens/kenney-adventurer.png"
+  if fs.stat(kenney_path) ~= nil then
+    const raw_k = fs.read_file(kenney_path)
+    const sk, layk = sheets.decode_pack(raw_k, 128.0, lim, 0)
+    const kk = cache.key(cache.KIND_SHEET, raw_k, 128.0, lim, 0)
+    const mk = atlascodec.encode_sheet_meta(sk.orig_w, sk.orig_h, sk.effective_scale,
+                                            sk.rescaled, sk.clamped, sk.meta_text)
+    const bink? = atlascodec.encode(cache.KIND_SHEET, kk.hash, kk.fingerprint, kk.source_len, layk, mk,
+                                    cache.SHEET_SINGLE_MAX)
+    test.assert(bink ~= nil, "kenney-adventurer encodes within SHEET_SINGLE_MAX")
+    const bk = bink as string
+    local raw_decoded = 0
+    for i = 1, layk:slot_count() do
+      const _, _, w, h, _, _, _ = layk:slot_at(i)
+      raw_decoded = raw_decoded + w * h * 4
+    end
+    test.assert(#bk < raw_decoded // 2,
+                "kenney-adventurer zero-RLE compresses to < 50% of raw RGBA (" .. #bk .. " vs " .. raw_decoded .. ")")
+    const deck? = atlascodec.decode(bk, cache.KIND_SHEET, kk.hash, kk.fingerprint, kk.source_len, lim)
+    test.assert(deck ~= nil, "kenney-adventurer decodes cleanly")
+    const smk? = atlascodec.decode_sheet_meta((deck as atlascodec.Decoded).meta)
+    test.assert(smk ~= nil, "kenney-adventurer sheet meta decodes")
+    const mkk = smk as atlascodec.SheetMeta
+    const rk? = sheets.restore_cached(mkk.orig_w, mkk.orig_h, mkk.text, mkk.effective_scale, mkk.rescaled, mkk.clamped,
+                                      (deck as atlascodec.Decoded).layout, 128.0, lim)
+    test.assert(rk ~= nil, "kenney-adventurer restore_cached succeeds")
+    assert_layouts_equal(layk, (deck as atlascodec.Decoded).layout, "kenney-adventurer")
+  end
+end
+
+-- 3. V2 map slot aliases, 5-level pack_map, pawn/ring indices & bloodsplat tiers 1..3 ---------
+
+function test_v2_map_aliases_pawns_ring_and_blood(_: test.Context)
+  const lim = 4096
+
+  -- Build a 128x64 shared tilesheet PNG containing two 32x32 distinct sub-rects + 4 logical tile aliases.
+  const sheet_w = strings.writer()
+  defer sheet_w:close()
+  for y = 0, 63 do
+    for x = 0, 127 do
+      if x < 32 and y < 32 then
+        sheet_w:write(strings.char(220, 40, 40, 255))
+      elseif x >= 32 and x < 64 and y < 32 then
+        sheet_w:write(strings.char(40, 220, 60, 255))
+      else
+        sheet_w:write(strings.char(0, 0, 0, 0))
+      end
+    end
+  end
+  const sheet_png = make_png_rgba(128, 64, sheet_w:drain(), nil)
+  const map_json = '{"format":"foundry-isomap","version":2,"name":"UnitV2","grid":{"cols":4,"rows":4},'
+    .. '"projection":{"tileWidth":128,"tileHeight":64},"tiles":{'
+    .. '"a_red":{"image":"sheets/s.png","rect":[0,0,32,32],"anchor":[16,28]},'
+    .. '"b_red_alias":{"image":"sheets/s.png","rect":[0,0,32,32],"flipX":true,"anchor":[16,28]},'
+    .. '"c_green":{"image":"sheets/s.png","rect":[32,0,32,32],"anchor":[16,28]},'
+    .. '"d_green_alias":{"image":"sheets/s.png","rect":[32,0,32,32],"anchor":[12,24]}'
+    .. '},"cells":["####","####","####","####"],'
+    .. '"layers":[{"name":"floor","kind":"ground","elevation":0,"tiles":[{"x":1,"y":1,"tile":"a_red"},'
+    .. '{"x":2,"y":1,"tile":"b_red_alias"},{"x":1,"y":2,"tile":"c_green"},{"x":2,"y":2,"tile":"d_green_alias"}]}],'
+    .. '"walls":[],"doors":[],"lights":[]}'
+  const raw_zip = make_zip({ "map.json", "sheets/s.png" }, { map_json, sheet_png })
+  const archive = zip.open(raw_zip)
+  const map = model.parse(archive:read("map.json"))
+  const pawn_images = pawn.images()
+  const ring_im = make_solid_image(128, 64, 255, 214, 120, 255)
+  const lay, pawns, ring, uimg, urect = tilesheet.pack(archive, map, pawn_images, ring_im, lim)
+
+  test.assert(uimg == 1 and urect == 2, "v2 tilesheet deduplicates 4 aliases into 1 image / 2 physical rects")
+  test.assert(lay.level_count == atlas.MAX_LEVELS, "v2 map atlas packs with 5 mip levels")
+  test.assert(pawns == urect + 1, "pawns start immediately after unique_rects")
+  test.assert(ring == pawns + pawn.FACINGS * pawn.DISPOSITIONS, "ring follows all 32 pawns")
+  test.assert(lay:slot_count() == ring, "layout slot count equals ring index")
+  test.assert(map.tiles[1].slot == map.tiles[2].slot and map.tiles[3].slot == map.tiles[4].slot
+              and map.tiles[1].slot ~= map.tiles[3].slot, "v2 slot aliases share physical slots")
+
+  const slots: {integer} = {}
+  for i = 1, #map.tiles do slots[i] = map.tiles[i].slot end
+  const km = cache.key(cache.KIND_MAP, raw_zip, 0.0, lim, 0)
+  const enc_mm = atlascodec.encode_map_meta(map.version, pawns, ring, uimg, urect, slots)
+  const binm? = atlascodec.encode(cache.KIND_MAP, km.hash, km.fingerprint, km.source_len, lay, enc_mm,
+                                  cache.MAP_SINGLE_MAX)
+  test.assert(binm ~= nil, "v2 map atlas encodes")
+  const decm? = atlascodec.decode(binm as string, cache.KIND_MAP, km.hash, km.fingerprint, km.source_len, lim)
+  test.assert(decm ~= nil, "v2 map atlas decodes")
+  const dmm? = atlascodec.decode_map_meta((decm as atlascodec.Decoded).meta)
+  test.assert(dmm ~= nil, "map meta decodes")
+  const mm = dmm as atlascodec.MapMeta
+  test.assert(mm.schema_version == 2 and mm.pawns == pawns and mm.ring == ring
+              and mm.unique_images == 1 and mm.unique_rects == 2 and mm.logical_tile_count == 4,
+              "map meta fields round-trip exactly")
+  for i = 1, 4 do
+    test.assert(mm.slots[i] == slots[i], "slot alias index " .. i .. " matches")
+  end
+  assert_layouts_equal(lay, (decm as atlascodec.Decoded).layout, "v2-map")
+  -- Map meta corruption guards.
+  test.assert(atlascodec.decode_map_meta(strings.sub(enc_mm, 1, #enc_mm - 1)) == nil, "truncated map meta rejected")
+  test.assert(atlascodec.decode_map_meta(enc_mm .. "x") == nil, "trailing map meta byte rejected")
+  test.assert(atlascodec.decode_map_meta(patch_bytes(enc_mm, 0, strings.pack("<I4", 9))) == nil,
+              "unknown schema_version rejected")
+
+  -- Bloodsplat tiers 1..3 round-trip.
+  const expected_w: const {integer} = { 96, 144, 192 }
+  const expected_h: const {integer} = { 48, 72, 96 }
+  for tier = 1, bloodsplat.TIERS do
+    const blay = bloodsplat.layout(tier, lim)
+    const kb = cache.key(cache.KIND_BLOOD, "", 0.0, lim, tier)
+    const bm = atlascodec.encode_blood_meta(tier)
+    const binb? = atlascodec.encode(cache.KIND_BLOOD, kb.hash, kb.fingerprint, kb.source_len, blay, bm,
+                                    cache.BLOOD_SINGLE_MAX)
+    test.assert(binb ~= nil, "blood tier " .. tier .. " encodes within BLOOD_SINGLE_MAX")
+    const decb? = atlascodec.decode(binb as string, cache.KIND_BLOOD, kb.hash, kb.fingerprint, kb.source_len, lim)
+    test.assert(decb ~= nil, "blood tier " .. tier .. " decodes")
+    test.assert(atlascodec.decode_blood_meta((decb as atlascodec.Decoded).meta) == tier, "blood meta tier matches")
+    const dlay = (decb as atlascodec.Decoded).layout
+    test.assert(dlay:slot_count() == bloodsplat.VARIANTS * bloodsplat.FRAMES, "blood tier has 21 slots")
+    const _, _, sw, sh, _, _, _ = dlay:slot_at(1)
+    test.assert(sw == expected_w[tier] and sh == expected_h[tier], "blood tier dims match")
+    assert_layouts_equal(blay, dlay, "blood-tier-" .. tier)
+  end
+  test.assert(atlascodec.decode_blood_meta("") == 0 and atlascodec.decode_blood_meta(strings.char(0)) == 0
+              and atlascodec.decode_blood_meta(strings.char(4)) == 0
+              and atlascodec.decode_blood_meta(strings.char(1, 0)) == 0, "invalid blood meta rejected")
+end
+
+-- 4. Adversarial corruption rejection (raw + re-checksummed structural mutations) -------------
+
+function test_adversarial_corruption_rejection(_: test.Context)
+  const lim = 4096
+  const im1 = make_solid_image(16, 16, 0, 0, 0, 0) -- RLE encoded
+  const im2 = make_solid_image(16, 16, 80, 120, 160, 255) -- RAW encoded
+  const lay = atlas.pack({ im1, im2 }, { 8.0, 8.0, 8.0, 8.0 }, lim)
+  const k = cache.key(cache.KIND_SHEET, "adv-src", 128.0, lim, 0)
+  const good? = atlascodec.encode(cache.KIND_SHEET, k.hash, k.fingerprint, k.source_len, lay, "abcd", 1024 * 1024)
+  test.assert(good ~= nil, "baseline record encodes")
+  const base = good as string
+  const desc0 = atlascodec.HEADER_SIZE + 4
+  const desc1 = desc0 + atlascodec.SLOT_DESC_SIZE
+  const stream0 = desc0 + 2 * atlascodec.SLOT_DESC_SIZE
+  const enc_len0 = strings.unpack("<I4", base, desc0 + 24 + 1) as integer
+  test.assert((strings.byte(base, desc0 + 28 + 1) or -1) == atlascodec.MODE_ZERO_RLE, "slot 1 is zero-RLE")
+
+  const expect_reject = function (mutated: string, label: string, use_kind: integer?, use_lim: integer?)
+    const kk = use_kind or cache.KIND_SHEET
+    const ll = use_lim or lim
+    test.assert(atlascodec.decode(mutated, kk, k.hash, k.fingerprint, k.source_len, ll) == nil,
+                "must reject: " .. label)
+  end
+
+  -- Un-rechecksummed header/payload tampering.
+  expect_reject("", "empty", nil, nil)
+  expect_reject(strings.sub(base, 1, 63), "short header", nil, nil)
+  expect_reject(patch_bytes(base, 0, "ISOD"), "bad magic", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 4, strings.pack("<I2", 0))), "old format version 0", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 4, strings.pack("<I2", 2))), "future format version 2", nil, nil)
+  expect_reject(base, "unexpected kind", cache.KIND_MAP, nil)
+  expect_reject(rechecksum(patch_bytes(base, 6, strings.char(cache.KIND_MAP))), "mutated kind byte", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 7, strings.char(2))), "level_count < 3", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 7, strings.char(6))), "level_count > 5", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 8, strings.pack("<i8", k.hash ~ 1))), "wrong key", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 16, strings.pack("<i8", k.fingerprint ~ 1))), "wrong fingerprint", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 24, strings.pack("<i8", k.source_len + 1))), "wrong source_len", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 44, strings.pack("<I4", 1))), "nonzero reserved field", nil, nil)
+  expect_reject(strings.sub(base, 1, #base - 1), "truncated payload", nil, nil)
+  expect_reject(base .. "\0", "trailing garbage byte", nil, nil)
+  expect_reject(patch_bytes(base, #base - 1, strings.char(((strings.byte(base, #base) or 0) ~ 1))),
+                "1-bit payload flip (checksum)", nil, nil)
+  expect_reject(patch_bytes(base, 56, strings.char(((strings.byte(base, 57) or 0) ~ 1))),
+                "1-bit checksum flip", nil, nil)
+
+  -- Re-checksummed structural/cap violations.
+  expect_reject(rechecksum(patch_bytes(base, 36, strings.pack("<I4", 0))), "slot_count == 0", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 36, strings.pack("<I4", atlascodec.MAX_SHEET_SLOTS + 1))),
+                "slot_count > MAX_SHEET_SLOTS", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 40, strings.pack("<I4", atlascodec.MAX_META_BYTES + 1))),
+                "meta_bytes > MAX_META_BYTES", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 52, strings.pack("<I4", atlascodec.MAX_DECODED_BYTES + 4))),
+                "decoded_bytes > MAX_DECODED_BYTES", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, 52, strings.pack("<I4", 2044))), "decoded_bytes mismatch", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc0 + 28, strings.char(2))), "unknown slot mode 2", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc0 + 29, strings.char(1))), "nonzero desc pad byte", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc0 + 8, strings.pack("<d", 0.0 / 0.0))), "NaN anchor", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc0 + 16, strings.pack("<d", 1.0 / 0.0))), "Inf anchor", nil, nil)
+
+  -- Overlap / gutter / alignment / out-of-bounds / GPU limit violations (re-checksummed).
+  const x0 = strings.unpack("<I2", base, desc0 + 1) as integer
+  expect_reject(rechecksum(patch_bytes(base, desc1, strings.pack("<I2", x0 + 4))),
+                "overlapping slots (violates >= q gutter)", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc1, strings.pack("<I2", x0 + 16))),
+                "touching slots (zero gutter)", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc0, strings.pack("<I2", 2))),
+                "unaligned slot x=2", nil, nil)
+  expect_reject(rechecksum(patch_bytes(base, desc0, strings.pack("<I2", lay.width))),
+                "out-of-bounds slot x >= width", nil, nil)
+  expect_reject(base, "atlas width exceeds smaller GPU limit", nil, lay.width - 4)
+
+  -- Corrupt zero-RLE streams (re-checksummed): pixel overflow, pixel underflow, literal overrun.
+  test.assert(enc_len0 == 2, "16x16 all-zero slot is one 2-byte zero token")
+  -- Token claiming 257 zero pixels (overflows 256 expected).
+  expect_reject(rechecksum(patch_bytes(base, stream0, strings.pack("<I2", 0x8000 | 256))),
+                "zero-RLE pixel overflow", nil, nil)
+  -- Token claiming 255 zero pixels (underflows 256 expected).
+  expect_reject(rechecksum(patch_bytes(base, stream0, strings.pack("<I2", 0x8000 | 254))),
+                "zero-RLE pixel underflow", nil, nil)
+  -- Literal token claiming 1 pixel (needs 4 payload bytes, but stream has 0 bytes left).
+  expect_reject(rechecksum(patch_bytes(base, stream0, strings.pack("<I2", 0))),
+                "zero-RLE literal overrun", nil, nil)
+end
+
+-- 5. Store LRU eviction, recency across reopen, partition isolation, hygiene & diagnostics ----
+
+function test_store_lru_partitions_corruption_and_diagnostics(context: test.Context)
+  const dir = make_temp_dir(context, "store")
+  const lim = 4096
+
+  -- 5a. Absent directory -> silent non-persistent bypass, NEVER calls fs.mkdir.
+  const absent = dir .. "/must-not-be-created"
+  const bypass = cache.open_at(absent, nil)
+  test.assert(not bypass:is_persistent(), "absent root returns non-persistent bypass store")
+  test.assert(fs.stat(absent) == nil, "open_at NEVER creates missing directory")
+  const bk = cache.key(cache.KIND_SHEET, "bypass", 128.0, lim, 0)
+  const blay = atlas.pack({ make_solid_image(16, 16, 10, 20, 30, 255) }, { 8.0, 8.0 }, lim)
+  test.assert(bypass:get(cache.KIND_SHEET, bk, lim) == nil, "bypass get returns nil")
+  bypass:put(cache.KIND_SHEET, bk, cache.Entry { layout = blay, meta = "m" })
+  bypass:drain()
+  const bst = bypass:stats()
+  test.assert(not bst.persistent and bst.sheet_hits == 0 and bst.sheet_misses == 0 and bst.writes == 0,
+              "bypass store counts zero hits/misses/writes")
+  bypass:close()
+  bypass:close() -- idempotent close
+
+  -- Helper to make distinct sheet entries (~1150 bytes encoded each).
+  const make_sheet = function (tag: string, r: integer): (cache.Key, cache.Entry)
+    const im = make_solid_image(16, 16, r, 60, 120, 255)
+    const lay = atlas.pack({ im }, { 8.0, 8.0 }, lim)
+    const k = cache.key(cache.KIND_SHEET, "sheet-" .. tag, 128.0, lim, 0)
+    return k, cache.Entry { layout = lay, meta = "s:" .. tag }
+  end
+
+  const tiny = cache.Budgets {
+    sheet_max_bytes = 64 * 1024,
+    map_max_bytes = 64 * 1024,
+    blood_max_bytes = 64 * 1024,
+    sheet_single_max = 8 * 1024,
+    map_single_max = 16 * 1024,
+    blood_single_max = 16 * 1024,
+    sheet_max_count = 2,
+    map_max_count = 2,
+    blood_max_count = 2,
+  }
+
+  const ka, ea = make_sheet("A", 10)
+  const kb, eb = make_sheet("B", 20)
+  const kc, ec = make_sheet("C", 30)
+  const kd, ed = make_sheet("D", 40)
+  const km = cache.key(cache.KIND_MAP, "map-1", 0.0, lim, 0)
+  const em = cache.Entry { layout = atlas.pack({ make_solid_image(16, 16, 200, 100, 50, 255) }, { 8.0, 8.0 }, lim),
+                           meta = "map1" }
+  const kbl = cache.key(cache.KIND_BLOOD, "", 0.0, lim, 1)
+  const ebl = cache.Entry { layout = atlas.pack({ make_solid_image(16, 16, 180, 10, 10, 255) }, { 8.0, 8.0 }, lim),
+                            meta = atlascodec.encode_blood_meta(1) }
+
+  -- 5b. Put A, B + map M + blood B1; verify on_change fires; reopen and verify LRU touch recency!
+  local changes = 0
+  const s1 = cache.open_at(dir, tiny)
+  test.assert(s1:is_persistent(), "existing dir opens persistent store")
+  s1:set_on_change(function () changes = changes + 1 end)
+  s1:put(cache.KIND_SHEET, ka, ea)
+  s1:put(cache.KIND_SHEET, kb, eb)
+  s1:put(cache.KIND_MAP, km, em)
+  s1:put(cache.KIND_BLOOD, kbl, ebl)
+  s1:drain()
+  test.assert(changes >= 4, "on_change callback fired for completed writes")
+  test.assert(s1:stats().writes == 4 and s1:stats().pending == 0, "4 writes committed, 0 pending")
+  s1:close()
+
+  -- Reopen, touch A (giving A a higher seq than B), then put C (sheet_max_count=2 -> evicts B, keeps A & C!).
+  const s2 = cache.open_at(dir, tiny)
+  const hit_a? = s2:get(cache.KIND_SHEET, ka, lim)
+  test.assert(hit_a ~= nil and (hit_a as cache.Entry).meta == "s:A", "reopen hit A")
+  s2:drain() -- flush A's touch rename
+  s2:put(cache.KIND_SHEET, kc, ec)
+  s2:drain()
+  test.assert(s2:has(cache.KIND_SHEET, ka) and s2:has(cache.KIND_SHEET, kc) and not s2:has(cache.KIND_SHEET, kb),
+              "LRU evicted untouched B while keeping touched A and new C")
+  -- Partition isolation: thrash sheet partition with D, verify map M and blood B1 remain intact!
+  s2:put(cache.KIND_SHEET, kd, ed)
+  s2:drain()
+  test.assert(s2:has(cache.KIND_MAP, km) and s2:has(cache.KIND_BLOOD, kbl),
+              "sheet evictions NEVER evict map or blood partitions")
+
+  -- Oversized single entry (> sheet_single_max = 8 KiB) silently bypasses without evicting C/D.
+  const huge_im = make_solid_image(64, 64, 15, 25, 35, 255) -- 16 KiB raw > 8 KiB single_max
+  const khuge = cache.key(cache.KIND_SHEET, "huge-sheet", 128.0, lim, 0)
+  const ehuge = cache.Entry { layout = atlas.pack({ huge_im }, { 32.0, 32.0 }, lim), meta = "huge" }
+  s2:put(cache.KIND_SHEET, khuge, ehuge)
+  s2:drain()
+  test.assert(not s2:has(cache.KIND_SHEET, khuge), "oversized sheet bypassed")
+  test.assert(s2:has(cache.KIND_SHEET, kc) and s2:has(cache.KIND_SHEET, kd),
+              "oversized bypass did not evict live sheet entries")
+  s2:close()
+
+  -- Reopen again: verify C, D, M, B1 all survive across restart while B stays evicted.
+  const s3 = cache.open_at(dir, tiny)
+  test.assert(s3:get(cache.KIND_SHEET, kb, lim) == nil, "evicted B misses after reopen")
+  test.assert(s3:get(cache.KIND_SHEET, kc, lim) ~= nil, "C hits after reopen")
+  test.assert(s3:get(cache.KIND_SHEET, kd, lim) ~= nil, "D hits after reopen")
+  test.assert(s3:get(cache.KIND_MAP, km, lim) ~= nil, "M hits after reopen (isolated partition)")
+  test.assert(s3:get(cache.KIND_BLOOD, kbl, lim) ~= nil, "B1 hits after reopen (isolated partition)")
+  s3:drain()
+
+  -- Live `set_budgets` shrink: reduce sheet_max_count to 1, verify eviction enforces new cap.
+  s3:set_budgets(cache.Budgets {
+    sheet_max_bytes = 64 * 1024, map_max_bytes = 64 * 1024, blood_max_bytes = 64 * 1024,
+    sheet_single_max = 8 * 1024, map_single_max = 16 * 1024, blood_single_max = 16 * 1024,
+    sheet_max_count = 1, map_max_count = 2, blood_max_count = 2,
+  })
+  s3:drain()
+  test.assert(s3:stats().sheet_count == 1, "live set_budgets shrink evicted sheet partition to 1")
+  s3:close()
+
+  -- 5c. Stale `.put.tmp`, owned invalid-size/bad-seq/duplicate files cleaned; unrelated files & subdirs preserved!
+  fs.write_file(dir .. "/.put.tmp", "partial-write")
+  fs.write_file(dir .. "/stray-junk.dat", "preserve-unrelated-user-file")
+  fs.mkdir(dir .. "/keep-subdir")
+  const bad_small_owned = "s-0123456789abcdef-0000000000000001.bin"
+  const bad_seq_owned = "s-0123456789abcdef-ffffffffffffffff.bin"
+  fs.write_file(dir .. "/" .. bad_small_owned, "too-short")
+  fs.write_file(dir .. "/" .. bad_seq_owned, strings.rep("S", 96))
+  -- Find the surviving sheet file and overwrite it with corrupt bytes of valid size (>= 64 bytes).
+  const before_files = fs.list(dir)
+  local target_sheet_file = ""
+  for i = 1, #before_files do
+    if strings.sub(before_files[i], 1, 2) == "s-" and before_files[i] ~= bad_small_owned
+       and before_files[i] ~= bad_seq_owned then
+      target_sheet_file = before_files[i]
+      break
+    end
+  end
+  test.assert(target_sheet_file ~= "", "surviving sheet entry file present")
+  const surviving_hex = strings.sub(target_sheet_file, 3, 18)
+  const dup_old = "s-" .. surviving_hex .. "-0000000000000000.bin"
+  fs.write_file(dir .. "/" .. dup_old, strings.rep("X", 96))
+  fs.write_file(dir .. "/" .. target_sheet_file, strings.rep("CORRUPT!", 16))
+
+  const s4 = cache.open_at(dir, tiny)
+  test.assert(fs.stat(dir .. "/.put.tmp") == nil, "stale .put.tmp unlinked on open")
+  test.assert(fs.stat(dir .. "/" .. bad_small_owned) == nil, "invalid-size owned entry unlinked on open")
+  test.assert(fs.stat(dir .. "/" .. bad_seq_owned) == nil, "bad-seq owned entry unlinked on open")
+  test.assert(fs.stat(dir .. "/" .. dup_old) == nil, "older duplicate seq unlinked on open")
+  test.assert(fs.stat(dir .. "/stray-junk.dat") ~= nil
+              and fs.read_file(dir .. "/stray-junk.dat") == "preserve-unrelated-user-file",
+              "unrelated regular file preserved untouched by scan_initial")
+  const sub_st? = fs.stat(dir .. "/keep-subdir")
+  test.assert(sub_st ~= nil and sub_st.kind == "directory", "unrelated subdir preserved untouched by scan_initial")
+  const surviving_key = (surviving_hex == kc.hex) and kc or kd
+  const surviving_entry = (surviving_hex == kc.hex) and ec or ed
+  test.assert(s4:get(cache.KIND_SHEET, surviving_key, lim) == nil, "corrupt entry silently misses")
+  test.assert(s4:stats().sheet_misses == 1 and s4:stats().sheet_hits == 0, "corrupt entry counted as miss")
+  s4:drain()
+  test.assert(fs.stat(dir .. "/" .. target_sheet_file) == nil, "corrupt entry unlinked from disk")
+  -- Rebuild cleanly and confirm hit after reopen!
+  s4:put(cache.KIND_SHEET, surviving_key, surviving_entry)
+  s4:drain()
+  -- Test consumer `discard()` after a valid `get()` (e.g. consumer metadata validation failure).
+  test.assert(s4:get(cache.KIND_MAP, km, lim) ~= nil, "map hits before consumer discard")
+  test.assert(s4:stats().map_hits == 1 and s4:stats().map_misses == 0, "hit counted before discard")
+  s4:discard(cache.KIND_MAP, km)
+  test.assert(s4:stats().map_hits == 0 and s4:stats().map_misses == 1, "discard reverses hit to miss")
+  s4:drain()
+  s4:close()
+
+  const s5 = cache.open_at(dir, tiny)
+  test.assert(s5:get(cache.KIND_SHEET, surviving_key, lim) ~= nil, "rebuilt sheet hits cleanly after reopen")
+  test.assert(s5:get(cache.KIND_MAP, km, lim) == nil, "discarded map stays unlinked after reopen")
+  s5:close()
+
+  -- 5d. Normal source errors still fail with diagnostics (cache never swallows real input errors).
+  local png_err = ""
+  do sheets.decode_pack("not-a-png", 128.0, lim, 0) catch png_err = strings.tostring(error) end
+  test.assert(strings.find(png_err, "isomap.png:") ~= nil, "corrupt PNG still raises isomap.png diagnostic")
+  local zip_err = ""
+  do zip.open("not-a-zip") catch zip_err = strings.tostring(error) end
+  test.assert(strings.find(zip_err, "isomap.zip:") ~= nil, "corrupt ZIP still raises isomap.zip diagnostic")
+  local mod_err = ""
+  do model.parse('{"format":"wrong"}') catch mod_err = strings.tostring(error) end
+  test.assert(strings.find(mod_err, "isomap.model:") ~= nil, "invalid map.json still raises isomap.model diagnostic")
+end
+
+-- 6. Opt-in cooperative `yield_ns` concurrency (sibling Task runs mid-decode & mid-resample) --
+
+function test_cooperative_yield_budget(_: test.Context)
+  -- Build a 256x256 spritesheet with 4 frames of 64x64 and tile_size=64 -> target_tile_w=128 (2x upscale).
+  const meta = '{"frame":[64,64],"anchor":[32,56],"tile_size":64,"facings":["s","n"],"animations":'
+               .. '{"idle":{"start":0,"count":2,"fps":4},"run":{"start":0,"count":2,"fps":10}}}'
+  const px = strings.rep(strings.char(60, 140, 220, 255), 128 * 128)
+  const raw_png = make_png_rgba(128, 128, px, meta)
+
+  local done = false
+  local ticks = 0
+  const ticker = async.run(function (): integer
+    while not done do
+      ticks = ticks + 1
+      async.yield()
+    end
+    return ticks
+  end)
+  const s, lay = sheets.decode_pack(raw_png, 128.0, 4096, 1)
+  done = true
+  async.join(ticker)
+  test.assert(s.rescaled and lay:slot_count() == 4, "yielding decode_pack completes accurately")
+  test.assert(ticks >= 4, "sibling Task received cooperative turns during decode/resample (ticks=" .. ticks .. ")")
+
+  -- Also verify `resample.Plan:resize` directly yields when given `yield_ns = 1`.
+  done = false
+  ticks = 0
+  const plan = resample.Plan(64, 64, 128, 128)
+  const src_im = make_solid_image(64, 64, 100, 150, 200, 255)
+  const ticker2 = async.run(function (): integer
+    while not done do
+      ticks = ticks + 1
+      async.yield()
+    end
+    return ticks
+  end)
+  const resized = plan:resize(src_im, 1)
+  done = true
+  async.join(ticker2)
+  test.assert(resized.width == 128 and resized.height == 128, "yielding Plan:resize produces 128x128 image")
+  test.assert(ticks >= 2, "sibling Task received turns during Plan:resize (ticks=" .. ticks .. ")")
+end
+
+-- 7. Forced namespace failures, tight-byte-cap accounting & ENOENT vs real I/O (Finding #3) ---
+
+function test_namespace_failure_accounting_and_tight_caps(context: test.Context)
+  const lim = 4096
+  const make_entry = function (tag: string, r: integer): (cache.Key, cache.Entry)
+    const im = make_solid_image(16, 16, r, 70, 130, 255)
+    const lay = atlas.pack({ im }, { 8.0, 8.0 }, lim)
+    const k = cache.key(cache.KIND_SHEET, "ns-" .. tag, 128.0, lim, 0)
+    return k, cache.Entry { layout = lay, meta = "m:" .. tag }
+  end
+  const find_file_for = function (dir: string, hex: string): string
+    const prefix = "s-" .. hex .. "-"
+    const entries = fs.list(dir)
+    for i = 1, #entries do
+      if strings.sub(entries[i], 1, #prefix) == prefix then return entries[i] end
+    end
+    return ""
+  end
+
+  const ka, ea = make_entry("A", 11)
+  const kb, eb = make_entry("B", 22)
+  const kc, ec = make_entry("C", 33)
+
+  -- 7a. Tight byte cap + corrupt charged-until-unlink + priority retire-before-put.
+  const dir_a = make_temp_dir(context, "ns-tight")
+  const wide = cache.Budgets {
+    sheet_max_bytes = 64 * 1024, map_max_bytes = 64 * 1024, blood_max_bytes = 64 * 1024,
+    sheet_single_max = 16 * 1024, map_single_max = 16 * 1024, blood_single_max = 16 * 1024,
+    sheet_max_count = 4, map_max_count = 2, blood_max_count = 2,
+  }
+  const seed = cache.open_at(dir_a, wide)
+  seed:put(cache.KIND_SHEET, ka, ea)
+  seed:put(cache.KIND_SHEET, kb, eb)
+  seed:drain()
+  const pair_bytes = seed:stats().sheet_bytes
+  const one_size = pair_bytes // 2
+  test.assert(one_size > atlascodec.HEADER_SIZE and pair_bytes == one_size * 2,
+              "equal-sized sheet records establish exact tight cap")
+  seed:close()
+
+  const file_a = find_file_for(dir_a, ka.hex)
+  test.assert(file_a ~= "", "found A file on disk")
+  fs.write_file(dir_a .. "/" .. file_a, strings.rep("Z", one_size))
+
+  const tight = cache.Budgets {
+    sheet_max_bytes = pair_bytes, map_max_bytes = 64 * 1024, blood_max_bytes = 64 * 1024,
+    sheet_single_max = 16 * 1024, map_single_max = 16 * 1024, blood_single_max = 16 * 1024,
+    sheet_max_count = 2, map_max_count = 2, blood_max_count = 2,
+  }
+  const sa = cache.open_at(dir_a, tight)
+  test.assert(sa:stats().sheet_bytes == pair_bytes and sa:stats().sheet_count == 2, "tight cap starts full")
+  -- Corrupt get detaches A from reads while keeping bytes & count charged until unlink confirms!
+  test.assert(sa:get(cache.KIND_SHEET, ka, lim) == nil, "corrupt A misses")
+  test.assert(not sa:has(cache.KIND_SHEET, ka), "corrupt A detached from live lookup")
+  test.assert(sa:stats().sheet_bytes == pair_bytes and sa:stats().sheet_count == 2,
+              "corrupt A stays charged in byte/count accounting until unlink completes")
+  -- Queue put(C) immediately before draining: priority retire unlinks A BEFORE put(C), keeping B intact!
+  sa:put(cache.KIND_SHEET, kc, ec)
+  sa:drain()
+  test.assert(sa:stats().writable, "retire-before-put keeps store writable")
+  test.assert(fs.stat(dir_a .. "/" .. file_a) == nil, "corrupt A unlinked on drain")
+  test.assert(sa:has(cache.KIND_SHEET, kb) and sa:has(cache.KIND_SHEET, kc),
+              "priority retire freed capacity for C without evicting valid B")
+  test.assert(sa:stats().sheet_count == 2 and sa:stats().sheet_bytes == pair_bytes, "tight byte cap honored")
+  sa:close()
+
+  -- 7b. Forced read-only dir (`chmod 0555`): corrupt unlink fails -> bytes stay charged, writable=false,
+  -- replacement put blocked, and valid sibling B remains readable!
+  const dir_b = make_temp_dir(context, "ns-ro-unlink")
+  const sb0 = cache.open_at(dir_b, tight)
+  sb0:put(cache.KIND_SHEET, ka, ea)
+  sb0:put(cache.KIND_SHEET, kb, eb)
+  sb0:drain()
+  sb0:close()
+  const file_ba = find_file_for(dir_b, ka.hex)
+  fs.write_file(dir_b .. "/" .. file_ba, strings.rep("Q", one_size))
+
+  const sb = cache.open_at(dir_b, tight)
+  set_mode(dir_b, "0555")
+  defer set_mode(dir_b, "0755")
+  test.assert(sb:get(cache.KIND_SHEET, ka, lim) == nil, "corrupt A misses on read-only dir")
+  sb:put(cache.KIND_SHEET, kc, ec)
+  sb:drain()
+  test.assert(not sb:stats().writable, "real unlink failure flips writable=false")
+  test.assert(fs.stat(dir_b .. "/" .. file_ba) ~= nil, "unremovable corrupt file remains on disk")
+  test.assert(sb:stats().sheet_bytes == pair_bytes and sb:stats().sheet_count == 2,
+              "unremoved corrupt file stays charged in accounting")
+  test.assert(not sb:has(cache.KIND_SHEET, kc), "replacement put blocked once writable=false")
+  const hit_b? = sb:get(cache.KIND_SHEET, kb, lim)
+  test.assert(hit_b ~= nil and (hit_b as cache.Entry).meta == "m:B",
+              "valid sibling B remains readable after write disable")
+  sb:close()
+
+  -- 7c. Forced `chmod 0555` failures on `run_touch`, `evict_kind`, and `scan_initial` stale temp.
+  const dir_c = make_temp_dir(context, "ns-ro-ops")
+  const sc0 = cache.open_at(dir_c, tight)
+  sc0:put(cache.KIND_SHEET, ka, ea)
+  sc0:put(cache.KIND_SHEET, kb, eb)
+  sc0:drain()
+  sc0:close()
+
+  -- Touch rename failure -> writable=false, bytes preserved, valid entries still readable.
+  const sc_touch = cache.open_at(dir_c, tight)
+  set_mode(dir_c, "0555")
+  defer set_mode(dir_c, "0755")
+  test.assert(sc_touch:get(cache.KIND_SHEET, ka, lim) ~= nil, "A reads cleanly before touch rename")
+  sc_touch:drain()
+  test.assert(not sc_touch:stats().writable, "touch rename failure flips writable=false")
+  test.assert(sc_touch:stats().sheet_bytes == pair_bytes and sc_touch:stats().sheet_count == 2,
+              "failed touch keeps bytes/count accurate")
+  test.assert(sc_touch:get(cache.KIND_SHEET, kb, lim) ~= nil, "valid B stays readable after touch failure")
+  sc_touch:close()
+  set_mode(dir_c, "0755")
+
+  -- Evict failure via live `set_budgets` shrink -> writable=false, bytes still charged, reads work.
+  const sc_evict = cache.open_at(dir_c, tight)
+  set_mode(dir_c, "0555")
+  sc_evict:set_budgets(cache.Budgets {
+    sheet_max_bytes = one_size, map_max_bytes = 64 * 1024, blood_max_bytes = 64 * 1024,
+    sheet_single_max = 16 * 1024, map_single_max = 16 * 1024, blood_single_max = 16 * 1024,
+    sheet_max_count = 1, map_max_count = 2, blood_max_count = 2,
+  })
+  sc_evict:drain()
+  test.assert(not sc_evict:stats().writable, "evict unlink failure flips writable=false")
+  test.assert(sc_evict:stats().sheet_count == 2 and sc_evict:stats().sheet_bytes == pair_bytes,
+              "failed eviction keeps unremoved entry charged")
+  test.assert(sc_evict:get(cache.KIND_SHEET, ka, lim) ~= nil, "A stays readable after failed eviction")
+  sc_evict:close()
+  set_mode(dir_c, "0755")
+
+  -- `scan_initial` stale `.put.tmp` unlink failure -> persistent read-only, temp bytes charged, reads work.
+  fs.write_file(dir_c .. "/.put.tmp", strings.rep("T", 64))
+  set_mode(dir_c, "0555")
+  const sc_scan = cache.open_at(dir_c, tight)
+  test.assert(sc_scan:is_persistent() and not sc_scan:stats().writable,
+              "scan_initial temp unlink failure degrades cleanly to read-only")
+  test.assert(sc_scan:stats().bytes == pair_bytes + 64, "unremoved .put.tmp stays charged in total bytes")
+  test.assert(sc_scan:get(cache.KIND_SHEET, ka, lim) ~= nil and sc_scan:get(cache.KIND_SHEET, kb, lim) ~= nil,
+              "valid entries remain readable after scan_initial temp failure")
+  sc_scan:close()
+  set_mode(dir_c, "0755")
+
+  -- 7d. External deletion (`ENOENT`) releases accounting immediately and preserves `writable=true`!
+  const dir_d = make_temp_dir(context, "ns-enoent")
+  const sd0 = cache.open_at(dir_d, tight)
+  sd0:put(cache.KIND_SHEET, ka, ea)
+  sd0:put(cache.KIND_SHEET, kb, eb)
+  sd0:drain()
+  sd0:close()
+
+  const sd = cache.open_at(dir_d, tight)
+  const file_da = find_file_for(dir_d, ka.hex)
+  fs.unlink(dir_d .. "/" .. file_da)
+  test.assert(sd:get(cache.KIND_SHEET, ka, lim) == nil, "externally deleted A misses cleanly")
+  test.assert(sd:stats().writable, "confirmed ENOENT keeps store writable=true")
+  test.assert(sd:stats().sheet_count == 1 and sd:stats().sheet_bytes == one_size,
+              "confirmed ENOENT releases deleted entry's bytes and count")
+  sd:put(cache.KIND_SHEET, kc, ec)
+  sd:drain()
+  test.assert(sd:stats().writable and sd:has(cache.KIND_SHEET, kc) and sd:has(cache.KIND_SHEET, kb),
+              "store continues writing cleanly after ENOENT release")
+  test.assert(sd:stats().sheet_count == 2 and sd:stats().sheet_bytes == pair_bytes, "rebuilt to full tight cap")
+  sd:close()
+
+  -- 7e. Unreadable individual record (`chmod 0000`) in a WRITABLE directory (R2 #239):
+  -- must count 1 miss, flip `writable=false`, preserve the unreadable file on disk with its bytes
+  -- & count still charged, block both concurrent-queued and later `put(C)` (leaving zero `.put.tmp`),
+  -- and keep valid sibling `A` readable.
+  const dir_e = make_temp_dir(context, "ns-ro-file")
+  const se0 = cache.open_at(dir_e, wide)
+  se0:put(cache.KIND_SHEET, ka, ea)
+  se0:put(cache.KIND_SHEET, kb, eb)
+  se0:drain()
+  se0:close()
+
+  const se = cache.open_at(dir_e, wide)
+  const file_eb = find_file_for(dir_e, kb.hex)
+  test.assert(file_eb ~= "", "found B file on disk")
+  const path_eb = dir_e .. "/" .. file_eb
+  set_mode(path_eb, "0000")
+  defer set_mode(path_eb, "0644")
+
+  -- Enqueue concurrent `put(C)` right before hitting the real EACCES read error on `B`.
+  se:put(cache.KIND_SHEET, kc, ec)
+  test.assert(se:get(cache.KIND_SHEET, kb, lim) == nil, "unreadable B returns nil miss")
+  se:drain()
+  test.assert(se:stats().sheet_misses == 1 and se:stats().sheet_hits == 0, "unreadable B counted exactly 1 miss")
+  test.assert(not se:stats().writable, "real non-ENOENT read error disables writes in writable dir")
+  test.assert(fs.stat(path_eb) ~= nil, "unreadable B file preserved on disk (never unlinked)")
+  test.assert(se:stats().sheet_bytes == pair_bytes and se:stats().sheet_count == 2,
+              "unreadable B bytes and count remain charged")
+  test.assert(se:stats().writes == 0 and not se:has(cache.KIND_SHEET, kc),
+              "concurrent queued put(C) was not committed after read error")
+  test.assert(fs.stat(dir_e .. "/.put.tmp") == nil, "no stale .put.tmp left behind")
+  const hit_ea? = se:get(cache.KIND_SHEET, ka, lim)
+  test.assert(hit_ea ~= nil and (hit_ea as cache.Entry).meta == "m:A", "valid sibling A still hits cleanly")
+  test.assert(se:stats().sheet_hits == 1, "sibling A hit recorded cleanly")
+  -- Subsequent put(C) after write disable must also be ignored cleanly.
+  se:put(cache.KIND_SHEET, kc, ec)
+  se:drain()
+  test.assert(se:stats().writes == 0 and not se:has(cache.KIND_SHEET, kc)
+              and se:get(cache.KIND_SHEET, kc, lim) == nil, "subsequent put(C) blocked while writable=false")
+  test.assert(fs.stat(dir_e .. "/.put.tmp") == nil and fs.stat(path_eb) ~= nil,
+              "still zero .put.tmp and unreadable B untouched")
+  test.assert(se:stats().sheet_bytes == pair_bytes and se:stats().sheet_count == 2,
+              "bytes and count remain stably charged")
+  se:close()
+end
+
+do
+  for i = 0, 255 do
+    local c = i
+    for _ = 1, 8 do
+      if (c & 1) ~= 0 then
+        c = ((c >> 1) & 0x7FFFFFFF) ~ 0xEDB88320
+      else
+        c = (c >> 1) & 0x7FFFFFFF
+      end
+    end
+    CRC_TABLE[i + 1] = c
+  end
+end

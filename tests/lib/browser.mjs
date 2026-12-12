@@ -33,8 +33,8 @@ export async function launch({ webgl = process.env.ISOMAP_TEST_WEBGL ?? "hardwar
 }
 
 /** Opens a page in its own context (own cookies: its own Foundry session) and joins as `user`. */
-export async function join(browser, user, { viewport = { width: 1440, height: 900 }, init } = {}) {
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+export async function join(browser, user, { viewport = { width: 1440, height: 900 }, deviceScaleFactor = 1, init } = {}) {
+  const context = await browser.newContext({ viewport, deviceScaleFactor });
   const page = await context.newPage();
   const log = [];
   // ISOMAP_TEST_LOG=1 echoes the page's errors and the module's messages.

@@ -1,0 +1,1070 @@
+--- Unified persistent atlas cache (`Store`) over Titan `fs` (`/cache` -> OPFS in browser, or any
+-- directory in native tests). Owns per-kind budgets, 64-bit FNV-1a content keys + independent
+-- source fingerprints, flat-directory sequence-named LRU without a manifest, synchronous hydrated
+-- reads, and a single serialized writer Task draining a bounded FIFO via an `async.ResumeToken`
+-- gate. Never calls `fs.mkdir`, never touches Foundry/renderer/GPU, and fails soft on any storage
+-- error without breaking normal rendering.
+-- @module isomap.cache
+local async = import "async"
+local fs = import "fs"
+local iteration = import "iteration"
+local strings = import "string"
+local atlas = import "isomap.atlas"
+local atlascodec = import "isomap.atlascodec"
+
+--- Default OPFS mount directory probed on `open()` (never created by `fs.mkdir`).
+const DEFAULT_ROOT: string = "/cache"
+
+--- Consumer kind discriminators.
+const KIND_SHEET: integer = atlascodec.KIND_SHEET
+const KIND_MAP: integer = atlascodec.KIND_MAP
+const KIND_BLOOD: integer = atlascodec.KIND_BLOOD
+
+--- Per-kind algorithm revisions (bump whenever preprocessing, packing, or procedural art changes).
+const SHEET_ALGO_REV: integer = 1
+const MAP_ALGO_REV: integer = 1
+const BLOOD_ALGO_REV: integer = 1
+
+--- PO-approved per-kind live LRU byte caps (124 MiB total + <= 16 MiB temp < 160 MiB hydration).
+const SHEET_MAX_BYTES: integer = 96 * 1024 * 1024
+const MAP_MAX_BYTES: integer = 24 * 1024 * 1024
+const BLOOD_MAX_BYTES: integer = 4 * 1024 * 1024
+
+--- Per-kind single-entry encoded file size caps.
+const SHEET_SINGLE_MAX: integer = 16 * 1024 * 1024
+const MAP_SINGLE_MAX: integer = 16 * 1024 * 1024
+const BLOOD_SINGLE_MAX: integer = 2 * 1024 * 1024
+
+--- Per-kind maximum entry counts.
+const SHEET_MAX_COUNT: integer = 256
+const MAP_MAX_COUNT: integer = 32
+const BLOOD_MAX_COUNT: integer = 6
+
+--- Bounded non-blocking pending write queue caps.
+const MAX_PENDING_OPS: integer = 32
+const MAX_PENDING_PIXELS: integer = 67108864
+
+local const TEMP_NAME: string = ".put.tmp"
+local const FILENAME_LEN: integer = 39
+local const MAX_META_QUEUE: integer = 512
+
+local const OP_PUT: integer = 1
+local const OP_TOUCH: integer = 2
+local const OP_EVICT: integer = 3
+
+--- Content-derived lookup key (`hash`, independent `fingerprint`, and canonical `source_len`).
+record Key
+  const kind: integer
+  const hash: integer
+  const hex: string
+  const fingerprint: integer
+  const source_len: integer
+end
+
+--- Cached value payload: CPU `atlas.Layout` plus kind-specific binary metadata string.
+record Entry
+  const layout: atlas.Layout
+  const meta: string
+end
+
+--- Configurable per-kind storage limits (use `default_budgets()` in production; override in tests).
+record Budgets
+  const sheet_max_bytes: integer
+  const map_max_bytes: integer
+  const blood_max_bytes: integer
+  const sheet_single_max: integer
+  const map_single_max: integer
+  const blood_single_max: integer
+  const sheet_max_count: integer
+  const map_max_count: integer
+  const blood_max_count: integer
+end
+
+--- Observable cache counters snapshot.
+record Stats
+  const persistent: boolean
+  const writable: boolean
+  const sheet_hits: integer
+  const sheet_misses: integer
+  const map_hits: integer
+  const map_misses: integer
+  const blood_hits: integer
+  const blood_misses: integer
+  const writes: integer
+  const pending: integer
+  const bytes: integer
+  const sheet_bytes: integer
+  const map_bytes: integer
+  const blood_bytes: integer
+  const sheet_count: integer
+  const map_count: integer
+  const blood_count: integer
+end
+
+local record IndexRec
+  const kind: integer
+  const hex: string
+  seq: integer
+  const size: integer
+  filename: string
+  touched: boolean
+  hit_counted: boolean
+  accounted: boolean
+  retired: boolean
+end
+
+local record WriteOp
+  const op: integer
+  const kind: integer
+  const key: Key?
+  const rec: IndexRec?
+  const entry: Entry?
+  const pix_bytes: integer
+end
+
+--- Persistent/bypass atlas cache handle.
+record Store
+  const persistent: boolean
+  local const root: string
+  local writable: boolean
+  local closed: boolean
+  local budgets: Budgets
+  local next_seq: integer
+  local total_bytes: integer
+  local writes: integer
+  local const by_key: {{string: IndexRec}}
+  local const kind_bytes: {integer}
+  local const kind_count: {integer}
+  local const hits: {integer}
+  local const misses: {integer}
+  -- Priority retire FIFO drained before capacity-consuming writes so retired bytes stay charged
+  -- until unlink/ENOENT is confirmed and unlinks settle before any new put/eviction.
+  local const retire_queue: {IndexRec}
+  local r_head: integer
+  local r_tail: integer
+  local r_len: integer
+  -- Bounded serialized mutation FIFO drained by one writer Task via a single `ResumeToken`.
+  local const queue: {WriteOp}
+  local q_head: integer
+  local q_tail: integer
+  local q_len: integer
+  local const queued_puts: {{string: boolean}}
+  local pending_puts: integer
+  local pending_pixels: integer
+  local pending_ops: integer
+  local waiter: async.Task?
+  local wake_token: async.ResumeToken?
+  local woke: boolean
+  local drain_waiter: async.Task?
+  local drain_token: async.ResumeToken?
+  local writer_task: async.Task<|boolean, value|>?
+  local on_change: (function())?
+end
+
+local function imin(a: integer, b: integer): integer
+  if a < b then return a end
+  return b
+end
+
+--- Returns the PO-approved default per-kind cache budgets.
+function default_budgets(): Budgets
+  return Budgets {
+    sheet_max_bytes = SHEET_MAX_BYTES,
+    map_max_bytes = MAP_MAX_BYTES,
+    blood_max_bytes = BLOOD_MAX_BYTES,
+    sheet_single_max = SHEET_SINGLE_MAX,
+    map_single_max = MAP_SINGLE_MAX,
+    blood_single_max = BLOOD_SINGLE_MAX,
+    sheet_max_count = SHEET_MAX_COUNT,
+    map_max_count = MAP_MAX_COUNT,
+    blood_max_count = BLOOD_MAX_COUNT,
+  }
+end
+
+local function algo_rev_for(kind: integer): integer
+  if kind == KIND_SHEET then return SHEET_ALGO_REV end
+  if kind == KIND_MAP then return MAP_ALGO_REV end
+  if kind == KIND_BLOOD then return BLOOD_ALGO_REV end
+  return 0
+end
+
+local function kind_prefix(kind: integer): string
+  if kind == KIND_SHEET then return "s" end
+  if kind == KIND_MAP then return "m" end
+  if kind == KIND_BLOOD then return "b" end
+  return ""
+end
+
+local function prefix_kind(b: integer): integer
+  if b == 115 then return KIND_SHEET end -- 's'
+  if b == 109 then return KIND_MAP end   -- 'm'
+  if b == 98 then return KIND_BLOOD end  -- 'b'
+  return 0
+end
+
+local function hex_digit(b: integer): integer
+  if b >= 48 and b <= 57 then return b - 48 end  -- '0'..'9'
+  if b >= 97 and b <= 102 then return b - 87 end -- 'a'..'f'
+  return -1
+end
+
+local function is_lower_hex16(s: string, first: integer): boolean
+  for i = first, first + 15 do
+    if hex_digit(strings.byte(s, i) or 0) < 0 then return false end
+  end
+  return true
+end
+
+local function parse_seq16(s: string, first: integer): (boolean, integer)
+  const top = hex_digit(strings.byte(s, first) or 0)
+  if top < 0 or top > 7 then return false, 0 end
+  local v = top
+  for i = first + 1, first + 15 do
+    const d = hex_digit(strings.byte(s, i) or 0)
+    if d < 0 then return false, 0 end
+    v = (v << 4) | d
+  end
+  return true, v
+end
+
+-- Classifies cache-owned entry filename `<s|m|b>-<16 lower hex>-<16 lower hex>.bin`.
+-- Returns `(is_owned, ok_seq, kind, hex, seq)`. Unrelated names return `is_owned = false` and are
+-- never unlinked during directory scans.
+local function parse_owned_filename(name: string): (boolean, boolean, integer, string, integer)
+  if #name ~= FILENAME_LEN then return false, false, 0, "", 0 end
+  const kind = prefix_kind(strings.byte(name, 1) or 0)
+  if kind == 0 then return false, false, 0, "", 0 end
+  if (strings.byte(name, 2) or 0) ~= 45 or (strings.byte(name, 19) or 0) ~= 45 then
+    return false, false, 0, "", 0
+  end
+  if strings.sub(name, 36, 39) ~= ".bin" then return false, false, 0, "", 0 end
+  if not is_lower_hex16(name, 3) or not is_lower_hex16(name, 20) then
+    return false, false, 0, "", 0
+  end
+  const ok_seq, seq = parse_seq16(name, 20)
+  return true, ok_seq, kind, strings.sub(name, 3, 18), seq
+end
+
+local function make_filename(kind: integer, hex: string, seq: integer): string
+  return kind_prefix(kind) .. "-" .. hex .. "-" .. strings.format("%016x", seq) .. ".bin"
+end
+
+local function layout_pixel_bytes(layout: atlas.Layout): integer
+  const n = layout:slot_count()
+  local total = 0
+  for i = 1, n do
+    const _, _, w, h, _, _, _ = layout:slot_at(i)
+    const raw = w * h * 4
+    if raw > atlascodec.MAX_DECODED_BYTES - total then return atlascodec.MAX_DECODED_BYTES + 1 end
+    total = total + raw
+  end
+  return total
+end
+
+-- Small leaf `fs` helpers so `catch` stays out of large loops (Wasm SjLj hygiene), Task
+-- cancellations always propagate via `async.checkpoint()`, and confirmed `ENOENT` is never
+-- conflated with real filesystem/I/O failures.
+
+local function is_enoent(err: value): boolean
+  if err ~= nil and err is async.OperationError then
+    const oe = err as async.OperationError
+    return oe.name == "ENOENT"
+  end
+  return false
+end
+
+-- Returns `(stat, ok)`: `(Stat, true)` when present, `(nil, true)` when confirmed `ENOENT`, and
+-- `(nil, false)` on a real filesystem/I/O error.
+local function stat_safe(p: string): (fs.Stat?, boolean)
+  return fs.stat(p), true
+catch
+  async.checkpoint()
+  if is_enoent(error) then return nil, true end
+  return nil, false
+end
+
+-- Returns `(stat, ok)`: `(Stat, true)` when present, `(nil, true)` when confirmed `ENOENT`, and
+-- `(nil, false)` on a real filesystem/I/O error.
+local function lstat_safe(p: string): (fs.Stat?, boolean)
+  return fs.lstat(p), true
+catch
+  async.checkpoint()
+  if is_enoent(error) then return nil, true end
+  return nil, false
+end
+
+local function list_safe(p: string): {string}?
+  return fs.list(p)
+catch
+  async.checkpoint()
+  return nil
+end
+
+-- Returns `(data, enoent)`: `(string, false)` on success, `(nil, true)` on confirmed `ENOENT`,
+-- and `(nil, false)` on a real read/permission/I/O error.
+local function read_file_safe(p: string): (string?, boolean)
+  return fs.read_file(p), false
+catch
+  async.checkpoint()
+  if is_enoent(error) then return nil, true end
+  return nil, false
+end
+
+local function write_file_safe(p: string, data: string): boolean
+  fs.write_file(p, data)
+  return true
+catch
+  async.checkpoint()
+  return false
+end
+
+-- Returns `(ok, enoent)`: `(true, false)` on rename success, `(false, true)` on `ENOENT`, and
+-- `(false, false)` on a real namespace/I/O failure.
+local function rename_safe(from: string, to: string): (boolean, boolean)
+  fs.rename(from, to)
+  return true, false
+catch
+  async.checkpoint()
+  if is_enoent(error) then return false, true end
+  return false, false
+end
+
+-- Returns `(removed, enoent)`: `(true, false)` on unlink success, `(false, true)` on confirmed
+-- `ENOENT`, and `(false, false)` on a real namespace/I/O failure.
+local function unlink_safe(p: string): (boolean, boolean)
+  fs.unlink(p)
+  return true, false
+catch
+  async.checkpoint()
+  if is_enoent(error) then return false, true end
+  return false, false
+end
+
+local function invoke_change_safe(cb: function())
+  cb()
+catch
+  async.checkpoint()
+end
+
+-- Content key derivation ----------------------------------------------------------------------
+
+--- Computes a deterministic content-derived `Key` for `kind` (`KIND_SHEET`, `KIND_MAP`, or
+-- `KIND_BLOOD`). Unused parameters for a given kind are normalized to zero.
+function key(kind: integer, raw: string, target_tile_w: float, limit: integer, tier: integer): Key
+  const rev = algo_rev_for(kind)
+  local src = raw
+  local tw = 0.0
+  local tr = 0
+  if kind == KIND_SHEET then
+    tw = (target_tile_w == 0.0) and 0.0 or target_tile_w
+  elseif kind == KIND_MAP then
+    tw = 0.0
+  elseif kind == KIND_BLOOD then
+    src = ""
+    tr = tier
+  end
+  const lim = (limit < 0) and 0 or limit
+  const h, fp = atlascodec.hash_key(kind, rev, src, tw, lim, tr)
+  return Key {
+    kind = kind, hash = h, hex = strings.format("%016x", h),
+    fingerprint = fp, source_len = #src,
+  }
+end
+
+-- Store internal helpers ----------------------------------------------------------------------
+
+local function Store:max_bytes_for(kind: integer): integer
+  const b = self.budgets
+  if kind == KIND_SHEET then return b.sheet_max_bytes end
+  if kind == KIND_MAP then return b.map_max_bytes end
+  if kind == KIND_BLOOD then return b.blood_max_bytes end
+  return 0
+end
+
+local function Store:single_max_for(kind: integer): integer
+  const b = self.budgets
+  if kind == KIND_SHEET then return b.sheet_single_max end
+  if kind == KIND_MAP then return b.map_single_max end
+  if kind == KIND_BLOOD then return b.blood_single_max end
+  return 0
+end
+
+local function Store:max_count_for(kind: integer): integer
+  const b = self.budgets
+  if kind == KIND_SHEET then return b.sheet_max_count end
+  if kind == KIND_MAP then return b.map_max_count end
+  if kind == KIND_BLOOD then return b.blood_max_count end
+  return 0
+end
+
+local function Store:notify_change()
+  const cb? = self.on_change
+  if cb ~= nil and not self.closed then invoke_change_safe(cb) end
+end
+
+local function Store:wake_writer()
+  self.woke = true
+  const w? = self.waiter
+  const t? = self.wake_token
+  if w ~= nil and t ~= nil then
+    self.waiter = nil
+    self.wake_token = nil
+    w:resume(t)
+  end
+end
+
+local function Store:wake_drain()
+  const w? = self.drain_waiter
+  const t? = self.drain_token
+  if w ~= nil and t ~= nil then
+    self.drain_waiter = nil
+    self.drain_token = nil
+    w:resume(t)
+  end
+end
+
+local function Store:enqueue_retire(rec: IndexRec)
+  const tail = self.r_tail + 1
+  self.retire_queue[tail] = rec
+  self.r_tail = tail
+  self.r_len = self.r_len + 1
+  self.pending_ops = self.pending_ops + 1
+  self:wake_writer()
+end
+
+local function Store:pop_retire(): IndexRec?
+  if self.r_len == 0 then return nil end
+  const head = self.r_head
+  const rec? = self.retire_queue[head]
+  self.retire_queue[head] = nil
+  self.r_head = head + 1
+  self.r_len = self.r_len - 1
+  if self.r_len == 0 then
+    self.r_head = 1
+    self.r_tail = 0
+  end
+  return rec
+end
+
+local function Store:enqueue_raw(op: WriteOp)
+  const tail = self.q_tail + 1
+  self.queue[tail] = op
+  self.q_tail = tail
+  self.q_len = self.q_len + 1
+  self.pending_ops = self.pending_ops + 1
+  self:wake_writer()
+end
+
+local function Store:pop_op(): WriteOp?
+  if self.q_len == 0 then return nil end
+  const head = self.q_head
+  const op? = self.queue[head]
+  self.queue[head] = nil
+  self.q_head = head + 1
+  self.q_len = self.q_len - 1
+  if self.q_len == 0 then
+    self.q_head = 1
+    self.q_tail = 0
+  end
+  return op
+end
+
+-- Removes `rec` from the live lookup map WITHOUT freeing its charged bytes/count.
+local function Store:detach_rec(rec: IndexRec)
+  const kmap = self.by_key[rec.kind]
+  if kmap[rec.hex] == rec then
+    kmap[rec.hex] = nil
+  end
+end
+
+-- Idempotently detaches `rec` and releases its bytes/count ONCE after disk absence is confirmed.
+local function Store:release_rec(rec: IndexRec)
+  self:detach_rec(rec)
+  if not rec.accounted then return end
+  rec.accounted = false
+  self.kind_bytes[rec.kind] = self.kind_bytes[rec.kind] - rec.size
+  self.kind_count[rec.kind] = self.kind_count[rec.kind] - 1
+  self.total_bytes = self.total_bytes - rec.size
+end
+
+-- Detaches a corrupt or discarded record from live reads while keeping its bytes and count
+-- charged until background unlinking confirms removal or `ENOENT`.
+local function Store:retire_rec(rec: IndexRec)
+  self:detach_rec(rec)
+  if rec.retired or not rec.accounted then return end
+  rec.retired = true
+  if self.writable then
+    if self.r_len < MAX_META_QUEUE then
+      self:enqueue_retire(rec)
+    else
+      -- Refuse to drop a retirement silently while staying writable.
+      self.writable = false
+    end
+  end
+end
+
+local function Store:find_oldest(kind: integer): IndexRec?
+  const kmap = self.by_key[kind]
+  local best: IndexRec? = nil
+  for _, rec in iteration.pairs(kmap) do
+    if best == nil or rec.seq < best.seq then
+      best = rec
+    end
+  end
+  return best
+end
+
+local function Store:run_retire_op(rec: IndexRec)
+  defer do
+    self.pending_ops = self.pending_ops - 1
+    if self.pending_ops == 0 then self:wake_drain() end
+    self:notify_change()
+  end
+  if self.closed or not self.writable or not rec.accounted then return end
+  const fname = rec.filename
+  if #fname == 0 then return end
+  const ok, enoent = unlink_safe(self.root .. "/" .. fname)
+  if ok or enoent then
+    self:release_rec(rec)
+  else
+    -- Real unlink failure: keep bytes & count charged and disable further writes.
+    self.writable = false
+  end
+end
+
+local function Store:drain_retires_inline()
+  while self.r_len > 0 and not self.closed do
+    const rec? = self:pop_retire()
+    if rec ~= nil then
+      self:run_retire_op(rec)
+    end
+  end
+end
+
+-- Evicts oldest entries within `kind` until `count <= target_count` and `bytes <= target_bytes`.
+-- Processes pending retirements first and only releases an entry's bytes/count AFTER `unlink`
+-- succeeds or confirms `ENOENT`. On a real I/O failure, keeps bytes charged, leaves valid entries
+-- readable, disables writes, and returns `false`.
+local function Store:evict_kind(kind: integer, target_count: integer, target_bytes: integer): boolean
+  local lim_c = target_count
+  local lim_b = target_bytes
+  if lim_c < 0 then lim_c = 0 end
+  if lim_b < 0 then lim_b = 0 end
+  while (self.kind_count[kind] > lim_c or self.kind_bytes[kind] > lim_b) and self.kind_count[kind] > 0 do
+    self:drain_retires_inline()
+    if self.closed or not self.writable then return false end
+    if self.kind_count[kind] <= lim_c and self.kind_bytes[kind] <= lim_b then break end
+    const oldest? = self:find_oldest(kind)
+    if oldest == nil then break end
+    const ok, enoent = unlink_safe(self.root .. "/" .. oldest.filename)
+    if ok or enoent then
+      self:release_rec(oldest)
+    else
+      self.writable = false
+      return false
+    end
+  end
+  return not self.closed and self.writable
+end
+
+local function Store:has_work(): boolean
+  return self.r_len > 0 or self.q_len > 0
+end
+
+local function Store:wait_for_work(): boolean
+  while not self:has_work() and not self.closed do
+    if self.woke then
+      self.woke = false
+    else
+      const cur = async.running()
+      const tok = async.ResumeToken("isomap.cache.writer")
+      self.waiter = cur
+      self.wake_token = tok
+      const detach = function ()
+        if self.waiter == cur then
+          self.waiter = nil
+          self.wake_token = nil
+        end
+      end
+      defer detach()
+      if self:has_work() or self.closed then return not self.closed end
+      async.suspend(tok, detach)
+      self.woke = false
+    end
+  end
+  return self:has_work() and not self.closed
+end
+
+local function Store:run_put(op: WriteOp)
+  const k? = op.key
+  const entry? = op.entry
+  if k == nil or entry == nil then return end
+  const kind = op.kind
+  defer do
+    self.queued_puts[kind][k.hex] = nil
+    self.pending_puts = self.pending_puts - 1
+    self.pending_pixels = self.pending_pixels - op.pix_bytes
+  end
+  self:drain_retires_inline()
+  if self.closed or not self.writable then return end
+  if self.by_key[kind][k.hex] ~= nil then return end
+  const max_bytes = self:max_bytes_for(kind)
+  const single_max = self:single_max_for(kind)
+  const max_count = self:max_count_for(kind)
+  if max_count < 1 or max_bytes < atlascodec.HEADER_SIZE or single_max < atlascodec.HEADER_SIZE then return end
+  const enc_cap = imin(single_max, max_bytes)
+  const blob? = atlascodec.encode(kind, k.hash, k.fingerprint, k.source_len, entry.layout, entry.meta, enc_cap)
+  if blob == nil then return end
+  const need = #blob
+  if need > enc_cap then return end
+  if not self:evict_kind(kind, max_count - 1, max_bytes - need) then
+    self.writable = false
+    return
+  end
+  if self.closed or not self.writable or self.kind_count[kind] >= max_count
+     or self.kind_bytes[kind] + need > max_bytes then
+    return
+  end
+  const seq = self.next_seq
+  self.next_seq = seq + 1
+  const fname = make_filename(kind, k.hex, seq)
+  const tmp_path = self.root .. "/" .. TEMP_NAME
+  const final_path = self.root .. "/" .. fname
+  if not write_file_safe(tmp_path, blob) then
+    unlink_safe(tmp_path)
+    self.writable = false
+    return
+  end
+  if self.closed or not self.writable then
+    unlink_safe(tmp_path)
+    return
+  end
+  const rok, _ = rename_safe(tmp_path, final_path)
+  if not rok then
+    unlink_safe(tmp_path)
+    self.writable = false
+    return
+  end
+  const rec = IndexRec {
+    kind = kind, hex = k.hex, seq = seq, size = need, filename = fname,
+    touched = true, hit_counted = false, accounted = true, retired = false,
+  }
+  self.by_key[kind][k.hex] = rec
+  self.kind_bytes[kind] = self.kind_bytes[kind] + need
+  self.kind_count[kind] = self.kind_count[kind] + 1
+  self.total_bytes = self.total_bytes + need
+  self.writes = self.writes + 1
+end
+
+local function Store:run_touch(op: WriteOp)
+  if self.closed or not self.writable then return end
+  const k? = op.key
+  if k == nil then return end
+  const rec? = op.rec or self.by_key[op.kind][k.hex]
+  if rec == nil or rec.retired or self.by_key[op.kind][k.hex] ~= rec then return end
+  const old_name = rec.filename
+  const seq = self.next_seq
+  self.next_seq = seq + 1
+  const new_name = make_filename(op.kind, k.hex, seq)
+  const rok, renoent = rename_safe(self.root .. "/" .. old_name, self.root .. "/" .. new_name)
+  if rok then
+    rec.filename = new_name
+    rec.seq = seq
+    if self.writable and rec.retired then
+      -- Entry was explicitly retired while rename was in flight: unlink renamed path and release
+      -- ONLY if confirmed gone.
+      const uok, ueno = unlink_safe(self.root .. "/" .. new_name)
+      if uok or ueno then
+        self:release_rec(rec)
+      else
+        self.writable = false
+      end
+    end
+  else
+    const st?, lstat_ok = lstat_safe(self.root .. "/" .. old_name)
+    if lstat_ok and st == nil then
+      -- Confirmed absent (`ENOENT`): release accounting and detach.
+      self:release_rec(rec)
+    end
+    if not renoent or not lstat_ok or st ~= nil then
+      -- Real rename/lstat failure (or file still present on disk): disable further writes while
+      -- keeping valid existing entries readable and accounted.
+      self.writable = false
+    end
+  end
+end
+
+local function Store:run_op(op: WriteOp)
+  defer do
+    self.pending_ops = self.pending_ops - 1
+    if self.pending_ops == 0 then self:wake_drain() end
+    self:notify_change()
+  end
+  if op.op == OP_PUT then
+    self:run_put(op)
+  elseif op.op == OP_TOUCH then
+    self:run_touch(op)
+  elseif op.op == OP_EVICT then
+    self:drain_retires_inline()
+    if not self.closed and self.writable then
+      for k = KIND_SHEET, KIND_BLOOD do
+        if not self:evict_kind(k, self:max_count_for(k), self:max_bytes_for(k)) then
+          self.writable = false
+          break
+        end
+      end
+    end
+  end
+end
+
+local function Store:clear_queued_unstarted()
+  while self.r_len > 0 do
+    const rec? = self:pop_retire()
+    if rec ~= nil then
+      self.pending_ops = self.pending_ops - 1
+    end
+  end
+  while self.q_len > 0 do
+    const op? = self:pop_op()
+    if op ~= nil then
+      self.pending_ops = self.pending_ops - 1
+      if op.op == OP_PUT then
+        const k? = op.key
+        if k ~= nil then self.queued_puts[op.kind][k.hex] = nil end
+        self.pending_puts = self.pending_puts - 1
+        self.pending_pixels = self.pending_pixels - op.pix_bytes
+      end
+    end
+  end
+end
+
+local function Store:writer_loop(): boolean
+  defer do
+    self.writer_task = nil
+    self.closed = true
+    self.writable = false
+    self:clear_queued_unstarted()
+    self:wake_drain()
+  end
+  while self:wait_for_work() do
+    if self.r_len > 0 then
+      const rec? = self:pop_retire()
+      if rec ~= nil then
+        self:run_retire_op(rec)
+      end
+    else
+      const op? = self:pop_op()
+      if op ~= nil then
+        self:run_op(op)
+      end
+    end
+  end
+  return true
+end
+
+local function make_store(root: string, persistent: boolean, budgets: Budgets): Store
+  return Store {
+    persistent = persistent, root = root, writable = persistent, closed = false, budgets = budgets,
+    next_seq = 1, total_bytes = 0, writes = 0,
+    by_key = { {}, {}, {} }, kind_bytes = { 0, 0, 0 }, kind_count = { 0, 0, 0 },
+    hits = { 0, 0, 0 }, misses = { 0, 0, 0 },
+    retire_queue = {}, r_head = 1, r_tail = 0, r_len = 0,
+    queue = {}, q_head = 1, q_tail = 0, q_len = 0,
+    queued_puts = { {}, {}, {} }, pending_puts = 0, pending_pixels = 0, pending_ops = 0,
+    waiter = nil, wake_token = nil, woke = false, drain_waiter = nil, drain_token = nil,
+    writer_task = nil, on_change = nil,
+  }
+end
+
+-- Scans `root` on `open`: touches ONLY cache-owned regular files (`.put.tmp` and
+-- `<s|m|b>-<16hex>-<16hex>.bin`), preserving all unrelated files and non-files. Removes stale temp,
+-- invalid-owned, and older duplicate entries; disables writes while keeping unremoved bytes charged
+-- if any `lstat`/`unlink` hits a real I/O error; enforces initial per-kind budgets; recovers `next_seq`.
+local function Store:scan_initial(): boolean
+  const names? = list_safe(self.root)
+  if names == nil then return false end
+  local max_seq = 0
+  for i = 1, #names do
+    const name? = names[i]
+    if name ~= nil then
+      const is_temp = (name == TEMP_NAME)
+      const is_owned, ok_seq, kind, hex, seq = parse_owned_filename(name)
+      if is_temp or is_owned then
+        const full = self.root .. "/" .. name
+        const st?, lstat_ok = lstat_safe(full)
+        if not lstat_ok then
+          self.writable = false
+        elseif st ~= nil and st.kind == "file" then
+          if is_temp then
+            const uok, ueno = unlink_safe(full)
+            if not uok and not ueno then
+              self.writable = false
+              self.total_bytes = self.total_bytes + st.size
+            end
+          else
+            if ok_seq and seq > max_seq then max_seq = seq end
+            if not ok_seq or st.size < atlascodec.HEADER_SIZE or st.size > self:single_max_for(kind) then
+              const uok, ueno = unlink_safe(full)
+              if not uok and not ueno then
+                self.writable = false
+                self.kind_bytes[kind] = self.kind_bytes[kind] + st.size
+                self.kind_count[kind] = self.kind_count[kind] + 1
+                self.total_bytes = self.total_bytes + st.size
+              end
+            else
+              const prev? = self.by_key[kind][hex]
+              if prev ~= nil then
+                if seq > prev.seq then
+                  const uok, ueno = unlink_safe(self.root .. "/" .. prev.filename)
+                  if uok or ueno then
+                    self:release_rec(prev)
+                  else
+                    -- Keep older file's bytes/count charged on disk and disable further writes.
+                    self:detach_rec(prev)
+                    prev.retired = true
+                    self.writable = false
+                  end
+                  const rec = IndexRec {
+                    kind = kind, hex = hex, seq = seq, size = st.size, filename = name,
+                    touched = false, hit_counted = false, accounted = true, retired = false,
+                  }
+                  self.by_key[kind][hex] = rec
+                  self.kind_bytes[kind] = self.kind_bytes[kind] + st.size
+                  self.kind_count[kind] = self.kind_count[kind] + 1
+                  self.total_bytes = self.total_bytes + st.size
+                else
+                  const uok, ueno = unlink_safe(full)
+                  if not uok and not ueno then
+                    self.writable = false
+                    self.kind_bytes[kind] = self.kind_bytes[kind] + st.size
+                    self.kind_count[kind] = self.kind_count[kind] + 1
+                    self.total_bytes = self.total_bytes + st.size
+                  end
+                end
+              else
+                const rec = IndexRec {
+                  kind = kind, hex = hex, seq = seq, size = st.size, filename = name,
+                  touched = false, hit_counted = false, accounted = true, retired = false,
+                }
+                self.by_key[kind][hex] = rec
+                self.kind_bytes[kind] = self.kind_bytes[kind] + st.size
+                self.kind_count[kind] = self.kind_count[kind] + 1
+                self.total_bytes = self.total_bytes + st.size
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  self.next_seq = max_seq + 1
+  if self.writable then
+    for k = KIND_SHEET, KIND_BLOOD do
+      if not self:evict_kind(k, self:max_count_for(k), self:max_bytes_for(k)) then
+        self.writable = false
+        break
+      end
+    end
+  end
+  return true
+end
+
+-- Public `Store` lifecycle and operations -----------------------------------------------------
+
+--- Opens a cache store at `root` with optional custom `budgets`. Probes `root` via `fs.stat`
+-- (never calls `fs.mkdir`); returns a silent non-persistent bypass store if absent or unreadable.
+function open_at(root: string, budgets: Budgets?): Store
+  const b = budgets or default_budgets()
+  if #root == 0 then return make_store(root, false, b) end
+  const st?, stat_ok = stat_safe(root)
+  if not stat_ok or st == nil or st.kind ~= "directory" then
+    return make_store(root, false, b)
+  end
+  const store = make_store(root, true, b)
+  if not store:scan_initial() then
+    return make_store(root, false, b)
+  end
+  store.writer_task = async.run(function (): boolean
+    return store:writer_loop()
+  end)
+  return store
+end
+
+--- Opens the default persistent store at `/cache` with PO-approved budgets.
+-- Returns a silent non-persistent bypass store when `/cache` is not mounted.
+function open(): Store
+  return open_at(DEFAULT_ROOT, nil)
+end
+
+--- Whether this store is backed by an active `/cache` mount.
+function Store:is_persistent(): boolean
+  return self.persistent
+end
+
+--- Overrides per-kind budgets (intended for isolated Wave 3 / native tests) and schedules eviction
+-- if current usage exceeds the new budgets.
+function Store:set_budgets(budgets: Budgets)
+  self.budgets = budgets
+  if self.persistent and self.writable and not self.closed and self.q_len < MAX_META_QUEUE then
+    self:enqueue_raw(WriteOp { op = OP_EVICT, kind = 0, key = nil, rec = nil, entry = nil, pix_bytes = 0 })
+  end
+end
+
+--- Registers an optional callback invoked after each asynchronous writer operation completes
+-- (e.g. to trigger a stats redraw on a quiet scene).
+function Store:set_on_change(cb: (function())?)
+  self.on_change = cb
+end
+
+--- Returns a snapshot of current cache hit/miss, write, pending, and byte counters.
+function Store:stats(): Stats
+  return Stats {
+    persistent = self.persistent,
+    writable = self.writable,
+    sheet_hits = self.hits[KIND_SHEET],
+    sheet_misses = self.misses[KIND_SHEET],
+    map_hits = self.hits[KIND_MAP],
+    map_misses = self.misses[KIND_MAP],
+    blood_hits = self.hits[KIND_BLOOD],
+    blood_misses = self.misses[KIND_BLOOD],
+    writes = self.writes,
+    pending = self.pending_ops,
+    bytes = self.total_bytes,
+    sheet_bytes = self.kind_bytes[KIND_SHEET],
+    map_bytes = self.kind_bytes[KIND_MAP],
+    blood_bytes = self.kind_bytes[KIND_BLOOD],
+    sheet_count = self.kind_count[KIND_SHEET],
+    map_count = self.kind_count[KIND_MAP],
+    blood_count = self.kind_count[KIND_BLOOD],
+  }
+end
+
+--- Whether `(kind, k)` is currently indexed in this persistent store (zero `fs` I/O, does not
+-- affect hit/miss counters).
+function Store:has(kind: integer, k: Key): boolean
+  if not self.persistent or self.closed then return false end
+  if kind < KIND_SHEET or kind > KIND_BLOOD or k.kind ~= kind then return false end
+  return self.by_key[kind][k.hex] ~= nil
+end
+
+--- Looks up and fully validates a cached entry for `(kind, k)` against GPU `limit`.
+-- Bypassed ephemeral stores return `nil` without counting hits or misses. Corrupt/invalid records
+-- are silently discarded and unlinked in the background.
+function Store:get(kind: integer, k: Key, limit: integer): Entry?
+  if not self.persistent or self.closed then return nil end
+  if kind < KIND_SHEET or kind > KIND_BLOOD or k.kind ~= kind then return nil end
+  const rec? = self.by_key[kind][k.hex]
+  if rec == nil then
+    self.misses[kind] = self.misses[kind] + 1
+    return nil
+  end
+  local fname = rec.filename
+  local raw?, read_enoent = read_file_safe(self.root .. "/" .. fname)
+  if raw == nil then
+    -- Retry once if a concurrent touch renamed this entry before read opened it.
+    const cur? = self.by_key[kind][k.hex]
+    if cur == rec and rec.filename ~= fname then
+      fname = rec.filename
+      raw, read_enoent = read_file_safe(self.root .. "/" .. fname)
+    end
+  end
+  if raw == nil then
+    if read_enoent then
+      -- Confirmed absent on disk (`ENOENT`): safe to release accounting immediately.
+      self:release_rec(rec)
+    else
+      -- Real non-ENOENT read/permission/I/O failure: do NOT unlink a potentially valid unreadable
+      -- file; detach from future reads, keep bytes & count charged, and disable further writes
+      -- while preserving valid sibling hits.
+      self:detach_rec(rec)
+      self.writable = false
+    end
+    self.misses[kind] = self.misses[kind] + 1
+    return nil
+  end
+  const decoded? = atlascodec.decode(raw, kind, k.hash, k.fingerprint, k.source_len, limit)
+  if decoded == nil then
+    -- Corrupt on disk: detach from live reads, keep bytes charged until unlink confirms gone.
+    self:retire_rec(rec)
+    self.misses[kind] = self.misses[kind] + 1
+    return nil
+  end
+  self.hits[kind] = self.hits[kind] + 1
+  if self.by_key[kind][k.hex] == rec then
+    rec.hit_counted = true
+    if self.writable and not rec.touched and self.q_len < MAX_META_QUEUE then
+      rec.touched = true
+      self:enqueue_raw(WriteOp { op = OP_TOUCH, kind = kind, key = k, rec = rec, entry = nil, pix_bytes = 0 })
+    end
+  end
+  return Entry { layout = decoded.layout, meta = decoded.meta }
+end
+
+--- Enqueues a non-blocking persistent write of `entry` under `(kind, k)`. Silently bypasses when
+-- non-persistent, read-only, closed, duplicate, or when the bounded pending FIFO is full.
+function Store:put(kind: integer, k: Key, entry: Entry)
+  if not self.persistent or not self.writable or self.closed then return end
+  if kind < KIND_SHEET or kind > KIND_BLOOD or k.kind ~= kind then return end
+  if self.by_key[kind][k.hex] ~= nil then return end
+  if self.queued_puts[kind][k.hex] == true then return end
+  const pix_bytes = layout_pixel_bytes(entry.layout)
+  if pix_bytes > atlascodec.MAX_DECODED_BYTES then return end
+  if self.pending_puts >= MAX_PENDING_OPS or pix_bytes > MAX_PENDING_PIXELS - self.pending_pixels then return end
+  self.queued_puts[kind][k.hex] = true
+  self.pending_puts = self.pending_puts + 1
+  self.pending_pixels = self.pending_pixels + pix_bytes
+  self:enqueue_raw(WriteOp { op = OP_PUT, kind = kind, key = k, rec = nil, entry = entry, pix_bytes = pix_bytes })
+end
+
+--- Discards a previously cached entry (e.g. after consumer metadata validation fails), adjusting
+-- hit/miss counters if `get` had just counted it as a hit, and schedules priority background
+-- unlinking while keeping bytes/count charged until removal/`ENOENT` is confirmed.
+function Store:discard(kind: integer, k: Key)
+  if not self.persistent or self.closed then return end
+  if kind < KIND_SHEET or kind > KIND_BLOOD or k.kind ~= kind then return end
+  const rec? = self.by_key[kind][k.hex]
+  if rec == nil then return end
+  if rec.hit_counted then
+    rec.hit_counted = false
+    if self.hits[kind] > 0 then self.hits[kind] = self.hits[kind] - 1 end
+    self.misses[kind] = self.misses[kind] + 1
+  end
+  self:retire_rec(rec)
+end
+
+--- Suspends the calling Task until all currently queued and in-flight cache operations finish (or
+-- the store is closed). Never polls; uses a single `ResumeToken` waiter.
+function Store:drain()
+  if not self.persistent or self.closed or self.pending_ops == 0 then return end
+  if self.drain_waiter ~= nil then raise "isomap.cache: concurrent drain() waiter" end
+  while self.pending_ops > 0 and not self.closed do
+    const cur = async.running()
+    const tok = async.ResumeToken("isomap.cache.drain")
+    self.drain_waiter = cur
+    self.drain_token = tok
+    const detach = function ()
+      if self.drain_waiter == cur then
+        self.drain_waiter = nil
+        self.drain_token = nil
+      end
+    end
+    defer detach()
+    if self.pending_ops == 0 or self.closed then return end
+    async.suspend(tok, detach)
+  end
+end
+
+--- Synchronous, non-yielding, cancel-safe, idempotent teardown: stops accepting writes, drops
+-- unstarted queued ops, and cancels the background writer Task cleanly.
+function Store:close()
+  if self.closed then return end
+  self.closed = true
+  self.writable = false
+  self:clear_queued_unstarted()
+  const task? = self.writer_task
+  if task ~= nil then
+    task:cancel(async.CancellationReason.simple("cache closed"))
+  end
+  self:wake_writer()
+  self:wake_drain()
+end

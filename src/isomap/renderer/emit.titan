@@ -1,26 +1,404 @@
---- Contributor of `isomap.renderer`: what a frame draws, in order. Ground tiles first, then the
--- pieces in the map's depth order with every figure (and its selection ring) slotted in where
--- it stands; then the stencil mask and the silhouettes of the figures that pieces hide.
+--- Contributor of `isomap.renderer`: what a frame draws, in authored support-band order, plus
+-- CPU deck occlusion helpers (`deck_covers`, `deck_overlaps`).
+--
+-- Each rendered band `1 .. max_band` is emitted as its own main section (flats, ground figures,
+-- interleaved upright pieces and figures with rings beneath figures) followed immediately by
+-- that band's stencil mask and silhouette sections (when the target has a stencil buffer).
 
 -- Where a figure is probed for tiles hiding it (only for the `occluded` counter: the silhouette
 -- itself is exact), as shares of its width and height.
 local const SAMPLE_X: const {float} = { 0.5, 0.5, 0.5, 0.3, 0.7 }
 local const SAMPLE_Y: const {float} = { 0.2, 0.45, 0.75, 0.55, 0.55 }
+local const MAX_DECK_BINS: integer = 64
+local const DIAMOND_LIMIT: float = 1.0 - 1.0e-4
 
--- The pieces' rectangles in the iso plane, remade when a door changes a piece's tile.
+-- Smallest integer texel alpha (0..255) satisfying `a * eff_a >= 128.0`, or 256 if impossible.
+local function min_opaque_alpha(eff_a: float): integer
+  if not (255.0 * eff_a >= 128.0) then return 256 end
+  local min_a = math.tointeger(math.ceil(128.0 / eff_a)) or 256
+  while min_a > 0 and (min_a - 1) * eff_a >= 128.0 do min_a = min_a - 1 end
+  while min_a <= 255 and min_a * eff_a < 128.0 do min_a = min_a + 1 end
+  return min_a
+end
+
+local function max_band_of(map: model.Map, plane: integer): integer
+  if map.version < 2 or map.band_count <= 1 then return 1 end
+  if plane <= 0 or plane >= map.band_count then return map.band_count end
+  return plane
+end
+
+local function clamp_bin(v: float, lo: float, inv: float, count: integer): integer
+  const b = math.tointeger(math.floor((v - lo) * inv)) or 0
+  if b < 0 then return 0 end
+  if b >= count then return count - 1 end
+  return b
+end
+
+-- Rebuilds the projected iso-space spatial bin index of active opaque upper-band art (bands >= 2)
+-- for fast CPU `deck_covers` and `deck_overlaps` queries.
+local function Renderer:rebuild_deck_index()
+  const map = self.map
+  const dx0, dy0, dx1, dy1 = self.deck_x0, self.deck_y0, self.deck_x1, self.deck_y1
+  const dband, dslot, dflip = self.deck_band, self.deck_slot, self.deck_flip
+  const dpiece, dalpha = self.deck_piece, self.deck_alpha
+  local n = 0
+  local min_x, min_y = 1.0e30, 1.0e30
+  local max_x, max_y = -1.0e30, -1.0e30
+  const push = function (x0: float, y0: float, x1: float, y1: float, band: integer, slot: integer, flip: boolean,
+                         piece_idx: integer, alpha: float)
+    n = n + 1
+    dx0[n], dy0[n], dx1[n], dy1[n] = x0, y0, x1, y1
+    dband[n], dslot[n], dflip[n], dpiece[n], dalpha[n] = band, slot, flip, piece_idx, alpha
+    if x0 < min_x then min_x = x0 end
+    if y0 < min_y then min_y = y0 end
+    if x1 > max_x then max_x = x1 end
+    if y1 > max_y then max_y = y1 end
+  end
+  const flats = map.flats
+  const pieces = map.pieces
+  const pbox = self.piece_box
+  const pslot = self.piece_slot
+  const pflip = self.piece_flip
+  for b = 2, map.band_count do
+    for i = map.flat_band_first[b], map.flat_band_last[b] do
+      const fl = flats[i]
+      if fl.active and not fl.material.additive and fl.material.alpha >= 0.5 then
+        const slot, left, top, right, bottom, _, _, _, _, eff_flip =
+          resolve_placement(map, self.layout, fl.tile, fl.x, fl.y, fl.dx, fl.dy, fl.lift, fl.flip_x)
+        push(left, top, right, bottom, b, slot, eff_flip, 0, fl.material.alpha)
+      end
+    end
+    for i = map.piece_band_first[b], map.piece_band_last[b] do
+      const p = pieces[i]
+      if p.active and not p.material.additive and p.material.alpha >= 0.5 then
+        push(pbox[4 * i - 3], pbox[4 * i - 2], pbox[4 * i - 1], pbox[4 * i], b, pslot[i], pflip[i], i,
+             p.material.alpha)
+      end
+    end
+  end
+  self.deck_count = n
+  if n == 0 then
+    self.deck_bin_cols, self.deck_bin_rows = 0, 0
+    return
+  end
+  self.deck_min_x, self.deck_min_y, self.deck_max_x, self.deck_max_y = min_x, min_y, max_x, max_y
+  const span_x = math.max(1.0, max_x - min_x)
+  const span_y = math.max(1.0, max_y - min_y)
+  const cell_w = math.max(64.0, map.half_w * 2.0)
+  const cell_h = math.max(64.0, map.half_h * 4.0)
+  const cols = geom.imax(1, geom.imin(MAX_DECK_BINS, math.tointeger(math.ceil(span_x / cell_w)) or 1))
+  const rows = geom.imax(1, geom.imin(MAX_DECK_BINS, math.tointeger(math.ceil(span_y / cell_h)) or 1))
+  const inv_w = cols * 1.0 / span_x
+  const inv_h = rows * 1.0 / span_y
+  self.deck_bin_cols, self.deck_bin_rows = cols, rows
+  self.deck_bin_inv_w, self.deck_bin_inv_h = inv_w, inv_h
+  const total = cols * rows
+  const counts = self.deck_bin_counts
+  for c = 1, total do counts[c] = 0 end
+  for idx = 1, n do
+    const bx0 = clamp_bin(dx0[idx], min_x, inv_w, cols)
+    const bx1 = clamp_bin(dx1[idx], min_x, inv_w, cols)
+    const by0 = clamp_bin(dy0[idx], min_y, inv_h, rows)
+    const by1 = clamp_bin(dy1[idx], min_y, inv_h, rows)
+    for by = by0, by1 do
+      const row = by * cols
+      for bx = bx0, bx1 do
+        const c = row + bx + 1
+        counts[c] = counts[c] + 1
+      end
+    end
+  end
+  const first = self.deck_bin_first
+  local acc = 1
+  for c = 1, total do
+    first[c] = acc
+    acc = acc + counts[c]
+    counts[c] = first[c]
+  end
+  first[total + 1] = acc
+  const items = self.deck_bin_items
+  for idx = 1, n do
+    const bx0 = clamp_bin(dx0[idx], min_x, inv_w, cols)
+    const bx1 = clamp_bin(dx1[idx], min_x, inv_w, cols)
+    const by0 = clamp_bin(dy0[idx], min_y, inv_h, rows)
+    const by1 = clamp_bin(dy1[idx], min_y, inv_h, rows)
+    for by = by0, by1 do
+      const row = by * cols
+      for bx = bx0, bx1 do
+        const c = row + bx + 1
+        const pos = counts[c]
+        items[pos] = idx
+        counts[c] = pos + 1
+      end
+    end
+  end
+end
+
+-- The pieces' transformed rectangles, physical slots, flips, and UVs in the iso plane (and
+-- upper-band deck index), remade when doors or features change `map.revision`.
 local function Renderer:refresh_pieces()
   const map = self.map
   if self.piece_revision == map.revision then return end
-  const sprites = self.layout.sprites
   const box = self.piece_box
+  const slots = self.piece_slot
+  const flips = self.piece_flip
+  const uvs = self.piece_uv
   for i = 1, #map.pieces do
     const p = map.pieces[i]
-    const sp = sprites[p.tile]
-    const px, py = map:iso(p.x * 1.0, p.y * 1.0)
-    const left, top = px + sp.ox, py + sp.oy - p.lift
-    box[4 * i - 3], box[4 * i - 2], box[4 * i - 1], box[4 * i] = left, top, left + sp.w, top + sp.h
+    const slot, left, top, right, bottom, u0, v0, u1, v1, eff_flip =
+      resolve_placement(map, self.layout, p.tile, p.x, p.y, p.dx, p.dy, p.lift, p.flip_x)
+    box[4 * i - 3], box[4 * i - 2], box[4 * i - 1], box[4 * i] = left, top, right, bottom
+    slots[i] = slot
+    flips[i] = eff_flip
+    uvs[4 * i - 3], uvs[4 * i - 2], uvs[4 * i - 1], uvs[4 * i] = u0, v0, u1, v1
+  end
+  if self.v2 and map.band_count > 1 then
+    self:rebuild_deck_index()
+  else
+    self.deck_count = 0
   end
   self.piece_revision = map.revision
+end
+
+--- Whether active transformed opaque non-additive art on any rendered band above `band`
+-- (`band + 1 .. max_band(plane)`) covers iso-plane point (`px`, `py`).
+function Renderer:deck_covers(px: float, py: float, band: integer, plane: integer): boolean
+  const map = self.map
+  if not self.v2 or map.band_count <= 1 then return false end
+  const max_band = max_band_of(map, plane)
+  if band >= max_band then return false end
+  self:refresh_pieces()
+  if self.deck_count == 0 then return false end
+  if px < self.deck_min_x or px >= self.deck_max_x or py < self.deck_min_y or py >= self.deck_max_y then
+    return false
+  end
+  const bx = clamp_bin(px, self.deck_min_x, self.deck_bin_inv_w, self.deck_bin_cols)
+  const by = clamp_bin(py, self.deck_min_y, self.deck_bin_inv_h, self.deck_bin_rows)
+  const cell = by * self.deck_bin_cols + bx + 1
+  const first = self.deck_bin_first
+  const items = self.deck_bin_items
+  const dx0, dy0, dx1, dy1 = self.deck_x0, self.deck_y0, self.deck_x1, self.deck_y1
+  const dband, dslot, dflip = self.deck_band, self.deck_slot, self.deck_flip
+  const dpiece, dalpha = self.deck_piece, self.deck_alpha
+  const pieces = map.pieces
+  for pos = first[cell], first[cell + 1] - 1 do
+    const idx = items[pos]
+    const b = dband[idx]
+    if b > band and b <= max_band then
+      const x0, y0 = dx0[idx], dy0[idx]
+      if px >= x0 and px < dx1[idx] and py >= y0 and py < dy1[idx] then
+        local eff_a = dalpha[idx]
+        const pidx = dpiece[idx]
+        if pidx > 0 then eff_a = eff_a * pieces[pidx].alpha end
+        if eff_a >= 0.5 and alpha_at_flipped(self.layout, dslot[idx], px - x0, py - y0, dflip[idx]) * eff_a >= 128.0 then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+--- Whether active transformed opaque non-additive art on any rendered band above `band`
+-- (`band + 1 .. max_band(plane)`) overlaps iso-plane rectangle (`x0`, `y0`)-(`x1`, `y1`) with
+-- opaque pixels (preserving holes in decks). Uses exact conservative texel coverage over every
+-- intersected candidate so thin opaque beams cannot slip between sample points.
+function Renderer:deck_overlaps(x0: float, y0: float, x1: float, y1: float, band: integer, plane: integer): boolean
+  const map = self.map
+  if not self.v2 or map.band_count <= 1 then return false end
+  const max_band = max_band_of(map, plane)
+  if band >= max_band then return false end
+  if x0 ~= x0 or y0 ~= y0 or x1 ~= x1 or y1 ~= y1 then return false end
+  const rx0, rx1 = math.min(x0, x1), math.max(x0, x1)
+  const ry0, ry1 = math.min(y0, y1), math.max(y0, y1)
+  if not (rx1 > rx0 and ry1 > ry0) then return false end
+  self:refresh_pieces()
+  if self.deck_count == 0 then return false end
+  const min_x, min_y = self.deck_min_x, self.deck_min_y
+  if not overlaps(rx0, ry0, rx1, ry1, min_x, min_y, self.deck_max_x, self.deck_max_y) then
+    return false
+  end
+  const cols, rows = self.deck_bin_cols, self.deck_bin_rows
+  const inv_w, inv_h = self.deck_bin_inv_w, self.deck_bin_inv_h
+  const bx0 = clamp_bin(rx0, min_x, inv_w, cols)
+  const bx1 = clamp_bin(rx1, min_x, inv_w, cols)
+  const by0 = clamp_bin(ry0, min_y, inv_h, rows)
+  const by1 = clamp_bin(ry1, min_y, inv_h, rows)
+  const first = self.deck_bin_first
+  const items = self.deck_bin_items
+  const dx0, dy0, dx1, dy1 = self.deck_x0, self.deck_y0, self.deck_x1, self.deck_y1
+  const dband, dslot, dflip = self.deck_band, self.deck_slot, self.deck_flip
+  const dpiece, dalpha = self.deck_piece, self.deck_alpha
+  const pieces = map.pieces
+  const layout = self.layout
+  const sprites = layout.sprites
+  for by = by0, by1 do
+    const row = by * cols
+    for bx = bx0, bx1 do
+      const cell = row + bx + 1
+      for pos = first[cell], first[cell + 1] - 1 do
+        const idx = items[pos]
+        const b = dband[idx]
+        if b > band and b <= max_band then
+          const ox0, oy0, ox1, oy1 = dx0[idx], dy0[idx], dx1[idx], dy1[idx]
+          if not ((bx > bx0 and clamp_bin(ox0, min_x, inv_w, cols) < bx)
+                  or (by > by0 and clamp_bin(oy0, min_y, inv_h, rows) < by))
+             and overlaps(rx0, ry0, rx1, ry1, ox0, oy0, ox1, oy1) then
+            local eff_a = dalpha[idx]
+            const pidx = dpiece[idx]
+            if pidx > 0 then eff_a = eff_a * pieces[pidx].alpha end
+            const min_a = min_opaque_alpha(eff_a)
+            if min_a <= 255 then
+              const slot = dslot[idx]
+              const sp = sprites[slot]
+              const sw = math.tointeger(sp.w) or 0
+              const sh = math.tointeger(sp.h) or 0
+              if sw > 0 and sh > 0 then
+                const ix0, iy0 = math.max(rx0, ox0), math.max(ry0, oy0)
+                const ix1, iy1 = math.min(rx1, ox1), math.min(ry1, oy1)
+                const lx0 = geom.imax(0, geom.imin(sw - 1, math.tointeger(math.floor(ix0 - ox0)) or 0))
+                const lx1 = geom.imax(lx0, geom.imin(sw - 1, (math.tointeger(math.ceil(ix1 - ox0)) or sw) - 1))
+                const ly0 = geom.imax(0, geom.imin(sh - 1, math.tointeger(math.floor(iy0 - oy0)) or 0))
+                const ly1 = geom.imax(ly0, geom.imin(sh - 1, (math.tointeger(math.ceil(iy1 - oy0)) or sh) - 1))
+                const flip: boolean = dflip[idx] == true
+                const sx0 = flip and (sw - 1 - lx1) or lx0
+                const sx1 = flip and (sw - 1 - lx0) or lx1
+                const mx = (sx0 + sx1) >> 1
+                const my = (ly0 + ly1) >> 1
+                if layout:alpha_at(slot, mx * 1.0, my * 1.0) >= min_a then return true end
+                if sx1 > sx0 or ly1 > ly0 then
+                  const fx0, fx1, fy0, fy1 = sx0 * 1.0, sx1 * 1.0, ly0 * 1.0, ly1 * 1.0
+                  if layout:alpha_at(slot, fx0, fy0) >= min_a or layout:alpha_at(slot, fx1, fy0) >= min_a
+                     or layout:alpha_at(slot, fx0, fy1) >= min_a or layout:alpha_at(slot, fx1, fy1) >= min_a then
+                    return true
+                  end
+                  for ty = ly0, ly1 do
+                    const fy = ty * 1.0
+                    for tx = sx0, sx1 do
+                      if layout:alpha_at(slot, tx * 1.0, fy) >= min_a then return true end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+--- Whether active transformed opaque non-additive art on any rendered band above `band`
+-- (`band + 1 .. max_band(plane)`) has any opaque texel whose center lies strictly inside the
+-- iso-plane diamond centered at (`cx`, `cy`) with half-extents (`hw`, `hh`)
+-- (`|px - cx| / hw + |py - cy| / hh < 1 - 1e-4`). Catches opaque pixels all the way to the
+-- diamond tips without bleeding across shared diagonal edges from adjacent diamond deck tiles.
+function Renderer:deck_overlaps_diamond(cx: float, cy: float, hw: float, hh: float, band: integer,
+                                        plane: integer): boolean
+  const map = self.map
+  if not self.v2 or map.band_count <= 1 then return false end
+  const max_band = max_band_of(map, plane)
+  if band >= max_band then return false end
+  if cx - cx ~= 0.0 or cy - cy ~= 0.0 or hw - hw ~= 0.0 or hh - hh ~= 0.0 then return false end
+  if not (hw > 0.0 and hh > 0.0) then return false end
+  const rx0, rx1 = cx - hw, cx + hw
+  const ry0, ry1 = cy - hh, cy + hh
+  if rx0 - rx0 ~= 0.0 or rx1 - rx1 ~= 0.0 or ry0 - ry0 ~= 0.0 or ry1 - ry1 ~= 0.0 then return false end
+  self:refresh_pieces()
+  if self.deck_count == 0 then return false end
+  const min_x, min_y = self.deck_min_x, self.deck_min_y
+  if not overlaps(rx0, ry0, rx1, ry1, min_x, min_y, self.deck_max_x, self.deck_max_y) then
+    return false
+  end
+  const cols, rows = self.deck_bin_cols, self.deck_bin_rows
+  const inv_w, inv_h = self.deck_bin_inv_w, self.deck_bin_inv_h
+  const bx0 = clamp_bin(rx0, min_x, inv_w, cols)
+  const bx1 = clamp_bin(rx1, min_x, inv_w, cols)
+  const by0 = clamp_bin(ry0, min_y, inv_h, rows)
+  const by1 = clamp_bin(ry1, min_y, inv_h, rows)
+  const first = self.deck_bin_first
+  const items = self.deck_bin_items
+  const dx0, dy0, dx1, dy1 = self.deck_x0, self.deck_y0, self.deck_x1, self.deck_y1
+  const dband, dslot, dflip = self.deck_band, self.deck_slot, self.deck_flip
+  const dpiece, dalpha = self.deck_piece, self.deck_alpha
+  const pieces = map.pieces
+  const layout = self.layout
+  const sprites = layout.sprites
+  const inv_hw, inv_hh = 1.0 / hw, 1.0 / hh
+  for by = by0, by1 do
+    const row = by * cols
+    for bx = bx0, bx1 do
+      const cell = row + bx + 1
+      for pos = first[cell], first[cell + 1] - 1 do
+        const idx = items[pos]
+        const b = dband[idx]
+        if b > band and b <= max_band then
+          const ox0, oy0, ox1, oy1 = dx0[idx], dy0[idx], dx1[idx], dy1[idx]
+          if not ((bx > bx0 and clamp_bin(ox0, min_x, inv_w, cols) < bx)
+                  or (by > by0 and clamp_bin(oy0, min_y, inv_h, rows) < by))
+             and overlaps(rx0, ry0, rx1, ry1, ox0, oy0, ox1, oy1) then
+            local eff_a = dalpha[idx]
+            const pidx = dpiece[idx]
+            if pidx > 0 then eff_a = eff_a * pieces[pidx].alpha end
+            const min_a = min_opaque_alpha(eff_a)
+            if min_a <= 255 then
+              const slot = dslot[idx]
+              const sp = sprites[slot]
+              const sw = math.tointeger(sp.w) or 0
+              const sh = math.tointeger(sp.h) or 0
+              if sw > 0 and sh > 0 then
+                const flip: boolean = dflip[idx] == true
+                -- Fast O(1) center check for solid decks covering `(cx, cy)`.
+                if cx >= ox0 and cx < ox1 and cy >= oy0 and cy < oy1 then
+                  const ctx = geom.imax(0, geom.imin(sw - 1, math.tointeger(math.floor(cx - ox0)) or 0))
+                  const cty = geom.imax(0, geom.imin(sh - 1, math.tointeger(math.floor(cy - oy0)) or 0))
+                  if math.abs((ox0 + ctx + 0.5) - cx) * inv_hw + math.abs((oy0 + cty + 0.5) - cy) * inv_hh
+                     < DIAMOND_LIMIT then
+                    const csx = flip and (sw - 1 - ctx) or ctx
+                    if layout:alpha_at(slot, csx * 1.0, cty * 1.0) >= min_a then return true end
+                  end
+                end
+                const iy0, iy1 = math.max(ry0, oy0), math.min(ry1, oy1)
+                const ly0 = geom.imax(0, geom.imin(sh - 1, math.tointeger(math.floor(iy0 - oy0)) or 0))
+                const ly1 = geom.imax(ly0, geom.imin(sh - 1, (math.tointeger(math.ceil(iy1 - oy0)) or sh) - 1))
+                const max_x = (sw - 1) * 1.0
+                for ty = ly0, ly1 do
+                  const dy_norm = math.abs((oy0 + ty + 0.5) - cy) * inv_hh
+                  if dy_norm < DIAMOND_LIMIT then
+                    const span = hw * (DIAMOND_LIMIT - dy_norm)
+                    const raw_x0 = cx - span - ox0 - 0.5
+                    const raw_x1 = cx + span - ox0 - 0.5
+                    if raw_x1 >= 0.0 and raw_x0 <= max_x then
+                      local tx0 = (raw_x0 <= 0.0) and 0 or (math.tointeger(math.floor(raw_x0)) or 0)
+                      local tx1 = (raw_x1 >= max_x) and (sw - 1) or (math.tointeger(math.ceil(raw_x1)) or (sw - 1))
+                      if tx0 < 0 then tx0 = 0 end
+                      if tx1 >= sw then tx1 = sw - 1 end
+                      while tx0 <= tx1 and math.abs((ox0 + tx0 + 0.5) - cx) * inv_hw + dy_norm >= DIAMOND_LIMIT do
+                        tx0 = tx0 + 1
+                      end
+                      while tx1 >= tx0 and math.abs((ox0 + tx1 + 0.5) - cx) * inv_hw + dy_norm >= DIAMOND_LIMIT do
+                        tx1 = tx1 - 1
+                      end
+                      if tx0 <= tx1 then
+                        const sx0 = flip and (sw - 1 - tx1) or tx0
+                        const sx1 = flip and (sw - 1 - tx0) or tx1
+                        const fy = ty * 1.0
+                        for sx = sx0, sx1 do
+                          if layout:alpha_at(slot, sx * 1.0, fy) >= min_a then return true end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return false
 end
 
 local function Renderer:piece_overlaps_figure(i: integer, k: integer): boolean
@@ -33,15 +411,18 @@ local function Renderer:figures_overlap(j: integer, k: integer): boolean
   return overlaps(b[4 * j - 3], b[4 * j - 2], b[4 * j - 1], b[4 * j], b[4 * k - 3], b[4 * k - 2], b[4 * k - 1], b[4 * k])
 end
 
--- The opacity (0 .. 255) of piece `i` at iso-plane point (px, py).
+-- The opacity (0 .. 255) of piece `i`'s sprite texel at iso-plane point (px, py).
 local function Renderer:piece_alpha(i: integer, px: float, py: float): integer
   const box = self.piece_box
-  return self.layout:alpha_at(self.map.pieces[i].tile, px - box[4 * i - 3], py - box[4 * i - 2])
+  return alpha_at_flipped(self.layout, self.piece_slot[i], px - box[4 * i - 3], py - box[4 * i - 2],
+                          self.piece_flip[i])
 end
 
 -- Whether the opaque pixels of piece `i` cover opaque pixels of figure `k` (on a grid of points
 -- over where their rectangles overlap).
 local function Renderer:covers(i: integer, k: integer, fg: Figure): boolean
+  const pa = self.map.pieces[i].material.alpha
+  if pa < 0.5 then return false end
   const a, b = self.piece_box, self.fig_box
   const x0, y0 = math.max(a[4 * i - 3], b[4 * k - 3]), math.max(a[4 * i - 2], b[4 * k - 2])
   const x1, y1 = math.min(a[4 * i - 1], b[4 * k - 1]), math.min(a[4 * i], b[4 * k])
@@ -50,7 +431,7 @@ local function Renderer:covers(i: integer, k: integer, fg: Figure): boolean
     const py = y0 + (y1 - y0) * (sy + 0.5) / 8.0
     for sx = 0, 5 do
       const px = x0 + (x1 - x0) * (sx + 0.5) / 6.0
-      if self:piece_alpha(i, px, py) >= 128 and self:figure_alpha(fg, px, py) >= 128 then return true end
+      if self:piece_alpha(i, px, py) * pa >= 128.0 and self:figure_alpha(fg, px, py) >= 128 then return true end
     end
   end
   return false
@@ -64,87 +445,123 @@ local function Renderer:item(kind: integer, ref: integer, first: integer)
   self.item_count[n] = self.batch.quads - first
 end
 
-local function Renderer:emit_ground(vx0: float, vy0: float, vx1: float, vy1: float)
+local function Renderer:emit_ground_band(b: integer, vx0: float, vy0: float, vx1: float, vy1: float)
   const map = self.map
-  const sprites = self.layout.sprites
   const batch = self.batch
   const flats = map.flats
-  for i = 1, #flats do
+  const first = map.flat_band_first[b]
+  const last = map.flat_band_last[b]
+  if not self.v2 then
+    const sprites = self.layout.sprites
+    for i = first, last do
+      const fl = flats[i]
+      const sp = sprites[fl.tile]
+      const px, py = map:iso(fl.x * 1.0, fl.y * 1.0)
+      const x0, y0 = px + sp.ox, py + sp.oy - fl.lift
+      const x1, y1 = x0 + sp.w, y0 + sp.h
+      if overlaps(x0, y0, x1, y1, vx0, vy0, vx1, vy1) then
+        const ax, ay = map:ground(x0, y0 + fl.lift)
+        const bx, by = map:ground(x1, y0 + fl.lift)
+        const cx, cy = map:ground(x1, y1 + fl.lift)
+        const dx, dy = map:ground(x0, y1 + fl.lift)
+        batch:quad(0, x0, y0, x1, y1, sp.u0, sp.v0, sp.u1, sp.v1, ax, ay, bx, by, cx, cy, dx, dy, 1.0, 0.0, 0.0, 0.0)
+      end
+    end
+    return
+  end
+  for i = first, last do
     const fl = flats[i]
-    const sp = sprites[fl.tile]
-    const px, py = map:iso(fl.x * 1.0, fl.y * 1.0)
-    const x0, y0 = px + sp.ox, py + sp.oy - fl.lift
-    const x1, y1 = x0 + sp.w, y0 + sp.h
-    if overlaps(x0, y0, x1, y1, vx0, vy0, vx1, vy1) then
-      const ax, ay = map:ground(x0, y0 + fl.lift)
-      const bx, by = map:ground(x1, y0 + fl.lift)
-      const cx, cy = map:ground(x1, y1 + fl.lift)
-      const dx, dy = map:ground(x0, y1 + fl.lift)
-      batch:quad(0, x0, y0, x1, y1, sp.u0, sp.v0, sp.u1, sp.v1, ax, ay, bx, by, cx, cy, dx, dy, 1.0, 0.0, 0.0, 0.0)
+    const mat = fl.material
+    if fl.active and mat.alpha > 0.0 then
+      const _, x0, y0, x1, y1, u0, v0, u1, v1, _ =
+        resolve_placement(map, self.layout, fl.tile, fl.x, fl.y, fl.dx, fl.dy, fl.lift, fl.flip_x)
+      if overlaps(x0, y0, x1, y1, vx0, vy0, vx1, vy1) then
+        const ax, ay = map:ground(x0, y0 + fl.lift)
+        const bx, by = map:ground(x1, y0 + fl.lift)
+        const cx, cy = map:ground(x1, y1 + fl.lift)
+        const dx, dy = map:ground(x0, y1 + fl.lift)
+        const blend = mat.additive and BLEND_ADD or BLEND_NORMAL
+        batch:quad_v2(0, blend, x0, y0, x1, y1, u0, v0, u1, v1, ax, ay, bx, by, cx, cy, dx, dy, ax, ay, bx, by, cx, cy,
+                      dx, dy, 1.0, mat.emissive, 0.0, 0.0, fl.lift, mat.r, mat.g, mat.b, mat.alpha)
+      end
     end
   end
 end
 
--- Where each figure goes in the pieces' depth order (`place`), and how much each piece is cut
--- away as a whole: the pieces whose opaque pixels cover a selected token fade. Ground-plane
--- figures (`fg.ground == true`) stay at `place = -1` so they emit right after the floor tiles,
--- beneath all pieces and upright figures.
-local function Renderer:place_figures(f: Frame, figures: {Figure})
+-- Places figures belonging to band `b` in that band's piece depth order (`place`), updates
+-- same-band whole-piece cutaway fades, sorts `band_order`, and appends to global `self.drawn`.
+local function Renderer:place_figures_band(f: Frame, b: integer, figures: {Figure}, blank: boolean)
   const map = self.map
   const pieces = map.pieces
   const st = self.stats
+  const v2 = self.v2
   const place, low, high = self.place, self.low, self.high
-  const count = #figures
-  for k = 1, count do
+  const bfigs = self.band_figs
+  const nfigs = #bfigs
+  const p_first = map.piece_band_first[b]
+  const p_last = map.piece_band_last[b]
+  const ground_place = p_first - 2
+  const pre_place = p_first - 1
+  for m = 1, nfigs do
+    const k = bfigs[m]
     if figures[k].ground then
-      place[k] = -1
-      low[k] = -1
-      high[k] = 0
+      place[k] = ground_place
+      low[k] = ground_place
+      high[k] = pre_place
     else
-      place[k] = 0
-      low[k] = 0
-      high[k] = #pieces + 1
+      place[k] = pre_place
+      low[k] = pre_place
+      high[k] = geom.imax(pre_place, p_last) + 1
     end
   end
-  const fade = math.min(1.0, f.dt * 9.0)
-  for i = 1, #pieces do
-    const p = pieces[i]
-    local want = 1.0
-    for k = 1, count do
-      const fg = figures[k]
-      if fg.ground then
-        if want > CUTAWAY_ALPHA and f.cutaway and fg.selected and p.cutaway
-           and self:piece_overlaps_figure(i, k) and in_front(p, fg.x, fg.y) and self:covers(i, k, fg) then
-          want = CUTAWAY_ALPHA
-        end
+  if not blank then
+    const fade = math.min(1.0, f.dt * 9.0)
+    for i = p_first, p_last do
+      const p = pieces[i]
+      if not p.active or p.material.alpha <= 0.0 then
+        p.alpha = 1.0
       else
-        if p.depth <= fg.x + fg.y then place[k] = i end
-        if self:piece_overlaps_figure(i, k) then
-          if in_front(p, fg.x, fg.y) then
-            if i < high[k] then high[k] = i end
-            if want > CUTAWAY_ALPHA and f.cutaway and fg.selected and p.cutaway and self:covers(i, k, fg) then
+        local want = 1.0
+        const can_cut = f.cutaway and p.cutaway and not p.material.additive and p.material.alpha > 0.0
+        for m = 1, nfigs do
+          const k = bfigs[m]
+          const fg = figures[k]
+          if fg.ground then
+            if want > CUTAWAY_ALPHA and can_cut and fg.selected and self:piece_overlaps_figure(i, k)
+               and in_front(v2, p, fg.x, fg.y) and self:covers(i, k, fg) then
               want = CUTAWAY_ALPHA
             end
-          elseif i > low[k] then
-            low[k] = i
+          else
+            if p.depth <= fg.x + fg.y then place[k] = i end
+            if self:piece_overlaps_figure(i, k) then
+              if in_front(v2, p, fg.x, fg.y) then
+                if i < high[k] then high[k] = i end
+                if want > CUTAWAY_ALPHA and can_cut and fg.selected and self:covers(i, k, fg) then
+                  want = CUTAWAY_ALPHA
+                end
+              elseif i > low[k] then
+                low[k] = i
+              end
+            end
           end
         end
+        if p.alpha ~= want then
+          p.alpha = p.alpha + (want - p.alpha) * fade
+          if math.abs(p.alpha - want) < 0.01 then p.alpha = want else st.animating = true end
+        end
+        if p.alpha < 0.99 then st.faded = st.faded + 1 end
       end
     end
-    if p.alpha ~= want then
-      p.alpha = p.alpha + (want - p.alpha) * fade
-      if math.abs(p.alpha - want) < 0.01 then p.alpha = want else st.animating = true end
-    end
-    if p.alpha < 0.99 then st.faded = st.faded + 1 end
   end
-  -- Drawing order: ground figures first (place = -1), then upright figures by place and depth;
+  -- Drawing order within band `b`: ground figures first, then upright figures by place and depth;
   -- equal keys keep the figures' order (stable).
-  const order = self.drawn
-  for k = #order, count + 1, -1 do order[k] = nil end
-  for k = 1, count do
+  const order = self.band_order
+  for j = #order, nfigs + 1, -1 do order[j] = nil end
+  for m = 1, nfigs do
+    const k = bfigs[m]
     if place[k] < low[k] then place[k] = low[k] end
     if place[k] > high[k] - 1 then place[k] = high[k] - 1 end
-    local j = k
+    local j = m
     const key = figures[k].x + figures[k].y
     while j > 1 and (place[order[j - 1]] > place[k]
                      or (place[order[j - 1]] == place[k] and figures[order[j - 1]].x + figures[order[j - 1]].y > key)) do
@@ -153,10 +570,12 @@ local function Renderer:place_figures(f: Frame, figures: {Figure})
     end
     order[j] = k
   end
+  const drawn = self.drawn
+  for m = 1, nfigs do drawn[#drawn + 1] = order[m] end
 end
 
--- A ground-plane decal figure (e.g. a dead bloodsplat), emitted right after `emit_ground`, lit
--- per ground corner in linear light, and excluded from upright silhouette masking.
+-- A ground-plane decal figure (e.g. a dead bloodsplat), emitted right after `emit_ground_band`,
+-- lit per ground corner in linear light, and excluded from upright silhouette masking.
 local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, vy0: float, vx1: float, vy1: float)
   const map = self.map
   const batch = self.batch
@@ -169,8 +588,14 @@ local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, v
       const bx, by = map:ground(x1, y0 + fg.lift)
       const cx, cy = map:ground(x1, y1 + fg.lift)
       const dx, dy = map:ground(x0, y1 + fg.lift)
-      batch:quad(fg.texture, x0, y0, x1, y1, fg.u0, fg.v0, fg.u1, fg.v1, ax, ay, bx, by, cx, cy, dx, dy, fg.alpha,
-                 fg.unlit and 1.0 or 0.0, 0.0, 0.0)
+      if self.v2 then
+        batch:quad_v2(fg.texture, BLEND_NORMAL, x0, y0, x1, y1, fg.u0, fg.v0, fg.u1, fg.v1, ax, ay, bx, by, cx, cy, dx,
+                      dy, ax, ay, bx, by, cx, cy, dx, dy, fg.alpha, fg.unlit and TRUSTED_UNLIT or 0.0, 0.0, 0.0,
+                      fg.lift, 1.0, 1.0, 1.0, 1.0)
+      else
+        batch:quad(fg.texture, x0, y0, x1, y1, fg.u0, fg.v0, fg.u1, fg.v1, ax, ay, bx, by, cx, cy, dx, dy, fg.alpha,
+                   fg.unlit and 1.0 or 0.0, 0.0, 0.0)
+      end
     end
   end
   if fg.ring > 0.0 then
@@ -179,8 +604,14 @@ local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, v
     const left, top = gx + sp.ox * s, gy + sp.oy * s - fg.lift
     if overlaps(left, top, left + sp.w * s, top + sp.h * s, vx0, vy0, vx1, vy1) then
       const first = batch.quads
-      batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y,
-                 fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+      if self.v2 then
+        batch:quad_v2(0, BLEND_NORMAL, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x,
+                      fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, 1.0,
+                      TRUSTED_UNLIT, 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0)
+      else
+        batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y,
+                   fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+      end
       self:item(ITEM_RING, k, first)
     end
   end
@@ -195,99 +626,50 @@ local function Renderer:emit_figure(k: integer, fg: Figure)
     const sp = self.layout.sprites[self.ring_sprite]
     const s = fg.ring
     const left, top = gx + sp.ox * s, gy + sp.oy * s - fg.lift
-    batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y,
-               fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+    if self.v2 then
+      batch:quad_v2(0, BLEND_NORMAL, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y,
+                    fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, 1.0,
+                    TRUSTED_UNLIT, 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0)
+    else
+      batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y, fg.x,
+                 fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+    end
     self:item(ITEM_RING, k, first)
   end
   if fg.alpha <= 0.0 then return end
   const first = batch.quads
   const left, top = gx + fg.ox, gy + fg.oy - fg.lift
   const s = self.fig_span
-  s.ax, s.ay, s.bx, s.by, s.nx, s.ny = fg.x - 1.0, fg.y + 1.0, fg.x + 1.0, fg.y - 1.0, 0.12, 0.12
-  batch:columns(fg.texture, left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1, fg.v1, s, fg.alpha,
-                fg.unlit and 1.0 or 0.0, 0.0)
+  s.ax, s.ay, s.bx, s.by = fg.x - 1.0, fg.y + 1.0, fg.x + 1.0, fg.y - 1.0
+  s.nx, s.ny, s.alt_nx, s.alt_ny = 0.12, 0.12, 0.12, 0.12
+  if self.v2 then
+    batch:columns_v2_seg(fg.texture, BLEND_NORMAL, left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1,
+                         fg.v1, s, fg.alpha, fg.unlit and TRUSTED_UNLIT or 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0)
+  else
+    batch:columns(fg.texture, left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1, fg.v1, s, fg.alpha,
+                  fg.unlit and 1.0 or 0.0, 0.0)
+  end
   self.fig_item[k] = #self.item_kind + 1
   self:item(ITEM_FIGURE, k, first)
 end
 
--- The ground, the ground figures, the pieces and the upright figures, in drawing order.
-local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float, vx1: float, vy1: float)
-  const map = self.map
-  const batch = self.batch
-  const blank = f.mode == MODE_BLANK
-  batch:reset()
-  for i = #self.item_kind, 1, -1 do
-    self.item_kind[i], self.item_ref[i], self.item_first[i], self.item_count[i] = nil, nil, nil, nil
-  end
-  const count = #figures
-  for k = 1, count do
-    const fg = figures[k]
-    if fg.selected then
-      batch.eyes[#batch.eyes + 1] = fg.x
-      batch.eyes[#batch.eyes + 1] = fg.y
-    end
-    const gx, gy = map:iso(fg.x, fg.y)
-    const left, top = gx + fg.ox, gy + fg.oy - fg.lift
-    self.fig_box[4 * k - 3], self.fig_box[4 * k - 2], self.fig_box[4 * k - 1], self.fig_box[4 * k] =
-      left, top, left + fg.w, top + fg.h
-    self.fig_item[k] = 0
-  end
-  self:refresh_pieces()
-  if not blank then self:emit_ground(vx0, vy0, vx1, vy1) end
-  self:place_figures(f, figures)
-  const order = self.drawn
-  local next = 1
-  while next <= count and self.place[order[next]] < 0 do
-    self:emit_ground_figure(order[next], figures[order[next]], vx0, vy0, vx1, vy1)
-    next = next + 1
-  end
-  while next <= count and self.place[order[next]] == 0 do
-    self:emit_figure(order[next], figures[order[next]])
-    next = next + 1
-  end
-  if not blank then
-    const pieces = map.pieces
-    const sprites = self.layout.sprites
-    const box = self.piece_box
-    for i = 1, #pieces do
-      const p = pieces[i]
-      const left, top, right, bottom = box[4 * i - 3], box[4 * i - 2], box[4 * i - 1], box[4 * i]
-      if overlaps(left, top, right, bottom, vx0, vy0, vx1, vy1) then
-        const first = batch.quads
-        const sp = sprites[p.tile]
-        const mid = math.max(left, math.min(right, self.splits[i]))
-        const cut = p.cutaway and 1.0 or 0.0
-        batch:columns(0, left, mid, top, bottom, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.left_spans[i], p.alpha, 0.0,
-                      cut)
-        batch:columns(0, mid, right, top, bottom, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.right_spans[i], p.alpha,
-                      0.0, cut)
-        self:item(ITEM_PIECE, i, first)
-        self.stats.pieces = self.stats.pieces + 1
-      end
-      while next <= count and self.place[order[next]] == i do
-        self:emit_figure(order[next], figures[order[next]])
-        next = next + 1
-      end
-    end
-  end
-  while next <= count do
-    self:emit_figure(order[next], figures[order[next]])
-    next = next + 1
-  end
-  self.main_last = batch.runs
-end
-
--- Whether a piece drawn after figure `k` hides some of its probe points (the `occluded` counter).
+-- Whether an occluding piece drawn after figure `k` in the same band hides some of its probe
+-- points (the `occluded` counter).
 local function Renderer:probe_hidden(k: integer, fg: Figure): boolean
   const b = self.fig_box
   const left, top = b[4 * k - 3], b[4 * k - 2]
+  const pieces = self.map.pieces
   for n = 1, #SAMPLE_X do
     const qx, qy = left + fg.w * SAMPLE_X[n], top + fg.h * SAMPLE_Y[n]
     if self:figure_alpha(fg, qx, qy) >= 128 then
       for m = self.fig_item[k] + 1, #self.item_kind do
         if self.item_kind[m] == ITEM_PIECE then
           const i = self.item_ref[m]
-          if self.map.pieces[i].alpha >= OCCLUDER_ALPHA and self:piece_alpha(i, qx, qy) >= 128 then return true end
+          const p = pieces[i]
+          if p.active and not p.material.additive and p.material.alpha * p.alpha >= OCCLUDER_ALPHA
+             and self:piece_alpha(i, qx, qy) * p.material.alpha >= 128.0 then
+            return true
+          end
         end
       end
     end
@@ -295,23 +677,25 @@ local function Renderer:probe_hidden(k: integer, fg: Figure): boolean
   return false
 end
 
--- The stencil mask and the silhouettes: for every figure that a piece drawn after it overlaps,
--- the mask redraws, in drawing order from the first such figure, the figures (reference 0 where
--- they are opaque) and the opaque pixels of the pieces (reference 1) that overlap such figures;
--- the silhouettes then draw where the mask is 1.
-local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
+-- The per-band stencil mask and silhouettes: for every figure in band `b` overlapped by a
+-- subsequent opaque non-additive piece in band `b`, redraws the band's overlapping figures
+-- (reference 0) and occluding pieces (reference 1), then draws silhouettes where stencil == 1.
+local function Renderer:emit_silhouettes_band(b: integer, figures: {Figure})
   const batch = self.batch
-  if f.mode == MODE_BLANK then return end
-  const count = #figures
+  const bfigs = self.band_figs
+  const nfigs = #bfigs
   const candidate = self.candidate
-  for k = 1, count do candidate[k] = false end
+  for m = 1, nfigs do candidate[bfigs[m]] = false end
   const items = #self.item_kind
   local first_item = items + 1
+  const pieces = self.map.pieces
   for n = 1, items do
     if self.item_kind[n] == ITEM_PIECE then
       const i = self.item_ref[n]
-      if self.map.pieces[i].alpha >= OCCLUDER_ALPHA then
-        for k = 1, count do
+      const p = pieces[i]
+      if p.active and not p.material.additive and p.material.alpha * p.alpha >= OCCLUDER_ALPHA then
+        for m = 1, nfigs do
+          const k = bfigs[m]
           const at = self.fig_item[k]
           if not candidate[k] and not figures[k].ground and at > 0 and at < n and figures[k].alpha > 0.0
              and self:piece_overlaps_figure(i, k) then
@@ -324,7 +708,8 @@ local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
   end
   if first_item > items then return end
   const near_candidate = function (kind: integer, ref: integer): boolean
-    for k = 1, count do
+    for m = 1, nfigs do
+      const k = bfigs[m]
       if candidate[k] then
         if kind == ITEM_PIECE and self:piece_overlaps_figure(ref, k) then return true end
         if kind == ITEM_FIGURE and self:figures_overlap(ref, k) then return true end
@@ -333,32 +718,150 @@ local function Renderer:emit_silhouettes(f: Frame, figures: {Figure})
     return false
   end
   batch:new_section()
-  self.mask_first = batch.runs + 1
+  self.band_mask_first[b] = batch.runs + 1
   for n = first_item, items do
     const kind, ref = self.item_kind[n], self.item_ref[n]
     local stencil = -1
     local texture = 0
     if kind == ITEM_FIGURE and not figures[ref].ground and figures[ref].alpha > 0.0 and near_candidate(kind, ref) then
       stencil, texture = 0, figures[ref].texture
-    elseif kind == ITEM_PIECE and self.map.pieces[ref].alpha >= OCCLUDER_ALPHA and near_candidate(kind, ref) then
-      stencil = 1
+    elseif kind == ITEM_PIECE then
+      const p = pieces[ref]
+      if p.active and not p.material.additive and p.material.alpha * p.alpha >= OCCLUDER_ALPHA
+         and near_candidate(kind, ref) then
+        stencil = 1
+      end
     end
     if stencil >= 0 then
       for q = self.item_first[n], self.item_first[n] + self.item_count[n] - 1 do batch:copy(q, texture, stencil) end
     end
   end
-  self.mask_last = batch.runs
+  self.band_mask_last[b] = batch.runs
   batch:new_section()
-  self.sil_first = batch.runs + 1
+  self.band_sil_first[b] = batch.runs + 1
   const st = self.stats
-  for k = 1, count do
+  const fbox = self.fig_box
+  for m = 1, nfigs do
+    const k = bfigs[m]
     if candidate[k] then
       const fg = figures[k]
-      const b = self.fig_box
-      batch:quad(fg.texture, b[4 * k - 3], b[4 * k - 2], b[4 * k - 1], b[4 * k], fg.u0, fg.v0, fg.u1, fg.v1, fg.r, fg.g,
-                 fg.r, fg.g, fg.r, fg.g, fg.r, fg.g, fg.b, 0.9, 0.0, 0.0)
+      batch:silhouette_quad(fg.texture, fbox[4 * k - 3], fbox[4 * k - 2], fbox[4 * k - 1], fbox[4 * k], fg.u0, fg.v0,
+                            fg.u1, fg.v1, fg.r, fg.g, fg.b, 0.9)
       if self:probe_hidden(k, fg) then st.occluded = st.occluded + 1 end
     end
   end
-  self.sil_last = batch.runs
+  self.band_sil_last[b] = batch.runs
+end
+
+-- Emits all visible bands `1 .. max_band` in authored support-band order, with per-band cutaway
+-- scoping and per-band stencil/silhouette sections.
+local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float, vx1: float, vy1: float,
+                             has_stencil: boolean)
+  const map = self.map
+  const batch = self.batch
+  const blank = f.mode == MODE_BLANK
+  const max_band = max_band_of(map, f.plane)
+  batch:reset()
+  for i = #self.drawn, 1, -1 do self.drawn[i] = nil end
+  for b = 1, map.band_count do
+    self.band_main_first[b], self.band_main_last[b] = 1, 0
+    self.band_mask_first[b], self.band_mask_last[b] = 1, 0
+    self.band_sil_first[b], self.band_sil_last[b] = 1, 0
+  end
+  const count = #figures
+  for k = 1, count do
+    const fg = figures[k]
+    const gx, gy = map:iso(fg.x, fg.y)
+    const left, top = gx + fg.ox, gy + fg.oy - fg.lift
+    self.fig_box[4 * k - 3], self.fig_box[4 * k - 2], self.fig_box[4 * k - 1], self.fig_box[4 * k] =
+      left, top, left + fg.w, top + fg.h
+    self.fig_item[k] = 0
+  end
+  self:refresh_pieces()
+  const pieces = map.pieces
+  const sprites = self.layout.sprites
+  const box = self.piece_box
+  const uvs = self.piece_uv
+  const slots = self.piece_slot
+  const bfigs = self.band_figs
+  const order = self.band_order
+  const v2 = self.v2
+  for b = 1, max_band do
+    -- Collect figures in band `b` and scope cutaway eyes strictly to selected figures in band `b`.
+    for i = #bfigs, 1, -1 do bfigs[i] = nil end
+    batch:clear_eyes()
+    for k = 1, count do
+      const fg = figures[k]
+      const fb = v2 and geom.imax(1, geom.imin(map.band_count, fg.band)) or 1
+      if fb == b then
+        bfigs[#bfigs + 1] = k
+        if fg.selected then
+          batch.eyes[#batch.eyes + 1] = fg.x
+          batch.eyes[#batch.eyes + 1] = fg.y
+        end
+      end
+    end
+    for i = #self.item_kind, 1, -1 do
+      self.item_kind[i], self.item_ref[i], self.item_first[i], self.item_count[i] = nil, nil, nil, nil
+    end
+    batch:new_section()
+    self.band_main_first[b] = batch.runs + 1
+    if not blank then self:emit_ground_band(b, vx0, vy0, vx1, vy1) end
+    self:place_figures_band(f, b, figures, blank)
+    const nfigs = #bfigs
+    const p_first = map.piece_band_first[b]
+    const p_last = map.piece_band_last[b]
+    const pre_place = p_first - 1
+    local next = 1
+    while next <= nfigs and self.place[order[next]] < pre_place do
+      self:emit_ground_figure(order[next], figures[order[next]], vx0, vy0, vx1, vy1)
+      next = next + 1
+    end
+    while next <= nfigs and self.place[order[next]] == pre_place do
+      self:emit_figure(order[next], figures[order[next]])
+      next = next + 1
+    end
+    if not blank then
+      for i = p_first, p_last do
+        const p = pieces[i]
+        const mat = p.material
+        if p.active and mat.alpha > 0.0 then
+          const left, top, right, bottom = box[4 * i - 3], box[4 * i - 2], box[4 * i - 1], box[4 * i]
+          if overlaps(left, top, right, bottom, vx0, vy0, vx1, vy1) then
+            const first = batch.quads
+            const sp = sprites[slots[i]]
+            const mid = math.max(left, math.min(right, self.splits[i]))
+            if v2 then
+              const blend = mat.additive and BLEND_ADD or BLEND_NORMAL
+              const cut = (p.cutaway and not mat.additive) and 1.0 or 0.0
+              const u0, v0, u1, v1 = uvs[4 * i - 3], uvs[4 * i - 2], uvs[4 * i - 1], uvs[4 * i]
+              batch:columns_v2(0, blend, left, mid, top, bottom, left, sp.w, u0, v0, u1, v1, self.left_spans[i],
+                               p.alpha, mat.emissive, cut, p.lift, mat.r, mat.g, mat.b, mat.alpha)
+              batch:columns_v2(0, blend, mid, right, top, bottom, left, sp.w, u0, v0, u1, v1, self.right_spans[i],
+                               p.alpha, mat.emissive, cut, p.lift, mat.r, mat.g, mat.b, mat.alpha)
+              if not mat.additive then self:item(ITEM_PIECE, i, first) end
+            else
+              const cut = p.cutaway and 1.0 or 0.0
+              batch:columns(0, left, mid, top, bottom, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.left_spans[i],
+                            p.alpha, 0.0, cut)
+              batch:columns(0, mid, right, top, bottom, left, sp.w, sp.u0, sp.v0, sp.u1, sp.v1, self.right_spans[i],
+                            p.alpha, 0.0, cut)
+              self:item(ITEM_PIECE, i, first)
+            end
+            self.stats.pieces = self.stats.pieces + 1
+          end
+        end
+        while next <= nfigs and self.place[order[next]] == i do
+          self:emit_figure(order[next], figures[order[next]])
+          next = next + 1
+        end
+      end
+    end
+    while next <= nfigs do
+      self:emit_figure(order[next], figures[order[next]])
+      next = next + 1
+    end
+    self.band_main_last[b] = batch.runs
+    if has_stencil and not blank then self:emit_silhouettes_band(b, figures) end
+  end
 end

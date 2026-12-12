@@ -6,11 +6,15 @@
 -- the picture, the stencil mask and the silhouettes are drawn as separate ranges of runs.
 
 local const MAX_QUADS: integer = 16384
-local const SPRITE_FLOATS: integer = 9
-local const QUAD_FLOATS: integer = 36
+local const QUAD_FLOATS_V1: integer = 36
+local const QUAD_FLOATS_V2: integer = 64
+local const BLEND_NORMAL: integer = 0
+local const BLEND_ADD: integer = 1
+-- Trusted unlit sentinel (selection rings and blank-mode figures); JSON emissive is [0, 1].
+local const TRUSTED_UNLIT: float = -1.0
 
 -- Ground mapping of an upright sprite's columns: iso x -> ground point along segment A -> B
--- (by iso x), offset by (nx, ny).
+-- (by iso x), offset by primary `(nx, ny)` and alternate `(alt_nx, alt_ny)` for two-sided walls.
 local record Span
   ax: float
   ay: float
@@ -18,25 +22,48 @@ local record Span
   by: float
   nx: float
   ny: float
+  alt_nx: float
+  alt_ny: float
 end
 
 local function span(ax: float, ay: float, bx: float, by: float, nx: float, ny: float): Span
-  return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny }
+  return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny, alt_nx = nx, alt_ny = ny }
+end
+
+local function span_sided(ax: float, ay: float, bx: float, by: float, nx: float, ny: float,
+                          two_sided: boolean): Span
+  if two_sided then
+    return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny, alt_nx = -nx, alt_ny = -ny }
+  end
+  return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny, alt_nx = nx, alt_ny = ny }
 end
 
 local function Span:at(x: float, half_w: float): (float, float)
   const xa = (self.ax - self.ay) * half_w
   const xb = (self.bx - self.by) * half_w
-  local t = 0.0
-  -- Clamped: where pieces overlap past a corner, their columns stay lit like the corner.
-  if xb ~= xa then t = math.max(0.0, math.min(1.0, (x - xa) / (xb - xa))) end
+  const dx = xb - xa
+  local t = 0.5
+  -- Clamped: where pieces overlap past a corner, their columns stay lit like the corner; edge-on
+  -- segments (`dx ~= 0` false) evaluate at their midpoint.
+  if dx > 1.0e-5 or dx < -1.0e-5 then t = math.max(0.0, math.min(1.0, (x - xa) / dx)) end
   return self.ax + (self.bx - self.ax) * t + self.nx, self.ay + (self.by - self.ay) * t + self.ny
+end
+
+local function Span:at_pair(x: float, half_w: float): (float, float, float, float)
+  const xa = (self.ax - self.ay) * half_w
+  const xb = (self.bx - self.by) * half_w
+  const dx = xb - xa
+  local t = 0.5
+  if dx > 1.0e-5 or dx < -1.0e-5 then t = math.max(0.0, math.min(1.0, (x - xa) / dx)) end
+  const gx = self.ax + (self.bx - self.ax) * t
+  const gy = self.ay + (self.by - self.ay) * t
+  return gx + self.nx, gy + self.ny, gx + self.alt_nx, gy + self.alt_ny
 end
 
 local const EDGE: float = 0.1
 
--- The base line along which a piece's columns are lit, and where its two halves split.
-local function piece_spans(p: model.Piece, half_w: float): (Span, Span, float)
+-- The base line along which a v1 piece's columns are lit, and where its two halves split.
+local function piece_spans_v1(p: model.Piece, half_w: float): (Span, Span, float)
   const x, y = p.x * 1.0, p.y * 1.0
   const k = p.kind
   const far = 1.0e9
@@ -82,8 +109,137 @@ local function piece_spans(p: model.Piece, half_w: float): (Span, Span, float)
   return b, b, far
 end
 
+-- The base line along which a v2 piece's columns are lit, handling explicit/bevel spans,
+-- large-prop footprints, `light_offset` (`[0, 0]` distinct from nil), `dx`/`dy`, and `two_sided`.
+local function piece_spans_v2(p: model.Piece, half_w: float): (Span, Span, float)
+  const x, y = p.x * 1.0 + p.dx, p.y * 1.0 + p.dy
+  const k = p.kind
+  const far = 1.0e9
+  const lo? = p.light_offset
+  const reflect = p.two_sided and k ~= model.PROP and k ~= model.PILLAR and k ~= model.COLUMN_TOP
+                  and k ~= model.COLUMN_LEFT and k ~= model.COLUMN_RIGHT
+  const sp? = p.span
+  if sp ~= nil then
+    const ax, ay, bx, by = sp[1], sp[2], sp[3], sp[4]
+    local nx, ny = 0.0, 0.0
+    if lo ~= nil then
+      nx, ny = lo[1], lo[2]
+    else
+      const dnx, dny = geom.segment_normal_toward(ax, ay, bx, by, x, y)
+      nx, ny = dnx * EDGE, dny * EDGE
+    end
+    const s = span_sided(ax, ay, bx, by, nx, ny, reflect)
+    return s, s, far
+  end
+  if k == model.WALL_S then
+    const nx = (lo ~= nil) and lo[1] or 0.0
+    const ny = (lo ~= nil) and lo[2] or EDGE
+    const s = span_sided(x - 0.5, y - 0.5, x + 0.5, y - 0.5, nx, ny, reflect)
+    return s, s, far
+  end
+  if k == model.WALL_E then
+    const nx = (lo ~= nil) and lo[1] or EDGE
+    const ny = (lo ~= nil) and lo[2] or 0.0
+    const s = span_sided(x - 0.5, y + 0.5, x - 0.5, y - 0.5, nx, ny, reflect)
+    return s, s, far
+  end
+  if k == model.WALL_N then
+    const nx = (lo ~= nil) and lo[1] or 0.0
+    const ny = (lo ~= nil) and lo[2] or -EDGE
+    const s = span_sided(x - 0.5, y + 0.5, x + 0.5, y + 0.5, nx, ny, reflect)
+    return s, s, far
+  end
+  if k == model.WALL_W then
+    const nx = (lo ~= nil) and lo[1] or -EDGE
+    const ny = (lo ~= nil) and lo[2] or 0.0
+    const s = span_sided(x + 0.5, y + 0.5, x + 0.5, y - 0.5, nx, ny, reflect)
+    return s, s, far
+  end
+  if k == model.CORNER_S then
+    const lnx = (lo ~= nil) and lo[1] or EDGE
+    const lny = (lo ~= nil) and lo[2] or 0.0
+    const rnx = (lo ~= nil) and lo[1] or 0.0
+    const rny = (lo ~= nil) and lo[2] or EDGE
+    return span_sided(x - 0.5, y + 0.5, x - 0.5, y - 0.5, lnx, lny, reflect),
+           span_sided(x - 0.5, y - 0.5, x + 0.5, y - 0.5, rnx, rny, reflect), (x - y) * half_w
+  end
+  if k == model.CORNER_N then
+    const lnx = (lo ~= nil) and lo[1] or 0.0
+    const lny = (lo ~= nil) and lo[2] or -EDGE
+    const rnx = (lo ~= nil) and lo[1] or -EDGE
+    const rny = (lo ~= nil) and lo[2] or 0.0
+    return span_sided(x - 0.5, y + 0.5, x + 0.5, y + 0.5, lnx, lny, reflect),
+           span_sided(x + 0.5, y + 0.5, x + 0.5, y - 0.5, rnx, rny, reflect), (x - y) * half_w
+  end
+  if k == model.COLUMN_TOP then
+    const nx = (lo ~= nil) and lo[1] or 0.0
+    const ny = (lo ~= nil) and lo[2] or 0.0
+    const c = span(x - 0.38, y - 0.38, x - 0.38, y - 0.38, nx, ny)
+    return c, c, far
+  end
+  if k == model.COLUMN_LEFT then
+    const nx = (lo ~= nil) and lo[1] or 0.0
+    const ny = (lo ~= nil) and lo[2] or 0.0
+    const c = span(x - 0.38, y + 0.38, x - 0.38, y + 0.38, nx, ny)
+    return c, c, far
+  end
+  if k == model.COLUMN_RIGHT then
+    const nx = (lo ~= nil) and lo[1] or 0.0
+    const ny = (lo ~= nil) and lo[2] or 0.0
+    const c = span(x + 0.38, y - 0.38, x + 0.38, y - 0.38, nx, ny)
+    return c, c, far
+  end
+  if p.foot_w > 1 or p.foot_h > 1 then
+    const x0, y0 = x - 0.5, y - 0.5
+    const x1, y1 = x + p.foot_w - 0.5, y + p.foot_h - 0.5
+    const lnx = (lo ~= nil) and lo[1] or 0.0
+    const lny = (lo ~= nil) and lo[2] or EDGE
+    const rnx = (lo ~= nil) and lo[1] or EDGE
+    const rny = (lo ~= nil) and lo[2] or 0.0
+    return span(x0, y1, x1, y1, lnx, lny), span(x1, y1, x1, y0, rnx, rny), (x1 - y1) * half_w
+  end
+  const nx = (lo ~= nil) and lo[1] or 0.45
+  const ny = (lo ~= nil) and lo[2] or 0.45
+  const b = span(x - 1.0, y + 1.0, x + 1.0, y - 1.0, nx, ny)
+  return b, b, far
+end
+
+local function piece_spans(map: model.Map, p: model.Piece, half_w: float): (Span, Span, float)
+  if map.version < 2 then return piece_spans_v1(p, half_w) end
+  return piece_spans_v2(p, half_w)
+end
+
 -- Whether piece `p` stands in front of a figure at ground point (px, py).
-local function in_front(p: model.Piece, px: float, py: float): boolean
+local function in_front(v2: boolean, p: model.Piece, px: float, py: float): boolean
+  if v2 then
+    const sl? = p.sort_line
+    if sl ~= nil then
+      const s = geom.in_front_span(sl[1], sl[2], sl[3], sl[4], px, py)
+      if s < 0 then return true end
+      if s > 0 then return false end
+      return px + py < p.depth
+    end
+    const sp? = p.span
+    if sp ~= nil then
+      const s = geom.in_front_span(sp[1], sp[2], sp[3], sp[4], px, py)
+      if s < 0 then return true end
+      if s > 0 then return false end
+      return px + py < p.depth
+    end
+    const x, y = p.x * 1.0 + p.dx, p.y * 1.0 + p.dy
+    const k = p.kind
+    if (k == model.PROP or k == model.PILLAR) and (p.foot_w > 1 or p.foot_h > 1) then
+      return px < x + p.foot_w - 0.5 and py < y + p.foot_h - 0.5
+    end
+    if k == model.WALL_S then return py < y - 0.5 end
+    if k == model.WALL_E then return px < x - 0.5 end
+    if k == model.WALL_N then return py < y + 0.5 end
+    if k == model.WALL_W then return px < x + 0.5 end
+    if k == model.CORNER_S then return py < y - 0.5 or px < x - 0.5 end
+    if k == model.CORNER_N then return py < y + 0.5 and px < x + 0.5 end
+    if k == model.COLUMN_TOP then return px + py < x + y - 1.0 end
+    return px + py < x + y
+  end
   const x, y = p.x * 1.0, p.y * 1.0
   const k = p.kind
   if k == model.WALL_S then return py < y - 0.5 end
@@ -101,27 +257,67 @@ local function overlaps(ax0: float, ay0: float, ax1: float, ay1: float, bx0: flo
   return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
 end
 
+-- Resolves a tile placement's physical slot, iso-plane rectangle, UV rectangle, and effective
+-- horizontal flip (`tile.flip_x XOR place_flip`). Mirrors logical `anchor_x` once on `place_flip`.
+local function resolve_placement(map: model.Map, layout: atlas.Layout, tile_idx: integer, x: integer, y: integer,
+                                 dx: float, dy: float, lift: float, place_flip: boolean): (integer, float, float, float,
+                                                                                           float, float, float, float,
+                                                                                           float, boolean)
+  const tile = map.tiles[tile_idx]
+  const slot = tile.slot
+  const sp = layout.sprites[slot]
+  if map.version < 2 then
+    const px, py = map:iso(x * 1.0, y * 1.0)
+    const left, top = px + sp.ox, py + sp.oy - lift
+    return slot, left, top, left + sp.w, top + sp.h, sp.u0, sp.v0, sp.u1, sp.v1, false
+  end
+  const px, py = map:iso(x * 1.0 + dx, y * 1.0 + dy)
+  const ax = place_flip and (sp.w - tile.anchor_x) or tile.anchor_x
+  const ay = tile.anchor_y
+  const left, top = px - ax, py - ay - lift
+  const eff_flip = tile.flip_x ~= place_flip
+  if eff_flip then
+    return slot, left, top, left + sp.w, top + sp.h, sp.u1, sp.v0, sp.u0, sp.v1, true
+  end
+  return slot, left, top, left + sp.w, top + sp.h, sp.u0, sp.v0, sp.u1, sp.v1, false
+end
+
+-- CPU alpha probe honoring reversed UVs (`eff_flip` mirrors integer texel index `w - 1 - floor(x)`).
+local function alpha_at_flipped(layout: atlas.Layout, slot: integer, local_x: float, local_y: float,
+                                eff_flip: boolean): integer
+  if not eff_flip then return layout:alpha_at(slot, local_x, local_y) end
+  const sp = layout.sprites[slot]
+  return layout:alpha_at(slot, sp.w - 1.0 - math.floor(local_x), local_y)
+end
+
 local record Batch
   -- Staging, one per chunk (the renderer's: they live from frame to frame).
   local const chunks: {gpu.Floats}
   local const half_w: float
-  -- The selected tokens' ground points (x, y pairs): where cutaway is measured from.
+  const v2: boolean
+  const quad_floats: integer
+  -- The selected tokens' ground points in the active band (x, y pairs): cutaway distance source.
   local const eyes: {float}
   quads: integer
   const run_texture: {integer}
   const run_first: {integer}
   const run_ref: {integer}
+  const run_blend: {integer}
   runs: integer
   -- Runs up to this one belong to an earlier section.
   local sealed: integer
+end
+
+local function Batch:clear_eyes()
+  const eyes = self.eyes
+  for i = #eyes, 1, -1 do eyes[i] = nil end
 end
 
 local function Batch:reset()
   self.quads = 0
   self.runs = 0
   self.sealed = 0
-  const eyes = self.eyes
-  for i = #eyes, 1, -1 do eyes[i] = nil end
+  self:clear_eyes()
 end
 
 --- Starts a new section: the next quad opens a run of its own.
@@ -130,39 +326,39 @@ local function Batch:new_section()
 end
 
 -- The chunk quad `q` is in (1-based), and its first float there.
-local function chunk_of(q: integer): (integer, integer)
-  return q // MAX_QUADS + 1, (q % MAX_QUADS) * QUAD_FLOATS
+local function Batch:chunk_of(q: integer): (integer, integer)
+  return q // MAX_QUADS + 1, (q % MAX_QUADS) * self.quad_floats
 end
 
-local function Batch:use(texture: integer, ref: integer)
+local function Batch:use(texture: integer, ref: integer, blend: integer)
   const r = self.runs
-  if r > self.sealed and self.run_texture[r] == texture and self.run_ref[r] == ref and self.quads % MAX_QUADS ~= 0 then
+  if r > self.sealed and self.run_texture[r] == texture and self.run_ref[r] == ref and self.run_blend[r] == blend
+     and self.quads % MAX_QUADS ~= 0 then
     return
   end
   self.runs = r + 1
   self.run_texture[r + 1] = texture
   self.run_ref[r + 1] = ref
+  self.run_blend[r + 1] = blend
   self.run_first[r + 1] = self.quads
 end
 
 -- Room for one more quad: the chunk it goes in (made when it is the first quad there), and its
 -- first float.
 local function Batch:slot(): (gpu.Floats, integer)
-  const c, i = chunk_of(self.quads)
+  const c, i = self:chunk_of(self.quads)
   const d? = self.chunks[c]
   if d ~= nil then return d, i end
-  const made = gpu.floats(MAX_QUADS * QUAD_FLOATS)
+  const made = gpu.floats(MAX_QUADS * self.quad_floats)
   self.chunks[c] = made
   return made, i
 end
 
--- One axis-aligned quad of texture `texture`: iso rectangle (x0, y0)-(x1, y1), texture rectangle,
--- the ground points of the top-left, top-right, bottom-right and bottom-left corners, opacity,
--- unlit share, and the cutaway share of its left and right edges.
+-- One v1 axis-aligned quad of texture `texture` (9 floats/vertex).
 local function Batch:quad(texture: integer, x0: float, y0: float, x1: float, y1: float, u0: float, v0: float,
                           u1: float, v1: float, g1x: float, g1y: float, g2x: float, g2y: float, g3x: float,
                           g3y: float, g4x: float, g4y: float, a: float, e: float, c_left: float, c_right: float)
-  self:use(texture, 0)
+  self:use(texture, 0, BLEND_NORMAL)
   const d, i = self:slot()
   d:set4(i, x0, y0, u0, v0)
   d:set4(i + 4, g1x, g1y, a, e)
@@ -179,13 +375,69 @@ local function Batch:quad(texture: integer, x0: float, y0: float, x1: float, y1:
   self.quads = self.quads + 1
 end
 
+-- One v2 axis-aligned quad of texture `texture` (16 floats/vertex).
+local function Batch:quad_v2(texture: integer, blend: integer, x0: float, y0: float, x1: float, y1: float, u0: float,
+                             v0: float, u1: float, v1: float, p1x: float, p1y: float, p2x: float, p2y: float,
+                             p3x: float, p3y: float, p4x: float, p4y: float, q1x: float, q1y: float, q2x: float,
+                             q2y: float, q3x: float, q3y: float, q4x: float, q4y: float, anim_a: float,
+                             emission: float, c_left: float, c_right: float, lift: float, tr: float, tg: float,
+                             tb: float, auth_a: float)
+  self:use(texture, 0, blend)
+  const d, i = self:slot()
+  d:set4(i, x0, y0, u0, v0)
+  d:set4(i + 4, p1x, p1y, anim_a, emission)
+  d:set4(i + 8, c_left, lift, q1x, q1y)
+  d:set4(i + 12, tr, tg, tb, auth_a)
+  d:set4(i + 16, x1, y0, u1, v0)
+  d:set4(i + 20, p2x, p2y, anim_a, emission)
+  d:set4(i + 24, c_right, lift, q2x, q2y)
+  d:set4(i + 28, tr, tg, tb, auth_a)
+  d:set4(i + 32, x1, y1, u1, v1)
+  d:set4(i + 36, p3x, p3y, anim_a, emission)
+  d:set4(i + 40, c_right, lift, q3x, q3y)
+  d:set4(i + 44, tr, tg, tb, auth_a)
+  d:set4(i + 48, x0, y1, u0, v1)
+  d:set4(i + 52, p4x, p4y, anim_a, emission)
+  d:set4(i + 56, c_left, lift, q4x, q4y)
+  d:set4(i + 60, tr, tg, tb, auth_a)
+  self.quads = self.quads + 1
+end
+
+-- Silhouette quad matching the active stride (`a_color` at float offsets 4..7 in both v1 and v2).
+local function Batch:silhouette_quad(texture: integer, x0: float, y0: float, x1: float, y1: float, u0: float, v0: float,
+                                     u1: float, v1: float, r: float, g: float, b: float, a: float)
+  if not self.v2 then
+    self:quad(texture, x0, y0, x1, y1, u0, v0, u1, v1, r, g, r, g, r, g, r, g, b, a, 0.0, 0.0)
+    return
+  end
+  self:use(texture, 0, BLEND_NORMAL)
+  const d, i = self:slot()
+  d:set4(i, x0, y0, u0, v0)
+  d:set4(i + 4, r, g, b, a)
+  d:set4(i + 8, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 12, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 16, x1, y0, u1, v0)
+  d:set4(i + 20, r, g, b, a)
+  d:set4(i + 24, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 28, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 32, x1, y1, u1, v1)
+  d:set4(i + 36, r, g, b, a)
+  d:set4(i + 40, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 44, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 48, x0, y1, u0, v1)
+  d:set4(i + 52, r, g, b, a)
+  d:set4(i + 56, 0.0, 0.0, 0.0, 0.0)
+  d:set4(i + 60, 0.0, 0.0, 0.0, 0.0)
+  self.quads = self.quads + 1
+end
+
 -- Appends a copy of quad `q` (of texture `texture`) with stencil reference `ref`.
 local function Batch:copy(q: integer, texture: integer, ref: integer)
-  self:use(texture, ref)
+  self:use(texture, ref, BLEND_NORMAL)
   const d, i = self:slot()
-  const sc, si = chunk_of(q)
+  const sc, si = self:chunk_of(q)
   const s = self.chunks[sc]
-  for k = 0, QUAD_FLOATS - 1 do d:set(i + k, s:get(si + k)) end
+  for k = 0, self.quad_floats - 1 do d:set(i + k, s:get(si + k)) end
   self.quads = self.quads + 1
 end
 
@@ -201,7 +453,7 @@ local function Batch:near(x: float, y: float): float
   return 1.0 - t * t * (3.0 - 2.0 * t)
 end
 
--- The columns x0 .. x1 of an upright sprite, lit along `s`; `cut` is its cutaway share.
+-- The columns x0 .. x1 of a v1 upright sprite, lit along `s`; `cut` is its cutaway share.
 local function Batch:columns(texture: integer, x0: float, x1: float, top: float, bottom: float, left: float,
                              width: float, u0: float, v0: float, u1: float, v1: float, s: Span, a: float, unlit: float,
                              cut: float)
@@ -213,4 +465,55 @@ local function Batch:columns(texture: integer, x0: float, x1: float, top: float,
   local ca, cb = 0.0, 0.0
   if cut > 0.0 and #self.eyes > 0 then ca, cb = cut * self:near(gax, gay), cut * self:near(gbx, gby) end
   self:quad(texture, x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, ca, cb)
+end
+
+-- One contiguous v2 column interval x0 .. x1 lit linearly along `s`.
+local function Batch:columns_v2_seg(texture: integer, blend: integer, x0: float, x1: float, top: float, bottom: float,
+                                    left: float, width: float, u0: float, v0: float, u1: float, v1: float, s: Span,
+                                    anim_a: float, emission: float, cut: float, lift: float, tr: float, tg: float,
+                                    tb: float, auth_a: float)
+  if x1 <= x0 then return end
+  const ua = u0 + (u1 - u0) * ((x0 - left) / width)
+  const ub = u0 + (u1 - u0) * ((x1 - left) / width)
+  const pax, pay, qax, qay = s:at_pair(x0, self.half_w)
+  const pbx, pby, qbx, qby = s:at_pair(x1, self.half_w)
+  local ca, cb = 0.0, 0.0
+  if cut > 0.0 and #self.eyes > 0 then
+    ca = cut * math.max(self:near(pax, pay), self:near(qax, qay))
+    cb = cut * math.max(self:near(pbx, pby), self:near(qbx, qby))
+  end
+  self:quad_v2(texture, blend, x0, top, x1, bottom, ua, v0, ub, v1, pax, pay, pbx, pby, pbx, pby, pax, pay, qax, qay,
+               qbx, qby, qbx, qby, qax, qay, anim_a, emission, ca, cb, lift, tr, tg, tb, auth_a)
+end
+
+-- The columns x0 .. x1 of a v2 upright sprite, splitting at the projected endpoints of `s` when
+-- the sprite overhangs the span so UV and light sampling stay continuous and clamped outside.
+local function Batch:columns_v2(texture: integer, blend: integer, x0: float, x1: float, top: float, bottom: float,
+                                left: float, width: float, u0: float, v0: float, u1: float, v1: float, s: Span,
+                                anim_a: float, emission: float, cut: float, lift: float, tr: float, tg: float,
+                                tb: float, auth_a: float)
+  if x1 <= x0 then return end
+  const xa = (s.ax - s.ay) * self.half_w
+  const xb = (s.bx - s.by) * self.half_w
+  const lo = math.min(xa, xb)
+  const hi = math.max(xa, xb)
+  if hi - lo <= 1.0e-5 or (lo <= x0 and hi >= x1) then
+    self:columns_v2_seg(texture, blend, x0, x1, top, bottom, left, width, u0, v0, u1, v1, s, anim_a, emission, cut,
+                        lift, tr, tg, tb, auth_a)
+    return
+  end
+  const c1 = math.max(x0, math.min(x1, lo))
+  const c2 = math.max(c1, math.min(x1, hi))
+  if c1 > x0 then
+    self:columns_v2_seg(texture, blend, x0, c1, top, bottom, left, width, u0, v0, u1, v1, s, anim_a, emission, cut,
+                        lift, tr, tg, tb, auth_a)
+  end
+  if c2 > c1 then
+    self:columns_v2_seg(texture, blend, c1, c2, top, bottom, left, width, u0, v0, u1, v1, s, anim_a, emission, cut,
+                        lift, tr, tg, tb, auth_a)
+  end
+  if x1 > c2 then
+    self:columns_v2_seg(texture, blend, c2, x1, top, bottom, left, width, u0, v0, u1, v1, s, anim_a, emission, cut,
+                        lift, tr, tg, tb, auth_a)
+  end
 end

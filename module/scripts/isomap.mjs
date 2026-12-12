@@ -2,7 +2,10 @@
 // drawn isometrically, with WebGL2, by a WebAssembly renderer mounted over Foundry's canvas.
 // Foundry's documents stay the source of truth (scene.mjs, bridge.mjs); the bundle supplies the
 // map (doc/map-format.md).
-import { registerDoorSocket, registerTemplateQuery } from "./bridge.mjs";
+import {
+  hasLiveMapControls, openMapFeaturesDialog, registerMapQueries, registerPolicyInvalidationHooks,
+  requestDoor, requestFeature, setLivePolicyListener,
+} from "./map-actions.mjs";
 import {
   MODULE_ID, bundlePath, enhanceBackgroundField, filterControls, isIsometric, registerCreationGuards, sceneBundle,
 } from "./scene.mjs";
@@ -22,6 +25,20 @@ const MOVE_KEYS = {
 };
 
 Hooks.once("init", () => {
+  game.settings.register(MODULE_ID, "graphicsQuality", {
+    name: "ISOMAP.Settings.GraphicsQuality.Name",
+    hint: "ISOMAP.Settings.GraphicsQuality.Hint",
+    scope: "client",
+    config: true,
+    type: String,
+    default: "medium",
+    choices: {
+      low: "ISOMAP.Settings.GraphicsQuality.Low",
+      medium: "ISOMAP.Settings.GraphicsQuality.Medium",
+      high: "ISOMAP.Settings.GraphicsQuality.High",
+    },
+    onChange: () => currentStage()?.bridge?.changed("setting"),
+  });
   game.settings.register(MODULE_ID, "flicker", {
     name: "ISOMAP.Settings.Flicker.Name", hint: "ISOMAP.Settings.Flicker.Hint",
     scope: "client", config: true, type: Boolean, default: true,
@@ -124,18 +141,39 @@ Hooks.once("init", () => {
     precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
   });
 
-  registerTemplateQuery();
+  registerMapQueries();
+  setLivePolicyListener(() => {
+    if (game.user?.isGM && ui.controls?.rendered) ui.controls.render({ reset: true });
+  });
 
   registerCreationGuards();
   game.modules.get(MODULE_ID).api = {
     /** The mounted stage (its `state` is the renderer's last report), or null. */
     get stage() { return currentStage(); },
     isIsometric, sceneBundle, bundlePath, spritesheetOf, semiGhostOf, probeWebGL2,
+    /** Toggles a v2 map feature on the currently mounted Stage's pinned Level (GM only). */
+    setFeature(id, active) {
+      const stage = currentStage();
+      if (!stage?.scene || !stage.bridge) return Promise.resolve({ ok: false, code: "denied" });
+      return requestFeature(stage.scene, stage.bridge.levelId, id, active);
+    },
+    /** Reveals an authored secret door (`secret -> closed`), or re-conceals when `conceal` is true (GM only). */
+    revealDoor(id, conceal = false) {
+      const stage = currentStage();
+      if (!stage?.scene || !stage.bridge) return Promise.resolve({ ok: false, code: "denied" });
+      return requestDoor(
+        stage.scene,
+        stage.bridge.levelId,
+        id,
+        conceal ? "secret" : "closed",
+        conceal ? "" : "secret",
+      );
+    },
   };
 });
 
 Hooks.once("ready", () => {
-  registerDoorSocket();
+  registerPolicyInvalidationHooks();
   // Without WebGL Foundry draws no canvas at all, so no canvas hook would say why the Scene is
   // missing.
   const scene = game.scenes.current;
@@ -154,6 +192,8 @@ Hooks.on("getSceneControlButtons", controls => filterControls(controls, {
   fitView: () => currentStage()?.fitView(),
   resetMovement: () => currentStage()?.bridge?.resetMovement(""),
   clearTemplates: () => currentStage()?.bridge?.clearTemplates(),
+  mapFeatures: () => openMapFeaturesDialog(currentStage()),
+  hasMapFeatures: () => hasLiveMapControls(),
 }));
 
 

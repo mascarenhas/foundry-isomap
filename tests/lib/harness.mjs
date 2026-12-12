@@ -125,16 +125,64 @@ export function tokenData(page, id) {
     const t = canvas.scene.tokens.get(id);
     return t ? {
       x: t.x, y: t.y, width: t.width, height: t.height, rotation: t.rotation,
+      elevation: Number(t.elevation ?? 0),
       lockRotation: t.lockRotation === true,
       controlled: t.object?.controlled === true,
       sheet: t.flags["foundry-isomap"]?.spritesheet ?? "",
       semiGhost: t.flags["foundry-isomap"]?.semiGhost === true,
+      surface: t.flags["foundry-isomap"]?.surface ?? null,
       moved: Number(t.flags["foundry-isomap"]?.moved ?? 0),
       movementAction: t.movementAction ?? "walk",
       sourceMovementAction: t._source?.movementAction ?? null,
       statuses: [...(t.actor?.statuses ?? [])].sort(),
     } : null;
   }, id);
+}
+
+/** Module flags (`doors`, `doorsEncoded`, `doorStates`, `features`, `templates`) and active Level metadata of a Scene. */
+export function sceneFlags(page, sceneId = null) {
+  return page.evaluate(sid => {
+    const scene = sid ? game.scenes.get(sid) : canvas.scene;
+    if (!scene) return null;
+    const f = scene.flags?.["foundry-isomap"] ?? {};
+    const level = (canvas.level?.parent === scene) ? canvas.level : (scene.levels?.get(scene._view) ?? null);
+    return {
+      sceneId: scene.id,
+      levelId: level?.id ?? null,
+      levelBase: Number(level?.elevation?.base ?? 0),
+      doors: f.doors ? structuredClone(f.doors) : {},
+      doorsEncoded: f.doorsEncoded ? structuredClone(f.doorsEncoded) : {},
+      doorStates: f.doorStates ? structuredClone(f.doorStates) : {},
+
+      features: f.features ? structuredClone(f.features) : {},
+      templates: f.templates ? structuredClone(f.templates) : {},
+    };
+  }, sceneId);
+}
+
+/** The `map` topic published by the mounted stage (`version`, `uniqueImages`, `uniqueRects`, `mipLevels`, etc.). */
+export function mapReport(page) {
+  return page.evaluate(`${API}.stage?.state?.map ?? null`);
+}
+
+/** GM-only lighting/quality diagnostic counters and active surface/door summaries from `stage.state.stats`. */
+export function gmCounters(page) {
+  return page.evaluate(() => {
+    const s = game.modules.get("foundry-isomap")?.api?.stage?.state?.stats;
+    if (!s) return null;
+    return {
+      quality: s.quality ?? null,
+      targetWidth: s.targetWidth ?? null,
+      targetHeight: s.targetHeight ?? null,
+      mapTexels: s.mapTexels ?? null,
+      viewerSamples: s.viewerSamples ?? null,
+      lightSamples: s.lightSamples ?? null,
+      lightFanRebuilds: s.lightFanRebuilds ?? null,
+      activeLights: s.activeLights ?? null,
+      plane: s.plane ?? null,
+      doors: s.doors ?? null,
+    };
+  });
 }
 
 /** Waits for Token `id` to stand on cell (x, y) (Scene grid 100, no padding). */

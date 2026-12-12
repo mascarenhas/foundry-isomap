@@ -1,5 +1,6 @@
---- Sprite atlases: images packed into one texture with a hand-made level chain (full, half and
--- quarter resolution: `gpu` v1 has no mipmaps), sampled at the level that matches the zoom.
+--- Sprite atlases: images packed into one texture with a hand-made level chain (3 levels by
+-- default — full, half, quarter — and up to 5 levels for v2 map atlases via `pack_map`: `gpu` v1
+-- has no mipmaps), sampled at the level that matches the zoom.
 -- Textures are premultiplied: blend them with `gpu.BLEND_PREMULTIPLIED`.
 -- @module isomap.atlas
 local gpu = import "gpu"
@@ -31,7 +32,9 @@ end
 record Layout
   const width: integer
   const height: integer
-  --- One sprite per image, in the order given to `pack`.
+  --- Number of mip levels generated for this layout (3 for `pack`, 3 .. 5 for `pack_map`).
+  const level_count: integer
+  --- One sprite per image, in the order given to `pack` or `pack_map`.
   const sprites: const {Sprite}
   local const slots: {Slot}
 end
@@ -41,13 +44,106 @@ end
 local const GRID: integer = 4
 local const GAP: integer = 4
 
+--- Hard side cap and level range for v2 map atlases packed with `pack_map`.
+const MAX_MAP_SIDE: integer = 8192
+const MIN_LEVELS: integer = 3
+const MAX_LEVELS: integer = 5
+
 local function align(v: integer): integer
   return (v + GRID - 1) // GRID * GRID
 end
 
---- Packs `images` (anchors as x, y pairs in `anchors`) into one atlas at most `limit` pixels
--- wide and high. Raises when they do not fit.
+local function align_q(v: integer, q: integer): integer
+  return (v + q - 1) // q * q
+end
+
+local function imin(a: integer, b: integer): integer
+  if a < b then return a end
+  return b
+end
+
+local function imax(a: integer, b: integer): integer
+  if a > b then return a end
+  return b
+end
+
+-- Indices `1 .. #images` stably sorted by descending image height.
+local function sort_tallest(images: {png.Image}): {integer}
+  const n = #images
+  const a: {integer} = {}
+  for i = 1, n do a[i] = i end
+  if n <= 1 then return a end
+  const b: {integer} = {}
+  for i = 1, n do b[i] = i end
+  local src, dst = a, b
+  local step = 1
+  while step < n do
+    local left = 1
+    while left <= n do
+      local mid = left + step
+      if mid > n + 1 then mid = n + 1 end
+      local right = mid + step
+      if right > n + 1 then right = n + 1 end
+      local li, ri, out = left, mid, left
+      while li < mid and ri < right do
+        if images[src[li]].height >= images[src[ri]].height then
+          dst[out] = src[li]
+          li = li + 1
+        else
+          dst[out] = src[ri]
+          ri = ri + 1
+        end
+        out = out + 1
+      end
+      while li < mid do
+        dst[out] = src[li]
+        li = li + 1
+        out = out + 1
+      end
+      while ri < right do
+        dst[out] = src[ri]
+        ri = ri + 1
+        out = out + 1
+      end
+      left = right
+    end
+    const tmp = src
+    src = dst
+    dst = tmp
+    step = step * 2
+  end
+  return src
+end
+
+-- Builds a `Layout` from finalized slot coordinates.
+local function build_layout(images: {png.Image}, anchors: {float}, xs: {integer}, ys: {integer},
+                            width: integer, height: integer, level_count: integer): Layout
+  const sprites: {Sprite} = {}
+  const slots: {Slot} = {}
+  const fw, fh = width * 1.0, height * 1.0
+  for i = 1, #images do
+    const im = images[i]
+    slots[i] = Slot { image = im, x = xs[i], y = ys[i] }
+    sprites[i] = Sprite {
+      w = im.width * 1.0, h = im.height * 1.0,
+      ox = -anchors[2 * i - 1], oy = -anchors[2 * i],
+      u0 = xs[i] / fw, v0 = ys[i] / fh,
+      u1 = (xs[i] + im.width) / fw, v1 = (ys[i] + im.height) / fh,
+    }
+  end
+  return Layout {
+    width = width, height = height, level_count = level_count,
+    sprites = sprites as const {Sprite}, slots = slots,
+  }
+end
+
+--- Packs `images` (anchors as x, y pairs in `anchors`) into one 3-level atlas at most `limit`
+-- pixels wide and high. Raises when they do not fit. Preserves exact v0.1/v0.2 3-level geometry
+-- for v1 maps, character spritesheets, bloodsplats, and `resample.fits_pack`.
 function pack(images: {png.Image}, anchors: {float}, limit: integer): Layout
+  if #anchors < 2 * #images then
+    raise "isomap.atlas: expected " .. (2 * #images) .. " anchor values; got " .. #anchors
+  end
   local area = 0
   local widest = 0
   for i = 1, #images do
@@ -58,23 +154,16 @@ function pack(images: {png.Image}, anchors: {float}, limit: integer): Layout
   local width = 512
   while (width * width < area * 5 // 4 or width < widest + GAP) and width < limit do width = width * 2 end
   if width > limit then width = limit end
-  -- Tallest first, onto shelves.
-  const order: {integer} = {}
-  for i = 1, #images do
-    local j = i
-    while j > 1 and images[order[j - 1]].height < images[i].height do
-      order[j] = order[j - 1]
-      j = j - 1
-    end
-    order[j] = i
-  end
+  const order = sort_tallest(images)
   const xs: {integer} = {}
   const ys: {integer} = {}
   local x, y, shelf = 0, 0, 0
   for k = 1, #order do
     const i = order[k]
     const im = images[i]
-    if im.width + GAP > width then raise "isomap.atlas: an image is " .. im.width .. " pixels wide; the limit is " .. (width - GAP) end
+    if im.width + GAP > width then
+      raise "isomap.atlas: an image is " .. im.width .. " pixels wide; the limit is " .. (width - GAP)
+    end
     if x + im.width > width then
       x = 0
       y = y + shelf
@@ -91,17 +180,253 @@ function pack(images: {png.Image}, anchors: {float}, limit: integer): Layout
   if height > limit then
     raise "isomap.atlas: the images need a " .. width .. " x " .. height .. " atlas; this GPU's limit is " .. limit
   end
-  const sprites: {Sprite} = {}
-  const slots: {Slot} = {}
-  const fw, fh = width * 1.0, height * 1.0
+  return build_layout(images, anchors, xs, ys, width, height, MIN_LEVELS)
+end
+
+-- Attempts shelf packing with slot/gap/width/height alignment `q` within `max_side`.
+-- Reuses `order`, `xs`, `ys` without copying or decoding pixel data.
+local function try_pack_shelves(images: {png.Image}, order: {integer}, widest: integer, max_side: integer,
+                                q: integer, xs: {integer}, ys: {integer}): (boolean, integer, integer)
+  const max_q = (max_side // q) * q
+  if max_q < q then return false, 0, 0 end
+  if widest + q > max_q then return false, 0, 0 end
+  local area = 0
   for i = 1, #images do
     const im = images[i]
-    slots[i] = Slot { image = im, x = xs[i], y = ys[i] }
-    sprites[i] = Sprite { w = im.width * 1.0, h = im.height * 1.0, ox = -anchors[2 * i - 1], oy = -anchors[2 * i],
-                          u0 = xs[i] / fw, v0 = ys[i] / fh, u1 = (xs[i] + im.width) / fw,
-                          v1 = (ys[i] + im.height) / fh }
+    area = area + (align_q(im.width, q) + q) * (align_q(im.height, q) + q)
   end
-  return Layout { width = width, height = height, sprites = sprites as const {Sprite}, slots = slots }
+  local width = 512
+  while (width * width < area * 5 // 4 or width < widest + q) and width < max_q do
+    width = width * 2
+  end
+  if width > max_q then width = max_q end
+  width = align_q(width, q)
+  if width > max_q then return false, 0, 0 end
+  if width < q then width = q end
+
+  while true do
+    local x, y, shelf = 0, 0, 0
+    local ok = true
+    for k = 1, #order do
+      const i = order[k]
+      const im = images[i]
+      if im.width + q > width then
+        ok = false
+        break
+      end
+      if x + im.width > width then
+        x = 0
+        y = y + shelf
+        shelf = 0
+      end
+      xs[i] = x
+      ys[i] = y
+      x = align_q(x + im.width + q, q)
+      const tall = align_q(im.height + q, q)
+      if tall > shelf then shelf = tall end
+    end
+    if ok then
+      local height = align_q(y + shelf, q)
+      if height < q then height = q end
+      if height <= max_q then
+        return true, width, height
+      end
+    end
+    if width >= max_q then return false, 0, 0 end
+    width = width * 2
+    if width > max_q then width = max_q end
+    width = align_q(width, q)
+    if width > max_q then return false, 0, 0 end
+  end
+end
+
+--- Packs `images` (anchors as x, y pairs in `anchors`) into a v2 map atlas bounded by
+-- `min(limit, MAX_MAP_SIDE)`, attempting `max_level` down to 3 levels (`q = 1 << (level - 1)`,
+-- i.e. 16 / 8 / 4 px). Aligns slot starts, gaps, and both final `width` and `height` to `q` before
+-- checking the dimension limit so repeated `>> 1` halving never drifts UVs on the last row.
+-- Retries do not copy or redecode pixels; raises only when 3 levels cannot fit.
+function pack_map(images: {png.Image}, anchors: {float}, limit: integer, max_level: integer): Layout
+  if #anchors < 2 * #images then
+    raise "isomap.atlas: expected " .. (2 * #images) .. " anchor values; got " .. #anchors
+  end
+  local widest, tallest = 0, 0
+  for i = 1, #images do
+    const im = images[i]
+    if im.width < 1 or im.height < 1 then
+      raise "isomap.atlas: image " .. i .. " has invalid size " .. im.width .. " x " .. im.height
+    end
+    if im.width > widest then widest = im.width end
+    if im.height > tallest then tallest = im.height end
+  end
+  const max_side = imin(limit, MAX_MAP_SIDE)
+  const start_level = imax(MIN_LEVELS, imin(MAX_LEVELS, max_level))
+  const order = sort_tallest(images)
+  const xs: {integer} = {}
+  const ys: {integer} = {}
+  local lvl = start_level
+  while lvl >= MIN_LEVELS do
+    const q = 1 << (lvl - 1)
+    const ok, width, height = try_pack_shelves(images, order, widest, max_side, q, xs, ys)
+    if ok then
+      return build_layout(images, anchors, xs, ys, width, height, lvl)
+    end
+    lvl = lvl - 1
+  end
+  const max_q3 = (max_side // GRID) * GRID
+  if max_q3 < GRID then
+    raise "isomap.atlas: GPU texture limit " .. limit .. " is too small"
+  end
+  if widest + GAP > max_q3 then
+    raise "isomap.atlas: an image is " .. widest .. " pixels wide; the limit is " .. (max_q3 - GAP)
+  end
+  if tallest + GAP > max_q3 then
+    raise "isomap.atlas: an image is " .. tallest .. " pixels tall; the limit is " .. (max_q3 - GAP)
+  end
+  raise "isomap.atlas: the images do not fit in a " .. max_q3 .. " x " .. max_q3
+        .. " atlas; this GPU's limit is " .. limit
+end
+
+local function is_finite(x: float): boolean
+  return x == x and (x - x) == 0.0
+end
+
+-- Indices `1 .. n` stably sorted by ascending `(ys[i], xs[i])` via bottom-up merge sort.
+local function sort_by_yx(xs: const? {integer}, ys: const? {integer}, n: integer): {integer}
+  const a: {integer} = {}
+  for i = 1, n do a[i] = i end
+  if n <= 1 then return a end
+  const b: {integer} = {}
+  for i = 1, n do b[i] = i end
+  local src, dst = a, b
+  local step = 1
+  while step < n do
+    local left = 1
+    while left <= n do
+      local mid = left + step
+      if mid > n + 1 then mid = n + 1 end
+      local right = mid + step
+      if right > n + 1 then right = n + 1 end
+      local li, ri, out = left, mid, left
+      while li < mid and ri < right do
+        const ai, bi = src[li], src[ri]
+        const ya, yb = ys[ai], ys[bi]
+        if ya < yb or (ya == yb and xs[ai] <= xs[bi]) then
+          dst[out] = ai
+          li = li + 1
+        else
+          dst[out] = bi
+          ri = ri + 1
+        end
+        out = out + 1
+      end
+      while li < mid do
+        dst[out] = src[li]
+        li = li + 1
+        out = out + 1
+      end
+      while ri < right do
+        dst[out] = src[ri]
+        ri = ri + 1
+        out = out + 1
+      end
+      left = right
+    end
+    const tmp = src
+    src = dst
+    dst = tmp
+    step = step * 2
+  end
+  return src
+end
+
+--- Validates atlas dimensions, alignment, bounds, and shelf-packed non-overlap with `>= q`
+-- transparent gutters in O(N log N) without mutating slot order (`q = 1 << (level_count - 1)`).
+function validate_slots(xs: const? {integer}, ys: const? {integer}, ws: const? {integer}, hs: const? {integer},
+                        width: integer, height: integer, level_count: integer, limit: integer): boolean
+  if level_count < MIN_LEVELS or level_count > MAX_LEVELS then return false end
+  const max_side = imin(limit, MAX_MAP_SIDE)
+  const q = 1 << (level_count - 1)
+  if max_side < q + q then return false end
+  if width < q or height < q or width > max_side or height > max_side then return false end
+  if level_count > MIN_LEVELS then
+    if width % q ~= 0 or height % q ~= 0 then return false end
+  else
+    if height % GRID ~= 0 then return false end
+    if width % GRID ~= 0 and width ~= max_side then return false end
+  end
+  const n = #xs
+  if n < 1 or #ys ~= n or #ws ~= n or #hs ~= n then return false end
+  for i = 1, n do
+    const x, y, w, h = xs[i], ys[i], ws[i], hs[i]
+    if x < 0 or y < 0 or w < 1 or h < 1 then return false end
+    if x % q ~= 0 or y % q ~= 0 then return false end
+    if x >= width or y >= height or w > width - x or h > height - y then return false end
+  end
+  const order = sort_by_yx(xs, ys, n)
+  const first = order[1]
+  local shelf_y = ys[first]
+  local prev_right = xs[first] + ws[first]
+  local shelf_bottom = shelf_y + hs[first]
+  for k = 2, n do
+    const idx = order[k]
+    const x, y, w, h = xs[idx], ys[idx], ws[idx], hs[idx]
+    if y == shelf_y then
+      if x < prev_right + q then return false end
+      prev_right = x + w
+      const bot = y + h
+      if bot > shelf_bottom then shelf_bottom = bot end
+    else
+      if y < shelf_bottom + q then return false end
+      shelf_y = y
+      prev_right = x + w
+      shelf_bottom = y + h
+    end
+  end
+  return true
+end
+
+--- Rebuilds a validated `Layout` from pre-packed slot coordinates and pixel buffers using
+-- `build_layout` for exact UVs and offsets. Raises if any invariant fails.
+function restore(images: {png.Image}, anchors: {float}, xs: {integer}, ys: {integer},
+                 width: integer, height: integer, level_count: integer, limit: integer): Layout
+  const n = #images
+  if n < 1 or #anchors ~= 2 * n or #xs ~= n or #ys ~= n then
+    raise "isomap.atlas: invalid restored slot array lengths"
+  end
+  const ws: {integer} = {}
+  const hs: {integer} = {}
+  for i = 1, n do
+    const im = images[i]
+    if im.width < 1 or im.height < 1 or im.width > MAX_MAP_SIDE or im.height > MAX_MAP_SIDE then
+      raise "isomap.atlas: restored slot " .. i .. " has invalid dimensions"
+    end
+    if #im.pixels ~= im.width * im.height * 4 then
+      raise "isomap.atlas: restored slot " .. i .. " pixel buffer length mismatch"
+    end
+    if not is_finite(anchors[2 * i - 1]) or not is_finite(anchors[2 * i]) then
+      raise "isomap.atlas: restored slot " .. i .. " has non-finite anchor"
+    end
+    ws[i] = im.width
+    hs[i] = im.height
+  end
+  if not validate_slots(xs, ys, ws, hs, width, height, level_count, limit) then
+    raise "isomap.atlas: restored layout failed geometry validation"
+  end
+  return build_layout(images, anchors, xs, ys, width, height, level_count)
+end
+
+--- Number of physical slots in this layout.
+function Layout:slot_count(): integer
+  return #self.slots
+end
+
+--- Physical slot `index` (`1 .. slot_count()`): returns
+-- `(x, y, width, height, anchor_x, anchor_y, pixels)`.
+function Layout:slot_at(index: integer): (integer, integer, integer, integer, float, float, string)
+  const s? = self.slots[index]
+  if s == nil then raise "isomap.atlas: slot index " .. index .. " out of range" end
+  const sp = self.sprites[index]
+  return s.x, s.y, s.image.width, s.image.height, -sp.ox, -sp.oy, s.image.pixels
 end
 
 --- The opacity (0 .. 255) of sprite `index` at (`x`, `y`) pixels from its top-left corner; 0
@@ -145,10 +470,12 @@ void main() {
 }
 ]]
 
---- An atlas on one device: level 1 is full resolution, 2 is half, 3 is a quarter. Sprite
--- texture coordinates are the same on every level.
+--- An atlas on one device: level 1 is full resolution, each subsequent level halves width and
+-- height (3 levels for `pack`, 3 .. 5 for `pack_map`). Sprite texture coordinates are the same on
+-- every level.
 record Textures
   const levels: const {gpu.Texture}
+  const level_count: integer
   local closed: boolean
 end
 
@@ -166,26 +493,31 @@ local function halve(dev: gpu.Device, levels: {gpu.Texture}, level: integer, pip
   end)
 end
 
--- Uploads `layout` into `levels[1]` and draws the reduced levels; what is made only for that
--- goes into `temporary` (closed by the caller).
+-- Uploads `layout` into `levels[1]` and draws `layout.level_count - 1` reduced levels; what is
+-- made only for that goes into `temporary` (closed by the caller).
 local function build_levels(dev: gpu.Device, layout: Layout, levels: {gpu.Texture}, temporary: {function()})
+  const count = imax(1, layout.level_count)
   const full = dev:create_texture(layout.width, layout.height)
   levels[1] = full
   for i = 1, #layout.slots do
     const s = layout.slots[i]
     full:write(s.x, s.y, s.image.width, s.image.height, s.image.pixels)
   end
-  const sampler = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
-  temporary[#temporary + 1] = function () sampler:close() end
-  const shader = dev:create_shader(FULLSCREEN_VS, HALVE_FS)
-  temporary[#temporary + 1] = function () shader:close() end
-  const pipeline = dev:create_pipeline { shader = shader, samplers = { "u_source" } }
-  temporary[#temporary + 1] = function () pipeline:close() end
-  halve(dev, levels, 2, pipeline, sampler)
-  halve(dev, levels, 3, pipeline, sampler)
+  if count > 1 then
+    const sampler = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+    temporary[#temporary + 1] = function () sampler:close() end
+    const shader = dev:create_shader(FULLSCREEN_VS, HALVE_FS)
+    temporary[#temporary + 1] = function () shader:close() end
+    const pipeline = dev:create_pipeline { shader = shader, samplers = { "u_source" } }
+    temporary[#temporary + 1] = function () pipeline:close() end
+    for lvl = 2, count do
+      halve(dev, levels, lvl, pipeline, sampler)
+    end
+  end
 end
 
---- Uploads `layout` to `dev` and builds its level chain. On failure, closes what it made.
+--- Uploads `layout` to `dev` and builds its level chain (`layout.level_count` levels).
+-- On failure, closes what it made.
 function Textures.new(dev: gpu.Device, layout: Layout): Textures
   const levels: {gpu.Texture} = {}
   const temporary: {function()} = {}
@@ -198,11 +530,22 @@ function Textures.new(dev: gpu.Device, layout: Layout): Textures
   end
   build_levels(dev, layout, levels, temporary)
   ok = true
-  return { levels = levels as const {gpu.Texture}, closed = false }
+  return { levels = levels as const {gpu.Texture}, level_count = #levels, closed = false }
 end
 
---- The level to sample when one atlas pixel covers `scale` device pixels.
+--- The texture for mip `level`, clamped to `1 .. #self.levels`.
+function Textures:at(level: integer): gpu.Texture
+  const n = #self.levels
+  if level <= 1 then return self.levels[1] end
+  if level >= n then return self.levels[n] end
+  return self.levels[level]
+end
+
+--- The level (1 .. 5) to sample when one atlas pixel covers `scale` device pixels.
+-- Callers clamp to `1 .. #textures.levels` (or call `Textures:at`).
 function level_for(scale: float): integer
+  if scale < 0.09375 then return 5 end
+  if scale < 0.1875 then return 4 end
   if scale < 0.375 then return 3 end
   if scale < 0.75 then return 2 end
   return 1

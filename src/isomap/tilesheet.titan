@@ -1,0 +1,271 @@
+--- Tilesheet decoding, sub-rectangle cropping, physical slot deduplication, preflight, and map
+-- atlas packing.
+--
+-- For v2 maps, logical tiles sharing a ZIP image path are grouped so each PNG is decoded once,
+-- sub-rectangles are validated and preflighted before slicing (using source PNG row strides with
+-- no synthetic PNG encoding or mirrored pixel copies), identical `(path, normalized_rect)` pairs
+-- share one physical atlas slot, and the full source PNG is released as soon as its group finishes
+-- unless packed whole. V1 maps preserve exact 3-level 1:1 packing via `atlas.pack`.
+-- @module isomap.tilesheet
+foreign import "string.h"
+local strings = import "string"
+local inflate = import "isomap.inflate"
+local png = import "isomap.png"
+local zip = import "isomap.zip"
+local atlas = import "isomap.atlas"
+local pawn = import "isomap.pawn"
+local model = import "isomap.model"
+
+local const MIN_GAP: integer = 4
+
+local function imin(a: integer, b: integer): integer
+  if a < b then return a end
+  return b
+end
+
+local function align4(v: integer): integer
+  return (v + 3) // 4 * 4
+end
+
+local function strip_prefix(msg: string): string
+  if strings.sub(msg, 1, 6) == "isomap" then
+    const at? = strings.find(msg, ": ", 1, true)
+    if at ~= nil then return strings.sub(msg, at + 2) end
+  end
+  return msg
+end
+
+-- Decodes archive entry `path` once; errors name the path and tile.
+local function decode_source(archive: zip.Archive, path: string, tile_name: string): png.Image
+  if archive:entry(path) == nil then
+    raise "isomap.tilesheet: the bundle has no " .. path .. " (tile " .. tile_name .. ")"
+  end
+  const data, offset, length = archive:read_bytes(path)
+  return png.decode_bytes(data, offset, length)
+catch
+  const msg = (error ~= nil and error is string) and (error as string) or "decode error"
+  if strings.sub(msg, 1, 18) == "isomap.tilesheet: " then raise msg end
+  raise "isomap.tilesheet: " .. path .. ": " .. strip_prefix(msg)
+end
+
+--- Validates an optional `[x, y, w, h]` sub-rectangle against a decoded source PNG (`src_w` x
+-- `src_h`), returning normalized `(x, y, w, h)` (omitted rect normalizes to `(0, 0, src_w, src_h)`).
+-- Raises with tile name, image path, rect, and source dimensions on any out-of-bounds or invalid
+-- rectangle.
+function validate_rect(tile_name: string, path: string, rect: (const? {integer})?,
+                       src_w: integer, src_h: integer): (integer, integer, integer, integer)
+  if rect == nil then return 0, 0, src_w, src_h end
+  if #rect ~= 4 then
+    raise "isomap.tilesheet: tile " .. tile_name .. " (" .. path .. ") rect must have 4 integers; got " .. #rect
+  end
+  const rx, ry, rw, rh = rect[1], rect[2], rect[3], rect[4]
+  if rx < 0 or ry < 0 or rw < 1 or rh < 1
+     or rx > src_w or rw > src_w - rx
+     or ry > src_h or rh > src_h - ry then
+    raise "isomap.tilesheet: tile " .. tile_name .. " (" .. path .. ") rect ["
+          .. rx .. ", " .. ry .. ", " .. rw .. ", " .. rh .. "] is outside "
+          .. src_w .. " x " .. src_h
+  end
+  return rx, ry, rw, rh
+end
+
+--- Extracts sub-rectangle `(rx, ry, rw, rh)` from decoded premultiplied RGBA image `src` using
+-- `src`'s exact row stride. Reuses `src` without copying only when the rectangle covers the entire
+-- image (`rx == 0 and ry == 0 and rw == src.width and rh == src.height`).
+function crop(src: png.Image, rx: integer, ry: integer, rw: integer, rh: integer): png.Image
+  if rx < 0 or ry < 0 or rw < 1 or rh < 1
+     or rx > src.width or rw > src.width - rx
+     or ry > src.height or rh > src.height - ry then
+    raise "isomap.tilesheet: crop rect [" .. rx .. ", " .. ry .. ", " .. rw .. ", " .. rh
+          .. "] is outside " .. src.width .. " x " .. src.height
+  end
+  if #src.pixels < src.width * src.height * 4 then
+    raise "isomap.tilesheet: source image pixel buffer is too short"
+  end
+  if rx == 0 and ry == 0 and rw == src.width and rh == src.height then
+    return src
+  end
+  const src_stride = src.width * 4
+  const dst_stride = rw * 4
+  const total_bytes = dst_stride * rh
+  const out = inflate.bytes(total_bytes)
+  const src_ptr: foreign const *char = src.pixels
+  const dst_ptr: foreign *unsigned char = out
+  const x_off = rx * 4
+  for y = 0, rh - 1 do
+    ffi.memcpy(dst_ptr + y * dst_stride, src_ptr + (ry + y) * src_stride + x_off, dst_stride as foreign size_t)
+  end
+  return png.Image { width = rw, height = rh, pixels = inflate.text_of(out, 0, total_bytes), text = {} }
+end
+
+-- Appends supplied `pawn_images` and `ring_image` after unique tile images and returns their
+-- starting physical indices `(pawns, ring)`.
+local function append_overlays(images: {png.Image}, anchors: {float},
+                               pawn_images: const? {png.Image}, ring_image: png.Image): (integer, integer)
+  const pawns = #images + 1
+  for k = 1, #pawn_images do
+    const n = #images + 1
+    images[n] = pawn_images[k]
+    anchors[2 * n - 1], anchors[2 * n] = pawn.ANCHOR_X, pawn.ANCHOR_Y
+  end
+  const ring = #images + 1
+  images[ring] = ring_image
+  anchors[2 * ring - 1], anchors[2 * ring] = ring_image.width * 0.5, ring_image.height * 0.5
+  return pawns, ring
+end
+
+-- V1 exact 3-level packing path: preserves 1:1 logical slots, per-tile anchors, and `atlas.pack`,
+-- while decoding each unique archive image path at most once.
+local function pack_v1(archive: zip.Archive, map: model.Map, pawn_images: const? {png.Image},
+                       ring_image: png.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+  const tiles = map.tiles
+  const images: {png.Image} = {}
+  const anchors: {float} = {}
+  const decoded: {string: png.Image} = {}
+  local unique_images = 0
+  for i = 1, #tiles do
+    const tile = tiles[i]
+    local im? = decoded[tile.image]
+    if im == nil then
+      const fresh = decode_source(archive, tile.image, tile.name)
+      decoded[tile.image] = fresh
+      unique_images = unique_images + 1
+      im = fresh
+    end
+    images[i] = im
+    anchors[2 * i - 1], anchors[2 * i] = tile.anchor_x, tile.anchor_y
+    tile.slot = i
+  end
+  const pawns, ring = append_overlays(images, anchors, pawn_images, ring_image)
+  const layout = atlas.pack(images, anchors, limit)
+  return layout, pawns, ring, unique_images, #tiles
+end
+
+-- Accounts for one fixed overlay image (`pawn` or `ring`) in cumulative v2 atlas preflight.
+local function preflight_fixed(im: png.Image, label: string, max_q3: integer, area_cap: integer,
+                               pixel_cap: integer, cum_aligned: integer, cum_pixels: integer,
+                               limit: integer): (integer, integer)
+  if im.width < 1 or im.height < 1 or im.width + MIN_GAP > max_q3 or im.height + MIN_GAP > max_q3 then
+    raise "isomap.tilesheet: " .. label .. " image (" .. im.width .. " x " .. im.height
+          .. ") exceeds atlas limit " .. max_q3
+  end
+  const sa = align4(im.width + MIN_GAP) * align4(im.height + MIN_GAP)
+  const sp = im.width * im.height
+  if cum_aligned > area_cap - sa or cum_pixels > pixel_cap - sp then
+    raise "isomap.tilesheet: overlay images exceed atlas capacity for limit " .. limit
+  end
+  return cum_aligned + sa, cum_pixels + sp
+end
+
+-- V2 tilesheet packing path: groups tiles by exact ZIP path, decodes each PNG once, validates and
+-- preflights all unique normalized rects in a path group before slicing, deduplicates physical
+-- slots across aliases (`flipX`/anchor/whole-image rect), drops unreferenced full sources after
+-- each group, appends pawns/ring, and packs via `atlas.pack_map(..., atlas.MAX_LEVELS)`.
+local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const? {png.Image},
+                       ring_image: png.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+  const max_side = imin(limit, atlas.MAX_MAP_SIDE)
+  const max_q3 = (max_side // 4) * 4
+  if max_q3 < 8 then
+    raise "isomap.tilesheet: GPU texture limit " .. limit .. " is too small"
+  end
+  const area_cap = (max_q3 + 4) * max_q3
+  const pixel_cap = max_q3 * max_q3
+  local cum_aligned = 0
+  local cum_pixels = 0
+  for k = 1, #pawn_images do
+    cum_aligned, cum_pixels = preflight_fixed(pawn_images[k], "pawn", max_q3, area_cap, pixel_cap,
+                                              cum_aligned, cum_pixels, limit)
+  end
+  cum_aligned, cum_pixels = preflight_fixed(ring_image, "ring", max_q3, area_cap, pixel_cap,
+                                            cum_aligned, cum_pixels, limit)
+
+  const tiles = map.tiles
+  -- Group logical tile indices by exact ZIP path in deterministic first-seen order.
+  const paths: {string} = {}
+  const by_path: {string: {integer}} = {}
+  for i = 1, #tiles do
+    const path = tiles[i].image
+    local group? = by_path[path]
+    if group == nil then
+      const made: {integer} = {}
+      by_path[path] = made
+      paths[#paths + 1] = path
+      group = made
+    end
+    group[#group + 1] = i
+  end
+
+  const images: {png.Image} = {}
+  const anchors: {float} = {}
+  local unique_rects = 0
+
+  for p = 1, #paths do
+    const path = paths[p]
+    const group? = by_path[path]
+    if group ~= nil and #group > 0 then
+      const src = decode_source(archive, path, tiles[group[1]].name)
+      const seen: {string: integer} = {}
+      const pending_x: {integer} = {}
+      const pending_y: {integer} = {}
+      const pending_w: {integer} = {}
+      const pending_h: {integer} = {}
+
+      -- Pass 1: validate every rect and preflight cumulative unique area before slicing any crop.
+      for g = 1, #group do
+        const tile = tiles[group[g]]
+        const rx, ry, rw, rh = validate_rect(tile.name, path, tile.rect, src.width, src.height)
+        const key = rx .. "," .. ry .. "," .. rw .. "," .. rh
+        const existing? = seen[key]
+        if existing ~= nil then
+          tile.slot = existing
+        else
+          if rw + MIN_GAP > max_q3 or rh + MIN_GAP > max_q3 then
+            raise "isomap.tilesheet: tile " .. tile.name .. " (" .. path .. ") rect ["
+                  .. rx .. ", " .. ry .. ", " .. rw .. ", " .. rh .. "] exceeds atlas limit " .. max_q3
+          end
+          const sa = align4(rw + MIN_GAP) * align4(rh + MIN_GAP)
+          const sp = rw * rh
+          if cum_aligned > area_cap - sa or cum_pixels > pixel_cap - sp then
+            raise "isomap.tilesheet: tile " .. tile.name .. " (" .. path .. ") rect ["
+                  .. rx .. ", " .. ry .. ", " .. rw .. ", " .. rh
+                  .. "] exceeds cumulative atlas capacity for limit " .. limit
+          end
+          cum_aligned = cum_aligned + sa
+          cum_pixels = cum_pixels + sp
+          unique_rects = unique_rects + 1
+          seen[key] = unique_rects
+          tile.slot = unique_rects
+          const idx = #pending_x + 1
+          pending_x[idx], pending_y[idx], pending_w[idx], pending_h[idx] = rx, ry, rw, rh
+        end
+      end
+
+      -- Pass 2: crop each unique rect once (whole-image rects reuse `src` without copying).
+      for k = 1, #pending_x do
+        const n = #images + 1
+        images[n] = crop(src, pending_x[k], pending_y[k], pending_w[k], pending_h[k])
+        anchors[2 * n - 1], anchors[2 * n] = 0.0, 0.0
+      end
+    end
+  end
+
+  const pawns, ring = append_overlays(images, anchors, pawn_images, ring_image)
+  const layout = atlas.pack_map(images, anchors, limit, atlas.MAX_LEVELS)
+  return layout, pawns, ring, #paths, unique_rects
+end
+
+--- Decodes and packs all tiles of `map` from `archive`, assigns each logical tile's physical
+-- `slot` index, appends `pawn_images` and `ring_image`, and returns
+-- `(layout, pawns, ring, unique_images, unique_rects)`.
+--
+-- V1 maps preserve 3-level 1:1 packing (`atlas.pack`) with per-tile sprite anchors; v2 maps
+-- deduplicate physical slots by `(image, normalized_rect)`, use neutral map sprite anchors
+-- (logical tile anchors live on `map.tiles[i]`), and pack via `atlas.pack_map(..., 5)` with
+-- automatic `5 -> 4 -> 3` safe fallback.
+function pack(archive: zip.Archive, map: model.Map, pawn_images: const? {png.Image},
+              ring_image: png.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+  if map.version < 2 then
+    return pack_v1(archive, map, pawn_images, ring_image, limit)
+  end
+  return pack_v2(archive, map, pawn_images, ring_image, limit)
+end

@@ -12,6 +12,16 @@ local record Report
   width: float
   height: float
   mode: integer
+  plane: integer
+  is_gm: boolean
+  quality: integer
+  target_width: integer
+  target_height: integer
+  map_texels: integer
+  viewer_samples: integer
+  light_samples: integer
+  light_rebuilds: integer
+  active_lights: integer
   viewers: integer
   owned: integer
   controlled: integer
@@ -42,16 +52,36 @@ local record Report
   pieces: integer
   occluded: integer
   faded: integer
+  cache_persistent: boolean
+  first_frame_sheet_count: integer
+  first_frame_pending_pawns: integer
+  sheet_cache_hits: integer
+  sheet_cache_misses: integer
+  map_cache_hits: integer
+  map_cache_misses: integer
+  blood_cache_hits: integer
+  blood_cache_misses: integer
+  cache_writes: integer
+  cache_pending: integer
+  cache_bytes: integer
+  sheet_preload_timed_out: boolean
+  initial_sheet_pending: integer
 end
 
 local function new_report(): Report
   return Report { last_view = "", last_stats = "", cam_x = 0.0, cam_y = 0.0, zoom = 0.0, width = 0.0, height = 0.0,
-                  mode = -1, viewers = -1, owned = -1, controlled = -1, figure_ids = {}, hover_token = "",
+                  mode = -1, plane = -1, is_gm = false, quality = -1, target_width = -1, target_height = -1,
+                  map_texels = -1, viewer_samples = -1, light_samples = -1, light_rebuilds = -1, active_lights = -1,
+                  viewers = -1, owned = -1, controlled = -1, figure_ids = {}, hover_token = "",
                   hover_door = "", hover_tally = "", hover_template = "", hover_x = -2, hover_y = -2,
                   path_points = -1, path_label = "", path_ok = false, path_teleport = false, tpl_label = "",
                   template_count = -1, cut_count = -1, gesture = -1, map_revision = -1, memory_revision = -1,
                   memory_saved = -1, animating = false, moving = false, teleporting = false, tool = "",
-                  quads = -1, pieces = -1, occluded = -1, faded = -1 }
+                  quads = -1, pieces = -1, occluded = -1, faded = -1,
+                  cache_persistent = false, first_frame_sheet_count = -1, first_frame_pending_pawns = -1,
+                  sheet_cache_hits = -1, sheet_cache_misses = -1, map_cache_hits = -1, map_cache_misses = -1,
+                  blood_cache_hits = -1, blood_cache_misses = -1, cache_writes = -1, cache_pending = -1,
+                  cache_bytes = -1, sheet_preload_timed_out = false, initial_sheet_pending = -1 }
 end
 
 -- Whether the tokens shown are the ones last reported (and remembers them).
@@ -70,15 +100,39 @@ end
 
 -- Whether anything the page is told about changed since the last report (and remembers it);
 -- `moving` is whether a token is walking or teleporting.
-local function View:report_changed(sc: renderer.Renderer, moving: boolean, teleporting: boolean): boolean
+local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane: integer,
+                                   moving: boolean, teleporting: boolean): boolean
   const r = self.report
   const st = sc.stats
   const same_figures = r:same_figures(self.figure_ids)
   const tpl_count = #self.snap.templates
   const cut_count = #self.cut_tokens
+  const is_gm = self.snap.is_gm
+  const q = is_gm and self.quality.index or -1
+  const tw = is_gm and st.target_width or -1
+  const th = is_gm and st.target_height or -1
+  const mt = is_gm and st.map_texels or -1
+  const vs = is_gm and self.light.viewer_samples or -1
+  const ls = is_gm and self.light.light_samples or -1
+  const lr = is_gm and self.light.light_rebuilds or -1
+  const al = is_gm and self.light.active_lights or -1
+  const sch = is_gm and cs.sheet_hits or -1
+  const scm = is_gm and cs.sheet_misses or -1
+  const mch = is_gm and cs.map_hits or -1
+  const mcm = is_gm and cs.map_misses or -1
+  const bch = is_gm and cs.blood_hits or -1
+  const bcm = is_gm and cs.blood_misses or -1
+  const cw = is_gm and cs.writes or -1
+  const cp = is_gm and cs.pending or -1
+  const cb = is_gm and cs.bytes or -1
+  const spt = is_gm and self.sheet_preload_timed_out
+  const isp = is_gm and self.initial_sheet_pending or -1
   if same_figures and r.cam_x == self.cam_x and r.cam_y == self.cam_y and r.zoom == self.zoom
-     and r.width == self.width and r.height == self.height and r.mode == self.mode and r.viewers == self.viewers
-     and r.owned == self.owned_count and r.controlled == self.controlled_count
+     and r.width == self.width and r.height == self.height and r.mode == self.mode and r.plane == plane
+     and r.is_gm == is_gm and r.quality == q and r.target_width == tw and r.target_height == th
+     and r.map_texels == mt and r.viewer_samples == vs and r.light_samples == ls
+     and r.light_rebuilds == lr and r.active_lights == al
+     and r.viewers == self.viewers and r.owned == self.owned_count and r.controlled == self.controlled_count
      and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.hover_tally == self.hover_tally
      and r.hover_template == self.hover_template and r.hover_x == self.hover_x and r.hover_y == self.hover_y
      and r.path_points == #self.path and r.path_label == self.path_label and r.path_ok == self.path_ok
@@ -87,11 +141,22 @@ local function View:report_changed(sc: renderer.Renderer, moving: boolean, telep
      and r.map_revision == self.map.revision and r.memory_revision == self.memory.revision
      and r.memory_saved == self.memory_saved and r.animating == self.animating and r.moving == moving
      and r.teleporting == teleporting and r.tool == self.snap.tool and r.quads == st.quads
-     and r.pieces == st.pieces and r.occluded == st.occluded and r.faded == st.faded then
+     and r.pieces == st.pieces and r.occluded == st.occluded and r.faded == st.faded
+     and r.cache_persistent == cs.persistent
+     and r.first_frame_sheet_count == self.first_frame_sheet_count
+     and r.first_frame_pending_pawns == self.first_frame_pending_pawns
+     and r.sheet_cache_hits == sch and r.sheet_cache_misses == scm
+     and r.map_cache_hits == mch and r.map_cache_misses == mcm
+     and r.blood_cache_hits == bch and r.blood_cache_misses == bcm
+     and r.cache_writes == cw and r.cache_pending == cp and r.cache_bytes == cb
+     and r.sheet_preload_timed_out == spt and r.initial_sheet_pending == isp then
     return false
   end
   r.cam_x, r.cam_y, r.zoom, r.width, r.height = self.cam_x, self.cam_y, self.zoom, self.width, self.height
-  r.mode, r.viewers, r.owned, r.controlled = self.mode, self.viewers, self.owned_count, self.controlled_count
+  r.mode, r.plane, r.is_gm = self.mode, plane, is_gm
+  r.quality, r.target_width, r.target_height, r.map_texels, r.viewer_samples = q, tw, th, mt, vs
+  r.light_samples, r.light_rebuilds, r.active_lights = ls, lr, al
+  r.viewers, r.owned, r.controlled = self.viewers, self.owned_count, self.controlled_count
   r.hover_token, r.hover_door, r.hover_tally = self.hover_token, self.hover_door, self.hover_tally
   r.hover_template, r.hover_x, r.hover_y = self.hover_template, self.hover_x, self.hover_y
   r.path_points, r.path_label, r.path_ok, r.path_teleport = #self.path, self.path_label, self.path_ok, self.path_teleport
@@ -99,6 +164,14 @@ local function View:report_changed(sc: renderer.Renderer, moving: boolean, telep
   r.map_revision, r.memory_revision, r.memory_saved = self.map.revision, self.memory.revision, self.memory_saved
   r.animating, r.moving, r.teleporting, r.tool = self.animating, moving, teleporting, self.snap.tool
   r.quads, r.pieces, r.occluded, r.faded = st.quads, st.pieces, st.occluded, st.faded
+  r.cache_persistent = cs.persistent
+  r.first_frame_sheet_count = self.first_frame_sheet_count
+  r.first_frame_pending_pawns = self.first_frame_pending_pawns
+  r.sheet_cache_hits, r.sheet_cache_misses = sch, scm
+  r.map_cache_hits, r.map_cache_misses = mch, mcm
+  r.blood_cache_hits, r.blood_cache_misses = bch, bcm
+  r.cache_writes, r.cache_pending, r.cache_bytes = cw, cp, cb
+  r.sheet_preload_timed_out, r.initial_sheet_pending = spt, isp
   return true
 end
 
@@ -106,6 +179,12 @@ local function mode_name(mode: integer): string
   if mode == renderer.MODE_FULL then return "full" end
   if mode == renderer.MODE_SIGHT then return "sight" end
   return "blank"
+end
+
+local function quality_name(index: integer): string
+  if index == 0 then return "low" end
+  if index == 2 then return "high" end
+  return "medium"
 end
 
 -- Tells the page what changed.
@@ -122,7 +201,9 @@ local function View:report_state()
       moving = true
     end
   end
-  if not self:report_changed(sc, moving, teleporting) then return end
+  const cs = self.store:stats()
+  const plane = (self.map.version >= 2) and self:effective_plane() or 0
+  if not self:report_changed(sc, cs, plane, moving, teleporting) then return end
   const m = self.map
   const view = strings.format('{"camX":%.3f,"camY":%.3f,"zoom":%.5f,"width":%.1f,"height":%.1f,"halfW":%.2f,"halfH":%.2f}',
                               self.cam_x, self.cam_y, self.zoom, self.width, self.height, m.half_w, m.half_h)
@@ -142,8 +223,12 @@ local function View:report_state()
     end
     shown[j] = id
   end
+  -- Filter out inactive doors and unrevealed secret doors for non-GM clients (zero leakage).
   const doors: {string: value} = {}
-  for i = 1, #m.doors do doors[m.doors[i].id] = m.doors[i].state end
+  for i = 1, #m.doors do
+    const d = m.doors[i]
+    if d.active and (d.state ~= model.SECRET or self.snap.is_gm) then doors[d.id] = d.state end
+  end
   if self.memory_counted ~= self.memory.revision then
     self.memory_counted = self.memory.revision
     self.memory_count = self.memory:count()
@@ -151,15 +236,39 @@ local function View:report_state()
   const st = sc.stats
   const fields: {string: value} = {
     ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,
-    ["mode"] = mode_name(self.mode), ["viewers"] = self.viewers, ["owned"] = self.owned_count,
-    ["controlled"] = self.controlled_count, ["shown"] = shown, ["doors"] = doors, ["faded"] = st.faded,
-    ["occluded"] = st.occluded, ["pieces"] = st.pieces, ["quads"] = st.quads,
-    ["tool"] = self.snap.tool, ["path"] = self.path_label, ["pathOk"] = self.path_ok,
+    ["mode"] = mode_name(self.mode), ["plane"] = m:band_name(plane), ["viewers"] = self.viewers,
+    ["owned"] = self.owned_count, ["controlled"] = self.controlled_count, ["shown"] = shown,
+    ["doors"] = doors, ["faded"] = st.faded, ["occluded"] = st.occluded, ["pieces"] = st.pieces,
+    ["quads"] = st.quads, ["tool"] = self.snap.tool, ["path"] = self.path_label, ["pathOk"] = self.path_ok,
     ["pathTeleport"] = self.path_teleport, ["pathPoints"] = #self.path // 2,
     ["templateLabel"] = self.tpl_label, ["templates"] = #self.snap.templates, ["cutCount"] = #self.cut_tokens,
     ["hoverToken"] = self.hover_token, ["hoverDoor"] = self.hover_door, ["hoverTally"] = self.hover_tally,
     ["hoverTemplate"] = self.hover_template, ["hoverCell"] = self.hover_x >= 0, ["gesture"] = self.gesture,
-    ["moving"] = moving, ["teleporting"] = teleporting, ["settled"] = not self.animating }
+    ["moving"] = moving, ["teleporting"] = teleporting, ["settled"] = not self.animating,
+    ["cachePersistent"] = cs.persistent,
+    ["firstFrameSheetCount"] = self.first_frame_sheet_count,
+    ["firstFramePendingPawns"] = self.first_frame_pending_pawns }
+  if self.snap.is_gm then
+    fields["quality"] = quality_name(self.quality.index)
+    fields["targetWidth"] = st.target_width
+    fields["targetHeight"] = st.target_height
+    fields["mapTexels"] = st.map_texels
+    fields["viewerSamples"] = self.light.viewer_samples
+    fields["lightSamples"] = self.light.light_samples
+    fields["lightFanRebuilds"] = self.light.light_rebuilds
+    fields["activeLights"] = self.light.active_lights
+    fields["sheetCacheHits"] = cs.sheet_hits
+    fields["sheetCacheMisses"] = cs.sheet_misses
+    fields["mapCacheHits"] = cs.map_hits
+    fields["mapCacheMisses"] = cs.map_misses
+    fields["bloodCacheHits"] = cs.blood_hits
+    fields["bloodCacheMisses"] = cs.blood_misses
+    fields["cacheWrites"] = cs.writes
+    fields["cachePending"] = cs.pending
+    fields["cacheBytes"] = cs.bytes
+    fields["sheetPreloadTimedOut"] = self.sheet_preload_timed_out
+    fields["initialSheetPending"] = self.initial_sheet_pending
+  end
   const stats = json.encode(fields)
   if stats ~= self.report.last_stats then
     self.report.last_stats = stats

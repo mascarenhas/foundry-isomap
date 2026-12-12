@@ -95,6 +95,100 @@ void main() {
 }
 ]]
 
+-- Version 2 sprite shaders (16-float stride): per-vertex liftPx in a_params.w, two-sided
+-- primary/alternate probes (a_primary / a_alt), authored tint + alpha (a_tint_alpha),
+-- emissive/unlit with raw-LOS gating, and premultiplied additive variant.
+local const SPRITE_VS_V2: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_uv;
+in vec2 a_primary;
+in vec4 a_params;
+in vec2 a_alt;
+in vec4 a_tint_alpha;
+out vec2 v_uv;
+out vec2 v_light;
+out vec2 v_alt;
+out vec2 v_behind;
+out vec4 v_params;
+out vec4 v_tint_alpha;
+void main() {
+  v_uv = a_uv;
+  v_light = (a_primary + 0.5) * u_world.xy;
+  v_alt = (a_alt + 0.5) * u_world.xy;
+  vec2 t = vec2(a_pos.x, a_pos.y + a_params.w) / u_tile.xy;
+  v_behind = (vec2(t.x + t.y, t.y - t.x) * 0.5 + 0.5) * u_world.xy;
+  v_params = a_params;
+  v_tint_alpha = a_tint_alpha;
+  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+local const SPRITE_COMMON_V2: string = VIEW_BLOCK .. COLOR .. [[
+in vec2 v_uv;
+in vec2 v_light;
+in vec2 v_alt;
+in vec2 v_behind;
+in vec4 v_params;
+in vec4 v_tint_alpha;
+out vec4 frag;
+float opacity() {
+  float cut = v_params.z * u_tile.z * texture(u_seen, v_behind).a;
+  return min(v_params.x, mix(1.0, u_tile.w, cut));
+}
+]]
+
+local const SPRITE_LIGHT_V2: string = [[
+  float m = step(0.5, u_memory.z);
+  vec3 C1 = texture(u_light, v_light).rgb;
+  vec3 C2 = texture(u_light, v_alt).rgb;
+  float s1 = texture(u_sight, v_light).r;
+  float s2 = texture(u_sight, v_alt).r;
+  vec2 s = mix(vec2(1.0), vec2(s1, s2), m);
+  vec2 live = vec2(1.0) - step(s, vec2(0.004));
+  const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
+  float prefer2 = 1.0 - step(dot(C2, Y), dot(C1, Y));
+  float use2 = clamp(prefer2 + live.y - live.x, 0.0, 1.0);
+  vec3 L = mix(C1, C2, use2);
+  float LOS = max(s.x, s.y);
+  vec3 Lfinal = (v_params.y < -0.5) ? vec3(1.0) : max(L, vec3(v_params.y * LOS));
+]]
+
+local const SPRITE_FS_V2: string =
+  "uniform sampler2D u_atlas;\nuniform sampler2D u_light;\nuniform sampler2D u_seen;\nuniform sampler2D u_sight;\n"
+  .. SPRITE_COMMON_V2 .. [[
+void main() {
+  vec4 t = texture(u_atlas, v_uv);
+]] .. SPRITE_LIGHT_V2 .. [[
+  float a = t.a * v_tint_alpha.a * opacity();
+  vec3 c = to_linear(t.rgb / max(t.a, 1.0 / 255.0)) * v_tint_alpha.rgb;
+  frag = vec4(to_srgb(c * Lfinal) * a, a);
+}
+]]
+
+-- Premultiplied additive sprite pass (paired with gpu.blend(ONE, ONE, ZERO, ONE)): gates
+-- emission to zero when neither probe is live in SIGHT so additive art never glows in memory
+-- or behind closed sight walls.
+local const SPRITE_FS_V2_ADD: string =
+  "uniform sampler2D u_atlas;\nuniform sampler2D u_light;\nuniform sampler2D u_seen;\nuniform sampler2D u_sight;\n"
+  .. SPRITE_COMMON_V2 .. [[
+void main() {
+  vec4 t = texture(u_atlas, v_uv);
+]] .. SPRITE_LIGHT_V2 .. [[
+  float gate = mix(1.0, max(live.x, live.y), m);
+  float a = t.a * v_tint_alpha.a * opacity() * gate;
+  vec3 c = to_linear(t.rgb / max(t.a, 1.0 / 255.0)) * v_tint_alpha.rgb;
+  frag = vec4(to_srgb(c * Lfinal) * a, a);
+}
+]]
+
+local const MASK_PIECE_FS_V2: string = "uniform sampler2D u_atlas;\nuniform sampler2D u_seen;\n"
+                                       .. SPRITE_COMMON_V2 .. [[
+void main() {
+  if (texture(u_atlas, v_uv).a * v_tint_alpha.a * opacity() < 0.55) discard;
+  frag = vec4(0.0);
+}
+]]
+
 local const SILHOUETTE_VS: string = VIEW_BLOCK .. [[
 in vec2 a_pos;
 in vec2 a_uv;
@@ -221,39 +315,49 @@ void main() {
 ]]
 
 -- Line of sight: everything inside the polygon and the sight angle, as this sample's share.
-local const SIGHT_FAN_FS: string = FAN_COMMON .. "const float SHARE = 1.0 / " .. lighting.SIGHT_SAMPLES .. ".0;\n" .. [[
+-- `u_memory.w` carries `1.0 / viewer_samples` so quality presets normalize without recompiling.
+local const SIGHT_FAN_FS: string = FAN_COMMON .. [[
 void main() {
   vec2 d = v_pos - v_center;
-  frag = vec4(vec3(cone(d, length(d)) * SHARE + dither()), 1.0);
+  frag = vec4(vec3(cone(d, length(d)) * u_memory.w + dither()), 1.0);
 }
 ]]
 
--- A flame's halo: a quad around the flame, its size and brightness flickering with it.
+-- A flame's halo: a quad around the flame, its size and brightness flickering when both global
+-- flicker and the light's own phase allow it (`a_phase > -100.0`). `a_yshift` restores the
+-- unlifted ground-plane coordinate (`lift + height`) so elevated lamps sample `u_sight` on the
+-- ground plane rather than inside the wall behind the bulb.
 local const GLOW_VS: string = VIEW_BLOCK .. COLOR .. [[
 in vec2 a_center;
 in vec2 a_local;
 in vec3 a_color;
 in float a_size;
 in float a_phase;
+in float a_yshift;
 out vec2 v_local;
 out vec3 v_color;
+out vec2 v_sight;
 void main() {
-  float k = u_world.w > 0.5 ? flicker(u_world.z, a_phase) : 1.0;
+  float k = (u_world.w > 0.5 && a_phase > -100.0) ? flicker(u_world.z, a_phase) : 1.0;
   vec2 p = a_center + a_local * (34.0 + 6.0 * k) * a_size * vec2(1.0, 0.8);
+  vec2 t = vec2(p.x, p.y + a_yshift) / u_tile.xy;
+  v_sight = (vec2(t.x + t.y, t.y - t.x) * 0.5 + 0.5) * u_world.xy;
   v_local = a_local;
   v_color = a_color * 0.55 * k;
   gl_Position = vec4((p - u_view.xy) * u_view.zw, 0.0, 1.0);
 }
 ]]
 
-local const GLOW_FS: string = [[
+local const GLOW_FS: string = "uniform sampler2D u_sight;\n" .. VIEW_BLOCK .. [[
 in vec2 v_local;
 in vec3 v_color;
+in vec2 v_sight;
 out vec4 frag;
 void main() {
   float r2 = dot(v_local, v_local);
   float f = exp(-r2 * 4.0) * clamp(1.0 - r2, 0.0, 1.0);
-  frag = vec4(v_color * f, 1.0);
+  float s = mix(1.0, texture(u_sight, v_sight).r, step(0.5, u_memory.z));
+  frag = vec4(v_color * (f * s), 1.0);
 }
 ]]
 
@@ -262,10 +366,23 @@ local function sprite_layout(): gpu.VertexLayout
                               gpu.attr("a_ground", gpu.ATTR_FLOAT2), gpu.attr("a_params", gpu.ATTR_FLOAT3) })
 end
 
--- The same vertices read as position, texture coordinates and a color.
+-- The same v1 vertices read as position, texture coordinates and a color.
 local function silhouette_layout(): gpu.VertexLayout
   return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
                               gpu.attr("a_color", gpu.ATTR_FLOAT4), gpu.attr("a_unused", gpu.ATTR_FLOAT) })
+end
+
+local function sprite_layout_v2(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_primary", gpu.ATTR_FLOAT2), gpu.attr("a_params", gpu.ATTR_FLOAT4),
+                              gpu.attr("a_alt", gpu.ATTR_FLOAT2), gpu.attr("a_tint_alpha", gpu.ATTR_FLOAT4) })
+end
+
+-- The same v2 16-float vertices read as position, texture coordinates and a color at 4..7.
+local function silhouette_layout_v2(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_color", gpu.ATTR_FLOAT4), gpu.attr("a_unused0", gpu.ATTR_FLOAT4),
+                              gpu.attr("a_unused1", gpu.ATTR_FLOAT4) })
 end
 
 local function fan_layout(): gpu.VertexLayout
@@ -279,5 +396,5 @@ end
 local function glow_layout(): gpu.VertexLayout
   return gpu.vertex_layout({ gpu.attr("a_center", gpu.ATTR_FLOAT2), gpu.attr("a_local", gpu.ATTR_FLOAT2),
                               gpu.attr("a_color", gpu.ATTR_FLOAT3), gpu.attr("a_size", gpu.ATTR_FLOAT),
-                              gpu.attr("a_phase", gpu.ATTR_FLOAT) })
+                              gpu.attr("a_phase", gpu.ATTR_FLOAT), gpu.attr("a_yshift", gpu.ATTR_FLOAT) })
 end
