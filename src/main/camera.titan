@@ -104,9 +104,7 @@ end
 
 -- Foundry's rotation (degrees, 0 facing +y, clockwise) of ground direction (dx, dy).
 local function rotation_of(dx: float, dy: float): float
-  const deg = math.atan(-dx, dy) * 180.0 / math.pi
-  if deg < 0.0 then return deg + 360.0 end
-  return deg
+  return pose.toward(dx, dy)
 end
 
 -- The unit ground vector a token rotated `rotation` degrees faces.

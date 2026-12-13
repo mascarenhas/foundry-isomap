@@ -1,0 +1,382 @@
+--- Stage-local pointing, measurements and pings. No document or renderer-report state.
+local social = import "isomap.presence"
+
+local record Peer
+  message: social.Message
+  ping: string
+  until_time: float
+end
+
+local record Presence
+  const peers: {string: Peer}
+  cursor: social.Point?
+  halo: social.Point?
+  sent_halo: social.Point?
+  sent_cursor: social.Point?
+  sent_big: boolean
+  sent_path: value
+  sent_generation: integer
+  sent_ruler: {float}
+  sent_bands: {integer}
+  sent_distance: float
+  sent_token: string
+  pending_ping: string
+  ping: string
+  until_time: float
+  nonce: integer
+  const ring: {float}
+  const polyline: {float}
+end
+
+local function new_presence(): Presence
+  return { peers = {}, cursor = nil, halo = nil, sent_cursor = nil, sent_halo = nil, sent_big = false,
+    sent_path = social.NULL, sent_generation = -1, sent_token = "", pending_ping = "", ping = "",
+    sent_ruler = {}, sent_bands = {}, sent_distance = 0.0,
+    until_time = 0.0, nonce = 0, ring = {}, polyline = {} }
+end
+
+local function View:receive_presence(payload: string)
+  const msg? = social.decode(self.map, payload)
+  if msg == nil then return end
+  const peers = self.presence.peers
+  local peer? = peers[msg.id]
+  -- A full peer departure differs from clearing cursor/ruler/halo. A cursor
+  -- leaving for the tracker must not cut off the independent one-shot pulse.
+  if msg.drop or (msg.cursor == nil and msg.halo == nil and msg.path == nil and msg.ping == ""
+      and (peer == nil or peer.ping == "")) then
+    peers[msg.id] = nil
+    return
+  end
+  if peer == nil then
+    peer = Peer { message = msg, ping = "", until_time = 0.0 }
+    peers[msg.id] = peer
+  else
+    peer.message = msg
+  end
+  if not msg.can_ping then
+    peer.ping, peer.until_time = "", 0.0
+  elseif msg.ping ~= "" then
+    peer.ping = msg.ping
+    -- A sleeping Stage's ambient_time still describes its previous frame.
+    -- Arm only once the requested redraw has a fresh clock and live figures.
+    peer.until_time = -1.0
+  end
+end
+
+local function View:has_halo(): boolean
+  return self.presence.halo ~= nil
+end
+
+local function View:clear_halo()
+  self.presence.halo = nil
+end
+
+local function View:clear_presence()
+  const p = self.presence
+  p.cursor, p.halo, p.pending_ping, p.ping, p.until_time = nil, nil, "", "", 0.0
+end
+
+local function View:tracker_ping(id: string)
+  -- Resolve on the next composed frame, not inside the async bridge callback.
+  self.presence.pending_ping = id
+end
+
+-- Resolve every mark on the recipient's active terrain, never a sender-supplied lift.
+local function View:presence_cell(x: integer, y: integer, band: integer, current: boolean): (boolean, float)
+  const m = self.map
+  const plane = self:effective_plane()
+  if self.mode == renderer.MODE_BLANK or band < 1 or (plane > 0 and band > plane) then return false, 0.0 end
+  const s? = m:surface_at(x, y, band)
+  if s == nil or s.terrain == model.CELL_PIT or s.terrain == model.CELL_VOID then return false, 0.0 end
+  if self.mode == renderer.MODE_SIGHT then
+    if current then
+      if not self.light:sees(m, x * 1.0, y * 1.0, self.snap.global_light) then return false, 0.0 end
+    elseif not self:sees_or_remembers(x, y) then return false, 0.0 end
+    if not self.snap.is_gm and self:under_active_deck(1.0, 1.0, x * 1.0, y * 1.0, band) then
+      local allowed = false
+      for i = 1, #self.viewer_bands do
+        if self.viewer_bands[i] <= band and (not current or self.light:viewer_sees(m, i, x * 1.0, y * 1.0,
+                                                                                self.snap.global_light)) then
+          allowed = true
+          break
+        end
+      end
+      if not allowed then return false, 0.0 end
+    end
+  end
+  return true, s.lift
+end
+
+local function View:presence_pick(mx: float, my: float): social.Point?
+  const x, y, band, _, hit = self:pick_at(mx, my)
+  if not hit then return nil end
+  const gx, gy = math.floor(x * 64.0 + 0.5) / 64.0, math.floor(y * 64.0 + 0.5) / 64.0
+  const cx, cy = model.cell_of(gx, gy)
+  if not self:presence_cell(cx, cy, band, false) then return nil end
+  const old? = self.presence.cursor
+  if old ~= nil and old.x == gx and old.y == gy and old.band == band then return old end
+  return social.Point { x = gx, y = gy, band = band }
+end
+
+local function View:point_click(mx: float, my: float)
+  if not self.snap.can_ping or self.mode == renderer.MODE_BLANK then return end
+  const mark? = self:presence_pick(mx, my)
+  if mark ~= nil then self.presence.halo = mark end
+end
+
+local function View:presence_path(token: string): value
+  const pts: {value} = {}
+  for i = 1, #self.path // 2 do
+    const x, y = self.path[2 * i - 1], self.path[2 * i]
+    const band = self.path_bands[i]
+    if band < 1 or not self.map:in_bounds(model.cell_of(x, y)) then return social.NULL end
+    pts[i] = { x, y, self.map:band_name(band) } as {value}
+  end
+  return { ["kind"] = token == "" and "ruler" or "drag", ["tokenId"] = token, ["points"] = pts,
+           ["distance"] = self.path_distance, ["teleport"] = self.path_teleport } as {string: value}
+end
+
+local function View:private_drag(): boolean
+  if self.button ~= 1 or self.press_token == "" then return false end
+  const target? = self:token(self.press_token)
+  if target == nil or target.hidden or target.disposition == -2 then return true end
+  const tokens = self.snap.tokens
+  for i = 1, #tokens do
+    const t = tokens[i]
+    if t.controlled and (t.hidden or t.disposition == -2) then return true end
+  end
+  return false
+end
+
+-- The host coalesces ordinary changed packets and controls delivery. A stationary
+-- screen-space mouse never emits a new ground coordinate during camera movement.
+local function View:update_presence(mx: float, my: float, inside: boolean, immediate: boolean)
+  const p, snap = self.presence, self.snap
+  const blank = self.mode == renderer.MODE_BLANK
+  for _, peer in iteration.pairs(p.peers) do
+    if peer.ping ~= "" then
+      if blank or (peer.until_time >= 0.0 and self.ambient_time >= peer.until_time)
+         or self:tracker_figure(peer.ping) == nil then
+        peer.ping, peer.until_time = "", 0.0
+      elseif peer.until_time < 0.0 then
+        peer.until_time = self.ambient_time + 1.2
+      end
+    end
+  end
+  const suppressed = blank or self:private_drag()
+  if suppressed or not inside or not self.pointer_inside or self.gesture == PANNING then
+    p.cursor = nil
+  elseif self.pointer_dirty then
+    p.cursor = self:presence_pick(mx, my)
+  end
+  local cursor? = p.cursor
+  -- During a drag the endpoint is part of the path. A separate passive dot
+  -- would disclose a destination even when the recipient rejects that path.
+  if self.gesture == DRAGGING_TOKEN or self.gesture == MEASURING then cursor = nil end
+  const big = cursor ~= nil and self.point_down and snap.can_ping
+  if not big and not snap.show_cursor then cursor = nil end
+  local halo? = p.halo
+  if not snap.can_ping or blank then
+    halo = nil
+    p.halo, p.ping, p.until_time = nil, "", 0.0
+  end
+  local nonce: value = social.NULL
+  if p.pending_ping ~= "" and not blank and snap.can_ping then
+    const id = p.pending_ping
+    const t? = self:token(id)
+    if t ~= nil and self:tracker_figure(id) ~= nil then
+      p.ping, p.until_time = id, self.ambient_time + 1.2
+      if not t.hidden and t.disposition ~= -2 and not t.combat_hidden and not suppressed then
+        p.nonce = p.nonce + 1
+        nonce = { ["tokenId"] = id, ["nonce"] = p.nonce } as {string: value}
+      end
+    end
+  end
+  p.pending_ping = ""
+  local generation, token = -1, ""
+  if not suppressed and self.pointer_inside and snap.show_ruler and self.path_ok
+     and #self.path >= 4 and #self.path <= social.MAX_POINTS * 2 then
+    if self.gesture == DRAGGING_TOKEN then
+      generation, token = self.path_gen, self.press_token
+    elseif snap.tool == "ruler" then generation = self.path_gen end
+  end
+  local path_changed = generation ~= p.sent_generation or token ~= p.sent_token
+  -- plan_ruler rebuilds just two endpoints while held. Ignore unchanged samples,
+  -- including animation-only repaints, before quantization or JSON encoding.
+  if generation >= 0 and token == "" then
+    const old, bands = p.sent_ruler, p.sent_bands
+    if p.sent_generation >= 0 and p.sent_token == "" and old[1] == self.path[1] and old[2] == self.path[2]
+       and old[3] == self.path[3] and old[4] == self.path[4] and bands[1] == self.path_bands[1]
+       and bands[2] == self.path_bands[2] and p.sent_distance == self.path_distance then
+      path_changed = false
+    else
+      p.sent_ruler, p.sent_bands, p.sent_distance = self.path, self.path_bands, self.path_distance
+    end
+  end
+  if not path_changed and cursor == p.sent_cursor and halo == p.sent_halo and big == p.sent_big
+     and nonce == social.NULL then return end
+  const urgent = immediate or (generation < 0) ~= (p.sent_generation < 0) or big ~= p.sent_big
+    or halo ~= p.sent_halo or cursor == nil and p.sent_cursor ~= nil or nonce ~= social.NULL
+  if path_changed then
+    if generation >= 0 then p.sent_path = self:presence_path(token) else p.sent_path = social.NULL end
+    p.sent_generation, p.sent_token = generation, token
+  end
+  p.sent_cursor, p.sent_big, p.sent_halo = cursor, big, halo
+  if cursor == nil and halo == nil and p.sent_path == social.NULL and nonce == social.NULL then
+    bridge.send_presence("", true)
+  else
+    bridge.send_presence(social.encode({ ["cursor"] = social.point_wire(self.map, cursor), ["big"] = big,
+      ["halo"] = social.point_wire(self.map, halo), ["ping"] = nonce, ["path"] = p.sent_path }), urgent)
+  end
+end
+
+local function View:presence_wakeup(): float
+  if self.mode == renderer.MODE_BLANK then return 0.0 end
+  const p = self.presence
+  local due = p.until_time - self.ambient_time
+  local pulse = p.halo ~= nil
+  for _, peer in iteration.pairs(p.peers) do
+    if peer.message.halo ~= nil then pulse = true end
+    const remaining = peer.until_time - self.ambient_time
+    if remaining > 0.0 and (due <= 0.0 or remaining < due) then due = remaining end
+  end
+  if not self.snap.reduce_motion and not self.still and (pulse or due > 0.0) then return 0.05 end
+  return math.max(0.0, due)
+end
+
+-- Presence UI may overhang a nearby wall. Authorize its source, not the
+-- footprint of a label, hand or ring, just like a nameplate on a visible token.
+local function View:presence_visible(x: float, y: float, lift: float, band: integer): boolean
+  const sc? = self.scene
+  if sc == nil or not self:band_has_visible_upper(band) then return true end
+  const ix, iy = self.map:iso(x, y)
+  return not sc:deck_covers(ix, iy - lift, band, self:effective_plane())
+end
+
+local function View:presence_point(pt: social.Point, current: boolean, offset: float): (boolean, float, float)
+  const cx, cy = model.cell_of(pt.x, pt.y)
+  const ok, lift = self:presence_cell(cx, cy, pt.band, current)
+  if not ok or not self:presence_visible(pt.x, pt.y, lift + offset, pt.band) then return false, 0.0, 0.0 end
+  const x, y = self:point_at_lift(pt.x, pt.y, lift + offset)
+  return true, x, y
+end
+
+-- Use an outline plus a palm and four rounded fingers, not a platform font glyph.
+local function draw_hand(d: draw.DrawList, x: float, y: float, s: float, color: cui.Color)
+  const u = s / 16.0
+  for layer = 1, 2 do
+    const pad = layer == 1 and 1.5 or 0.0
+    const c = layer == 1 and INK or color
+    d:rect(x - u * 1.5 - pad, y + 6.0 * u - pad, 9.0 * u + 2.0 * pad, 8.5 * u + 2.0 * pad, c, 3.0 * u)
+    for i = 0, 3 do
+      const top = y + (i == 0 and 0.0 or 3.0 + i * 0.6) * u
+      d:rect(x + (i * 2.3 - 1.25) * u - pad, top - pad, 2.5 * u + 2.0 * pad, y + 9.0 * u - top + 2.0 * pad, c, 1.2 * u)
+    end
+    d:line(x - 4.0 * u, y + 8.0 * u, x + u, y + 12.5 * u, 3.0 * u + 2.0 * pad, c)
+  end
+end
+
+local function View:draw_pointer(ui: cui.Context, d: draw.DrawList, pt: social.Point, name: string,
+                                 rgba: integer, big: boolean)
+  const ok, x, y = self:presence_point(pt, not big, 0.0)
+  if not ok then return end
+  const size = clamp(self.map.half_h * self.zoom * 2.0, 28.0, 86.0)
+  const color = cui.rgba(rgba)
+  if big then
+    draw_hand(d, x, y, size, color)
+  else
+    d:rect_border(x - 5.5, y - 5.5, 11.0, 11.0, color, INK, 1.0, 5.5)
+  end
+  const ly = y - 20.0
+  if name ~= "" then
+    label(ui, d, x, ly, name, pill_text_color(rgba, false), 12.0)
+  end
+end
+
+local function View:draw_pulse(d: draw.DrawList, x: float, y: float, color: integer, ping: boolean)
+  local radius = clamp(self.zoom * self.map.half_h * 1.05, 11.0, 48.0)
+  if ping then radius = radius * 1.2 end
+  if not self.snap.reduce_motion and not self.still then
+    radius = radius * (0.90 + 0.10 * math.sin(self.ambient_time * 4.0))
+  end
+  const pts = self.presence.ring
+  for i = 0, 31 do
+    const a = i * math.pi / 16.0
+    pts[2 * i + 1], pts[2 * i + 2] = x + radius * math.cos(a), y + radius * math.sin(a)
+  end
+  d:polyline(pts, 5.0, INK, true)
+  d:polyline(pts, 3.0, cui.rgba(color), true)
+end
+
+local function View:draw_marks(d: draw.DrawList, halo: social.Point?, ping: string, until_time: float,
+                               rgba: integer, own: boolean)
+  if halo ~= nil then
+    const ok, x, y = self:presence_point(halo, false, 0.0)
+    if ok then self:draw_pulse(d, x, y, rgba, false) end
+  end
+  if ping ~= "" and self.ambient_time < until_time then
+    const fg? = self:tracker_figure(ping)
+    const token? = self:token(ping)
+    if fg ~= nil and token ~= nil and (own or (not token.hidden and token.disposition ~= -2)) then
+      const x, y = self:point_at_lift(fg.x, fg.y, fg.lift)
+      self:draw_pulse(d, x, y, rgba, true)
+    end
+  end
+end
+
+-- Reject the whole path before drawing any part, including the label. Vertical
+-- links need both endpoint anchors, and at least one valid support at each
+-- traversed cell between them. A diagonal corner touches all four cells.
+local function View:presence_step(x: integer, y: integer, band: integer, current: boolean, offset: float): boolean
+  const ok, lift = self:presence_cell(x, y, band, current)
+  return ok and self:presence_visible(x * 1.0, y * 1.0, lift + offset, band)
+end
+
+local function View:presence_segment(a: social.Point, b: social.Point, current: boolean, offset: float): boolean
+  return social.covers(a.x, a.y, b.x, b.y, function (cx: integer, cy: integer): boolean
+    return self:presence_step(cx, cy, a.band, current, offset)
+      or (a.band ~= b.band and self:presence_step(cx, cy, b.band, current, offset))
+  end)
+end
+
+local function View:draw_peer_path(ui: cui.Context, d: draw.DrawList, path: social.Path, rgba: integer)
+  const moving = path.token ~= ""
+  local offset = 0.0
+  if moving then
+    const t? = self:token(path.token)
+    if t == nil or t.hidden or t.disposition == -2 or self:tracker_figure(path.token) == nil then return end
+    offset = self:offset_lift(t)
+  end
+  const screen, points = self.presence.polyline, path.points
+  const n = #points
+  for i = 1, n do
+    const ok, x, y = self:presence_point(points[i], moving, offset)
+    if not ok then return end
+    if i > 1 and not self:presence_segment(points[i - 1], points[i], moving, offset) then return end
+    screen[2 * i - 1], screen[2 * i] = x, y
+  end
+  for i = #screen, 2 * n + 1, -1 do screen[i] = nil end
+  const x, y = screen[2 * n - 1], screen[2 * n]
+  const text = format_distance(path.distance, self.snap.grid_units)
+  const color = cui.rgba(rgba)
+  d:polyline(screen, 3.0, color, false)
+  d:rect_border(x - 5.0, y - 5.0, 10.0, 10.0, color, INK, 1.0, 5.0)
+  label(ui, d, x, y - 23.0, text, pill_text_color(rgba, false), 12.0)
+end
+
+local function View:draw_presence(ui: cui.Context, d: draw.DrawList)
+  if self.mode == renderer.MODE_BLANK then return end
+  const p = self.presence
+  for _, peer in iteration.pairs(p.peers) do
+    const m = peer.message
+    const path?, cursor? = m.path, m.cursor
+    if path ~= nil then self:draw_peer_path(ui, d, path, m.color) end
+    self:draw_marks(d, m.halo, peer.ping, peer.until_time, m.color, false)
+    if cursor ~= nil and path == nil then self:draw_pointer(ui, d, cursor, m.name, m.color, m.big) end
+  end
+  self:draw_marks(d, p.halo, p.ping, p.until_time, self.snap.user_color, true)
+  const cursor? = p.cursor
+  if cursor ~= nil and self.point_down and self.snap.can_ping then
+    self:draw_pointer(ui, d, cursor, "", self.snap.user_color, true)
+  end
+end

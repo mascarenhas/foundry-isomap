@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { base, join } from "./browser.mjs";
 import {
-  cellPoint, click, controlled, drag, gmCounters, mapReport, moveTo, notifications, sceneFlags,
+  altClick, cellPoint, click, controlled, drag, gmCounters, mapReport, moveTo, notifications, sceneFlags, withAlt,
   settle, stageState, tokenData, viewScene, waitStage, waitStats, waitTokenCell,
 } from "./harness.mjs";
 import { count, decode as decodeShot, difference, luma, mean } from "./png.mjs";
@@ -25,25 +25,9 @@ import {
 } from "./v2-fixtures.mjs";
 import { MODULE_ID } from "./world.mjs";
 
-/**
- * Registers and runs Tests 36–44 (Issue #2 v2 Acceptance Matrix + Graphics Quality / DPR2 Addendum).
- */
-export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
-  const createdScenes = [];
-
-  /** Bounds an awaited signal so a missing intercept fails fast with a clear message instead of hanging. */
-  function withTimeout(promise, ms, label) {
-    let timer;
-    return Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Timed out after ${ms} ms waiting for ${label}`)), ms);
-      }),
-    ]).finally(() => clearTimeout(timer));
-  }
-
-  /** Publishes `bundle` to `Data/<relPath>`, creates an isolated Scene, mounts it, and cleans up. */
-  async function withV2Scene(opts, body) {
+/** Publish a temporary map in disposable Foundry data; always restore the original Scene. */
+export function sceneHarness(page, ids) {
+  return async function withV2Scene(opts, body) {
     const {
       name, bundle, relPath, cols, rows,
       gridDistance = 5, gridUnits = "ft", levelBase = 0, levelTop = null,
@@ -131,7 +115,6 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       name, relPath, cols, rows, gridDistance, gridUnits, levelBase, levelTop,
       globalLight, darkness, tokenVision, fog, tokens, extraLevels, MODULE_ID,
     });
-    createdScenes.push(created.sceneId);
     try {
       await viewScene(page, created.sceneId);
       await waitStage(page, created.sceneId);
@@ -161,6 +144,24 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
         if (s) await s.delete();
       }, created.sceneId);
     }
+  };
+}
+
+/**
+ * Registers and runs Tests 36–44 (Issue #2 v2 Acceptance Matrix + Graphics Quality / DPR2 Addendum).
+ */
+export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
+  const withV2Scene = sceneHarness(page, ids);
+
+  /** Bounds an awaited signal so a missing intercept fails fast with a clear message instead of hanging. */
+  function withTimeout(promise, ms, label) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${ms} ms waiting for ${label}`)), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   /** Helper to zoom a specific page (`p`) on `(x, y)` with optional `lift` in map px. */
@@ -228,7 +229,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       // Walking onto signed visual-only elevation layer (-1 at (3,3), v1 floor_lift = max(0,-64) = 0): move to (2,4) first so Hero does not cover (3,3).
       await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 200, y: 400 }, { animate: false }), tokens.Hero);
       await settle(page);
-      await click(page, await cellPoint(page, 3, 3, 0), { button: "right" });
+      await drag(page, await cellPoint(page, 2, 4, 16), await cellPoint(page, 3, 3));
       await waitTokenCell(page, tokens.Hero, 3, 3);
       await settle(page);
       let td = await tokenData(page, tokens.Hero);
@@ -237,7 +238,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
 
       // Clicking v1 door writes flat `flags.foundry-isomap.doors.legacyDoor` (NOT v2 `doorStates`).
       await page.evaluate(() => canvas.tokens.releaseAll());
-      await click(page, await cellPoint(page, 7, 5, 24));
+      await altClick(page, await cellPoint(page, 7, 5, 24));
       await waitStats(page, "s => s.doors?.legacyDoor === 'open'");
       const flags = await sceneFlags(page);
       assert.equal(flags.doors.legacyDoor, "open", "v1 door writes flat flags.foundry-isomap.doors");
@@ -280,7 +281,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       await waitStats(page, "s => s.plane === 'base'");
       assert.equal((await stageState(page)).stats.controlled, 1, "switching surface plane preserves selection");
 
-      await click(page, await cellPoint(page, 7, 5, -96), { button: "right" });
+      await drag(page, await cellPoint(page, 4, 5, 16), await cellPoint(page, 7, 5, -96));
       await waitTokenCell(page, tokens.Hero, 7, 5);
       await settle(page);
       let heroTd = await tokenData(page, tokens.Hero);
@@ -359,7 +360,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
       await page.waitForTimeout(120);
       await settle(page);
-      await click(page, await cellPoint(page, 9, 5, 130));
+      await altClick(page, await cellPoint(page, 9, 5, 130));
       await waitStats(page, "s => s.doors?.catwalkDoor === 'open'");
       assert.equal((await sceneFlags(page)).doorStates?.[levelId]?.catwalkDoor, "open", "elevated catwalkDoor persisted in Level-scoped doorStates");
 
@@ -569,9 +570,11 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       await page.waitForTimeout(120);
       await settle(page);
       const diagPt = await cellPoint(page, 4, 4, 36);
-      await moveTo(page, diagPt, 4);
-      await waitStats(page, "s => s.hoverDoor === 'diagDoor'");
-      await click(page, diagPt);
+      await withAlt(page, async () => {
+        await moveTo(page, diagPt, 4);
+        await waitStats(page, "s => s.hoverDoor === 'diagDoor'");
+        await click(page, diagPt);
+      });
       await waitStats(page, "s => s.doors?.diagDoor === 'open'");
 
       // 3. Reversed custom NW bevel endpoints `(3, 8)` vs `(7, 8)` give identical front/back ordering,
@@ -815,15 +818,17 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
 
         // Player scans entire panel height of secretDoor (12, 4): zero hoverDoor, zero pointer cursor, click does nothing!
         await p.evaluate(() => ui.notifications.clear());
-        for (const lift of [0, 24, 48, 72]) {
-          const pt = await cellPoint(p, 12, 4, lift);
-          await moveTo(p, pt, 3);
-          const st = (await stageState(p)).stats;
-          assert.equal(st.hoverDoor, "", `player hoverDoor empty over secretDoor at lift=${lift}`);
-          const cursor = await p.evaluate(() => document.querySelector("#isomap-stage > canvas")?.dataset.cursor ?? "");
-          assert.notEqual(cursor, "pointer", `player cursor not pointer over secretDoor at lift=${lift}`);
-        }
-        await click(p, await cellPoint(p, 12, 4, 36));
+        await withAlt(p, async () => {
+          for (const lift of [0, 24, 48, 72]) {
+            const pt = await cellPoint(p, 12, 4, lift);
+            await moveTo(p, pt, 3);
+            const st = (await stageState(p)).stats;
+            assert.equal(st.hoverDoor, "", `player hoverDoor empty over secretDoor at lift=${lift}`);
+            const cursor = await p.evaluate(() => document.querySelector("#isomap-stage > canvas")?.dataset.cursor ?? "");
+            assert.notEqual(cursor, "pointer", `player cursor not pointer over secretDoor at lift=${lift}`);
+          }
+          await click(p, await cellPoint(p, 12, 4, 36));
+        });
         await page.waitForTimeout(200);
         assert.deepEqual((await sceneFlags(page)).doorStates, {}, "player clicking unrevealed secret leaves flags untouched");
 
@@ -898,7 +903,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
         assert.equal((await sceneFlags(page)).features?.[levelIds[1]], undefined, "Level 2 features remain isolated");
         // Verify synchronized bridge cell override: pit (11,6) is now walkable `#`, inverse console swapped, featureDoor active!
         await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), tokens.Hero);
-        await click(page, await cellPoint(page, 11, 6), { button: "right" });
+        await drag(page, await cellPoint(page, 11, 4, 16), await cellPoint(page, 11, 6));
         await waitTokenCell(page, tokens.Hero, 11, 6);
         await settle(page);
 
@@ -956,20 +961,20 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
         }
 
         // 5. All 4 closed-door blocker combos (`ironDoor`, `grateDoor`, `curtainDoor`, `archDoor`)!
-        // Right-click target `(13, y)` (past the door sprite at `(12, y)`) so right-click walks instead of locking the door.
+        // Drag the pawn through each closed door to exercise its movement blocker independently.
         await page.evaluate(async id => {
           await canvas.scene.tokens.get(id).update({ x: 1100, y: 1000 }, { animate: false });
           canvas.scene.tokens.get(id).object.control({ releaseOthers: true });
         }, tokens.Hero);
         await settle(page);
         // `curtainDoor` at (12, 10) (`blockMove: false, blockSight: true`): Hero walks right through while closed!
-        await click(page, await cellPoint(page, 13, 10), { button: "right" });
+        await drag(page, await cellPoint(page, 11, 10, 16), await cellPoint(page, 13, 10));
         await waitTokenCell(page, tokens.Hero, 13, 10);
         assert.equal((await stageState(page)).stats.doors.curtainDoor, "closed", "curtainDoor stays closed when walked through");
         // `archDoor` at (12, 11) (`blockMove: false, blockSight: false`): Hero walks right through while closed!
         await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 1100, y: 1100 }, { animate: false }), tokens.Hero);
         await settle(page);
-        await click(page, await cellPoint(page, 13, 11), { button: "right" });
+        await drag(page, await cellPoint(page, 11, 11, 16), await cellPoint(page, 13, 11));
         await waitTokenCell(page, tokens.Hero, 13, 11);
         assert.equal((await stageState(page)).stats.doors.archDoor, "closed", "archDoor stays closed when walked through");
         // `ironDoor` at (12, 8) (`blockMove: true`) and `grateDoor` at (12, 9) (`blockMove: true, blockSight: false`): block movement!
@@ -1393,7 +1398,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       assert.equal(initDoors["a.b"], "closed", "dotted legacy v1 door 'a.b' starts closed");
 
       // Round-trip toggle dotted ID `"a.b"` at (3, 6): closed -> open -> full scene reload -> closed!
-      await click(page, await cellPoint(page, 3, 6, 36));
+      await altClick(page, await cellPoint(page, 3, 6, 36));
       await waitStats(page, 's => s.doors?.["a.b"] === "open"');
       const flagsOpen = await sceneFlags(page, sceneId);
       assert.equal(flagsOpen.doorsEncoded["k_a%2Eb"], "open",
@@ -1413,12 +1418,12 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       assert.equal(reloadedDoors.vault, "closed", "'vault' remains closed across scene reload");
 
       // Toggle dotted `"a.b"` back to closed + verify unrelated `"goodLegacyDoor"` works!
-      await click(page, await cellPoint(page, 3, 6, 36));
+      await altClick(page, await cellPoint(page, 3, 6, 36));
       await waitStats(page, 's => s.doors?.["a.b"] === "closed"');
       const flagsClosed = await sceneFlags(page, sceneId);
       assert.equal(flagsClosed.doorsEncoded["k_a%2Eb"], "closed", "dotted legacy v1 door round-trips back to closed in doorsEncoded");
       assert.equal(flagsClosed.doors["isomap:enc:vault"], "open", "round-trip leaves 'isomap:enc:vault' untouched");
-      await click(page, await cellPoint(page, 7, 5, 36));
+      await altClick(page, await cellPoint(page, 7, 5, 36));
       await waitStats(page, "s => s.doors?.goodLegacyDoor === 'open'");
     });
   });
@@ -1445,7 +1450,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       // Verify door alternate tile swap from shared sheet + clean WebGL2 context restore!
       await zoomPageAt(page, 4.5, 4.5, 4, 24);
       const beforeDoor = await page.screenshot().then(decodeShot);
-      await click(page, await cellPoint(page, 5, 5, 24));
+      await altClick(page, await cellPoint(page, 5, 5, 24));
       await waitStats(page, "s => s.doors?.sheetDoor === 'open'");
       await settle(page);
       const afterDoor = await page.screenshot().then(decodeShot);
@@ -1782,14 +1787,16 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       assert.ok(initNotes.some(n => /support|surface|unsupported|standing/i.test(typeof n === "string" ? n : (n?.text ?? ""))),
         `initial unsupported token emits warning on first load (got: ${JSON.stringify(initNotes)})`);
 
-      // 6b. Clicking empty void space directly below isolated raised loft tile (7,2) at lift=0 MUST NOT fabricate support (#136 #5)!
+      // 6b. Dragging to empty space below isolated raised loft tile (7,2) MUST NOT fabricate support (#136 #5)!
       await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), tokens.Hero);
       await settle(page);
-      await click(page, await cellPoint(page, 7, 2, 0), { button: "right" });
+      await drag(page, await cellPoint(page, 5, 2, 16), await cellPoint(page, 7, 2), {
+        hold: () => waitStats(page, "s => s.gesture === 3 && !s.pathOk"),
+      });
       await page.waitForTimeout(250);
       await settle(page);
       assert.deepEqual([(await tokenData(page, tokens.Hero)).x, (await tokenData(page, tokens.Hero)).y], [500, 200],
-        "clicking empty void footprint below isolated raised tile must NOT fabricate support or move token");
+        "dragging to empty void below isolated raised tile must NOT fabricate support or move token");
 
       // 6c. Feature switches (3,3) from `#` -> `.` void: Stranded CAN take 1st-step escape to (3,2),
       //     CANNOT transit void-to-void (3,3)->(4,3)->(5,3), and CANNOT traverse vertical link from missing surface (#136 #6)!
@@ -1822,7 +1829,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       // First-step escape to adjacent supported `#` cell (3,2) SUCCEEDS!
       await page.click('.isomap-surface-bar button.isomap-surface-btn[data-surface="base"]');
       await waitStats(page, "s => s.plane === 'base'");
-      await click(page, await cellPoint(page, 3, 2, 0), { button: "right" });
+      await drag(page, await cellPoint(page, 3, 3, 16), await cellPoint(page, 3, 2));
       await waitTokenCell(page, tokens.Stranded, 3, 2);
 
       // 6d. In-process diagonal-rule negative-cache invalidation in `astar_surface` (without stage remount!):
@@ -1970,9 +1977,11 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
         rows: 8,
       }, async () => {
         const upperPt = await cellPoint(page, 4, 4, upperLift);
-        await moveTo(page, upperPt, 4);
-        await waitStats(page, "s => s.hoverDoor === 'tallDoor'");
-        await click(page, upperPt);
+        await withAlt(page, async () => {
+          await moveTo(page, upperPt, 4);
+          await waitStats(page, "s => s.hoverDoor === 'tallDoor'");
+          await click(page, upperPt);
+        });
         await waitStats(page, "s => s.doors?.tallDoor === 'open'");
       });
     }

@@ -584,6 +584,7 @@ export class IsomapHud {
         }
         try {
           await target.actor.toggleStatusEffect(status.id, { active: !status.isActive, overlay });
+          if (this.activeDocument() === target) this.refresh();
         } catch (error) {
           console.error("foundry-isomap |", error);
           ui.notifications.warn(String(error?.message ?? error));

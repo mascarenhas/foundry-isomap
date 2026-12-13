@@ -12,7 +12,7 @@ local function template_kind_of(tool: string): string
   return ""
 end
 
--- Unified movement mode shared by `can_stand`, `can_step`, `plan`, `nudge`, `right_click`, `walk`.
+-- Unified movement mode shared by `can_stand`, `can_step`, `plan`, `nudge` and `walk`.
 local function View:move_mode(t: state.Token, force_teleport: boolean): integer
   if self.snap.unconstrained then return model.MOVE_UNCONSTRAINED end
   if force_teleport or t.is_teleport then return model.MOVE_BLINK end
@@ -103,7 +103,10 @@ local function View:request_move(t: state.Token, gx: float, gy: float, from_x: f
   const x = s.origin_x + (gx + 0.5 - t.width * 0.5) * s.grid_size
   const y = s.origin_y + (gy + 0.5 - t.height * 0.5) * s.grid_size
   local rotation = -1.0
-  if gx ~= from_x or gy ~= from_y then rotation = rotation_of(gx - from_x, gy - from_y) end
+  if gx ~= from_x or gy ~= from_y then
+    rotation = rotation_of(gx - from_x, gy - from_y)
+    if not teleport and pose.omnidirectional(t) and not pose.participant(t) then rotation = pose.FRONT end
+  end
   const surface = (self.map.version >= 2 and dest_band >= 1) and self.map:band_name(dest_band) or ""
   local action = t.movement_action
   if teleport then action = "blink" elseif t.is_teleport then action = s.default_action end
@@ -306,7 +309,7 @@ end
 -- 1. Pass 1 (pixel-exact, front to back): the first visible, non-deck-covered sprite whose stable
 --    opaque pixels sit at `(px, py)` or within `PICK_SLOP` points (keeps overlapping heads/torsos
 --    ahead of tiles behind them and living tokens ahead of bloodsplats).
--- 2. Pass 2 (tile-footprint fallback, front to back): unless pointing at a door leaf, matches the
+-- 2. Pass 2 (tile-footprint fallback, front to back): matches the
 --    picked surface cell `(gx, gy, pband)` against each grounded visible token's grid footprint so
 --    clicking anywhere on a token's tile(s) selects it without hunting for slender sprite pixels.
 local function View:token_at(cx: float, cy: float): string
@@ -315,13 +318,14 @@ local function View:token_at(cx: float, cy: float): string
   const px, py = self:iso_point(cx, cy)
   const r = PICK_SLOP / self.zoom
   const plane = self:effective_plane()
+  const blank = self.mode == renderer.MODE_BLANK
   const drawn = sc.drawn
   local splat = ""
   for n = #drawn, 1, -1 do
     const k = drawn[n]
     const fg? = self.figures[k]
     const id = self.figure_ids[k]
-    if fg ~= nil and fg.alpha > 0.0 and not (self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane))
+    if fg ~= nil and fg.alpha > 0.0 and not (not blank and self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane))
        and self:hits_figure(sc, id, fg, px, py, r) then
       if not fg.ground then return id end
       if splat == "" then splat = id end
@@ -331,7 +335,11 @@ local function View:token_at(cx: float, cy: float): string
   -- Even an opaque bloodsplat yields to a living token occupying the same tile.
   local footprint = ""
   const m = self.map
-  const gx, gy, pband, _, phit = self:pick_at(cx, cy)
+  local gx, gy, pband, phit = 0.0, 0.0, 0, false
+  if not blank then
+    const x, y, b, _, hit = self:pick_at(cx, cy)
+    gx, gy, pband, phit = x, y, b, hit
+  end
   for n = #drawn, 1, -1 do
     const k = drawn[n]
     const fg? = self.figures[k]
@@ -339,10 +347,13 @@ local function View:token_at(cx: float, cy: float): string
     const t? = self:token(id)
     if fg ~= nil and t ~= nil and fg.alpha > 0.0
        and math.abs(self:offset_lift(t)) <= m.half_h
-       and not (self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane)) then
+       and not (not blank and self:band_has_visible_upper(fg.band) and sc:deck_covers(px, py, fg.band, plane)) then
       local tx, ty = gx, gy
       local ok = true
-      if m.version >= 2 then
+      if blank then
+        ok = t.owner and not t.hidden
+        tx, ty = m:ground(px, py + fg.lift)
+      elseif m.version >= 2 then
         if phit and pband >= 1 then
           ok = fg.band == pband
         elseif self.snap.is_gm then
@@ -352,17 +363,13 @@ local function View:token_at(cx: float, cy: float): string
         end
       end
       if ok and math.abs(tx - fg.x) <= t.width * 0.5 and math.abs(ty - fg.y) <= t.height * 0.5 then
-        if not fg.ground then
-          if self:door_at(cx, cy) ~= "" then return "" end
-          return id
-        end
+        if not fg.ground then return id end
         if footprint == "" then footprint = id end
       end
     end
   end
   if splat ~= "" then return splat end
-  if footprint ~= "" and self:door_at(cx, cy) == "" then return footprint end
-  return ""
+  return footprint
 end
 
 -- The pill whose screen box covers canvas point (cx, cy), front to back; "" when none.
@@ -712,6 +719,18 @@ local function View:click(ui: cui.Context)
   const shift = shift_down(ui)
   const snap = self.snap
   bridge.open_token_hud("")
+  self:clear_halo()
+  if self.press_switch ~= "" or self.press_door ~= "" then
+    self.last_click_token = ""
+    if self.alt_down and snap.tool == "select" then
+      if self.press_switch ~= "" and self.press_switch == self.hover_switch and snap.is_gm then
+        self:use_switch(self.press_switch)
+      elseif self.press_door ~= "" and self.press_door == self.hover_door then
+        self:click_door(self.press_door)
+      end
+    end
+    return
+  end
   if self.press_template ~= "" then
     self.last_click_token = ""
     bridge.remove_template(self.press_template)
@@ -744,17 +763,13 @@ local function View:click(ui: cui.Context)
     return
   end
   self.last_click_token = ""
-  if self.hover_door ~= "" then
-    self:click_door(self.hover_door)
-    return
-  end
   if snap.is_gm then bridge.release_tokens() end
 end
 
--- A right click at canvas point (cx, cy): simplified Token HUD on a token, door lock (GM),
--- template deletion in template tools, or moving every controlled token to the floor cell.
+-- Floor clicks never move Tokens. Alt-right-click addresses the door even over a footprint.
 local function View:right_click(cx: float, cy: float)
   const snap = self.snap
+  self:clear_halo()
   if snap.tool == "ruler" then
     bridge.open_token_hud("")
     self:clear_path()
@@ -767,19 +782,10 @@ local function View:right_click(cx: float, cy: float)
     if tid ~= "" then bridge.remove_template(tid) end
     return
   end
-  const id = self:token_at(cx, cy)
-  if id ~= "" then
-    const t? = self:token(id)
-    if t ~= nil and self:may_move(t) then
-      bridge.open_token_hud(id)
-    else
-      bridge.open_token_hud("")
-    end
-    return
-  end
-  bridge.open_token_hud("")
-  if self.hover_door ~= "" then
-    const d? = self:door(self.hover_door)
+  if self.press_door ~= "" then
+    if not self.alt_down or self:door_at(cx, cy) ~= self.press_door then return end
+    bridge.open_token_hud("")
+    const d? = self:door(self.press_door)
     if d ~= nil and self:door_eligible(d) then
       if d.state == model.SECRET then return end
       if not snap.is_gm then
@@ -790,40 +796,9 @@ local function View:right_click(cx: float, cy: float)
       return
     end
   end
-  const gx, gy, pband, _, phit = self:pick_at(cx, cy)
-  local blocked = 0
-  for i = 1, #snap.tokens do
-    const t = snap.tokens[i]
-    const a? = self.actors[t.id]
-    if t.controlled and self:may_move(t) and a ~= nil then
-      const mode = self:move_mode(t, false)
-      const dest_b = self:target_band_for(pband, phit, a.tband, mode)
-      if self.map.version >= 2 and dest_b < 0 then
-        blocked = blocked + 1
-      else
-        const ex, ey = self.map:destination_surface(t.width, t.height, gx, gy, dest_b, mode)
-        self:plan(t, a.tx, a.ty, a.tband, a.tlift, ex, ey, dest_b, false)
-        if self.path_ok then
-          const final_band = self.path_target_band
-          if ex ~= a.tx or ey ~= a.ty or final_band ~= a.tband then
-            const n = #self.path
-            local fx, fy = a.tx, a.ty
-            for k = n - 3, 1, -2 do
-              if self.path[k] ~= ex or self.path[k + 1] ~= ey then
-                fx, fy = self.path[k], self.path[k + 1]
-                break
-              end
-            end
-            self:request_move(t, ex, ey, fx, fy, self.path_distance, t.is_teleport, final_band)
-          end
-        else
-          blocked = blocked + 1
-        end
-      end
-    end
-  end
-  self:clear_path()
-  if blocked > 0 then self:notify("warn", self:text("NoPath")) end
+  const id = self:token_at(cx, cy)
+  const t? = self:token(id)
+  if t ~= nil and self:may_move(t) then bridge.open_token_hud(id) else bridge.open_token_hud("") end
 end
 
 -- Lazily invalidates the flat `cols * rows` seen/remembered cache whenever sight, lights, fog
@@ -906,6 +881,7 @@ end
 -- Hover: the cell, the token, the door, and any pill under the pointer (only what the user sees).
 local function View:hover(mx: float, my: float, inside: boolean)
   self.hover_token = ""
+  self.hover_switch = ""
   self.hover_door = ""
   self.hover_tally = ""
   self.hover_template = ""
@@ -913,7 +889,16 @@ local function View:hover(mx: float, my: float, inside: boolean)
   if not inside or not self.pointer_inside then return end
   const tool = self.snap.tool
   const tpl_tool = is_template_tool(tool)
-  if tool ~= "ruler" and self.mode ~= renderer.MODE_BLANK then
+  if self.mode == renderer.MODE_BLANK then
+    if tool == "select" then self.hover_token = self:token_at(mx, my) end
+    return
+  end
+  if self.alt_down and tool == "select" then
+    if self.snap.is_gm then self.hover_switch = self:switch_at(mx, my) end
+    self.hover_door = self:door_at(mx, my)
+    if self.hover_switch ~= "" or self.hover_door ~= "" then return end
+  end
+  if tool ~= "ruler" then
     const tpl_pill = pill_at(self.template_pills, mx, my)
     if tpl_pill ~= "" then
       self.hover_template = tpl_pill
@@ -939,8 +924,6 @@ local function View:hover(mx: float, my: float, inside: boolean)
   -- With the ruler or template tools, only the cell (plus template delete pill above).
   if tool == "ruler" or tpl_tool then return end
   self.hover_token = self:token_at(mx, my)
-  if self.hover_token ~= "" or self.mode == renderer.MODE_BLANK then return end
-  self.hover_door = self:door_at(mx, my)
 end
 
 -- Shift or Ctrl with the wheel turns the controlled tokens (15 degrees; 45 with Shift), as on
@@ -957,6 +940,11 @@ local function View:rotate(ui: cui.Context, wheel: float): boolean
       local r = t.rotation + (wheel > 0.0 and -step or step)
       r = math.floor(r / step + 0.5) * step
       r = r - math.floor(r / 360.0) * 360.0
+      const a? = self.actors[t.id]
+      if a ~= nil and a.moving and (self.snap.is_gm or not self.snap.paused) then
+        const dx, dy = direction_of(r)
+        a.walk_turned, a.last_rotation, a.facing = true, r, pawn.facing_of(dx, dy)
+      end
       bridge.move_token(t.id, t.x, t.y, r, 0.0, false, "", "")
     end
   end
@@ -1015,6 +1003,14 @@ local function View:update_template_preview(mx: float, my: float, shift: boolean
   self.tpl_label = self:format_template_label(kind, dist, width)
 end
 
+-- Capture from the same ordered hit test used by the cursor. Never reinterpret an
+-- expired Alt action as a normal press on a Token behind it.
+local function View:capture_press(mx: float, my: float)
+  self.press_x, self.press_y = mx, my
+  self.press_switch, self.press_door = self.hover_switch, self.hover_door
+  self.press_template, self.press_tally, self.press_token = self.hover_template, self.hover_tally, self.hover_token
+end
+
 -- One frame of pointer input. `r` is the canvas; coordinates are points from its corner.
 local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, dt: float)
   const snap = self.snap
@@ -1024,26 +1020,55 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
   const left = r.pressed
   const right = ui:mouse_down(cui.MOUSE_RIGHT)
   const middle = ui:mouse_down(cui.MOUSE_MIDDLE)
+  -- The page may receive an Alt transition while the canvas has no keyboard focus.
+  -- Always prefer CUI's release-time modifiers for actual clicks.
+  self.alt_down = ui:key_mods() & cui.MOD_ALT ~= 0
+  if self.gesture == IDLE and not left and not r.clicked and not right and not ui:mouse_clicked(cui.MOUSE_RIGHT) then
+    self.alt_down = self.alt_hover
+  end
+  if inside and (mx ~= self.last_x or my ~= self.last_y) then self.pointer_dirty = true end
+  const right_pressed = ui:mouse_clicked(cui.MOUSE_RIGHT)
   -- A held pan shows no hints and has no click target. Clear old hovers but skip
   -- picking until release, when the final pointer position matters again.
   self:hover(mx, my, r.hovered and not (self.gesture == PANNING and (right or middle)))
 
   -- Cancel (from JS priority Escape or focused Escape) runs BEFORE any pointer release or commit,
   -- and ignores an already-held left button through its release so it cannot restart a gesture.
-  local cancelled = false
-  if self.cancel_pending or ui:key_pressed(cui.KEY_ESCAPE) then
-    self.cancel_pending = false
-    self.clipboard_cmd = ""
-    bridge.open_token_hud("")
-    self:clear_path()
-    self:clear_template_preview()
-    self:clear_cut()
-    if self.button == 1 and self.gesture ~= IDLE and self.gesture ~= PANNING then
-      self.gesture = IDLE
-      self.button = 0
+  const reason = self.cancel_pending
+  self.cancel_pending = ""
+  const chord = (reason == "secondary" or right_pressed) and self.button == 1
+    and (self.gesture == DRAGGING_TOKEN or (self.gesture == PRESSED and self.press_token ~= ""))
+  const cancelled = chord or reason == "escape" or reason == "walk"
+  if cancelled then
+    self.ignore_left, self.ignore_right = left, right or chord
+    self.point_latched = false
+    self.gesture, self.button = IDLE, 0
+    self.pan_vx, self.pan_vy = 0.0, 0.0
+    self.presence_immediate = true
+    if reason ~= "walk" then
+      self:clear_path()
+      self:clear_template_preview()
+      if not chord then
+        self.clipboard_cmd, self.point_down = "", false
+        self:clear_cut()
+        self:clear_presence()
+      end
     end
-    if left then self.ignore_left = true end
-    cancelled = true
+  end
+
+  -- Pointing owns an entire left press, even if the key is released first.
+  if self.point_latched then
+    if not left then self.point_latched = false end
+    self.last_x, self.last_y = mx, my
+    return
+  end
+  if not cancelled and not self.ignore_left and self.gesture == IDLE and self.point_down
+     and (left or r.clicked) and inside then
+    self.point_latched = left
+    if snap.can_ping and self.mode ~= renderer.MODE_BLANK then self:point_click(mx, my) end
+    self.presence_immediate = true
+    self.last_x, self.last_y = mx, my
+    return
   end
 
   -- Wheel: turn the controlled tokens (with Shift or Ctrl), else zoom toward the pointer.
@@ -1057,11 +1082,13 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
   -- alone); a right click without a drag acts.
   const other = right or middle
   -- Pressed this frame (also when released again within it).
-  const right_pressed = ui:mouse_clicked(cui.MOUSE_RIGHT)
   const other_pressed = right_pressed or ui:mouse_clicked(cui.MOUSE_MIDDLE)
-  if other_pressed and r.hovered and self.gesture == IDLE then
+  if self.ignore_right then
+    if not other then self.ignore_right = false end
+  elseif not cancelled and other_pressed and r.hovered and self.gesture == IDLE then
     self.gesture = PRESSED
     self.button = right_pressed and 2 or 3
+    self.press_door = self.hover_door
     self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
     self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
   elseif self.button ~= 1 and self.gesture ~= IDLE then
@@ -1072,7 +1099,7 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
       end
     else
       if self.gesture == PRESSED and self.button == 2 then
-        self:right_click(mx, my)
+        if not self.point_down then self:right_click(mx, my) end
       elseif self.gesture == PANNING then
         self:decay_pan_release()
       end
@@ -1082,33 +1109,21 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
   end
 
   -- Left button (skipped while ignoring a cancelled press through release, or on a cancel frame).
-  const tpl_tool = is_template_tool(snap.tool)
   if self.ignore_left then
     if not left then self.ignore_left = false end
   elseif not cancelled then
     if r.clicked and not left and self.gesture == IDLE then
       -- Pressed and released within one frame.
-      self.press_x, self.press_y = mx, my
-      self.press_template = (snap.tool == "ruler" or self.mode == renderer.MODE_BLANK) and ""
-        or pill_at(self.template_pills, mx, my)
-      self.press_tally = (snap.tool == "ruler" or tpl_tool or self.press_template ~= "") and ""
-        or pill_at(self.tally_pills, mx, my)
-      self.press_token = (snap.tool == "ruler" or tpl_tool or self.press_template ~= "" or self.press_tally ~= "") and ""
-        or self:token_at(mx, my)
+      self:capture_press(mx, my)
       self:click(ui)
     elseif left and self.gesture == IDLE and r.hovered then
       self.gesture = PRESSED
       self.button = 1
-      self.press_x, self.press_y, self.last_x, self.last_y = mx, my, mx, my
+      self:capture_press(mx, my)
+      self.last_x, self.last_y = mx, my
       const _, _, pb, pl, ph = self:pick_at(mx, my)
       self.press_band = (ph and pb >= 1) and pb or 1
       self.press_lift = ph and pl or 0.0
-      self.press_template = (snap.tool == "ruler" or self.mode == renderer.MODE_BLANK) and ""
-        or pill_at(self.template_pills, mx, my)
-      self.press_tally = (snap.tool == "ruler" or tpl_tool or self.press_template ~= "") and ""
-        or pill_at(self.tally_pills, mx, my)
-      self.press_token = (snap.tool == "ruler" or tpl_tool or self.press_template ~= "" or self.press_tally ~= "") and ""
-        or self:token_at(mx, my)
       self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
       if snap.tool == "ruler" then self:clear_path() end
     elseif self.button == 1 and self.gesture ~= IDLE then
@@ -1195,6 +1210,10 @@ end
 local function View:left_drag(ui: cui.Context, mx: float, my: float)
   const snap = self.snap
   if self.gesture == PRESSED and math.abs(mx - self.press_x) + math.abs(my - self.press_y) > CLICK_SLOP then
+    if self.press_switch ~= "" or self.press_door ~= "" then
+      self.gesture, self.button, self.ignore_left = IDLE, 0, true
+      return
+    end
     bridge.open_token_hud("")
     const t? = self:token(self.press_token)
     if snap.tool == "ruler" then
@@ -1293,9 +1312,12 @@ local function View:left_release(ui: cui.Context, mx: float, my: float)
         local dist = 0.0
         if not ctrl and (px ~= a.tx or py ~= a.ty or final_band ~= a.tband) then dist = self.path_distance end
         self:request_move(t, px, py, fx, fy, dist, is_tp, final_band)
+      elseif not self.path_ok then
+        self:notify("warn", self:text("NoPath"))
       end
     end
     self:clear_path()
+    self.presence_immediate = true
   end
   self.gesture = IDLE
   self.button = 0

@@ -43,6 +43,7 @@ local keys = import "isomap.keys"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 local pawn = import "isomap.pawn"
+local pose = import "isomap.pose"
 local image = import "image"
 local renderer = import "isomap.renderer"
 local sheets = import "isomap.sheet"
@@ -85,8 +86,18 @@ local const MEASURING: integer = 4
 local const GESTURE_TEMPLATE: integer = 5
 local const SELECTING: integer = 6
 
--- A token as it is drawn: where it is on its way to where Foundry says it is. Only the drawing
--- walks; what the token sees and reveals is where Foundry has it (`tx`, `ty`).
+-- Only the drawing interpolates. A reversible leg sees from its preceding committed location.
+local record WalkLeg
+  const id: string
+  const x: float
+  const y: float
+  const band: integer
+  const rotation: float
+  -- Length in XY scalars of the unfinished prefix before this leg.
+  const boundary: integer
+  const combat_id: string
+end
+
 local record Actor
   const id: string
   x: float
@@ -111,6 +122,7 @@ local record Actor
   seg_slift: float
   seg_prog: float
   moving: boolean
+  leg: WalkLeg?
   facing: integer
   -- Once explicitly turned, keep that pose through the rest of this walk.
   walk_turned: boolean
@@ -276,7 +288,23 @@ local record View
   const movement: keys.Movement
   rotate_steps: integer
   -- Set by `event("cancel", ...)` from JS priority Escape; processed before pointer release.
-  cancel_pending: boolean
+  cancel_pending: string
+  ignore_right: boolean
+  walk_dirty: boolean
+  last_walks: string
+  const presence: Presence
+  point_down: boolean
+  point_latched: boolean
+  pointer_dirty: boolean
+  presence_immediate: boolean
+  alt_down: boolean
+  alt_hover: boolean
+  hover_switch: string
+  press_switch: string
+  press_door: string
+  tracker_hover: string
+  tracker_center: string
+  tracker_pulse: string
   -- After canceling a held left-button gesture, ignore the old press until left is released.
   ignore_left: boolean
   clipboard_cmd: string

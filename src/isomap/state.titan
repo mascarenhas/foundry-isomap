@@ -43,6 +43,14 @@ record Template
   const surface: string
 end
 
+--- The preceding committed corner, for matching chained walks across coalesced snapshots.
+record MoveOrigin
+  const x: float
+  const y: float
+  const surface: string
+  const rotation: float
+end
+
 --- A Token of the viewed Level (`TokenDocument`).
 record Token
   const id: string
@@ -84,6 +92,15 @@ record Token
   const move_x: float
   const move_y: float
   const move_teleport: boolean
+  const move_kind: string
+  const move_self: boolean
+  const move_from: MoveOrigin?
+  const cancel_pending: boolean
+  const cancel_of: string
+  const rest_of: string
+  const in_started_combat: boolean
+  const combat_hidden: boolean
+  const combat_defeated: boolean
   --- The user may control and move it.
   const owner: boolean
   const controlled: boolean
@@ -120,6 +137,11 @@ record Snapshot
   --- `Level.elevation.base`, in Scene grid distance units (0 when unset).
   const level_base: float
   const is_gm: boolean
+  const combat_id: string
+  const show_cursor: boolean
+  const show_ruler: boolean
+  const can_ping: boolean
+  const reduce_motion: boolean
   --- Whether the Foundry game is paused (`game.paused`).
   const paused: boolean
   --- Token id of the open authorized Token HUD, or "" when closed.
@@ -173,6 +195,7 @@ function empty(): Snapshot
   return Snapshot { scene = "", level_id = "", level_base = 0.0, is_gm = false, paused = false, hud_token_id = "",
                     token_vision = true, darkness = 0.0, global_light = false, gm_global_light = false,
                     perf_metrics = false,
+                    combat_id = "", show_cursor = false, show_ruler = false, can_ping = false, reduce_motion = false,
                     grid_size = 100.0, grid_distance = 5.0, grid_units = "ft", diagonals = true, diagonal_rule = 0,
                     default_action = "walk",
                     origin_x = 0.0, origin_y = 0.0, tool = "select", unconstrained = false, fog = false,
@@ -325,6 +348,15 @@ local function token_of(t: {string: value}, unit: float, darkness: float, v2: bo
     dim = radius(number_or(light["dim"], 0.0), unit, half)
   end
   const animation = text_or(light["animation"], "")
+  local from: MoveOrigin? = nil
+  if t["moveFrom"] ~= nil then
+    const o = jsonutil.object_or_empty(t["moveFrom"])
+    const ox, oy = number_or(o["x"], math.huge), number_or(o["y"], math.huge)
+    if geom.is_finite(ox) and geom.is_finite(oy) then
+      from = MoveOrigin { x = ox, y = oy, surface = band_name(o["surface"], v2),
+                          rotation = number_or(o["rotation"], 0.0) }
+    end
+  end
   return Token {
     id = text_or(t["id"], ""), name = text_or(t["name"], ""), x = x, y = y,
     width = width, height = height, elevation = number_or(t["elevation"], 0.0),
@@ -337,12 +369,16 @@ local function token_of(t: {string: value}, unit: float, darkness: float, v2: bo
     is_teleport = flag_or(t["isTeleport"], false), move_id = text_or(t["moveId"], ""),
     move_x = number_or(t["moveX"], x), move_y = number_or(t["moveY"], y),
     move_teleport = flag_or(t["moveTeleport"], false), owner = flag_or(t["owner"], false),
+    move_kind = text_or(t["moveKind"], ""), move_self = t["moveSelf"] == true, move_from = from,
+    cancel_pending = t["cancelPending"] == true, cancel_of = text_or(t["cancelOf"], ""),
+    rest_of = text_or(t["restOf"], ""), in_started_combat = t["inStartedCombat"] == true,
+    combat_hidden = t["combatHidden"] == true, combat_defeated = t["combatDefeated"] == true,
     controlled = flag_or(t["controlled"], false), located = flag_or(t["located"], true),
     sees = flag_or(sight["sees"], false), sight_radius = range < 0.0 and -1.0 or radius(range, unit, half),
     sight_angle = number_or(sight["angle"], 360.0), vision_mode = text_or(sight["visionMode"], "basic"),
     attenuation = number_or(sight["attenuation"], 0.1),
     light_bright = bright, light_dim = dim, light_radius = math.max(bright, dim),
-    light_angle = number_or(light["angle"], 360.0),
+    light_angle = number_or(t["lightAngle"], number_or(light["angle"], 360.0)),
     light_attenuation = number_or(light["attenuation"], 0.5),
     light_alpha = number_or(light["alpha"], 0.5),
     light_luminosity = number_or(light["luminosity"], 0.5),
@@ -381,6 +417,9 @@ function parse(source: string): Snapshot
   const is_gm = flag_or(doc["isGM"], false)
   return Snapshot { scene = text_or(doc["scene"], ""), level_id = text_or(doc["levelId"], ""),
                     level_base = number_or(doc["levelBase"], 0.0), is_gm = is_gm,
+                    combat_id = text_or(doc["combatId"], ""), show_cursor = doc["showCursor"] == true,
+                    show_ruler = doc["showRuler"] == true, can_ping = doc["canPing"] == true,
+                    reduce_motion = doc["reduceMotion"] == true,
                     paused = flag_or(doc["paused"], false), hud_token_id = text_or(doc["hudTokenId"], ""),
                     token_vision = flag_or(doc["tokenVision"], true), darkness = darkness,
                     global_light = global["enabled"] == true and active_at(global, darkness),

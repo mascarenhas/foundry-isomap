@@ -34,7 +34,10 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
     memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_loaded = false, still = still,
     start_view = start_view, scene = nil, snap = state.empty(), tokens_by_id = {}, stale = true, needs_redraw = false,
-    movement = keys.Movement(), rotate_steps = 0, cancel_pending = false,
+    movement = keys.Movement(), rotate_steps = 0, cancel_pending = "", ignore_right = false,
+    walk_dirty = false, last_walks = "", presence = new_presence(), point_down = false, point_latched = false,
+    pointer_dirty = false, presence_immediate = false, alt_down = false, alt_hover = false, hover_switch = "", press_switch = "",
+    press_door = "", tracker_hover = "", tracker_center = "", tracker_pulse = "",
     ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
     surface_dirty = true, surface_mode = -1, surface_revision = -1, pending_pull = nil,
     last_surface_json = "", last_hud_key = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0,
@@ -124,6 +127,16 @@ local function View:on_event(name: string, payload: string): boolean
     end
   elseif name == "pointer" then
     self.pointer_inside = payload == "enter"
+    self.pointer_dirty, self.presence_immediate = true, true
+  elseif name == "alt" then
+    self.alt_hover = payload == "down"
+  elseif name == "presence" then
+    self:receive_presence(payload)
+  elseif name == "pointKey" then
+    self.point_down = payload == "down"
+    self.pointer_dirty, self.presence_immediate = true, true
+  elseif name == "tracker" then
+    self:tracker_event(payload)
   elseif name == "view" then
     -- Back to the whole map.
     self.pending_pull = nil
@@ -140,7 +153,8 @@ local function View:on_event(name: string, payload: string): boolean
     self.rotate_steps = self.rotate_steps + delta
     self.needs_redraw = true
   elseif name == "cancel" then
-    self.cancel_pending = true
+    self.cancel_pending = payload
+    if payload == "walk" then self.stale = true end
   elseif name == "clipboard" then
     if payload == "cut" or payload == "paste" then self.clipboard_cmd = payload end
   elseif name == "surface" then
@@ -256,8 +270,9 @@ local function View:band_allowed_in_view(band: integer): boolean
     if t.controlled and t.located and t.sees then
       const a? = self.actors[t.id]
       if a ~= nil then
-        if a.tband == band then return true end
-        const links = m:same_cell_link_bands(a.tx, a.ty, a.tband, t.width, t.height, self:move_mode(t, false))
+        const x, y, b = eye_origin(a)
+        if b == band then return true end
+        const links = m:same_cell_link_bands(x, y, b, t.width, t.height, self:move_mode(t, false))
         for k = 1, #links do
           if links[k] == band then return true end
         end
@@ -316,7 +331,6 @@ local function View:refresh()
     if snap.perf_metrics then self.perf = new_perf_window() else self.perf = nil end
   end
   self.snap = snap
-  self.token_lights = self:token_lights_of()
   const next_q = lighting.quality(snap.quality)
   if next_q.index ~= self.quality.index then
     self.quality = next_q
@@ -406,12 +420,15 @@ local function View:refresh()
         self.needs_redraw = true
       end
       -- Committed Foundry teleport correlation (never inferred from animate:false or selected mode).
-      const committed_tp = t.move_teleport and t.move_id ~= "" and t.move_id ~= a.last_move_id
+      const accepted = t.move_id ~= "" and t.move_id ~= a.last_move_id
         and math.abs(t.move_x - t.x) < 1.0e-3 and math.abs(t.move_y - t.y) < 1.0e-3
-      if t.move_id ~= "" then a.last_move_id = t.move_id end
+      if accepted then a.last_move_id = t.move_id end
 
-      if a.tx ~= gx or a.ty ~= gy or a.tband ~= dest_band then
-        if committed_tp then
+      if accepted and t.move_kind == "cancel" then
+        self:undo_walk(a, t, gx, gy, dest_band, dest_lift)
+      elseif a.tx ~= gx or a.ty ~= gy or a.tband ~= dest_band then
+        if accepted and t.move_teleport then
+          a.leg = nil
           const dur = self:teleport_duration(t)
           if a.tp_phase == 1 then
             -- Already departing: retarget destination cleanly without restarting vanish.
@@ -443,7 +460,12 @@ local function View:refresh()
             a.tp_phase = 0
             a.tp_time = 0.0
           end
-          self:walk(a, t, gx, gy, dest_band, dest_lift)
+          if accepted and (t.move_kind == "walk" or t.move_kind == "transfer") then
+            self:start_leg(a, t, gx, gy, dest_band, dest_lift)
+          else
+            a.leg = nil
+            self:walk(a, t, gx, gy, dest_band, dest_lift)
+          end
           a.last_rotation = t.pose
         end
       else
@@ -453,7 +475,10 @@ local function View:refresh()
           self.needs_redraw = true
         end
         if math.abs(t.pose - a.last_rotation) > 1.0e-3 then
-          a.facing, a.last_rotation, a.walk_turned = pawn.facing_of(dx, dy), t.pose, a.moving
+          a.last_rotation = t.pose
+          if not a.moving or t.rest_of == "" or t.rest_of ~= a.last_move_id then
+            a.facing, a.walk_turned = pawn.facing_of(dx, dy), a.moving
+          end
         end
       end
     else
@@ -469,7 +494,7 @@ local function View:refresh()
         id = t.id, x = gx, y = gy, tx = gx, ty = gy, band = init_band, tband = init_band,
         lift = init_lift, tlift = init_lift, route = {}, route_bands = {}, route_lifts = {}, route_at = 1,
         seg_sx = gx, seg_sy = gy, seg_sband = init_band, seg_slift = init_lift, seg_prog = 0.0,
-        moving = false, facing = pawn.facing_of(dx, dy), walk_turned = false, last_rotation = t.pose, walked = 0.0,
+        moving = false, leg = nil, facing = pawn.facing_of(dx, dy), walk_turned = false, last_rotation = t.pose, walked = 0.0,
         move_anim = "run", last_move_id = t.move_id, tp_phase = 0, tp_time = 0.0,
         tp_dur = TELEPORT_FALLBACK_DUR, tp_from_band = init_band, tp_from_lift = init_lift,
         dead_was = t.dead, dead_t = t.dead and bloodsplat.DURATION or 0.0, dead_settled = t.dead,
@@ -488,7 +513,8 @@ local function View:refresh()
   for id, _ in iteration.pairs(self.actors) do
     if present[id] == nil then self.actors[id] = nil end
   end
-  self.eye_sources = self:viewers_of()
+  self:rebuild_sources()
+  self.walk_dirty = true
   -- Invalidate the entire cut-for-teleport buffer if any member disappeared, lost move permission,
   -- or changed footprint size (never leave a partial formation behind).
   if #self.cut_tokens > 0 then
@@ -1023,6 +1049,7 @@ end
 -- Returns whether any finite animation is still in progress.
 local function View:animate(dt: float): boolean
   local active = false
+  local arrived = false
   for _, a in iteration.pairs(self.actors) do
     if a.dead_was and not a.dead_settled then
       a.dead_t = a.dead_t + dt
@@ -1049,7 +1076,7 @@ local function View:animate(dt: float): boolean
       else
         active = true
       end
-    elseif a.moving then
+    elseif a.moving and not self:walk_frozen(a) then
       local budget = WALK_SPEED * dt
       -- Far behind (a long route): catch up.
       const left = (#a.route - a.route_at + 1) // 2
@@ -1103,15 +1130,21 @@ local function View:animate(dt: float): boolean
       end
       a.walked = a.walked + dt
       if a.route_at > #a.route - 1 then
-        -- Keep the last step's facing or the explicit turn made while walking.
         a.moving = false
         a.x, a.y, a.band, a.lift = a.tx, a.ty, a.tband, a.tlift
         a.walked = 0.0
+        self.surface_dirty = true
+        if a.leg ~= nil then
+          const dx, dy = direction_of(a.last_rotation)
+          a.facing = pawn.facing_of(dx, dy)
+          arrived, self.walk_dirty, self.needs_redraw = true, true, true
+        end
       else
         active = true
       end
     end
   end
+  if arrived then self:rebuild_sources() end
   return active
 end
 
@@ -1155,7 +1188,7 @@ local function View:traverse_selection(band_name: string)
     const t = tokens[i]
     if t.controlled and self:may_move(t) then
       const a? = self.actors[t.id]
-      if a ~= nil and a.tband ~= dest_band then
+      if a ~= nil and not a.moving and a.tband ~= dest_band then
         const mode = self:move_mode(t, false)
         const links = m:same_cell_link_bands(a.tx, a.ty, a.tband, t.width, t.height, mode)
         local allowed = false
@@ -1204,7 +1237,7 @@ local function View:sync_surface_choices()
     const t = tokens[i]
     if t.controlled and self:may_move(t) and (self.mode ~= renderer.MODE_SIGHT or t.located) then
       const a? = self.actors[t.id]
-      if a ~= nil then
+      if a ~= nil and not a.moving then
         const links = m:same_cell_link_bands(a.tx, a.ty, a.tband, t.width, t.height, self:move_mode(t, false))
         for k = 1, #links do trav_set[links[k]] = true end
       end
@@ -1238,11 +1271,12 @@ local function View:sync_hud_anchor()
   local visible = false
   local cx, cy = 0.0, 0.0
   const sc? = self.scene
-  if sc ~= nil and self.mode ~= renderer.MODE_BLANK then
+  const t? = self:token(hud_id)
+  if sc ~= nil and t ~= nil and (self.mode ~= renderer.MODE_BLANK or (t.owner and not t.hidden)) then
     for k = 1, #self.figure_ids do
       if self.figure_ids[k] == hud_id then
         const fg = self.figures[k]
-        visible = fg.alpha > 0.0 and not self:figure_covered(sc, fg)
+        visible = fg.alpha > 0.0 and (self.mode == renderer.MODE_BLANK or not self:figure_covered(sc, fg))
         if visible then
           const px, py = self.map:iso(fg.x, fg.y)
           cx, cy = self:canvas_point(px, py - fg.lift - 36.0)
@@ -1345,6 +1379,10 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: 
     self.needs_redraw = true
   end
   if self:render_frame(r.w, r.h, dt) then animating = true end
+  self:sync_walks()
+  self:apply_tracker(wheel)
+  self:update_presence(self.last_x, self.last_y, self.pointer_inside and r.hovered, self.presence_immediate)
+  self.pointer_dirty, self.presence_immediate = false, false
   self:flush_sheet_notices()
   self:prepare_icons(ui)
   self:sync_surface_choices()
@@ -1368,6 +1406,8 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: 
         wakeup = self.ambient_wakeup
       end
     end
+    const peer_wake = self:presence_wakeup()
+    if peer_wake > 0.0 and (wakeup <= 0.0 or peer_wake < wakeup) then wakeup = peer_wake end
     if wakeup > 0.0 then ui:request_wakeup(wakeup) end
   end
   if perf ~= nil then self:record_perf(perf, frame_ns) end

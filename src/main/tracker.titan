@@ -1,0 +1,48 @@
+--- The native tracker knows which row was addressed; only the composed isometric view
+-- knows whether its figure is visible at the current point in its animation.
+local function View:tracker_event(payload: string)
+  const doc = json.decode(payload)
+  if doc == nil or not (doc is {string: value}) then return end
+  const data = doc as {string: value}
+  const id = jsonutil.text_or(data["id"], "")
+  const action = data["action"]
+  if action == "hover" then self.tracker_hover = id
+  elseif action == "out" and (id == "" or id == self.tracker_hover) then self.tracker_hover = ""
+  elseif action == "center" and self.gesture == IDLE and self.zoom == self.zoom_target then self.tracker_center = id
+  elseif action == "ping" then self.tracker_pulse = id end
+catch
+  if error is json.Error then return end
+  raise
+end
+
+local function View:tracker_figure(id: string): renderer.Figure?
+  const sc? = self.scene
+  if id == "" or sc == nil or self.mode == renderer.MODE_BLANK then return nil end
+  const t? = self:token(id)
+  if t == nil or not t.located or (not self.snap.is_gm and (t.hidden or t.disposition == -2)) then return nil end
+  for i = 1, #self.figure_ids do
+    if self.figure_ids[i] == id then
+      const fg = self.figures[i]
+      if fg.alpha <= 0.0 or self:figure_covered(sc, fg) then return nil end
+      return fg
+    end
+  end
+  return nil
+end
+
+local function View:apply_tracker(wheel: float)
+  if self.tracker_pulse ~= "" then
+    const id = self.tracker_pulse
+    self.tracker_pulse = ""
+    if self.snap.can_ping and self:tracker_figure(id) ~= nil then self:tracker_ping(id) end
+  end
+  if self.tracker_center == "" then return end
+  const fg? = self:tracker_figure(self.tracker_center)
+  self.tracker_center = ""
+  if fg == nil or self.gesture ~= IDLE or wheel ~= 0.0 or self.zoom ~= self.zoom_target then return end
+  const x, y = self.map:iso(fg.x, fg.y)
+  self.cam_x, self.cam_y = x, y - fg.lift
+  self.pan_vx, self.pan_vy = 0.0, 0.0
+  self:clamp_camera()
+  self.needs_redraw = true
+end

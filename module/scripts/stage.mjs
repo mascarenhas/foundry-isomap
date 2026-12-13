@@ -100,6 +100,9 @@ export class Stage {
   #retirement;
   #draining;
   #leaving = false;
+  #pointCode;
+  #movingKeys = new Set();
+  #blockedKeys = new Set();
 
   #onPageExit(event) {
     if (this.#leaving) return;
@@ -278,19 +281,58 @@ export class Stage {
     element.addEventListener("dragover", event => event.preventDefault(), { signal });
     // Escape is a synchronous Foundry keybinding and may arrive before the next CUI frame.
     // CUI owns modifier ordering, including pointerup followed immediately by keyup.
-    const resetInput = () => {
-      releaseKeys(this);
-      this.leftDown = false;
+    let pointer, alt = false;
+    const setAlt = down => {
+      if (alt !== down) this.bridge?.send("alt", down ? "down" : "up");
+      alt = down;
     };
-    element.addEventListener("pointerdown", event => {
-      if (event.button === 0) this.leftDown = true;
+    window.addEventListener("keydown", event => setAlt(event.altKey), { signal, capture: true });
+    const resetInput = () => {
+      setAlt(false);
+      releaseKeys(this);
+      this.#movingKeys.clear();
+      this.#blockedKeys.clear();
+      this.#endPoint("reset");
+      this.leftDown = false;
+      pointer = undefined;
+    };
+    const canvasEl = element.querySelector("canvas");
+    // Chromium reports a second button changing as pointermove, then only one
+    // pointerup for whichever button was released last. Ignore synthetic PIXI moves.
+    const buttons = event => {
+      if (!event.isTrusted) return;
+      if (event.type === "pointerdown" && event.target === canvasEl && event.button === 0) pointer = event.pointerId;
+      if (event.pointerId !== pointer) return;
+      this.leftDown = !!(event.buttons & 1);
+      if (!event.buttons) pointer = undefined;
+    };
+    for (const name of ["pointerdown", "pointermove", "pointerup"]) {
+      window.addEventListener(name, buttons, { signal, capture: true });
+    }
+    window.addEventListener("mousedown", event => {
+      if (event.isTrusted && this.leftDown && event.button === 2 && (event.buttons & 1)) {
+        event.preventDefault();
+        this.bridge?.cancel("secondary");
+      }
     }, { signal, capture: true });
-    window.addEventListener("pointerup", event => {
-      if (event.button === 0) this.leftDown = false;
+    window.addEventListener("keyup", event => {
+      setAlt(event.altKey);
+      if (event.code === this.#pointCode) this.#endPoint("up");
+      this.#movingKeys.delete(event.code);
+      this.#blockedKeys.delete(event.code);
     }, { signal, capture: true });
+    document.addEventListener("focusin", event => {
+      if (event.target !== canvasEl && !element.contains(event.target)) this.#endPoint("reset");
+    }, { signal });
     window.addEventListener("pointercancel", resetInput, { signal, capture: true });
-    window.addEventListener("blur", resetInput, { signal });
-    document.addEventListener("visibilitychange", resetInput, { signal });
+    const suspend = () => {
+      resetInput();
+      this.bridge?.presence.suspend();
+    };
+    const resume = () => this.bridge?.presence.resume();
+    window.addEventListener("blur", suspend, { signal });
+    window.addEventListener("focus", resume, { signal });
+    document.addEventListener("visibilitychange", () => document.hidden ? suspend() : resume(), { signal });
     element.addEventListener("drop", event => this.onDrop(event), { signal });
 
     try {
@@ -335,6 +377,8 @@ export class Stage {
       onHudAnchor: (id, x, y, visible) => this.hud?.setAnchor(id, x, y, visible),
       onSurfaceChoices: json => this.onSurfaceChoices(json),
       onSceneGeometryChange: () => this.clearPendingDrops(),
+      isCurrent: () => current === this && this.isSourceCurrent() && canvas.ready && canvas.scene === this.scene
+        && (canvas.level?.id ?? null) === this.bridge?.levelId && game.user?.id === this.bridge?.userId,
     });
     const level = this.bridge.level;
     const bundleSrc = level ? level.background?.src : this.scene.background?.src;
@@ -431,6 +475,7 @@ export class Stage {
 
   async #retire() {
     this.#input.abort();
+    this.bridge?.retire();
     this.syncPerfMetrics();
     if (!this.#leaving) releaseKeys(this);
     for (const [name, id] of this.stageHooks) Hooks.off(name, id);
@@ -562,6 +607,7 @@ export class Stage {
       this.hud?.syncGmLight();
       this.syncPerfMetrics();
       if (payload.state === "ready") {
+        this.bridge?.ready();
         this.message(null);
         if (this.hud) this.bridge?.templateConfig(this.hud.templateConfig);
       } else if (payload.state === "failed") {
@@ -608,26 +654,58 @@ export class Stage {
     return controls?.control?.name === "tokens" ? (controls.tool?.name ?? "select") : "select";
   }
 
-  /**
-   * Handles Escape on an isometric Scene: closes Token HUD or cancels an active drag,
-   * measurement, template tool, or cut buffer without letting Foundry's `core.dismiss` open the
-   * Main Menu or release tokens. Returns false when Foundry's native modals/dismiss should run.
-   */
+  point(context) {
+    if (!this.bridge || this.state.phase.state !== "ready" || context.hasModifier || context.repeat
+        || game.keyboard.hasFocus || ui.menu?.rendered || ui.context?.element || foundry.nue?.Tour?.tourInProgress
+        || document.querySelector("dialog[open]") || !game.user.hasPermission("PING_CANVAS")) return false;
+    // Foundry will not match the corresponding binding on keyup if modifiers
+    // changed while this key was down. The Stage capture listener checks its code.
+    this.#pointCode = context.event.code;
+    this.bridge.send("pointKey", "down");
+    return true;
+  }
+
+  #endPoint(reason) {
+    if (!this.#pointCode) return;
+    this.#pointCode = undefined;
+    this.bridge?.send("pointKey", reason);
+  }
+
+  moveKey(direction, context) {
+    const code = context.event.code;
+    if (!context.up) {
+      if (this.#blockedKeys.has(code)) return;
+      this.#movingKeys.add(code);
+    }
+    this.bridge.send("moveKey", `${context.up ? "up" : "down"}:${direction}`);
+  }
+
+  /** Only held gestures precede a live self walk. Passive clears yield to Foundry windows. */
   dismiss() {
-    if (!this.bridge) return false;
-    if (ui.menu?.rendered || ui.context?.element || foundry.nue?.Tour?.tourInProgress) return false;
+    if (!this.bridge || ui.menu?.rendered || ui.context?.element || foundry.nue?.Tour?.tourInProgress) return false;
+    const stats = this.state.stats;
+    const tool = this.activeTool();
+    const isTemplateTool = tool === "templateCircle" || tool === "templateCone" || tool === "templateLine";
+    if (this.leftDown || stats?.gesture) {
+      this.bridge.cancel("escape");
+      if (isTemplateTool) ui.controls.activate({ control: "tokens", tool: "select" });
+      return true;
+    }
+    const { started, consumed } = this.bridge.movement.cancel();
+    if (started) {
+      for (const code of this.#movingKeys) this.#blockedKeys.add(code);
+      releaseKeys(this);
+      this.bridge.cancel("walk");
+    }
+    if (consumed) return true;
     if (this.hud?.tokenId) {
       this.hud.close();
       return true;
     }
-    const hasOpenWindow = Object.keys(ui.windows ?? {}).length > 0
-      || [...foundry.applications.instances.values()].some(app =>
-        app.rendered && app.hasFrame && !(app instanceof foundry.applications.apps.av.CameraPopout));
-    if (hasOpenWindow) return false;
-    const stats = this.state.stats;
-    const tool = this.activeTool();
-    const isTemplateTool = tool === "templateCircle" || tool === "templateCone" || tool === "templateLine";
-    if (!stats?.canCancel && !this.leftDown && !isTemplateTool) return false;
+    if (Object.keys(ui.windows ?? {}).length > 0 || [...foundry.applications.instances.values()].some(app =>
+      app.rendered && app.hasFrame && !(app instanceof foundry.applications.apps.av.CameraPopout))) return false;
+    if (!stats?.canCancel && !this.#pointCode && !isTemplateTool) return this.bridge.movement.tickets.inGrace(performance.now());
+    this.#endPoint("reset");
     this.bridge.cancel("escape");
     if (isTemplateTool) ui.controls.activate({ control: "tokens", tool: "select" });
     return true;
@@ -774,6 +852,6 @@ export function releaseKeys(stage = current) {
 /** Foundry consumes the event synchronously. Titan owns taps, chords and repeats. */
 export function onMoveKey(direction, context) {
   if (!current?.bridge) return false;
-  current.bridge.send("moveKey", `${context.up ? "up" : "down"}:${direction}`);
+  current.moveKey(direction, context);
   return true;
 }

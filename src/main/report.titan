@@ -31,6 +31,8 @@ local record Report
   const figure_ids: {string}
   hover_token: string
   hover_door: string
+  hover_switch: string
+  pointing: boolean
   hover_tally: string
   hover_template: string
   hover_cell: boolean
@@ -77,6 +79,7 @@ local function new_report(): Report
                   token_lights = -1, gm_global_light = false, viewers = -1, owned = -1, controlled = -1,
                   figure_ids = {}, hover_token = "",
                   hover_door = "", hover_tally = "", hover_template = "", hover_cell = false, button = 0,
+                  hover_switch = "", pointing = false,
                   path_points = -1, path_label = "", path_ok = false, path_teleport = false, tpl_label = "",
                   template_count = -1, cut_count = -1, gesture = -1, map_revision = -1, memory_revision = -1,
                   memory_saved = -1, animating = false, moving = false, teleporting = false, tool = "",
@@ -138,6 +141,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
      and r.light_rebuilds == lr and r.active_lights == al and r.token_lights == tl and r.gm_global_light == ggl
      and r.viewers == self.viewers and r.owned == self.owned_count and r.controlled == self.controlled_count
      and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.hover_tally == self.hover_tally
+     and r.hover_switch == self.hover_switch and r.pointing == (self.point_down or self:has_halo())
      and r.hover_template == self.hover_template and r.hover_cell == (self.hover_x >= 0)
      and r.path_points == #self.path and r.path_label == self.path_label and r.path_ok == self.path_ok
      and r.path_teleport == self.path_teleport and r.tpl_label == self.tpl_label
@@ -157,6 +161,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
     return false
   end
   r.button = self.button
+  r.hover_switch, r.pointing = self.hover_switch, self.point_down or self:has_halo()
   r.mode, r.plane, r.is_gm = self.mode, plane, is_gm
   r.quality, r.target_width, r.target_height, r.map_texels, r.viewer_samples = q, tw, th, mt, vs
   r.light_samples, r.light_rebuilds, r.active_lights, r.token_lights, r.gm_global_light = ls, lr, al, tl, ggl
@@ -367,12 +372,13 @@ local function View:report_state()
   elseif self.gesture == MEASURING or self.gesture == GESTURE_TEMPLATE or self.snap.tool == "ruler"
          or is_template_tool(self.snap.tool) then
     cursor = "crosshair"
-  elseif self.hover_token ~= "" or self.hover_door ~= "" or self.hover_tally ~= "" or self.hover_template ~= "" then
+  elseif self.hover_token ~= "" or self.hover_door ~= "" or self.hover_switch ~= ""
+     or self.hover_tally ~= "" or self.hover_template ~= "" then
     cursor = "pointer"
   end
   const can_cancel = #self.path > 0 or #self.cut_tokens > 0 or self.gesture == DRAGGING_TOKEN
       or self.gesture == MEASURING or self.gesture == GESTURE_TEMPLATE or self.gesture == SELECTING
-      or (self.gesture == PRESSED and self.button == 1)
+      or (self.gesture == PRESSED and self.button == 1) or self.point_down or self:has_halo()
   const fields: {string: value} = {
     ["cursor"] = cursor, ["canCancel"] = can_cancel,
     ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,

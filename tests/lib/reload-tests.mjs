@@ -1,7 +1,7 @@
 // Same-tab navigation regressions for the suspended JSPI drive (mascarenhas/titan#481).
 import assert from "node:assert/strict";
 import { join } from "./browser.mjs";
-import { cellPoint, click, drag, moveTo, sceneFlags, settle, stageState, viewScene, waitStage, waitStats } from "./harness.mjs";
+import { altClick, cellPoint, drag, moveTo, sceneFlags, settle, stageState, viewScene, waitStage, waitStats, withAlt } from "./harness.mjs";
 import { BUNDLE, MODULE_ID } from "./world.mjs";
 
 async function settledLibrary(page, ids) {
@@ -13,9 +13,11 @@ async function settledLibrary(page, ids) {
   // A restored camera puts the same door under the recovery click. Move off it
   // first: a pointer resting at that point did not enter the replacement canvas.
   await moveTo(page, { x: door.x - 95, y: door.y + 80 });
-  await moveTo(page, door);
   try {
-    await waitStats(page, "s => s.hoverDoor === 'library'");
+    await withAlt(page, async () => {
+      await moveTo(page, door);
+      await waitStats(page, "s => s.hoverDoor === 'library'");
+    });
   } catch (error) {
     const info = await page.evaluate(({ x, y }) => {
       const stage = game.modules.get("foundry-isomap").api.stage;
@@ -193,14 +195,14 @@ async function cancelledNavigation(page, ids) {
       if (changes.flags?.["foundry-isomap"]?.doors?.library === "open") globalThis.librarySubmits++;
     });
   });
-  await click(page, await cellPoint(page, 10.5, 10, 30));
+  await altClick(page, await cellPoint(page, 10.5, 10, 30));
   await page.waitForFunction(() => globalThis.librarySubmits > 0);
   await settle(page);
   assert.equal(await page.evaluate(() => globalThis.librarySubmits), 1, "one door intent after Stay");
   await recoverWithKey(page, ids);
   await promptedReload(page, true);
   await settledLibrary(page, ids);
-  await click(page, await cellPoint(page, 10.5, 10, 30));
+  await altClick(page, await cellPoint(page, 10.5, 10, 30));
   await waitStats(page, "s => s.doors.library === 'open'");
   assert.equal((await sceneFlags(page)).doors.library, "open", "real server write after Leave");
   await page.evaluate(id => canvas.scene.unsetFlag(id, "doors"), MODULE_ID);

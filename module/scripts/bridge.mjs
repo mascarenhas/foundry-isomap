@@ -3,7 +3,10 @@
 // documents or goes through their own APIs (Token#control, TokenDocument#move, TokenDocument#update,
 // sheets, BaseGrid#measurePath, FogExploration, CONFIG.queries), and each change reaches the
 // renderer back as an event.
-import { SURFACE_FLAG, dispatchTemplateOp, mapFlags, pausedForUser, requestDoor } from "./map-actions.mjs";
+import { dispatchTemplateOp, mapFlags, requestDoor, requestSwitch, pausedForUser } from "./map-actions.mjs";
+import { Movement, participant, surfaceOf } from "./movement.mjs";
+import { Presence, capabilities } from "./presence.mjs";
+import { watchTracker } from "./tracker.mjs";
 import { MODULE_ID } from "./scene.mjs";
 import { semiGhostOf, spritesheetOf } from "./token-config.mjs";
 
@@ -16,9 +19,8 @@ const MAX_ICON_CACHE = 256;
 
 /** Document hooks after which the snapshot differs (updateToken, deleteToken, moveToken wired separately). */
 const CHANGE_HOOKS = [
-  "controlToken", "createToken", "updateScene", "updateActor", "updateUser",
+  "controlToken", "createToken", "updateScene", "updateUser",
   "activateSceneControls", "renderSceneControls",
-  "createActiveEffect", "deleteActiveEffect", "updateActiveEffect",
   "createRegion", "updateRegion", "deleteRegion", "pauseGame",
 ];
 
@@ -30,10 +32,11 @@ function rgb(color) {
   return color == null || color.valid === false ? null : Number(color);
 }
 
-function surfaceOf(document, levelId) {
-  const surface = document.getFlag(MODULE_ID, SURFACE_FLAG);
-  return (surface?.levelId ?? null) === levelId ? surface?.band ?? "" : "";
-}
+// Foundry prepares synthetic Actor data and dependent Tokens after some document hooks.
+const ACTOR_HOOKS = [
+  "updateActor", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect",
+  "createActorDelta", "updateActorDelta", "deleteActorDelta", "createItem", "updateItem", "deleteItem",
+];
 
 /** Mirrors Foundry V14 `Region#isVisible` (`region.mjs:78-96`), omitting Region-layer-only visibilities. */
 function regionVisible(region) {
@@ -220,6 +223,7 @@ export class Bridge {
    *   onHudAnchor?: (id: string, canvasX: number, canvasY: number, visible: boolean) => void,
    *   onSurfaceChoices?: (json: string) => void,
    *   onSceneGeometryChange?: () => void,
+   *   isCurrent: () => boolean,
    * }} [uiHooks]
    */
   constructor(scene, onPublish, uiHooks = {}) {
@@ -240,9 +244,9 @@ export class Bridge {
     this.lastOwnedTokenId = null;
     /** Loaded bundle schema version (1 or 2), set from `publish("map", ...)` before first snapshot. */
     this.mapVersion = 1;
-    /** Committed Foundry movement correlation per Token id: `{ id, x, y, teleport }`. */
-    this.lastMoves = new Map();
-    this.turns = new Map();
+    this.isCurrent = uiHooks.isCurrent;
+    this.movement = new Movement(this);
+    this.presence = new Presence(this);
     // Pin Scene and Level at construction so async FogExploration flushes and map/template writes
     // always target the exact Level this bridge mounted for.
     this.sceneId = scene.id;
@@ -252,26 +256,37 @@ export class Bridge {
 
     this.hooks = CHANGE_HOOKS.map(name => [name, Hooks.on(name, doc => {
       if (name === "updateScene" && doc?.id === this.sceneId) this.onSceneGeometryChange?.();
+      if (name === "updateUser") this.presence.changed(doc);
       this.changed(name);
     })]);
-    this.hooks.push(["updateToken", Hooks.on("updateToken", (document, changed, options) => {
+    let actorDirty = false;
+    for (const name of ACTOR_HOOKS) this.hooks.push([name, Hooks.on(name, () => {
+      if (actorDirty) return;
+      actorDirty = true;
+      queueMicrotask(() => {
+        actorDirty = false;
+        if (!this.disposed) this.changed("updateActor");
+      });
+    })]);
+    this.hooks.push(["userConnected", Hooks.on("userConnected", (user, connected) => {
+      if (!connected) this.presence.drop(user.id);
+    })]);
+    this.hooks.push(["updateSetting", Hooks.on("updateSetting", setting => {
+      if (setting.key !== "core.permissions") return;
+      this.presence.changed();
+      this.changed("permissions");
+    })]);
+    this.hooks.push(["updateToken", Hooks.on("updateToken", (document, changed, options, userId) => {
       if (document.parent?.id !== this.sceneId) return;
-      const movement = options?._movement?.[document.id];
-      if (movement) {
-        this.recordMove(document, movement, options);
-      } else if (options?.isomapMove === "transfer"
-          || changed?.flags?.[MODULE_ID]?.[SURFACE_FLAG] !== undefined) {
-        // Same-XY vertical support transfers invalidate any stale prior teleport correlation.
-        this.lastMoves.delete(document.id);
-      }
+      this.movement.observe(document, options?._movement?.[document.id], options, userId, changed);
       this.changed("updateToken");
     })]);
-    this.hooks.push(["moveToken", Hooks.on("moveToken", (document, movement, operation) => {
+    this.hooks.push(["moveToken", Hooks.on("moveToken", (document, movement, operation, user) => {
       if (document.parent?.id !== this.sceneId) return;
-      if (this.recordMove(document, movement, operation)) this.changed("moveToken");
+      if (this.movement.observe(document, movement, operation, user.id)) this.changed("moveToken");
     })]);
     this.hooks.push(["deleteToken", Hooks.on("deleteToken", document => {
-      if (document.parent?.id === this.sceneId) this.lastMoves.delete(document.id);
+      if (document.parent?.id === this.sceneId) this.movement.remove(document.id);
       this.changed("deleteToken");
     })]);
     // Foundry prepares vision and lighting sources after document hooks: blindness or disabled
@@ -280,10 +295,13 @@ export class Bridge {
     this.lightingKey = null;
     this.hooks.push(["sightRefresh", Hooks.on("sightRefresh", () => this.checkBlindness())]);
     this.hooks.push(["lightingRefresh", Hooks.on("lightingRefresh", () => this.checkTokenLights())]);
-    // The viewed Combat can change without any Token update. Only the DOM HUD needs refreshing.
+    // Viewing a different tracker affects the HUD; active encounter membership also affects facing.
     for (const name of ["createCombatant", "updateCombatant", "deleteCombatant",
       "createCombat", "updateCombat", "deleteCombat", "renderCombatTracker"]) {
-      this.hooks.push([name, Hooks.on(name, () => this.onHudRefresh?.())]);
+      this.hooks.push([name, Hooks.on(name, () => {
+        this.onHudRefresh?.();
+        if (name !== "renderCombatTracker") this.changed(name);
+      })]);
     }
     // Clear movement tallies automatically on Combat turn/round change or combat end (active GM).
     this.hooks.push(["updateCombat", Hooks.on("updateCombat", (combat, changed) => {
@@ -328,38 +346,26 @@ export class Bridge {
     this.mapVersion = Number(version) >= 2 ? 2 : 1;
   }
 
+  ready() {
+    this.presence.start();
+    this.stopTracker ??= watchTracker(this);
+  }
+
+  retire() {
+    this.stopTracker?.();
+    this.stopTracker = null;
+    this.presence.dispose();
+    this.movement.reset();
+  }
+
   dispose() {
+    this.retire();
     this.disposed = true;
     for (const [name, id] of this.hooks) Hooks.off(name, id);
     this.hooks = [];
     game.socket.off("resetFog", this.onFogReset);
-    this.lastMoves.clear();
     this.listener?.release();
     this.listener = null;
-  }
-
-  /** Records a committed Foundry movement operation for local/remote teleport correlation. */
-  recordMove(document, movement, operation) {
-    if (operation?.isomapMove === "transfer") {
-      this.lastMoves.delete(document.id);
-      return false;
-    }
-    if (!movement?.id || !movement.passed?.waypoints?.length) return false;
-    const prev = this.lastMoves.get(document.id);
-    const { x, y } = document._source;
-    if (prev && prev.id === movement.id && prev.x === x && prev.y === y) return false;
-    let isTeleport = false;
-    if (operation?.isomapMove === "teleport") {
-      isTeleport = true;
-    } else if (operation?.isomapMove === "move") {
-      isTeleport = false;
-    } else if (operation?.animate !== false) {
-      const lastAction = movement.passed.waypoints.at(-1)?.action;
-      const cfg = lastAction ? CONFIG.Token.movement?.actions?.[lastAction] : null;
-      isTeleport = Boolean(cfg?.teleport && cfg?.visualize !== false);
-    }
-    this.lastMoves.set(document.id, { id: movement.id, x, y, teleport: isTeleport });
-    return true;
   }
 
   /** Tells the renderer when a Token's prepared vision turned blinded or back. */
@@ -403,8 +409,7 @@ export class Bridge {
       return;
     }
     if (reason === "createToken" || reason === "deleteToken") queueMicrotask(() => this.ensurePlayerSelection());
-    if (reason === "updateToken" || reason === "deleteToken" || reason === "updateActor"
-        || reason === "createActiveEffect" || reason === "updateActiveEffect" || reason === "deleteActiveEffect") {
+    if (reason === "updateToken" || reason === "deleteToken" || reason === "updateActor") {
       this.onHudRefresh?.();
     }
     this.send("change", reason);
@@ -592,13 +597,14 @@ export class Bridge {
     const actions = CONFIG.Token.movement?.actions ?? {};
     const defaultAction = CONFIG.Token.movement?.defaultAction ?? "walk";
     const isV2 = this.mapVersion >= 2;
+    const combat = game.combats.active;
     const tokens = [];
     for (const document of scene.tokens) {
       // Only the Tokens of the viewed Level and those it sees from below or above.
       if (level && !document.includedInLevel(level)) continue;
       const sheet = spritesheetOf(document);
       const movementAction = document.movementAction ?? defaultAction;
-      const lastMove = this.lastMoves.get(document.id) ?? null;
+      const member = participant(combat, document);
       // Foundry tweens the public fields in place after updateToken. Use the committed
       // footprint and angle for sight, light and picking; Titan animates the drawing.
       const { x, y, width, height, elevation, rotation } = document._source;
@@ -607,7 +613,7 @@ export class Bridge {
         name: nameVisible(document) ? document.name : "",
         x, y, width, height, elevation, rotation,
         surface: isV2 ? surfaceOf(document, this.levelId) : "",
-        pose: this.turns.get(document.id),
+        pose: this.movement.turns.get(document.id),
         lockRotation: document.lockRotation,
         hidden: document.hidden,
         disposition: document.disposition,
@@ -615,10 +621,11 @@ export class Bridge {
         semiGhost: semiGhostOf(document),
         movementAction,
         isTeleport: Boolean(actions[movementAction]?.teleport),
-        moveId: lastMove?.id ?? "",
-        moveX: lastMove?.x ?? x,
-        moveY: lastMove?.y ?? y,
-        moveTeleport: Boolean(lastMove?.teleport),
+        ...this.movement.snapshot(document),
+        inStartedCombat: !!member,
+        combatHidden: !!member?.hidden,
+        combatDefeated: !!member?.isDefeated,
+        lightAngle: document.light?.angle ?? 360,
         effects: effectsOf(document),
         statuses: Array.from(document.actor?.statuses ?? []),
         dead: isDead(document),
@@ -638,6 +645,9 @@ export class Bridge {
       userId: this.userId,
       mapVersion: this.mapVersion,
       defaultAction,
+      combatId: combat?.started ? combat.id : "",
+      ...capabilities(game.user),
+      reduceMotion: game.settings.get("core", "photosensitiveMode") || window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       levelId: this.levelId ?? "",
       levelBase: level?.elevation?.base ?? 0,
       isGM: game.user.isGM,
@@ -695,84 +705,6 @@ export class Bridge {
   releaseTokens() {
     if (!game.user.isGM) return;
     canvas.tokens.releaseAll();
-  }
-
-  /** Keep the latest pose while Foundry commits. A rapid full turn can end back at the
-   * current document angle before the first write lands, so compare only after it settles. */
-  async turn(document, rotation) {
-    const id = document.id;
-    const busy = this.turns.has(id);
-    this.turns.set(id, rotation);
-    if (busy) return;
-    try {
-      do {
-        rotation = this.turns.get(id);
-        if (rotation !== document._source.rotation) await document.update({ rotation }, { animate: false });
-      } while (!this.disposed && this.turns.get(id) !== rotation);
-    } catch (error) {
-      console.error(`${MODULE_ID} |`, error);
-    } finally {
-      this.turns.delete(id);
-      this.changed("rotation");
-    }
-  }
-
-  moveToken(id, x, y, rotation, moved, teleport, surface, action) {
-    const document = this.token(id);
-    if (!document?.canUserModify(game.user, "update")) return;
-    if (pausedForUser(game.user)) {
-      ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
-      return;
-    }
-    // Match the snapshot, not Foundry's in-flight canvas tween. A turn must never
-    // resubmit a committed movement destination as a new snapped move.
-    const { x: currentX, y: currentY } = document._source;
-    let nx = x;
-    let ny = y;
-    if (x !== currentX || y !== currentY) {
-      // Where Foundry would put the Token's corner on its grid.
-      const snapped = document.getSnappedPosition({ x, y });
-      nx = snapped.x;
-      ny = snapped.y;
-    }
-    const posChanged = nx !== currentX || ny !== currentY;
-    const targetSurface = this.mapVersion >= 2 ? surface : "";
-    const prevSurface = this.mapVersion >= 2 ? surfaceOf(document, this.levelId) : "";
-    const supportChanged = targetSurface !== "" && targetSurface !== prevSurface;
-
-    const extra = {};
-    if (rotation >= 0 && rotation !== document._source.rotation) extra.rotation = rotation;
-    if (supportChanged) {
-      extra[`flags.${MODULE_ID}.${SURFACE_FLAG}`] = { levelId: this.levelId, band: targetSurface };
-    }
-    if ((posChanged || supportChanged) && moved > 0) {
-      const prev = Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0);
-      extra[`flags.${MODULE_ID}.${MOVED_FLAG}`] = Math.round((prev + moved) * 100) / 100;
-    }
-    if (posChanged) {
-      // Reject stale intent rather than silently substituting a different action after planning.
-      const movement = CONFIG.Token.movement;
-      const defaultAction = movement?.defaultAction ?? "walk";
-      const current = document.movementAction ?? defaultAction;
-      if (teleport ? action !== "blink"
-        : action !== (movement?.actions?.[current]?.teleport ? defaultAction : current)) return;
-      document.move(
-        { x: nx, y: ny, action, snapped: true, ...extra },
-        {
-          animate: false,
-          autoRotate: false,
-          showRuler: false,
-          constrainOptions: { ignoreWalls: true, ignoreCost: true },
-          isomapMove: teleport ? "teleport" : "move",
-        },
-      ).catch(error => console.error(`${MODULE_ID} |`, error));
-    } else if (supportChanged) {
-      // Same-XY vertical support transfer: authorized atomic update, no fake XY nudge or teleport.
-      document.update(extra, { isomapMove: "transfer" })
-        .catch(error => console.error(`${MODULE_ID} |`, error));
-    } else if (rotation >= 0) {
-      this.turn(document, rotation);
-    }
   }
 
   /** Clears the movement tally on Token `id`, controlled Tokens, or all Tokens (GM fallback). */
@@ -874,6 +806,7 @@ export class Bridge {
   }
 
   publish(topic, payload) {
+    if (topic === "walkLive") return this.movement.report(JSON.parse(payload));
     this.onPublish(topic, JSON.parse(payload));
   }
 
@@ -882,6 +815,10 @@ export class Bridge {
     return {
       snapshot: () => this.snapshot(),
       watch: listener => {
+        if (this.listener) {
+          this.listener.release();
+          this.movement.reset();
+        }
         this.listener = listener;
         // The stored record may have been read before the renderer listened. (Told once the
         // renderer runs again: it is inside this call now.)
@@ -891,7 +828,15 @@ export class Bridge {
       controlTokens: (idsJson, additive) => this.controlTokens(idsJson, additive),
       releaseTokens: () => this.releaseTokens(),
       moveToken: (id, x, y, rotation, moved, teleport, surface, action) =>
-        this.moveToken(id, x, y, rotation, moved, teleport, surface, action),
+        this.movement.move(id, x, y, rotation, moved, teleport, surface, action),
+      finishWalk: (id, moveId, rest, combatId) => this.movement.finish(id, moveId, rest, combatId),
+      sendPresence: (frameJson, immediate) => this.presence.send(frameJson, immediate),
+      useSwitch: (id, expected) => {
+        if (!game.user.isGM || !this.isCurrent()) return;
+        const value = JSON.parse(expected);
+        if (typeof value !== "boolean" && typeof value !== "string") return;
+        requestSwitch(this.scene, this.levelId, id, value).catch(error => console.error(`${MODULE_ID} |`, error));
+      },
       resetMovement: id => this.resetMovement(id),
       openTokenHud: id => this.openTokenHud(id),
       openActorSheet: id => this.openActorSheet(id),

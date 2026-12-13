@@ -1,0 +1,28 @@
+local test = import "test"
+local pose = import "isomap.pose"
+local state = import "isomap.state"
+
+function test_pose_visibility_and_disposition(_: test.Context)
+  const s = state.parse([[{"combatId":"duel","tokens":[
+    {"id":"a","disposition":1,"inStartedCombat":true,"located":true},
+    {"id":"b","disposition":-1,"inStartedCombat":true,"located":true},
+    {"id":"n","disposition":0,"inStartedCombat":true,"located":true}]}]])
+  const a, b, n = s.tokens[1], s.tokens[2], s.tokens[3]
+  test.assert(pose.opponent(a,b) and pose.opponent(b,a) and not pose.opponent(a,n))
+  test.assert(pose.opponent(n,a) and pose.opponent(n,b) and not pose.opponent(n,n))
+  const masks = { '"hidden":true', '"combatHidden":true', '"combatDefeated":true', '"dead":true' }
+  for i = 1, #masks do
+    const other = state.parse('{"tokens":[{"id":"b","disposition":-1,"inStartedCombat":true,"located":true,'
+                               .. masks[i] .. '}]}').tokens[1]
+    test.assert(not pose.opponent(n, other), masks[i])
+  end
+end
+
+function test_directional_rest_guard(_: test.Context)
+  const s = state.parse([[{"tokens":[{}, {"sight":{"angle":359.99}}, {"light":null,"lightAngle":30},
+                           {"sight":{"angle":360},"lightAngle":360}]}]])
+  test.assert(pose.omnidirectional(s.tokens[1]) and pose.omnidirectional(s.tokens[4]))
+  test.assert(not pose.omnidirectional(s.tokens[2]) and not pose.omnidirectional(s.tokens[3]))
+  test.assert(pose.toward(0.0, 0.0) == 270.0 and pose.toward(0.5, 0.5) == 315.0)
+  test.assert(pose.toward(-1.5, 1.5) == 45.0 and pose.toward(0.0, -2.0) == 180.0)
+end

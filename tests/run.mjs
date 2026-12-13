@@ -2,13 +2,13 @@
 // module, the compiled renderer, the sample map bundle and the sample spritesheet. Every
 // requirement of the module is checked against Foundry's document state and the pixels on screen.
 //
-//   source .wip-providers/env.sh && make test          (or: node tests/run.mjs [filter])
+//   make test                                         (or: node tests/run.mjs [filter ...])
 //
 // Screenshots go to shots/. ISOMAP_TEST_WEBGL=software runs the main suite on the CPU rasterizer.
 import assert from "node:assert/strict";
 import { join, launch, withoutWebGL2 } from "./lib/browser.mjs";
 import {
-  cellPoint, click, controlled, drag, moveTo, notifications, settle, shot, stageState, summary, test, tokenData,
+  altClick, cellPoint, click, controlled, drag, moveTo, notifications, settle, shot, stageState, summary, test, tokenData, withAlt,
   viewScene, waitStage, waitStats, waitTokenCell,
 } from "./lib/harness.mjs";
 import { count, decode as decodeShot, difference, luma, mean } from "./lib/png.mjs";
@@ -17,6 +17,12 @@ import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
 import { runCacheTests } from "./lib/cache-tests.mjs";
 import { runCombatTests } from "./lib/combat-tests.mjs";
+import { runConditionTests } from "./lib/condition-tests.mjs";
+import { runPoseTests } from "./lib/pose-tests.mjs";
+import { runPresenceTests } from "./lib/presence-tests.mjs";
+import { runSwitchTests } from "./lib/switch-tests.mjs";
+import { runTrackerTests } from "./lib/tracker-tests.mjs";
+import { runWalkTests } from "./lib/walk-tests.mjs";
 import { runFrameTests } from "./lib/frame-tests.mjs";
 import { runPullTests } from "./lib/pull-tests.mjs";
 import { runReloadTests } from "./lib/reload-tests.mjs";
@@ -25,8 +31,8 @@ import { runV2Tests } from "./lib/v2-tests.mjs";
 import { stackedDungeonFixture } from "./lib/v2-fixtures.mjs";
 import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/world.mjs";
 
-const filter = process.argv[2] ?? "";
-const run = (name, body) => (name.includes(filter) ? test(name, body) : Promise.resolve());
+const filters = process.argv.slice(2);
+const run = (name, body) => (!filters.length || filters.some(f => name.includes(f)) ? test(name, body) : Promise.resolve());
 const FLAG = `flags.${MODULE_ID}.spritesheet`;
 
 const stopServer = await ensureServer();
@@ -42,19 +48,45 @@ try {
   const ids = await buildWorld(gm.page);
   const page = gm.page;
   const T = ids.tokens;
+  const defaults = await page.evaluate(ids => {
+    const scene = game.scenes.get(ids.iso);
+    return {
+      level: scene.levels.contents[0].id,
+      access: Object.fromEntries([ids.hero, ids.goblin, ids.scout].map(id => [id, game.actors.get(id).ownership])),
+      permissions: game.users.get(ids.player)._source.permissions,
+    };
+  }, ids);
 
   /** Puts the Scene, its Tokens and the interface back to the world's initial state. */
   async function reset({ darkness = 0.85, globalLight = false, select = null, fog = false } = {}) {
-    await page.keyboard.up("Control");
-    await page.keyboard.up("Shift");
-    await page.evaluate(async ({ ids, darkness, globalLight, fog, MODULE_ID }) => {
+    await page.evaluate(() => game.modules.get("foundry-isomap").api.stage?.bridge?.send("cancel", "escape"));
+    for (const key of ["Alt", "Control", "Meta", "Shift", "KeyX", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) {
+      await page.keyboard.up(key);
+    }
+    for (const button of ["left", "right", "middle"]) await page.mouse.up({ button });
+    await page.evaluate(async ({ ids, darkness, globalLight, fog, MODULE_ID, defaults }) => {
       for (const app of foundry.applications.instances.values()) {
         if (app.hasFrame && app.options.window?.frame !== false && app.id !== "sidebar") await app.close({ animate: false });
       }
-      game.modules.get(MODULE_ID)?.api?.stage?.hud?.close();
+      const stage = game.modules.get(MODULE_ID)?.api?.stage;
+      stage?.hud?.close();
+      stage?.bridge?.send("tracker", JSON.stringify({ action: "out", id: "" }));
+      const player = game.users.get(ids.player);
+      const restore = {};
+      for (const k of ["SHOW_CURSOR", "SHOW_RULER", "PING_CANVAS", "QUERY_USER"]) {
+        if (player._source.permissions[k] !== defaults.permissions[k]) {
+          restore[`permissions.${k}`] = defaults.permissions[k] ?? new foundry.data.operators.ForcedDeletion();
+        }
+      }
+      if (Object.keys(restore).length) await player.update(restore);
       // Combat deletion can clear token tallies. Start each case outside any encounter,
       // even if the previous case failed before it recorded the new encounter's ID.
-      if (game.combats.size) await foundry.documents.Combat.implementation.deleteDocuments(game.combats.map(c => c.id));
+      if (game.combats.size) {
+        // V14 activates the viewed encounter on deletion. Don't race activation
+        // against the bulk removal of that same encounter.
+        ui.combat.viewed = null;
+        await foundry.documents.Combat.implementation.deleteDocuments(game.combats.map(c => c.id));
+      }
       if (ui.menu?.rendered) await ui.menu.toggle();
       if (game.paused) await game.togglePause(false, { broadcast: true });
       if (ui.controls?.controls?.tokens?.tools?.unconstrainedMovement?.active) {
@@ -84,8 +116,15 @@ try {
       await ui.controls.activate({ control: "tokens", tool: "select" });
       for (const aid of [ids.hero, ids.goblin, ids.scout]) {
         const actor = game.actors.get(aid);
+        if (!foundry.utils.objectsEqual(actor.ownership, defaults.access[aid])) {
+          await actor.update({ ownership: new foundry.data.operators.ForcedReplacement(defaults.access[aid]) });
+        }
         const effs = actor?.effects.map(e => e.id) ?? [];
         if (effs.length) await actor.deleteEmbeddedDocuments("ActiveEffect", effs);
+      }
+      for (const id of Object.values(ids.tokens)) {
+        const t = scene.tokens.get(id);
+        if (!t.actorLink && t.actor?.effects.size) await t.actor.deleteEmbeddedDocuments("ActiveEffect", t.actor.effects.map(e => e.id));
       }
       const regionIds = scene.regions.map(r => r.id);
       if (regionIds.length) await scene.deleteEmbeddedDocuments("Region", regionIds);
@@ -105,19 +144,22 @@ try {
       const light = new foundry.data.LightData().toObject();
       await scene.updateEmbeddedDocuments("Token", [
         { _id: ids.tokens.Hero, ...cell(5, 5), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
+          actorLink: true, disposition: 1, level: defaults.level,
           light, movementAction: null, "sight.enabled": true, "sight.range": 30, "sight.angle": 360,
           "sight.visionMode": "basic", [`flags.${MODULE_ID}.spritesheet`]: ids.sheet,
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
         { _id: ids.tokens.Goblin, ...cell(3, 6), elevation: 0, width: 1, height: 1, rotation: 270, lockRotation: false, hidden: false,
+          actorLink: false, disposition: -1, level: defaults.level,
           light, movementAction: null, "sight.enabled": true, "sight.range": 15, "sight.angle": 120,
           [`flags.${MODULE_ID}.spritesheet`]: "",
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
         { _id: ids.tokens.Scout, ...cell(14, 4), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
+          actorLink: false, disposition: 0, level: defaults.level, "sight.enabled": false, "sight.angle": 360,
           light, movementAction: null, [`flags.${MODULE_ID}.spritesheet`]: "",
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
       ], { animate: false });
       ui.notifications.clear();
-    }, { ids: { ...ids, sheet: SPRITESHEET }, darkness, globalLight, fog, MODULE_ID });
+    }, { ids: { ...ids, sheet: SPRITESHEET }, darkness, globalLight, fog, MODULE_ID, defaults });
     await page.waitForTimeout(250);
     await waitStage(page, ids.iso);
     await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
@@ -439,11 +481,26 @@ try {
     assert.deepEqual(await controlled(page), ["Hero"], "dragging a Token selects it");
     await settle(page);
 
-    // Right-click on the floor: the selected Token walks there around the pillar.
-    await click(page, await cellPoint(page, 7, 3), { button: "right" });
-    await waitTokenCell(page, T.Hero, 7, 3);
+    const untouched = await tokenData(page, T.Hero);
+    const floor = await cellPoint(page, 7, 3);
+    await click(page, floor, { button: "right" });
     await settle(page);
-    await shot(page, "06-click-to-move");
+    assert.deepEqual(await tokenData(page, T.Hero), untouched, "a floor right-click cannot move or charge Hero");
+    await drag(page, floor, { x: floor.x + 65, y: floor.y + 40 }, { button: "right" });
+    await settle(page);
+    assert.deepEqual(await tokenData(page, T.Hero), untouched, "a right drag only pans");
+    await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
+    await settle(page);
+    // Aim directly through the blocked center of the pillar at (6,4), forcing a detour.
+    await zoomAt(6, 4, 6);
+    await drag(page, await cellPoint(page, 6, 6, 30), await cellPoint(page, 6, 3), { hold: async () => {
+      await waitStats(page, "s => s.pathOk && s.pathPoints > 2");
+      await shot(page, "06-routed-drag");
+    } });
+    await waitTokenCell(page, T.Hero, 6, 3);
+    await settle(page);
+    await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
+    await settle(page);
 
     // The library door is closed: a drag from the corridor into the library is refused.
     await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 900, y: 1000 }, { animate: false }), T.Hero);
@@ -457,8 +514,8 @@ try {
     await page.waitForTimeout(400);
     assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [900, 1000]);
 
-    // Opening the door (a click on it) stores its state on the Scene and opens the way.
-    await click(page, await cellPoint(page, 10.5, 10, 30));
+    // Holding Alt targets the door deliberately.
+    await altClick(page, await cellPoint(page, 10.5, 10, 30));
     await page.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
     await waitStats(page, "s => s.doors.library === 'open'");
     await settle(page);
@@ -468,7 +525,8 @@ try {
     await shot(page, "06-through-open-door");
 
     // A wall between two rooms stops a straight walk: the vault is locked, there is no way in.
-    await click(page, await cellPoint(page, 17, 18), { button: "right" });
+    await page.evaluate(() => ui.notifications.clear());
+    await drag(page, await cellPoint(page, 12, 10, 28), await cellPoint(page, 17, 18));
     await page.waitForTimeout(500);
     assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [1200, 1000]);
     assert.ok((await notifications(page)).some(n => /no way there/.test(n)));
@@ -487,8 +545,7 @@ try {
     const right = await cellPoint(page, 6, 5);
     const down = await cellPoint(page, 5, 6);
     assert.ok(right.x > origin.x && right.y > origin.y && down.x < origin.x && down.y > origin.y);
-    // The Token faces where it stepped (Foundry's rotation: 0 is +y, clockwise).
-    assert.equal((await tokenData(page, T.Hero)).rotation, 180);
+    assert.equal((await tokenData(page, T.Hero)).rotation, 270, "omnidirectional idle faces front");
 
     // Against a wall the Token turns but stays: (5, 2) is the top row of the room.
     await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 600, y: 200 }, { animate: false }), T.Hero);
@@ -497,6 +554,7 @@ try {
     await page.waitForTimeout(500);
     const data = await tokenData(page, T.Hero);
     assert.deepEqual([data.x, data.y], [600, 200]);
+    assert.equal(data.rotation, 180, "blocked steps still turn toward the wall");
     await shot(page, "06-arrow-keys");
   });
 
@@ -674,7 +732,7 @@ try {
       await p.evaluate(id => canvas.scene.tokens.get(id).update({ x: 900, y: 1000 }, { animate: false }), T.Hero);
       await settle(p);
       const door = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30));
-      await click(p, door);
+      await altClick(p, door);
       await p.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
       await waitStats(p, "s => s.doors.library === 'open'");
     } finally {
@@ -907,7 +965,7 @@ try {
     await shot(page, "15-right-drag-pan-keeps-selection");
   });
 
-  await run("16. Shift-click toggles a token in the selection; a right click moves every selected token", async () => {
+  await run("16. Shift-click toggles a token; a keyboard step moves every selected token", async () => {
     await reset({ select: "Hero" });
     await page.keyboard.down("Shift");
     await click(page, await cellPoint(page, 3, 6, 16));
@@ -920,37 +978,38 @@ try {
     await page.waitForFunction(() => canvas.tokens.controlled.length === 1);
     assert.deepEqual(await controlled(page), ["Hero"]);
     assert.equal(await page.evaluate(() => !!document.querySelector(".isomap-test-actor")), false);
-    // Both selected: one right click sends both.
+    // Both selected: a single step preserves their relative positions.
     await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: false }), T.Goblin);
     await waitStats(page, "s => s.controlled === 2");
     const chatBefore = await page.evaluate(() => game.messages.size);
-    await click(page, await cellPoint(page, 6, 3), { button: "right" });
-    await waitTokenCell(page, T.Hero, 6, 3);
-    await waitTokenCell(page, T.Goblin, 6, 3);
+    await page.keyboard.press("ArrowRight");
+    await waitTokenCell(page, T.Hero, 6, 5);
+    await waitTokenCell(page, T.Goblin, 4, 6);
     await page.waitForFunction(({ h, g }) =>
       (canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0) > 0
       && (canvas.scene.tokens.get(g)?.flags["foundry-isomap"]?.moved ?? 0) > 0, { h: T.Hero, g: T.Goblin });
     await settle(page);
     // No chat spam; both tokens carry their floating movement tallies.
-    assert.equal(await page.evaluate(() => game.messages.size), chatBefore, "right-click move posts no chat message");
+    assert.equal(await page.evaluate(() => game.messages.size), chatBefore, "stepping a group posts no chat message");
     const movedAfterRight = await page.evaluate(({ h, g }) => [
       canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0,
       canvas.scene.tokens.get(g)?.flags["foundry-isomap"]?.moved ?? 0,
     ], { h: T.Hero, g: T.Goblin });
-    assert.ok(movedAfterRight[0] > 0 && movedAfterRight[1] > 0, `expected tallies: ${movedAfterRight}`);
-    await shot(page, "16-right-click-moves-both");
+    assert.deepEqual(movedAfterRight, [5, 5], "each Token charged one straight step");
+    await zoomAt(5, 5, 6);
+    await shot(page, "16-step-selection");
     assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
 
-    // Separate Hero and Goblin so we can test pill click reset on Hero and toolbar reset on Goblin.
+    // Move only Hero a second step before testing each independent reset.
     await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), T.Hero);
     await waitStats(page, "s => s.controlled === 1");
     await page.keyboard.press("ArrowRight", { delay: 40 });
-    await waitTokenCell(page, T.Hero, 7, 3);
+    await waitTokenCell(page, T.Hero, 7, 5);
     await page.waitForFunction(({ h, prev }) =>
       (canvas.scene.tokens.get(h)?.flags["foundry-isomap"]?.moved ?? 0) > prev, { h: T.Hero, prev: movedAfterRight[0] });
     await settle(page);
     // Click directly on Hero's floating tally pill to reset Hero while keeping Goblin's tally.
-    const top = await cellPoint(page, 7, 3, 72);
+    const top = await cellPoint(page, 7, 5, 72);
     const pill = { x: top.x, y: top.y - 14 };
     await page.mouse.move(pill.x, pill.y);
     await waitStats(page, `s => s.hoverTally === '${T.Hero}'`);
@@ -1035,7 +1094,7 @@ try {
       await page.evaluate(() => game.togglePause(true, { broadcast: true }));
       await p.waitForFunction(() => game.paused);
       await p.evaluate(() => ui.notifications.clear());
-      await click(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
+      await altClick(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
       await p.waitForFunction(() => [...document.querySelectorAll("#notifications .notification")]
         .some(n => /paused/i.test(n.textContent)));
       // A request sent anyway (from an older client, say) is refused by the Gamemaster's client.
@@ -1049,7 +1108,7 @@ try {
       // Running again, the same click opens it.
       await page.evaluate(() => game.togglePause(false, { broadcast: true }));
       await p.waitForFunction(() => !game.paused);
-      await click(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
+      await altClick(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
       await page.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
     } finally {
       await player.context.close();
@@ -1378,7 +1437,8 @@ try {
       // Keyboard two-key diagonal chord (ArrowRight + ArrowDown within 100 ms) steps diagonally in one move.
       await page.evaluate(async ({ id, MODULE_ID }) => {
         await canvas.scene.tokens.get(id).update({
-          x: 500, y: 500, rotation: 0, [`flags.${MODULE_ID}.moved`]: new foundry.data.operators.ForcedDeletion(),
+          x: 500, y: 500, rotation: 0, "light.angle": 90,
+          [`flags.${MODULE_ID}.moved`]: new foundry.data.operators.ForcedDeletion(),
         }, { animate: false });
       }, { id: T.Hero, MODULE_ID });
       await settle(page);
@@ -1460,6 +1520,7 @@ try {
       await settle(page);
 
       // GRID_DIAGONALS.RECTILINEAR (3): 4-way orthogonal only on BOTH mouse drag AND keyboard chord/Numpad (no 315° shortcut).
+      await page.evaluate(id => canvas.scene.tokens.get(id).update({ "light.angle": 90 }), T.Hero);
       await setDiagonalRule(3); // CONST.GRID_DIAGONALS.RECTILINEAR
       await select_("Hero");
       await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 500, y: 500, rotation: 0 }, { animate: false }), T.Hero);
@@ -1807,17 +1868,17 @@ try {
     assert.ok(crimsonRevived < 25, `reviving Hero clears bloodsplat (${crimsonRevived} crimson pixels)`);
   });
 
-  await run("31. final movement facing persists across reload with lockRotation:true; Ctrl+Left/Right cycles all 8 facings", async () => {
+  await run("31. front rest pose persists across reload with lockRotation:true; Ctrl+Left/Right cycles all 8 facings", async () => {
     await reset({ globalLight: true, select: "Hero" });
     // Lock Hero's rotation (Foundry default for many systems) at rotation 0, then detour around pillar (6,4) to (7,3).
     await page.evaluate(id => canvas.scene.tokens.get(id).update({ lockRotation: true, rotation: 0 }, { animate: false }), T.Hero);
     await settle(page);
-    await click(page, await cellPoint(page, 7, 3), { button: "right" });
+    await drag(page, await cellPoint(page, 5, 5, 28), await cellPoint(page, 7, 3));
     await waitTokenCell(page, T.Hero, 7, 3);
     await settle(page);
     const afterWalk = await tokenData(page, T.Hero);
     assert.equal(afterWalk.lockRotation, true);
-    assert.notEqual(afterWalk.rotation, 0, `final facing persisted even with lockRotation:true (got ${afterWalk.rotation})`);
+    assert.equal(afterWalk.rotation, 270, "front pose persists even with lockRotation:true");
     const savedRot = afterWalk.rotation;
 
     // Reload scene cleanly: rotation and rendered facing survive reload (compare unselected at identical zoom).
@@ -2101,6 +2162,11 @@ try {
         }
       })();
       await waitStats(p, "s => s.teleporting === true", 6000);
+      // Move the GM's shared cursor and name off the destination before sampling
+      // sprite colors. User colors (including yellow) are independent of the sheet.
+      await dragPromise;
+      await page.mouse.move(720, 860);
+      await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       let origMag = -1, origYel = -1, destYel = -1, destMag = -1;
       for (let step = 0; step < 36; step++) {
         const [oImg, dImg] = await Promise.all([
@@ -2118,7 +2184,6 @@ try {
         if (!(await stageState(p)).stats.teleporting && destMag >= 0) break;
         await p.waitForTimeout(80);
       }
-      await dragPromise;
       await waitTokenCell(page, T.Hero, 7, 5);
       await settle(page);
       await settle(p);
@@ -2149,15 +2214,16 @@ try {
       }
 
       // Rapid walk -> teleport -> walk settles cleanly at final destination.
-      await click(page, await cellPoint(page, 3, 6), { button: "right" });
-      await page.waitForTimeout(120);
+      await page.evaluate(id => canvas.scene.tokens.get(id).update({ movementAction: "walk" }), T.Hero);
+      await drag(page, await cellPoint(page, 7, 5, 24), await cellPoint(page, 3, 6));
+      await waitStats(page, "s => s.moving && !s.teleporting");
       await page.evaluate(id => canvas.scene.tokens.get(id).move({ x: 500, y: 500, action: "blink" }, {
         animate: false, autoRotate: false, showRuler: false,
         constrainOptions: { ignoreWalls: true, ignoreCost: true }, isomapMove: "teleport",
       }), T.Hero);
-      await page.waitForTimeout(150);
-      await click(page, await cellPoint(page, 3, 5), { button: "right" });
-      await waitTokenCell(page, T.Hero, 3, 5);
+      await waitStats(page, "s => s.teleporting");
+      await page.keyboard.press("ArrowUp");
+      await waitTokenCell(page, T.Hero, 5, 4);
       await settle(page);
       assert.deepEqual([(await stageState(page)).stats.moving, (await stageState(page)).stats.teleporting], [false, false]);
 
@@ -2376,7 +2442,7 @@ try {
       width: Math.ceil(Math.abs(p77.x - hp.x) + 120),
       height: Math.ceil(Math.abs(p77.y - hp.y) + 120),
     };
-    const moveDone = click(page, await cellPoint(page, 7, 7), { button: "right" });
+    const moveDone = drag(page, await cellPoint(page, 5, 5, 16), await cellPoint(page, 7, 7));
     let sawJumpYellow = false;
     for (let i = 0; i < 12 && !sawJumpYellow; i++) {
       await page.waitForTimeout(45);
@@ -3248,7 +3314,7 @@ try {
     });
   });
 
-  await run("53. stable idle and footprint hits, door priority, and left-drag marquee selection", async () => {
+  await run("53. stable idle and footprint hits, Alt-only doors, and left-drag marquee selection", async () => {
     await reset({ globalLight: true });
     // A narrow sprite alternates between two disjoint silhouettes above the footprint.
     const path = "isomap-tests/rest-pose.png";
@@ -3313,9 +3379,23 @@ try {
     await settle(page);
     const door = await cellPoint(page, 10.38, 10);
     await moveTo(page, door);
-    await waitStats(page, "s => s.hoverDoor === 'library' && !s.hoverToken");
+    await waitStats(page, `s => s.hoverToken === '${T.Hero}' && !s.hoverDoor`);
     await click(page, door);
-    await waitStats(page, "s => s.doors.library === 'open' && s.controlled === 0");
+    assert.deepEqual(await controlled(page), ["Hero"]);
+    await click(page, door, { button: "right" });
+    await page.waitForSelector(`.isomap-token-hud[data-token-id="${T.Hero}"]:not([hidden])`);
+    await page.keyboard.press("Escape");
+    assert.equal((await stageState(page)).stats.doors.library, "closed");
+    await withAlt(page, async () => {
+      await moveTo(page, door);
+      await waitStats(page, "s => s.hoverDoor === 'library' && !s.hoverToken");
+      await click(page, door, { button: "right" });
+      await waitStats(page, "s => s.doors.library === 'locked'");
+      await click(page, door, { button: "right" });
+      await waitStats(page, "s => s.doors.library === 'closed'");
+      await click(page, door);
+      await waitStats(page, "s => s.doors.library === 'open' && s.controlled === 1");
+    });
 
     await reset({ globalLight: true });
     await page.evaluate(id => canvas.scene.tokens.get(id).update({ x: 700, y: 600 }, { animate: false }), T.Scout);
@@ -3508,6 +3588,12 @@ try {
   await runFrameTests(liveSuite);
   await runCombatTests(liveSuite);
   await runPullTests(liveSuite);
+  await runWalkTests(liveSuite);
+  await runConditionTests(liveSuite);
+  await runPresenceTests(liveSuite);
+  await runSwitchTests(liveSuite);
+  await runTrackerTests(liveSuite);
+  await runPoseTests(liveSuite);
   await reset();
   await gm.context.close();
 
