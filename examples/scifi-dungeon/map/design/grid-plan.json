@@ -123,6 +123,99 @@
       "label": "Emergency Power Blackout"
     }
   },
+  "switches": [
+    {
+      "id": "lever_harvester_a",
+      "x": 49,
+      "y": 35,
+      "surface": "catwalk",
+      "feature": "harvester_bank_a"
+    },
+    {
+      "id": "lever_harvester_b",
+      "x": 39,
+      "y": 35,
+      "surface": "catwalk",
+      "feature": "harvester_bank_b"
+    },
+    {
+      "id": "lever_harvester_c",
+      "x": 35,
+      "y": 24,
+      "surface": "catwalk",
+      "feature": "harvester_bank_c"
+    },
+    {
+      "id": "switch_podbay_lasers",
+      "x": 63,
+      "y": 29,
+      "surface": "catwalk",
+      "feature": "podbay_lasers"
+    },
+    {
+      "id": "switch_cryopods_open",
+      "x": 63,
+      "y": 31,
+      "surface": "catwalk",
+      "feature": "cryopods_open"
+    },
+    {
+      "id": "console_blackout",
+      "x": 31,
+      "y": 30,
+      "surface": "catwalk",
+      "feature": "emergency_blackout"
+    },
+    {
+      "id": "trap_door_10",
+      "x": 6,
+      "y": 20,
+      "surface": "base",
+      "feature": "door_trap_10_sprung"
+    },
+    {
+      "id": "winch_area_5",
+      "x": 37,
+      "y": 19,
+      "surface": "catwalk",
+      "feature": "winch_ferry_5_15"
+    },
+    {
+      "id": "winch_area_15",
+      "x": 31,
+      "y": 15,
+      "surface": "catwalk",
+      "feature": "winch_ferry_5_15"
+    },
+    {
+      "id": "bridge_2_3_north",
+      "x": 66,
+      "y": 23,
+      "surface": "catwalk",
+      "feature": "bridge_gap_2_3"
+    },
+    {
+      "id": "bridge_2_3_south",
+      "x": 66,
+      "y": 26,
+      "surface": "catwalk",
+      "feature": "bridge_gap_2_3"
+    },
+    {
+      "id": "bridge_7_ne",
+      "x": 19,
+      "y": 26,
+      "surface": "catwalk",
+      "feature": "bridge_gap_7"
+    },
+    {
+      "id": "bridge_7_sw",
+      "x": 18,
+      "y": 28,
+      "surface": "catwalk",
+      "feature": "bridge_gap_7"
+    }
+  ],
   "cellOverrides": [
     {
       "x": 7,
