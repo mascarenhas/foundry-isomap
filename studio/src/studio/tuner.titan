@@ -1,0 +1,421 @@
+--- A sheet keeps immutable source bytes. Edits, including confirming a guessed layout,
+-- journal just the changed metadata branches. A successful export is not a save receipt.
+local types = import "studio.types"
+local history = import "studio.history"
+local analysis = import "studio.analysis"
+local png = import "image.png"
+local writer = import "image.png_writer"
+local img = import "image"
+local math = import "math"
+local strings = import "string"
+local iter = import "iteration"
+local sheets = import "isomap.sheet"
+local fit = import "isomap.sheetfit"
+local type Obj = types.Obj
+local const FACINGS: {string: boolean} = {
+  ["n"] = true, ["ne"] = true, ["e"] = true, ["se"] = true,
+  ["s"] = true, ["sw"] = true, ["w"] = true, ["nw"] = true }
+local const EMPTY_ASSETS: {string: string} = {}
+local document_id: integer = 0
+
+record Document
+  const file: types.File
+  const image: img.Image
+  meta: Obj
+  revision: integer
+  dirty: boolean
+  raw: boolean
+  issues: {types.Issue}
+  local const id: integer
+  local const journal: history.Journal
+  local const unconfirmed: boolean
+  local const initial_issues: {types.Issue}
+  local current: history.State
+  local saved: integer
+  local candidates: {Obj}?
+  local threshold: integer
+  local packed: types.SheetPreview?
+end
+
+local function failure(path: string, message: string): types.Issue
+  return types.Issue("error", "invalid_sheet", path, message)
+end
+
+local function clone(src: Obj): Obj
+  const dst: Obj = {}
+  for k, v in iter.pairs(src) do dst[k] = v end
+  return dst
+end
+
+local function pair(v: value, path: string): (float, float)
+  const a = types.array(v, path)
+  if #a ~= 2 then types.invalid(path, "Expected [x,y]") end
+  return types.number(a[1], path), types.number(a[2], path)
+end
+
+local function descriptor(im: img.Image, meta: Obj): sheets.Sheet
+  return sheets.Sheet.from_meta(im.width, im.height, types.encode(meta))
+catch
+  if error is string then raise failure("frameGrid", error as string) end
+  raise
+end
+
+-- Unlike the gameplay parser, never silently coerce broken authoring data to a static pawn.
+local function checked(im: img.Image, meta: Obj): sheets.Sheet
+  const frame = types.array(meta["frame"], "frame")
+  const w, h = types.whole(frame[1], "frame[0]"), types.whole(frame[2], "frame[1]")
+  if #frame ~= 2 or w < 1 or h < 1 or w > im.width or h > im.height then
+    raise failure("frame", "Expected a positive frame size inside the source image")
+  end
+  if meta["anchor"] ~= nil then pair(meta["anchor"], "anchor") end
+  if meta["tile_size"] ~= nil or meta["tileSize"] ~= nil then
+    local field = "tile_size"
+    if meta[field] == nil then field = "tileSize" end
+    const size = types.number(meta[field], field)
+    if size <= 0.0 or size >= 1.0e9 then raise failure(field, "Expected a positive size below 1e9") end
+  end
+  -- Validate the grid without any invalid core animation triggering a silent single-frame fallback.
+  local cols, rows = im.width // w, im.height // h
+  if meta["frameGrid"] ~= nil then
+    const g = descriptor(im, { ["frame"] = frame, ["frameGrid"] = meta["frameGrid"] })
+    cols, rows = g.columns, g.lines
+  end
+  if cols * rows > fit.MAX_FRAMES then raise failure("frame", "Maximum 4096 frames per sheet") end
+  if meta["facings"] ~= nil then
+    const facing = types.array(meta["facings"], "facings")
+    if #facing > rows then raise failure("facings", "More facing labels than rows") end
+    const used: {string: boolean} = {}
+    for i = 1, #facing do
+      const name = types.text(facing[i], "facings")
+      if FACINGS[name] ~= true or used[name] then raise failure("facings", "Invalid or repeated facing: " .. name) end
+      used[name] = true
+    end
+  end
+  if meta["animations"] ~= nil then
+    const anims = types.object(meta["animations"], "animations")
+    for name, raw in iter.pairs(anims) do
+      const path = "animations." .. name
+      if #name == 0 then raise failure("animations", "Empty animation name") end
+      const a = types.object(raw, path)
+      const core = name == "idle" or name == "run"
+      const start = types.whole(a["start"], path .. ".start", core and 0 or -1)
+      const count = types.whole(a["count"], path .. ".count", core and 1 or -1)
+      if start < 0 or count < 1 or start >= cols or count > cols - start then
+        raise failure(path, "Animation must fit within a facing row")
+      end
+      if types.number(a["fps"], path .. ".fps", 1.0) <= 0.0 then raise failure(path, "FPS must be positive") end
+      types.flag(a["loop"], path .. ".loop", true)
+    end
+  end
+  return descriptor(im, meta)
+end
+
+local function read_existing(im: img.Image, text: string?, issues: {types.Issue}): Obj?
+  if text == nil then return nil end
+  const meta = types.object(types.decode(text), "isomap")
+  checked(im, meta)
+  return meta
+catch
+  if error is types.Issue then
+    const cause: types.Issue = error
+    issues[#issues + 1] = types.Issue("warning", "invalid_metadata", cause.path, cause.message)
+    return nil
+  end
+  raise
+end
+
+function open(file: types.File): Document
+  types.check_size(1, 0, #file.bytes)
+  const im = png.decode(file.bytes)
+  const issues: {types.Issue} = {}
+  local meta? = read_existing(im, im.text["isomap"], issues)
+  const raw = meta == nil
+  local guesses: {Obj}? = nil
+  if raw then
+    guesses = analysis.detect(im)
+    meta = types.object(guesses[1]["metadata"], "candidate")
+    issues[#issues + 1] = failure("frame", "Review the suggested grid and confirm a layout before export")
+  end
+  document_id = document_id + 1
+  return Document { file = file, image = im, meta = meta, revision = 0, dirty = false,
+                    raw = raw, issues = issues, id = document_id, journal = history.Journal(),
+                    unconfirmed = raw, initial_issues = issues,
+                    current = history.State(meta, EMPTY_ASSETS, 0, #types.encode(meta)), saved = 0,
+                    candidates = guesses, threshold = 16, packed = nil }
+end
+
+--- Suggestions never mutate the document. candidate is a zero-based index into these results.
+function Document:detect(options: Obj?): {Obj}
+  const opts: Obj = options or {}
+  const threshold = types.whole(opts["threshold"], "threshold", 16)
+  const limit = types.whole(opts["candidateCount"], "candidateCount", 3)
+  if limit < 1 or limit > 3 then types.invalid("candidateCount", "Expected 1..3") end
+  if self.candidates == nil or self.threshold ~= threshold then
+    self.candidates = analysis.detect(self.image, threshold)
+    self.threshold = threshold
+  end
+  const all = self.candidates
+  local out = all
+  if limit < #all then
+    out = {}
+    for i = 1, limit do out[i] = all[i] end
+  end
+  return out
+end
+
+local function normalize_grid(meta: Obj, s: sheets.Sheet)
+  if s.margin_x == 0 and s.margin_y == 0 and s.gap_x == 0 and s.gap_y == 0
+     and s.columns == s.orig_w // s.frame_w and s.lines == s.orig_h // s.frame_h then meta["frameGrid"] = nil end
+end
+
+local function overlay(old: value, patch: value, field: string): Obj
+  local result: Obj = {}
+  if old ~= nil then result = clone(types.object(old, field)) end
+  const updates = types.object(patch, field)
+  for name, v in iter.pairs(updates) do result[name] = v end
+  return result
+end
+
+local function patch_meta(meta: Obj, patch: Obj)
+  if patch["tileSize"] ~= nil and patch["tile_size"] ~= nil then types.invalid("patch", "Supply just one tile size") end
+  for k, v in iter.pairs(patch) do
+    if k == "animations" then
+      local anims: Obj = {}
+      if meta[k] ~= nil then anims = clone(types.object(meta[k], k)) end
+      for name, changes in iter.pairs(types.object(v, k)) do
+        anims[name] = overlay(anims[name], changes, "animations." .. name)
+      end
+      meta[k] = anims
+    elseif k == "tile_size" or k == "tileSize" then
+      meta["tileSize"], meta["tile_size"] = nil, v
+    else
+      meta[k] = v
+    end
+  end
+end
+
+local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj)
+  if args["offset"] ~= nil then
+    if patch["anchor"] ~= nil then types.invalid("offset", "Use offset or anchor, not both") end
+    const dx, dy = pair(args["offset"], "offset")
+    const s = checked(im, meta)
+    meta["anchor"] = { s.anchor_x - dx, s.anchor_y - dy } as {float}
+  end
+  if args["heightTiles"] ~= nil or args["scale"] ~= nil then
+    if patch["tile_size"] ~= nil or patch["tileSize"] ~= nil or (args["heightTiles"] ~= nil and args["scale"] ~= nil) then
+      types.invalid("scale", "Use only one of heightTiles, scale and tile_size")
+    end
+    const s = checked(im, meta)
+    if args["scale"] ~= nil then
+      const k = types.number(args["scale"], "scale")
+      if k <= 0 then types.invalid("scale", "Expected a positive multiplier") end
+      meta["tile_size"] = (s.tile_size > 0.0 and s.tile_size or 128.0) / k
+    else
+      const height = types.number(args["heightTiles"], "heightTiles")
+      if height <= 0.0 then types.invalid("heightTiles", "Expected a positive height") end
+      const col, row = types.whole(args["column"], "column", 0), types.whole(args["row"], "row", 0)
+      if col < 0 or col >= s.columns or row < 0 or row >= s.lines then types.invalid("heightTiles", "Invalid frame") end
+      const b? = analysis.bounds(im, s, col, row)
+      if b == nil then types.invalid("heightTiles", "Reference frame is empty") end
+      meta["tile_size"] = b.h / height
+    end
+    meta["tileSize"] = nil
+  end
+end
+
+local function Document:install(state: history.State)
+  self.current, self.meta = state, state.source
+  self.revision = self.revision + 1
+  self.dirty = state.serial ~= self.saved
+  self.raw = self.unconfirmed and state.serial == 0
+  self.issues = self.raw and self.initial_issues or {}
+  self.packed = nil
+end
+
+--- Apply an atomic sheet_edit envelope. Candidate choice is explicit, including for raw PNGs.
+function Document:apply(args: Obj)
+  if args["ifRevision"] ~= nil and types.whole(args["ifRevision"], "ifRevision") ~= self.revision then
+    raise types.Issue("error", "revision_conflict", "ifRevision", "Sheet changed; inspect the latest revision")
+  end
+  const meta = clone(self.meta)
+  if args["candidate"] ~= nil then
+    const i = types.whole(args["candidate"], "candidate")
+    if self.candidates == nil then self:detect() end
+    const list = self.candidates
+    if i < 0 or i >= #list then types.invalid("candidate", "Unknown layout candidate") end
+    const guess = types.object(list[i + 1]["metadata"], "candidate")
+    meta["frameGrid"] = nil
+    for k, v in iter.pairs(guess) do meta[k] = v end
+  elseif self.raw and args["patch"] == nil then
+    types.invalid("candidate", "Confirm a candidate or supply a manual layout")
+  end
+  if args["remove"] ~= nil then
+    const remove = types.array(args["remove"], "remove")
+    for i = 1, #remove do
+      const k = types.text(remove[i], "remove")
+      if strings.sub(k, 1, 11) == "animations." and meta["animations"] ~= nil then
+        const anims = clone(types.object(meta["animations"], "animations"))
+        anims[strings.sub(k, 12)] = nil
+        meta["animations"] = anims
+      else meta[k] = nil end
+    end
+  end
+  local patch: Obj = {}
+  if args["patch"] ~= nil then
+    -- The caller may keep editing its form after commit. Do not journal aliases to mutable inputs.
+    patch = types.object(types.decode(types.encode(args["patch"])), "patch")
+    if self.raw and args["candidate"] == nil and patch["frame"] == nil then
+      types.invalid("frame", "A manual layout must specify the frame size")
+    end
+    if self.raw and args["candidate"] == nil then
+      -- Replacing a suggestion manually must not inherit guessed margins or facing counts.
+      meta["frameGrid"], meta["facings"] = nil, nil
+    end
+    patch_meta(meta, patch)
+  end
+  set_scale(self.image, meta, args, patch)
+  const s = checked(self.image, meta)
+  normalize_grid(meta, s)
+  const serialized = types.encode(meta)
+  if not self.raw and serialized == types.encode(self.meta) then return end
+  const next_state = history.State(meta, EMPTY_ASSETS, self.revision + 1, #serialized)
+  self.journal:push(self.current, next_state)
+  self:install(next_state)
+end
+
+function Document:mark_saved(revision: integer)
+  if revision == self.revision then self.saved, self.dirty = self.current.serial, false end
+end
+
+local function Document:travel(n: integer, redo: boolean): boolean
+  if n < 1 then types.invalid("count", "Expected a positive edit count") end
+  if n > (redo and self.journal:redo_count() or self.journal:undo_count()) then return false end
+  const shift = redo and n or -n
+  const state = self.journal:target(shift)
+  self.journal:move(shift)
+  self:install(state)
+  return true
+end
+
+function Document:undo(count: integer?): boolean return self:travel(count or 1, false) end
+function Document:redo(count: integer?): boolean return self:travel(count or 1, true) end
+
+local function preflight(s: sheets.Sheet, width: float, limit: integer): (integer, integer, float, boolean)
+  local w, h, eff = s.frame_w, s.frame_h, 1.0
+  const total = s.columns * s.lines
+  if s.tile_size > 0 then
+    local ok = false
+    w, h, eff, ok = fit.plan_scale(w, h, total, s.tile_size, width, limit)
+    if ok then return w, h, eff, math.abs(eff - 1.0) > 1.0e-4 end
+  end
+  if not fit.fits_pack(w, h, total, limit) then raise failure("frame", "Frames exceed the device atlas limit") end
+  return w, h, 1.0, s.tile_size > 0.0
+end
+
+local function projection(options: Obj): (float, integer)
+  const width = types.number(options["tileWidth"], "tileWidth", 128.0)
+  const limit = types.whole(options["limit"], "limit", img.MAX_SIDE)
+  const footprint = types.whole(options["footprint"], "footprint", 1)
+  if width < 8 or width > 4096 then types.invalid("tileWidth", "Expected 8..4096 pixels") end
+  if limit < 8 or limit > img.MAX_SIDE then types.invalid("limit", "Expected 8..8192 pixels") end
+  if footprint < 1 or footprint > 3 then types.invalid("footprint", "Expected 1, 2 or 3") end
+  return width, limit
+end
+
+function Document:validate(options: Obj?): {types.Issue}
+  const opts: Obj = options or {}
+  const compat = types.text(opts["compatibility"], "compatibility", "current")
+  if compat ~= "current" and compat ~= "0.3.4" then types.invalid("compatibility", "Unknown format version") end
+  const issues: {types.Issue} = {}
+  for i = 1, #self.issues do issues[i] = self.issues[i] end
+  if compat == "0.3.4" and self.meta["frameGrid"] ~= nil then
+    issues[#issues + 1] = types.Issue("error", "incompatible", "frameGrid", "Margins and gutters need module 0.4.0+")
+  end
+  const width, limit = projection(opts)
+  const s = checked(self.image, self.meta)
+  if s.anchor_x < 0 or s.anchor_x > s.frame_w or s.anchor_y < 0 or s.anchor_y > s.frame_h then
+    issues[#issues + 1] = types.Issue("warning", "anchor_outside", "anchor", "Anchor lies outside its frame")
+  end
+  const _, _, _, clamped = preflight(s, width, limit)
+  if clamped then
+    issues[#issues + 1] = types.Issue("warning", "scale_clamped", "tile_size", "Scale clamped or rejected by sheetfit")
+  end
+  return issues
+catch
+  if error is types.Issue then return { error as types.Issue } end
+  raise
+end
+
+function Document:pack(tile_width: float, limit: integer): types.SheetPreview
+  const key = self.id .. ":" .. self.current.serial .. ":" .. tile_width .. ":" .. limit
+  const existing? = self.packed
+  if existing ~= nil and existing.key == key then return existing end
+  const s = checked(self.image, self.meta)
+  const packed = types.SheetPreview(key, s, s:pack_image(self.image, tile_width, limit))
+  self.packed = packed
+  return packed
+end
+
+function Document:export(options: Obj?): string
+  const issues = self:validate(options)
+  for i = 1, #issues do if issues[i].severity == "error" then raise issues[i] end end
+  const bytes = writer.replace_text(self.file.bytes, "isomap", types.encode(self.meta))
+  types.check_size(1, 0, #bytes)
+  return bytes
+end
+
+local function diagnostics(im: img.Image, s: sheets.Sheet, q: Obj): Obj
+  const row = types.whole(q["row"], "row", -1)
+  const col = types.whole(q["column"], "column", -1)
+  if (q["row"] ~= nil and row < 0) or row >= s.lines or (q["column"] ~= nil and col < 0) or col >= s.columns then
+    types.invalid("bounds", "Invalid frame")
+  end
+  const cols = col == -1 and s.columns or 1
+  const rows = row == -1 and s.lines or 1
+  const offset, limit = types.whole(q["offset"], "offset", 0), types.whole(q["limit"], "limit", 100)
+  if offset < 0 or limit < 1 or limit > 1000 then types.invalid("bounds", "Invalid pagination range") end
+  const out: {Obj} = {}
+  local lo, hi = s.frame_h, 0
+  const start = math.imin(offset, rows * cols)
+  for i = start, math.imin(rows * cols, start + limit) - 1 do
+    const r, c = row == -1 and i // cols or row, col == -1 and i % cols or col
+    const b? = analysis.bounds(im, s, c, r)
+    const item: Obj = { ["row"] = r, ["column"] = c, ["empty"] = b == nil }
+    if b ~= nil then
+      item["bbox"] = { b.x, b.y, b.w, b.h } as {integer}
+      item["foot"] = { b.foot_x, b.foot_y * 1.0 } as {float}
+      item["offset"] = { s.anchor_x - b.foot_x, s.anchor_y - b.foot_y } as {float}
+      item["edge"] = b.touches_edge
+      lo, hi = math.imin(lo, b.foot_y), math.imax(hi, b.foot_y)
+    end
+    out[#out + 1] = item
+  end
+  return { ["frames"] = out, ["total"] = rows * cols, ["baselineSpread"] = math.imax(0, hi - lo) }
+end
+
+function Document:inspect(query: Obj?): Obj
+  const q: Obj = query or {}
+  const section = types.text(q["section"], "section", "summary")
+  const s = checked(self.image, self.meta)
+  if section == "metadata" then return self.meta end
+  if section == "bounds" then return diagnostics(self.image, s, q) end
+  if section == "animations" then
+    if self.meta["animations"] == nil then return {} end
+    return types.object(self.meta["animations"], "animations")
+  end
+  if section == "history" then
+    return { ["undo"] = self.journal:undo_count(), ["redo"] = self.journal:redo_count(), ["dirty"] = self.dirty }
+  end
+  if section ~= "summary" and section ~= "grid" then types.invalid("section", "Unknown sheet section") end
+  const width, limit = projection(q)
+  const w, h, eff, clamped = preflight(s, width, limit)
+  const facings = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+  const rows: Obj = {}
+  for i = 1, #facings do rows[facings[i]] = (s:frame_of("idle", i, 0.0) - 1) // s.columns end
+  return { ["name"] = self.file.name, ["width"] = self.image.width, ["height"] = self.image.height,
+    ["revision"] = self.revision, ["dirty"] = self.dirty, ["raw"] = self.raw, ["cols"] = s.columns, ["rows"] = s.lines,
+    ["frame"] = { s.frame_w, s.frame_h } as {integer}, ["anchor"] = { s.anchor_x, s.anchor_y } as {float},
+    ["gap"] = { s.gap_x, s.gap_y } as {integer}, ["margin"] = { s.margin_x, s.margin_y } as {integer},
+    ["tile_size"] = s.tile_size, ["facingRows"] = rows, ["packedFrame"] = { w, h } as {integer},
+    ["effectiveScale"] = eff, ["clamped"] = clamped }
+end

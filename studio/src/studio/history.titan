@@ -1,0 +1,88 @@
+--- Reversible copy-on-write branches of a map's authored JSON. Atlas layouts, gameplay
+-- overrides and parsed models never enter the journal. Binary assets are immutable.
+local types = import "studio.types"
+local iter = import "iteration"
+local type Obj = types.Obj
+local type Assets = {string: string}
+local const MAX_STEPS = 100
+local const MAX_BYTES = 64 * 1024 * 1024
+
+--- Identifies a position in history, independently of the monotonic command revision.
+record State
+  const source: Obj
+  const assets: Assets
+  const serial: integer
+  const size: integer
+end
+
+-- Each inverse retains just the old root and references to unchanged branches. An
+-- undo returns that root directly; rebuilding a scene is the caller's responsibility.
+local record Delta
+  const before: State
+  const after: State
+  const cost: integer
+end
+
+record Journal
+  local const steps: {Delta}
+  local cursor: integer
+  local bytes: integer
+end
+
+function Journal.new(): Journal
+  return { steps = {}, cursor = 0, bytes = 0 }
+end
+
+function Journal:undo_count(): integer return self.cursor end
+function Journal:redo_count(): integer return #self.steps - self.cursor end
+
+local function changed_files(a: Assets, b: Assets): integer
+  local total = 0
+  for name, data in iter.pairs(a) do
+    if b[name] ~= data then total = total + #data end
+  end
+  return total
+end
+
+function Journal:push(before: State, after: State)
+  -- Conservatively budget both manifests at their serialized sizes. Shared
+  -- payloads are not charged again for a paint/terrain operation.
+  local cost = before.size + after.size
+  if before.assets ~= after.assets then
+    cost = cost + changed_files(before.assets, after.assets) + changed_files(after.assets, before.assets)
+  end
+  if cost > MAX_BYTES then
+    raise types.Issue("error", "history_limit", "files", "This edit exceeds the 64 MiB undo budget")
+  end
+  for i = #self.steps, self.cursor + 1, -1 do
+    self.bytes = self.bytes - self.steps[i].cost
+    self.steps[i] = nil
+  end
+  local remove = 0
+  while self.bytes > MAX_BYTES - cost or self.cursor - remove >= MAX_STEPS do
+    remove = remove + 1
+    self.bytes = self.bytes - self.steps[remove].cost
+  end
+  if remove > 0 then
+    for i = 1, self.cursor - remove do self.steps[i] = self.steps[i + remove] end
+    for i = self.cursor, self.cursor - remove + 1, -1 do self.steps[i] = nil end
+    self.cursor = self.cursor - remove
+  end
+  self.cursor = self.cursor + 1
+  self.steps[self.cursor] = Delta(before, after, cost)
+  self.bytes = self.bytes + cost
+end
+
+--- Peek first, so a failed re-pack never changes the cursor. Positive = redo.
+function Journal:target(offset: integer): State
+  if offset == 0 or offset < -self.cursor or offset > #self.steps - self.cursor then
+    raise types.Issue("error", "history_range", "count", "Not enough edits in history")
+  end
+  if offset < 0 then return self.steps[self.cursor + offset + 1].before end
+  return self.steps[self.cursor + offset].after
+end
+
+function Journal:move(offset: integer)
+  self:target(offset)
+  self.cursor = self.cursor + offset
+end

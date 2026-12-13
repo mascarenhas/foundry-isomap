@@ -1,0 +1,208 @@
+--- Linux-only Studio boundary tests. No Foundry, compositor or persistent world.
+foreign import "unistd.h"
+foreign import "fcntl.h"
+foreign import "safeio.h"
+local test = import "test"
+local fs = import "fs"
+local os = import "os"
+local str = import "string"
+local gpu = import "gpu"
+local png = import "image.png"
+local codec = import "studio.base64"
+local headless = import "studio.headless"
+local nativeio = import "studio.nativeio"
+local mcp = import "studio.mcp"
+local types = import "studio.types"
+local type Obj = types.Obj
+
+local function bad_encoding(s: string): boolean
+  codec.decode(s)
+  return false
+catch
+  return error is string
+end
+
+function test_rfc4648(_: test.Context)
+  const vectors = { "", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy" }
+  for i = 1, #vectors do
+    const source = str.sub("foobar", 1, i - 1)
+    test.assert(codec.encode(source) == vectors[i] and codec.decode(vectors[i]) == source)
+  end
+  test.assert(codec.encode("\255\000\249\250") == "/wD5+g==")
+  test.assert(codec.decode("/wD5+g==") == "\255\000\249\250")
+  const invalid = { "abc", "A===", "AA=A", "A AA", "AB==", "AAB=", "AA==//88", "aaaa\n" }
+  for i = 1, #invalid do test.assert(bad_encoding(invalid[i]), invalid[i]) end
+end
+
+local function rejects(f: function ()): boolean
+  f()
+  return false
+catch
+  if error is types.Issue then return true end
+  raise
+end
+
+local function fixture(tool: string, args: {string})
+  const p = os.spawn(tool, args, os.with_parent_stdin, os.with_parent_stdout, os.with_parent_stderr)
+  test.assert(p:wait().code == 0, "Fixture setup failed: " .. tool)
+end
+
+local function temporary(ctx: test.Context): string
+  const file = fs.tmpname()
+  ctx:cleanup(function () fs.unlink(file) end)
+  return file
+end
+
+function test_pinned_files(ctx: test.Context)
+  const outside = temporary(ctx)
+  fs.write_file(outside, "not in root")
+  const dir = outside .. "-studio"
+  fs.mkdir(dir)
+  ctx:cleanup(function ()
+    const files = fs.list(dir)
+    for i = 1, #files do
+      const name = dir .. "/" .. files[i]
+      if fs.lstat(name).kind == "directory" then fs.rmdir(name) else fs.unlink(name) end
+    end
+    fs.rmdir(dir)
+  end)
+  fs.mkdir(dir .. "/.hidden")
+  fs.mkdir(dir .. "/exports")
+  fixture("ln", {"-s", outside, dir .. "/alias.png"})
+  fixture("ln", {"-s", "..", dir .. "/parent"})
+  fixture("mkfifo", {dir .. "/pipe"})
+  fixture("truncate", {"-s", "67108865", dir .. "/large.png"})
+  const root = nativeio.Root(dir)
+  defer root:close()
+  const payload = "\000ab\255"
+  root:write("exports/sprite.png", payload, false)
+  ctx:cleanup(function () fs.unlink(dir .. "/exports/sprite.png") end)
+  test.assert(root:read("exports/sprite.png", #payload) == payload)
+  test.assert(rejects(function () root:read("exports/sprite.png", #payload - 1) end))
+  test.assert(rejects(function () root:write("exports/sprite.png", "bad") end))
+  test.assert(root:read("exports/sprite.png") == payload and #fs.list(dir .. "/exports") == 1)
+  root:write("exports/sprite.png", "revision", true)
+  test.assert(fs.read_file(dir .. "/exports/sprite.png") == "revision")
+  const filemode = fs.stat(dir .. "/exports/sprite.png").mode & 511
+  fs.write_file(dir .. "/ordinary", "a")
+  test.assert(filemode == fs.stat(dir .. "/ordinary").mode & 511, "respect the caller's umask")
+  const marker = str.sub(outside, #fs.tmpdir() + 2)
+  const invalid = { "../" .. marker, outside, "./ordinary", ".hidden/foo", ".hidden", "alias.png",
+                    "parent/" .. marker, "pipe", "exports", "large.png", "ordinary\0other", "exports//sprite.png" }
+  for i = 1, #invalid do
+    test.assert(rejects(function () root:read(invalid[i]) end), "unsafe read: " .. invalid[i])
+  end
+  const bad = { "../bad.zip", "invalid.txt", "alias.png", "parent/bad.zip", ".hidden/bad.png", "/absolute.zip",
+                "name.zip\0foo", "misleading.zip/file", "exports/../bad.zip", "empty/" }
+  const n = #fs.list(dir)
+  for i = 1, #bad do
+    test.assert(rejects(function () root:write(bad[i], payload, true) end), "unsafe write: " .. bad[i])
+  end
+  test.assert(#fs.list(dir) == n and #fs.list(dir .. "/.hidden") == 0, "no leaked temp/output")
+  test.assert(fs.read_file(outside) == "not in root" and fs.lstat(dir .. "/alias.png").kind == "symlink")
+  root:close()
+  test.assert(rejects(function () root:read("ordinary") end))
+end
+
+local const init = [[{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}]]
+local const initialized = [[{"jsonrpc":"2.0","method":"notifications/initialized"}]]
+local const ping = [[{"jsonrpc":"2.0","id":"back","method":"ping"}]]
+local const request = [[{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bytes","arguments":{"text":"foobar"}}}]]
+local const cancel = [[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}]]
+
+local function code(msg: Obj): integer
+  return types.whole(types.object(msg["error"], "error")["code"], "code")
+end
+
+function test_framing_and_negotiation(_: test.Context)
+  local calls = 0
+  const server = mcp.Server({{["name"]="bytes"}}, function (_: string, args: Obj): Obj
+    calls = calls + 1
+    return mcp.result(types.success({["encoded"]=codec.encode(types.text(args["text"], "text"))}))
+  end)
+  defer server:close()
+  const rows: {Obj} = {}
+  const emit = function (line: string) rows[#rows + 1] = types.object(types.decode(line), "response") end
+  server:feed("{bad}\n", emit)
+  server:feed("{}\n", emit)
+  server:feed(request .. "\n", emit)
+  test.assert(code(rows[1]) == -32700 and code(rows[2]) == -32600 and code(rows[3]) == -32002)
+  server:feed(str.sub(init, 1, 33), emit)
+  test.assert(#rows == 3)
+  server:feed(str.sub(init, 34) .. "\r\n" .. initialized .. "\n" .. request .. "\n" .. cancel .. "\n", emit)
+  test.assert(#rows == 5 and rows[4]["id"] == 0 and code(rows[5]) == -32800 and calls == 0)
+  test.assert(types.object(rows[4]["result"], "result")["protocolVersion"] == "2025-06-18")
+  server:feed([[{"jsonrpc":"2.0","id":2,"method":"unknown"}]] .. "\n", emit)
+  server:feed([[{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"absent"}}]] .. "\n", emit)
+  server:feed([[{"jsonrpc":"2.0","id":4,"method":"tools/list"}]] .. "\n", emit)
+  test.assert(code(rows[6]) == -32601 and code(rows[7]) == -32602)
+  const tools = types.array(types.object(rows[8]["result"], "result")["tools"], "tools")
+  test.assert(#tools == 1 and types.object(tools[1], "tool")["name"] == "bytes")
+  server:feed(request .. "\n", emit)
+  const result = types.object(rows[9]["result"], "result")
+  const block = types.object(types.array(result["content"], "content")[1], "block")
+  test.assert(calls == 1 and block["text"] == '{"encoded":"Zm9vYmFy"}')
+  const huge = str.rep("x", 65536)
+  for _ = 1, 192 do server:feed(huge, emit) end
+  test.assert(#rows == 10 and code(rows[10]) == -32700, "one diagnostic for the full overlong line")
+  server:feed("\n" .. ping, emit)
+  server:finish(emit)
+  test.assert(#rows == 11 and rows[11]["id"] == "back" and rows[11]["result"] ~= nil)
+end
+
+-- Exercise the real duplicated protocol descriptor, without polluting the test
+-- runner. No asynchronous task suspension or stdout printing inside this scope.
+local function protocol_probe(source: string, target: string, diagnostics: string)
+  const input, output, diag = ffi.open(source, ffi.O_RDONLY), ffi.open(target, ffi.O_WRONLY),
+                              ffi.open(diagnostics, ffi.O_WRONLY)
+  defer ffi.studio_close(input)
+  defer ffi.studio_close(output)
+  defer ffi.studio_close(diag)
+  const in_fd, out_fd, err_fd = ffi.dup(0), ffi.dup(1), ffi.dup(2)
+  test.assert(input >= 0 and output >= 0 and diag >= 0 and in_fd >= 0 and out_fd >= 0 and err_fd >= 0)
+  defer do
+    ffi.dup2(in_fd, 0); ffi.dup2(out_fd, 1); ffi.dup2(err_fd, 2)
+    ffi.studio_close(in_fd); ffi.studio_close(out_fd); ffi.studio_close(err_fd)
+  end
+  test.assert(ffi.dup2(input, 0) == 0 and ffi.dup2(output, 1) == 1 and ffi.dup2(diag, 2) == 2)
+  mcp.serve({{["name"]="bytes"}}, function (_: string, _: Obj): Obj
+    ffi.studio_write_all(1, "driver\n", 7)
+    return mcp.result(types.success({["committed"]=true}))
+  end)
+end
+
+function test_protocol_fds(ctx: test.Context)
+  const source, target, diagnostics = temporary(ctx), temporary(ctx), temporary(ctx)
+  fs.write_file(source, init .. "\n" .. initialized .. "\n" .. request .. "\n" .. str.rep("x", 5 * 1024 * 1024) .. "\n" .. ping .. "\n")
+  protocol_probe(source, target, diagnostics)
+  test.assert(fs.read_file(diagnostics) == "driver\n", "driver print diverted to stderr")
+  const reader = str.reader(fs.read_file(target))
+  defer reader:close()
+  const ids: {value} = { 0, 7, types.NULL, "back" }
+  for i = 1, #ids do
+    const msg = types.object(types.decode(reader:read_until("\n", true)), "response")
+    test.assert(msg["id"] == ids[i])
+    if i == 3 then test.assert(code(msg) == -32700) else test.assert(msg["result"] ~= nil) end
+  end
+  test.assert(reader:read_until("\n") == nil)
+end
+
+function test_display_free_capture(_: test.Context)
+  const gl = headless.HeadlessGL()
+  defer gl:close()
+  test.assert(rejects(function () headless.check_dimensions(2048, 2048, true) end))
+  test.assert(rejects(function () headless.check_dimensions(4096, 4096, false) end))
+  const draw = function (target: gpu.Target)
+    test.assert(target.depth, "capture requires stencil")
+    gl:device():pass(target, function (_: gpu.Pass) end, gpu.rgba(0.125, 0.75, 0.25, 1.0), true)
+  end
+  const first = gl:capture(150, 96, draw)
+  const im = png.decode(first)
+  test.assert(im.width == 150 and im.height == 96 and str.sub(im.pixels, 1, 4) == "\032\191\064\255")
+  const different = gl:capture(64, 80, draw)
+  test.assert(png.decode(different).height == 80)
+  const response = mcp.result(types.success({}, {types.File("preview.png", first)}), true)
+  const block = types.object(types.array(response["content"], "blocks")[2], "image")
+  test.assert(block["type"] == "image" and block["mimeType"] == "image/png" and codec.decode(block["data"]) == first)
+  gl:close()
+end

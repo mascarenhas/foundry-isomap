@@ -1,0 +1,738 @@
+--- Transactional edits on the authored tree, not the renderer's sorted projection.
+-- External coordinates, placement and layer indices are all zero based. Branches
+-- shared with the original document or history remain immutable.
+local t = import "studio.types"
+local geom = import "isomap.geometry"
+local model = import "isomap.model"
+local terrain = import "isomap.terrain"
+local iter = import "iteration"
+local strings = import "string"
+local math = import "math"
+local type Obj = t.Obj
+local type List = {value}
+local const COLLECTIONS: const {string} = { "layers", "walls", "doors", "lights", "links", "cellOverrides", "switches" }
+
+function copy(src: Obj): Obj
+  const out: Obj = {}
+  for k, v in iter.pairs(src) do out[k] = v end
+  return out
+end
+
+function field(obj: Obj, key: string): Obj
+  if obj[key] == nil then return {} end
+  return t.object(obj[key], key)
+end
+
+function list(obj: Obj, key: string): List
+  if obj[key] == nil then return {} end
+  return t.array(obj[key], key)
+end
+
+local function clone(src: List): List
+  const out: List = {}
+  for i = 1, #src do out[i] = src[i] end
+  return out
+end
+
+function surface(layer: Obj): string
+  if layer["surface"] ~= nil then return t.text(layer["surface"], "surface") end
+  return layer["passUnder"] == true and "deck" or "base"
+end
+
+local function index_of(v: value, n: integer, path: string): integer
+  const i = t.whole(v, path)
+  if i < 0 or i >= n then t.invalid(path, "Index outside collection") end
+  return i + 1
+end
+
+local function patch(original: Obj, op: Obj): Obj
+  const result = copy(original)
+  for k, v in iter.pairs(field(op, "set")) do result[k] = v end
+  const unset = list(op, "unset")
+  for i = 1, #unset do result[t.text(unset[i], "unset")] = nil end
+  return result
+end
+
+local function insert_at(items: List, i: integer, item: value)
+  for n = #items, i, -1 do items[n + 1] = items[n] end
+  items[i] = item
+end
+
+local function remove_at(items: List, i: integer)
+  for n = i, #items - 1 do items[n] = items[n + 1] end
+  items[#items] = nil
+end
+
+local function locate(items: List, op: Obj, key: string): integer
+  if op["index"] ~= nil then return index_of(op["index"], #items, "index") end
+  const id = t.text(op["id"], "id")
+  for i = 1, #items do
+    const item = t.object(items[i], key)
+    if item[key] == id then return i end
+  end
+  raise t.Issue("error", "missing_id", "id", "No such entry: " .. id)
+end
+
+local function rename_field(obj: Obj, key: string, old: string, name: string): Obj
+  if obj[key] ~= old then return obj end
+  const edited = copy(obj)
+  edited[key] = name
+  return edited
+end
+
+-- Follow only schema references. Coincident ids in other collections or custom
+-- metadata (even a text value equal to a tile name) are not references.
+local function rewrite(item: Obj, coll: string, target: string, old: string, name: string): Obj
+  if target == "features" then return rename_field(item, "feature", old, name) end
+  if target == "doors" and coll == "switches" then return rename_field(item, "secretDoor", old, name) end
+  if target == "tiles" then
+    if coll == "placements" then return rename_field(item, "tile", old, name) end
+    if coll == "doors" then
+      const leaf = field(item, "tiles")
+      const next_leaf = rename_field(rename_field(leaf, "open", old, name), "closed", old, name)
+      if next_leaf ~= leaf then
+        const out = copy(item)
+        out["tiles"] = next_leaf
+        return out
+      end
+    end
+  elseif target == "surfaces" then
+    if coll == "links" then
+      local changed = item
+      for i = 1, 2 do
+        const key = i == 1 and "from" or "to"
+        const point = list(item, key)
+        if point[3] == old then
+          if changed == item then changed = copy(item) end
+          changed[key] = { point[1], point[2], name } as List
+        end
+      end
+      return changed
+    end
+    if coll == "layers" and item["passUnder"] == true and surface(item) == old then
+      const out = copy(item)
+      out["surface"] = name
+      return out
+    end
+    return rename_field(item, "surface", old, name)
+  end
+  return item
+end
+
+local function rewrite_list(items: List, coll: string, target: string, old: string, name: string): List
+  local result = items
+  for i = 1, #items do
+    const item = t.object(items[i], coll)
+    local next_item = rewrite(item, coll, target, old, name)
+    if coll == "layers" then
+      const placements = list(item, "tiles")
+      const changed = rewrite_list(placements, "placements", target, old, name)
+      if changed ~= placements then
+        if next_item == item then next_item = copy(item) end
+        next_item["tiles"] = changed
+      end
+    end
+    if next_item ~= item then
+      if result == items then result = clone(items) end
+      result[i] = next_item
+    end
+  end
+  return result
+end
+
+local function rewrite_refs(doc: Obj, target: string, old: string, name: string)
+  for i = 1, #COLLECTIONS do
+    const key = COLLECTIONS[i]
+    if doc[key] ~= nil then doc[key] = rewrite_list(list(doc, key), key, target, old, name) end
+  end
+end
+
+local function require_name(v: value): string
+  const name = t.text(v, "id")
+  if name == "" then t.invalid("id", "Name must not be empty") end
+  return name
+end
+
+local function edit_keyed(doc: Obj, coll: string, action: string, op: Obj)
+  const entries = copy(field(doc, coll))
+  const key = require_name(op["id"])
+  if action == "add" then
+    if entries[key] ~= nil then t.invalid("id", "Duplicate id: " .. key) end
+    entries[key] = t.object(op["value"], "value")
+  else
+    if entries[key] == nil then t.invalid("id", "Unknown id: " .. key) end
+    const entry = t.object(entries[key], key)
+    if action == "update" then
+      entries[key] = patch(entry, op)
+    elseif action == "delete" or action == "rename" or action == "duplicate" then
+      local to = ""
+      if action ~= "delete" then
+        to = require_name(op["to"])
+        if entries[to] ~= nil then t.invalid("to", "Duplicate id: " .. to) end
+        entries[to] = patch(entry, op)
+        if action == "rename" then rewrite_refs(doc, coll, key, to) end
+      end
+      if action ~= "duplicate" then entries[key] = nil end
+      if coll == "tiles" then
+        const studio = copy(field(doc, "studio"))
+        const palette = copy(field(studio, "palette"))
+        if palette[key] ~= nil then
+          if action ~= "delete" then palette[to] = palette[key] end
+          if action ~= "duplicate" then palette[key] = nil end
+          studio["palette"], doc["studio"] = palette, studio
+        end
+      end
+    else
+      t.invalid("op", "Expected add/update/rename/duplicate/delete for a keyed collection")
+    end
+  end
+  doc[coll] = entries
+end
+
+local function mutable_layer(doc: Obj, number: value): Obj
+  const layers = clone(list(doc, "layers"))
+  const li = index_of(number, #layers, "layer")
+  const layer = copy(t.object(layers[li], "layers"))
+  layers[li], doc["layers"] = layer, layers
+  return layer
+end
+
+local function edit_array(doc: Obj, coll: string, action: string, op: Obj)
+  local parent, field_name = doc, coll
+  if coll == "placements" then
+    parent, field_name = mutable_layer(doc, op["layer"]), "tiles"
+  else
+    local allowed = false
+    for i = 1, #COLLECTIONS do if COLLECTIONS[i] == coll then allowed = true end end
+    if not allowed then t.invalid("collection", "Unknown collection: " .. coll) end
+  end
+  const items = clone(list(parent, field_name))
+  const key = coll == "layers" and "name" or "id"
+  if action == "add" then
+    const item = copy(t.object(op["value"], "value"))
+    if op["id"] ~= nil then item[key] = require_name(op["id"]) end
+    local i = #items + 1
+    if op["index"] ~= nil then i = index_of(op["index"], i, "index") end
+    insert_at(items, i, item)
+  else
+    const i = locate(items, op, key)
+    const item = t.object(items[i], coll)
+    if action == "update" then
+      const next_item = patch(item, op)
+      if coll == "doors" and next_item["id"] ~= item["id"] then t.invalid("id", "Use rename to change a door id") end
+      items[i] = next_item
+    elseif action == "delete" then
+      remove_at(items, i)
+    elseif action == "duplicate" then
+      const duplicate = patch(item, op)
+      if op["to"] ~= nil then duplicate[key] = require_name(op["to"]) end
+      insert_at(items, i + 1, duplicate)
+    elseif action == "rename" then
+      const name = require_name(op["to"])
+      if coll == "doors" then rewrite_refs(doc, coll, t.text(item[key], key), name) end
+      const changed = copy(item)
+      changed[key] = name
+      items[i] = changed
+    elseif action == "reorder" then
+      const to = index_of(op["to"], #items, "to")
+      remove_at(items, i)
+      insert_at(items, to, item)
+    else
+      t.invalid("op", "Unknown collection edit: " .. action)
+    end
+  end
+  parent[field_name] = items
+end
+
+-- Surface order follows each band's first defining passUnder layer. Moving a
+-- surface moves its defining layers as a group, never the ordinary base art.
+local function edit_surface(doc: Obj, action: string, op: Obj)
+  const id = require_name(op["id"])
+  if id == "base" then t.invalid("id", "The base band cannot be edited as a deck") end
+  const layers = list(doc, "layers")
+  const indexed: {string: integer} = {}
+  const names: {string} = {}
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if layer["passUnder"] == true and indexed[surface(layer)] == nil then
+      names[#names + 1] = surface(layer)
+      indexed[surface(layer)] = #names
+    end
+  end
+  if action == "add" then
+    if indexed[id] ~= nil then t.invalid("id", "Deck already exists") end
+    const layer = copy(field(op, "value"))
+    layer["name"] = t.text(layer["name"], "name", id)
+    layer["kind"], layer["surface"], layer["passUnder"], layer["floor"] = "ground", id, true, true
+    if layer["tiles"] == nil then layer["tiles"] = {} as List end
+    const result = clone(layers)
+    result[#result + 1] = layer
+    doc["layers"] = result
+    return
+  end
+  if indexed[id] == nil then t.invalid("id", "No such deck: " .. id) end
+  if action == "rename" then
+    const name = require_name(op["to"])
+    if indexed[name] ~= nil then t.invalid("to", "Deck already exists") end
+    rewrite_refs(doc, "surfaces", id, name)
+    return
+  end
+  const result: List = {}
+  const group: List = {}
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if layer["passUnder"] == true and surface(layer) == id then
+      if action == "update" then
+        const next_layer = patch(layer, op)
+        if next_layer["passUnder"] ~= true or surface(next_layer) ~= id then t.invalid("set", "Use surface rename") end
+        result[#result + 1] = next_layer
+      elseif action == "duplicate" then
+        const duplicate = patch(layer, op)
+        const name = require_name(op["to"])
+        if indexed[name] ~= nil then t.invalid("to", "Deck already exists") end
+        duplicate["surface"] = name
+        group[#group + 1] = duplicate
+        result[#result + 1] = layer
+      elseif action == "reorder" then
+        group[#group + 1] = layer
+      elseif action ~= "delete" then t.invalid("op", "Unknown deck edit") end
+    else result[#result + 1] = layer end
+  end
+  if action == "reorder" then
+    const pos = index_of(op["to"], #names + 1, "to") - 1
+    if pos < 1 then t.invalid("to", "The base band must remain first") end
+    remove_at_name(names, indexed[id])
+    if pos <= #names then
+      for i = 1, #result do
+        const layer = t.object(result[i], "layers")
+        if layer["passUnder"] == true and surface(layer) == names[pos] then
+          for k = #group, 1, -1 do insert_at(result, i, group[k]) end
+          doc["layers"] = result
+          return
+        end
+      end
+    end
+  end
+  for i = 1, #group do result[#result + 1] = group[i] end
+  doc["layers"] = result
+end
+
+local function remove_at_name(names: {string}, index: integer)
+  for i = index, #names - 1 do names[i] = names[i + 1] end
+  names[#names] = nil
+end
+
+function dimensions(doc: Obj): (integer, integer)
+  const grid = t.object(doc["grid"], "grid")
+  const w, h = t.whole(grid["cols"], "cols"), t.whole(grid["rows"], "rows")
+  if w < 1 or h < 1 or w > model.MAX_SIDE or h > model.MAX_SIDE then t.invalid("grid", "Expected dimensions in 1..200") end
+  return w, h
+end
+
+function rect(v: value, w: integer, h: integer): (integer, integer, integer, integer)
+  const r = t.array(v, "rect")
+  if #r ~= 4 and #r ~= 2 then t.invalid("rect", "Expected [x,y] or [x,y,width,height]") end
+  const x, y = index_of(r[1], w, "x") - 1, index_of(r[2], h, "y") - 1
+  const rw, rh = t.whole(r[3], "width", 1), t.whole(r[4], "height", 1)
+  if rw < 1 or rh < 1 or rw > w - x or rh > h - y then t.invalid("rect", "Brush extends outside the map") end
+  return x, y, rw, rh
+end
+
+local type Mask = {integer: boolean}
+
+local function trace(mask: Mask, w: integer, x: integer, y: integer, tx: integer, ty: integer)
+  const nx, ny = math.abs(tx - x), math.abs(ty - y)
+  const sx, sy = tx > x and 1 or -1, ty > y and 1 or -1
+  local ix, iy = 0, 0
+  mask[y * w + x] = true
+  while ix < nx or iy < ny do
+    const dx, dy = (2 * ix + 1) * ny, (2 * iy + 1) * nx
+    if dx == dy then
+      mask[y * w + x + sx], mask[(y + sy) * w + x] = true, true
+    end
+    if dx <= dy then x, ix = x + sx, ix + 1 end
+    if dy <= dx then y, iy = y + sy, iy + 1 end
+    mask[y * w + x] = true
+  end
+end
+
+local function region(op: Obj, w: integer, h: integer): Mask
+  const mask: Mask = {}
+  if op["points"] ~= nil then
+    const points = list(op, "points")
+    if #points == 0 then t.invalid("points", "Expected at least one point") end
+    local px, py = 0, 0
+    for i = 1, #points do
+      const x, y = rect(points[i], w, h)
+      if i == 1 then px, py = x, y end
+      trace(mask, w, px, py, x, y)
+      px, py = x, y
+    end
+  else
+    const x, y, rw, rh = rect(op["rect"] or op["at"], w, h)
+    for cy = y, y + rh - 1 do
+      for cx = x, x + rw - 1 do mask[cy * w + cx] = true end
+    end
+  end
+  return mask
+end
+
+local function flood(op: Obj, w: integer, h: integer, match: function(integer): boolean): Mask
+  const x, y = rect(op["at"], w, h)
+  const visited: Mask = {}
+  const queue: {integer} = {}
+  const enqueue = function (cell: integer)
+    if visited[cell] == nil then
+      visited[cell] = match(cell)
+      if visited[cell] then queue[#queue + 1] = cell end
+    end
+  end
+  enqueue(y * w + x)
+  local next_cell = 1
+  while next_cell <= #queue do
+    const cell = queue[next_cell]
+    next_cell = next_cell + 1
+    if cell % w ~= 0 then enqueue(cell - 1) end
+    if cell % w < w - 1 then enqueue(cell + 1) end
+    if cell >= w then enqueue(cell - w) end
+    if cell < (h - 1) * w then enqueue(cell + w) end
+  end
+  return visited
+end
+
+local function cell_of(item: Obj, w: integer): integer
+  return t.whole(item["y"], "y") * w + t.whole(item["x"], "x")
+end
+
+local function create_tile(tile: string, opts: Obj, defaults: Obj, upright: boolean, x: integer, y: integer): Obj
+  const out = copy(opts)
+  out["tile"], out["x"], out["y"] = tile, x, y
+  if upright and out["kind"] == nil then
+    if defaults["kind"] == "wall" then
+      out["kind"] = "wall-" .. t.text(defaults["side"], "side")
+      if out["twoSided"] == nil then out["twoSided"] = defaults["twoSided"] end
+      if out["span"] == nil and defaults["span"] ~= nil then
+        const points = list(defaults, "span")
+        const ends: List = {}
+        for i = 1, 2 do
+          const p = t.array(points[i], "span")
+          ends[i] = { x + t.number(p[1], "span.x"), y + t.number(p[2], "span.y") } as List
+        end
+        out["span"] = ends
+      end
+    else out["kind"] = t.text(defaults["piece"], "piece", "prop") end
+  end
+  return out
+end
+
+-- Only newly authored v2 attributes need a guard. Never strip existing unknown
+-- members from an imported v1 map (including extensions named like v2 fields).
+local const V2_ONLY: {string: boolean} = {
+  ["optics"] = true, ["surface"] = true, ["passUnder"] = true, ["blockMove"] = true, ["blockSight"] = true,
+  ["feature"] = true, ["invertFeature"] = true, ["flipX"] = true, ["offset"] = true, ["alpha"] = true,
+  ["unlit"] = true, ["emissive"] = true, ["blend"] = true, ["tint"] = true, ["span"] = true, ["terrain"] = true,
+  ["footprint"] = true, ["sortLine"] = true, ["lightOffset"] = true, ["twoSided"] = true, ["floor"] = true,
+  ["rect"] = true, ["flicker"] = true, ["halo"] = true, ["haloRadius"] = true, ["maxStep"] = true
+}
+
+local function require_legacy(item: Obj, collection: string)
+  for key, v in iter.pairs(item) do
+    if V2_ONLY[key] or (key == "elevation" and collection ~= "layers")
+       or (key == "move" and v == "walk") or (key == "state" and v == "secret") then
+      t.invalid(key, "Upgrade to v2 before setting " .. key)
+    end
+    if collection == "layers" and key == "tiles" then
+      const placements = t.array(v, "tiles")
+      for i = 1, #placements do require_legacy(t.object(placements[i], "tiles"), "placements") end
+    end
+  end
+end
+
+local function paint(doc: Obj, op: Obj, action: string)
+  const w, h = dimensions(doc)
+  const layer = mutable_layer(doc, op["layer"])
+  const src = list(layer, "tiles")
+  const top: {integer: integer} = {}
+  for i = 1, #src do top[cell_of(t.object(src[i], "tiles"), w)] = i end
+  local mask: Mask
+  if action == "fill" then
+    const x, y = rect(op["at"], w, h)
+    const equivalent = function (cell: integer): string
+      const idx? = top[cell]
+      if idx == nil then return "" end
+      return t.text(t.object(src[idx], "tiles")["tile"], "tile")
+    end
+    const goal = equivalent(y * w + x)
+    mask = flood(op, w, h, function (cell: integer): boolean return equivalent(cell) == goal end)
+  else
+    mask = region(op, w, h)
+  end
+  const erase = action == "erase"
+  const all = t.flag(op["all"], "all", false)
+  const replace = t.flag(op["replace"], "replace", true)
+  const output: List = {}
+  for i = 1, #src do
+    const cell = cell_of(t.object(src[i], "tiles"), w)
+    if not (mask[cell] and (erase or replace) and (all or top[cell] == i)) then output[#output + 1] = src[i] end
+  end
+  if not erase then
+    const tile = require_name(op["tile"])
+    const palette = field(field(doc, "studio"), "palette")
+    const defaults, opts = field(palette, tile), field(op, "placement")
+    for cell = 0, w * h - 1 do
+      if mask[cell] then
+        output[#output + 1] = create_tile(tile, opts, defaults, layer["kind"] == "upright", cell % w, cell // w)
+      end
+    end
+  end
+  layer["tiles"] = output
+end
+
+local function terrain_code(raw: value, base: boolean, legacy: boolean): string
+  const code = t.text(raw, "terrain")
+  const _, ok = terrain.parse_terrain_string(code, base)
+  if not ok or (legacy and code ~= "#" and code ~= "." and code ~= "x") then
+    t.invalid("terrain", "Unsupported terrain for this surface or map version")
+  end
+  return code
+end
+
+local function paint_base(doc: Obj, op: Obj, w: integer, h: integer)
+  const code = terrain_code(op["value"], true, doc["version"] == 1)
+  const rows = clone(list(doc, "cells"))
+  local mask: Mask
+  if t.flag(op["fill"], "fill", false) then
+    const x, y = rect(op["at"], w, h)
+    const byte = strings.byte(t.text(rows[y + 1], "cells"), x + 1)
+    mask = flood(op, w, h, function (cell: integer): boolean
+      return strings.byte(t.text(rows[cell // w + 1], "cells"), cell % w + 1) == byte
+    end)
+  else mask = region(op, w, h) end
+  for y = 0, h - 1 do
+    const row = t.text(rows[y + 1], "cells")
+    local x, start = 0, 1
+    local out: strings.StringWriter? = nil
+    while x < w do
+      if mask[y * w + x] then
+        if out == nil then out = strings.writer() end
+        const begin = x
+        while x < w and mask[y * w + x] do x = x + 1 end
+        out:write(strings.sub(row, start, begin))
+        out:write(strings.rep(code, x - begin))
+        start = x + 1
+      else x = x + 1 end
+    end
+    if out ~= nil then
+      out:write(strings.sub(row, start))
+      rows[y + 1] = out:drain()
+      out:close()
+    end
+  end
+  doc["cells"] = rows
+end
+
+local function paint_support(doc: Obj, op: Obj, action: string)
+  const w, h = dimensions(doc)
+  const name = t.text(op["surface"], "surface", "base")
+  if action == "terrain" and name == "base" then paint_base(doc, op, w, h); return end
+  if doc["version"] == 1 then t.invalid("version", "Upgrade before editing individual lifts or decks") end
+  local v: value = op["value"]
+  if action == "terrain" then
+    if v ~= "." then v = terrain_code(v, false, false) end
+  else v = t.number(v, "value") end
+  const layers = clone(list(doc, "layers"))
+  local chosen = 0
+  if op["layer"] ~= nil then chosen = index_of(op["layer"], #layers, "layer") end
+  const mask = region(op, w, h)
+  const matches: {integer: integer} = {}
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if layer["kind"] == "ground" and surface(layer) == name and (chosen == 0 or chosen == i) then
+      const src = list(layer, "tiles")
+      const enabled = t.flag(layer["floor"], "floor", true)
+      local changed = false
+      const out: List = {}
+      for j = 1, #src do
+        const item = t.object(src[j], "tiles")
+        const cell = cell_of(item, w)
+        if mask[cell] and t.flag(item["floor"], "floor", enabled) then
+          if matches[cell] ~= nil then t.invalid("layer", "Ambiguous support; choose a layer or edit a placement") end
+          matches[cell] = i
+          changed = true
+          if v ~= "." then
+            const updated = copy(item)
+            updated[action] = v
+            out[#out + 1] = updated
+          end
+        else out[#out + 1] = item end
+      end
+      if changed then
+        const updated = copy(layer)
+        updated["tiles"] = out
+        layers[i] = updated
+      end
+    end
+  end
+  for cell, selected in iter.pairs(mask) do
+    if selected and matches[cell] == nil then t.invalid("surface", "Paint a floor tile before editing its support") end
+  end
+  doc["layers"] = layers
+end
+
+local function inside(x: float, y: float, w: integer, h: integer): boolean
+  return x >= -0.5 and y >= -0.5 and x <= w - 0.5 and y <= h - 0.5
+end
+
+function fits(item: Obj, w: integer, h: integer): boolean
+  if item["x"] ~= nil then
+    const fp = list(item, "footprint")
+    if not inside(t.number(item["x"], "x") + (t.whole(fp[1], "footprint", 1) - 1),
+                  t.number(item["y"], "y") + (t.whole(fp[2], "footprint", 1) - 1), w, h) then return false end
+  end
+  for _, key in iter.ipairs({ "a", "b", "from", "to" } as {string}) do
+    if item[key] ~= nil then
+      const pair = list(item, key)
+      if not inside(t.number(pair[1], key), t.number(pair[2], key), w, h) then return false end
+    end
+  end
+  return true
+end
+
+local function crop_items(items: List, w: integer, h: integer, crop: boolean, key: string,
+                          removed: {string: boolean}): List
+  const result: List = {}
+  for i = 1, #items do
+    const item = t.object(items[i], key)
+    const target = t.text(item["secretDoor"], "secretDoor", "")
+    if fits(item, w, h) and not removed[target] then result[#result + 1] = item
+    elseif not crop then t.invalid(key, "Resize would discard geometry; pass crop:true to confirm")
+    elseif key == "doors" then removed[t.text(item["id"], "id")] = true end
+  end
+  if #result == #items then return items end
+  return result
+end
+
+local function resize(doc: Obj, op: Obj)
+  const old_w, old_h = dimensions(doc)
+  const grid = copy(field(doc, "grid"))
+  grid["cols"], grid["rows"] = op["cols"], op["rows"]
+  doc["grid"] = grid
+  const w, h = dimensions(doc)
+  const crop = t.flag(op["crop"], "crop", false)
+  const rows = list(doc, "cells")
+  const output: List = {}
+  const blank = strings.rep(".", w)
+  for i = 1, h do
+    if i > old_h then output[i] = blank
+    else output[i] = strings.sub(t.text(rows[i], "cells") .. blank, 1, w) end
+  end
+  if w < old_w or h < old_h then
+    if not crop then
+      for i = 1, old_h do
+        const row = t.text(rows[i], "cells")
+        const cut = i <= h and strings.sub(row, w + 1) or row
+        if cut ~= strings.rep(".", #cut) then t.invalid("cells", "Resize would crop terrain; pass crop:true") end
+      end
+    end
+    const removed: {string: boolean} = {}
+    const layers = clone(list(doc, "layers"))
+    for i = 1, #layers do
+      const layer = t.object(layers[i], "layers")
+      const src = list(layer, "tiles")
+      const tiles = crop_items(src, w, h, crop, "tiles", removed)
+      if src ~= tiles then
+        const edited = copy(layer)
+        edited["tiles"] = tiles
+        layers[i] = edited
+      end
+    end
+    if doc["layers"] ~= nil then doc["layers"] = layers end
+    for i = 2, #COLLECTIONS do
+      const key = COLLECTIONS[i]
+      if doc[key] ~= nil then doc[key] = crop_items(list(doc, key), w, h, crop, key, removed) end
+    end
+  end
+  doc["cells"] = output
+end
+
+local function upgrade(doc: Obj, op: Obj)
+  if doc["version"] ~= 1 then t.invalid("version", "Only a v1 map can be upgraded") end
+  const renames = field(op, "renames")
+  const doors = clone(list(doc, "doors"))
+  for i = 1, #doors do
+    const d = t.object(doors[i], "doors")
+    const id = t.text(d["id"], "id")
+    const name = t.text(renames[id], "renames", id)
+    if not geom.is_safe_id(name) then t.invalid("renames", "Supply a safe v2 id for door " .. id) end
+    if name ~= id then doors[i] = rename_field(d, "id", id, name) end
+  end
+  if doc["doors"] ~= nil then doc["doors"] = doors end
+  -- Unknown v1 terrain was void, even for '~' and '_' which have v2 meanings.
+  const rows = clone(list(doc, "cells"))
+  for i = 1, #rows do
+    const src = t.text(rows[i], "cells")
+    const out = strings.writer()
+    for j = 1, #src do
+      const b = strings.byte(src, j)
+      if b == 35 or b == 120 then out:write(strings.sub(src, j, j)) else out:write(".") end
+    end
+    rows[i] = out:drain()
+    out:close()
+  end
+  doc["version"], doc["cells"] = 2, rows
+end
+
+local function properties(doc: Obj, op: Obj)
+  const changes = field(op, "set")
+  const projection = copy(field(doc, "projection"))
+  for k, v in iter.pairs(changes) do
+    if k == "tileWidth" or k == "tileHeight" then
+      projection[k], doc["projection"] = v, projection
+    elseif k == "projection" then
+      for key, val in iter.pairs(t.object(v, "projection")) do projection[key] = val end
+      doc["projection"] = projection
+    elseif k == "name" or k == "description" or k == "license" or k == "credits" or k == "studio" or k == "maxStep" then
+      doc[k] = v
+    else t.invalid(k, "Use a collection edit or resize for this field") end
+  end
+  const unset = list(op, "unset")
+  for i = 1, #unset do
+    const k = t.text(unset[i], "unset")
+    if k ~= "name" and k ~= "description" and k ~= "license" and k ~= "credits" and k ~= "studio" and k ~= "maxStep" then
+      t.invalid(k, "Not a removable property")
+    end
+    doc[k] = nil
+  end
+end
+
+--- Stages one or more operations without mutating the current source. The caller
+-- validates the resulting model and atlas before publishing it.
+function apply(source: Obj, ops: const? {Obj}): Obj
+  if #ops == 0 then t.invalid("ops", "A transaction needs at least one edit") end
+  const result = copy(source)
+  for i = 1, #ops do
+    const op = ops[i]
+    const action = t.text(op["op"], "op")
+    if result["version"] == 1 then
+      if op["set"] ~= nil then require_legacy(field(op, "set"), t.text(op["collection"], "collection", "")) end
+      if op["collection"] ~= nil and op["value"] ~= nil then
+        require_legacy(field(op, "value"), t.text(op["collection"], "collection"))
+      end
+      if op["placement"] ~= nil then require_legacy(field(op, "placement"), "placements") end
+    end
+    if action == "properties" then properties(result, op)
+    elseif action == "resize" then resize(result, op)
+    elseif action == "upgrade" then upgrade(result, op)
+    elseif action == "terrain" or action == "elevation" then paint_support(result, op, action)
+    elseif action == "paint" or action == "erase" or action == "rect" or action == "fill" then paint(result, op, action)
+    else
+      const coll = t.text(op["collection"], "collection")
+      if result["version"] == 1 and (coll == "surfaces" or coll == "switches" or coll == "links"
+          or coll == "features" or coll == "cellOverrides") then t.invalid("version", "Upgrade to v2 first") end
+      if coll == "surfaces" then edit_surface(result, action, op)
+      elseif coll == "tiles" or coll == "features" then edit_keyed(result, coll, action, op)
+      else edit_array(result, coll, action, op) end
+    end
+  end
+  return result
+end

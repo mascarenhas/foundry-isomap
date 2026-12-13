@@ -1,0 +1,230 @@
+--- Author checks beyond model.parse. A disabled bridge is not a broken link;
+-- an endpoint that can never be supported is. Do not mutate live overrides.
+local t = import "studio.types"
+local edits = import "studio.edits"
+local model = import "isomap.model"
+local geom = import "isomap.geometry"
+local iter = import "iteration"
+local strings = import "string"
+local type Obj = t.Obj
+
+function compatibility(profile: string?): string
+  const value_ = profile or "current"
+  if value_ ~= "current" and value_ ~= "0.3.4" then t.invalid("compatibility", "Expected current or 0.3.4") end
+  return value_
+end
+
+--- All asset lookups stay inside the archive. Components use '/' and compare bytewise.
+function path(name: string)
+  if #name == 0 or #name > 65535 or strings.find(name, "\0") ~= nil or strings.find(name, "\\") ~= nil
+     or strings.find(name, ":") ~= nil then t.invalid("assets", "Expected a relative archive path") end
+  const wrapped = "/" .. name .. "/"
+  if strings.find(wrapped, "/../") ~= nil or strings.find(wrapped, "/./") ~= nil or strings.find(wrapped, "//") ~= nil then
+    t.invalid("assets", "Archive path contains a non-canonical component")
+  end
+end
+
+-- Validate known author preferences; retain unrecognized metadata for round trips.
+local function check_studio(src: Obj)
+  const studio = edits.field(src, "studio")
+  if t.whole(studio["version"], "studio.version", 1) ~= 1 then t.invalid("studio.version", "Unknown authoring version") end
+  if t.number(studio["elevationStep"], "studio.elevationStep", 0.25) <= 0.0 then
+    t.invalid("studio.elevationStep", "Expected a positive elevation brush step")
+  end
+  if t.number(studio["gridDistance"], "studio.gridDistance", 5.0) <= 0.0 then
+    t.invalid("studio.gridDistance", "Expected positive units per cell")
+  end
+  t.text(studio["gridUnits"], "studio.gridUnits", "ft")
+  const settings = edits.field(studio, "preview")
+  const d = t.number(settings["darkness"], "studio.preview.darkness", 0.3)
+  if d < 0.0 or d > 1.0 then t.invalid("studio.preview.darkness", "Expected 0..1") end
+  t.flag(settings["globalLight"], "studio.preview.globalLight", false)
+  if settings["sky"] ~= nil then
+    const sky = edits.list(settings, "sky")
+    if #sky ~= 3 then t.invalid("studio.preview.sky", "Expected RGB") end
+    for i = 1, 3 do
+      const channel = t.number(sky[i], "studio.preview.sky")
+      if channel < 0.0 or channel > 1.0 then t.invalid("studio.preview.sky", "Expected RGB channels in 0..1") end
+    end
+  end
+  const tiles = edits.field(src, "tiles")
+  for name, def in iter.pairs(edits.field(studio, "palette")) do
+    if tiles[name] == nil then t.invalid("studio.palette." .. name, "Unknown tile") end
+    t.object(def, "studio.palette." .. name)
+  end
+end
+
+--- Reject unsafe or missing members before allocating a decoded atlas. Check
+-- author geometry not bounded by the runtime (which permits off-map lights).
+function source(src: Obj, assets: {string: string}, map: model.Map, issues: {t.Issue})
+  if map.version == 2 and src["studio"] ~= nil then check_studio(src) end
+  for i = 1, #map.tiles do
+    const tile = map.tiles[i]
+    path(tile.image)
+    if assets[tile.image] == nil then
+      raise t.Issue("error", "missing_image", "tiles." .. tile.name .. ".image", "No such image: " .. tile.image)
+    end
+  end
+  const keys: {string} = { "walls", "doors", "lights" }
+  for _, key in iter.ipairs(keys) do
+    const rows = edits.list(src, key)
+    for i = 1, #rows do
+      const item = t.object(rows[i], key)
+      const p = key .. "[" .. (i - 1) .. "]"
+      if not edits.fits(item, map.cols, map.rows) then
+        issues[#issues + 1] = t.Issue("warning", "outside_grid", p, "Geometry extends beyond the grid")
+      end
+      if key ~= "lights" then
+        const a, b = edits.list(item, "a"), edits.list(item, "b")
+        if geom.is_degenerate(t.number(a[1], p), t.number(a[2], p), t.number(b[1], p), t.number(b[2], p)) then
+          issues[#issues + 1] = t.Issue("warning", "zero_length", p, "The two endpoints coincide")
+        end
+      end
+    end
+  end
+end
+
+-- A support's possible states are conjunctions of feature values. For base
+-- overrides (last wins), a candidate also requires *every later override* to
+-- be disabled. Joining the two endpoints rejects mutually exclusive decks
+-- even if each endpoint could exist independently.
+local type Assignment = {string: boolean}
+local type Cases = {Assignment}
+
+local function require_state(states: Assignment, id: string, active: boolean): boolean
+  if id == "" then return true end
+  if states[id] ~= nil and states[id] ~= active then return false end
+  states[id] = active
+  return true
+end
+
+local function allowed(states: Assignment, map: model.Map, gate: integer, invert: boolean): boolean
+  return gate == 0 or require_state(states, map.features[gate].id, not invert)
+end
+
+local function merged(a: Assignment, b: Assignment): boolean
+  for id, active in iter.pairs(a) do
+    if b[id] ~= nil and b[id] ~= active then return false end
+  end
+  return true
+end
+
+local function possibilities(src: Obj, map: model.Map, x: integer, y: integer, band: integer,
+                            gate: string, active: boolean): Cases
+  const states: Assignment = {}
+  require_state(states, gate, active)
+  const out: Cases = {}
+  if band == 1 then
+    const changes = edits.list(src, "cellOverrides")
+    for i = #changes, 1, -1 do
+      const item = t.object(changes[i], "cellOverrides")
+      if item["x"] == x and item["y"] == y and edits.surface(item) == "base" then
+        const id = t.text(item["feature"], "feature", "")
+        const enabled = item["invertFeature"] ~= true
+        if item["terrain"] ~= "." then
+          const choice: Assignment = {}
+          for name, on in iter.pairs(states) do choice[name] = on end
+          if require_state(choice, id, enabled) then out[#out + 1] = choice end
+        end
+        if id == "" or not require_state(states, id, not enabled) then return out end
+      end
+    end
+    const row = t.text(edits.list(src, "cells")[y + 1], "cells")
+    if strings.byte(row, x + 1) ~= 46 then out[#out + 1] = states end
+  else
+    for i = map.flat_band_first[band], map.flat_band_last[band] do
+      const fl = map.flats[i]
+      if fl.floor and fl.x == x and fl.y == y then
+        const choice: Assignment = {}
+        require_state(choice, gate, active)
+        if allowed(choice, map, fl.gate, fl.gate_invert) and allowed(choice, map, fl.layer_gate, fl.layer_invert) then
+          out[#out + 1] = choice
+        end
+      end
+    end
+  end
+  return out
+end
+
+local function connected(src: Obj, m: model.Map, link: model.Link): boolean
+  if link.active and m:surface_at(link.fx, link.fy, link.fband) ~= nil
+     and m:surface_at(link.tx, link.ty, link.tband) ~= nil then return true end
+  const gate = link.gate > 0 and m.features[link.gate].id or ""
+  const a = possibilities(src, m, link.fx, link.fy, link.fband, gate, not link.gate_invert)
+  if #a == 0 then return false end
+  const b = possibilities(src, m, link.tx, link.ty, link.tband, gate, not link.gate_invert)
+  for i = 1, #a do
+    for j = 1, #b do if merged(a[i], b[j]) then return true end end
+  end
+  return false
+end
+
+local function open_link(m: model.Map, link: model.Link): boolean
+  const x, y, b = link.fx * 1.0, link.fy * 1.0, link.fband
+  const dx, dy = link.tx - link.fx, link.ty - link.fy
+  if dx == 0 and dy == 0 then
+    const bands = m:same_cell_link_bands(x, y, b, 1.0, 1.0, model.MOVE_NORMAL)
+    for i = 1, #bands do if bands[i] == link.tband then return true end end
+    return false
+  end
+  return m:step_surface(x, y, b, 1.0, 1.0, dx, dy, model.MOVE_NORMAL, false) == link.tband
+end
+
+function inspect(src: Obj, m: model.Map, issues: {t.Issue}, query: Obj)
+  if compatibility(t.text(query["compatibility"], "compatibility", "current")) == "0.3.4" and m.version == 2 then
+    const lights = edits.list(src, "lights")
+    for i = 1, #lights do
+      if t.object(lights[i], "lights")["optics"] ~= nil then
+        issues[#issues + 1] = t.Issue("warning", "legacy_optics", "lights[" .. (i - 1) .. "].optics",
+                                    "0.3.4 ignores beam angle, brightness and intensity; use 0.4.0 or later")
+      end
+    end
+  end
+  local sx, sy, sb = 0, 0, 0
+  if query["from"] ~= nil then
+    const from = t.object(query["from"], "from")
+    sx, sy = t.whole(from["x"], "from.x"), t.whole(from["y"], "from.y")
+    sb = m:band_of(t.text(from["surface"], "from.surface", "base"))
+    if sb < 1 or not m:can_stand_surface(sx * 1.0, sy * 1.0, sb, 1.0, 1.0, model.MOVE_NORMAL) then
+      t.invalid("from", "Choose walkable ground on a named surface")
+    end
+  end
+  for i = 1, #m.links do
+    const link = m.links[i]
+    const p = "links[" .. (i - 1) .. "]"
+    if not connected(src, m, link) then
+      issues[#issues + 1] = t.Issue("error", "no_support", p, "The enabled link can never have floors at both ends")
+    elseif link.active then
+      if not open_link(m, link) then
+        issues[#issues + 1] = t.Issue("warning", "blocked_link", p, "Not traversable on foot in this state")
+      elseif sb > 0 and not (sx == link.fx and sy == link.fy and sb == link.fband)
+             and m:route_surface(sx * 1.0, sy * 1.0, sb, link.fx * 1.0, link.fy * 1.0, link.fband,
+                                 1.0, 1.0, model.MOVE_NORMAL, false) == nil then
+        issues[#issues + 1] = t.Issue("warning", "unreachable", p, "No walking route from the selected cell")
+      end
+    end
+  end
+  if m.version == 2 then
+    const overrides = edits.list(src, "cellOverrides")
+    for i = 1, #overrides do
+      const obj = t.object(overrides[i], "cellOverrides")
+      const b = m:band_of(edits.surface(obj))
+      const x, y = t.whole(obj["x"], "x"), t.whole(obj["y"], "y")
+      const id = t.text(obj["feature"], "feature", "")
+      if b > 1 and #possibilities(src, m, x, y, b, id, obj["invertFeature"] ~= true) == 0 then
+        issues[#issues + 1] = t.Issue("error", "no_support", "cellOverrides[" .. (i - 1) .. "]",
+                                      "The enabled override can never affect a deck floor")
+      end
+    end
+  end
+  for i = 1, #m.switches do
+    const sw = m.switches[i]
+    const support? = m:surface_at(sw.x, sw.y, sw.band)
+    const top? = m:surface_at(sw.x, sw.y, 0)
+    if support == nil or support.terrain == model.CELL_VOID or support.terrain == model.CELL_PIT then
+      issues[#issues + 1] = t.Issue("warning", "inactive_switch", "switches[" .. (i - 1) .. "]", "Switch has no current support")
+    elseif top ~= nil and top.band > sw.band then
+      issues[#issues + 1] = t.Issue("warning", "covered_switch", "switches[" .. (i - 1) .. "]", "Select the lower plane to reach this switch")
+    end
+  end
+end

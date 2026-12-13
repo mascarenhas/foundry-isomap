@@ -1,6 +1,6 @@
 # Foundry Isometric Maps (`foundry-isomap`) — Agent Guide
 
-`foundry-isomap` is a Foundry VTT V14 module whose map renderer is written in **Titan** (`0.6.6+`), compiled to WebAssembly (`--target browser`) against **`titan-cui-browser`** (`0.3.2+`) and **`titan-gpu-browser`** (`0.1.1+`), and mounted over Foundry's canvas (`#board`).
+`foundry-isomap` is a Foundry VTT V14 module whose map renderer is written in **Titan** (`0.6.7+`), compiled to WebAssembly (`--target browser`) against **`titan-cui-browser`** (`0.3.3+`) and **`titan-gpu-browser`** (`0.2.0+`), and mounted over Foundry's canvas (`#board`). The standalone Studio also uses matching native `titan-cui` and `titan-gpu`.
 
 Before writing or editing `.titan` code here, load the Titan skills if available (`titan-programmer`, `titan-dts-bindings`, `titan-ffi`, `titan-cui`, `titan-gpu`).
 
@@ -23,7 +23,9 @@ Foundry VTT stays the **single source of truth** for Scenes, Levels, Tokens, Act
 | `src/isomap/{state,flags,keys,pose,presence,authority}.titan` | Snapshot conversion, shared flag and color codecs, movement chords and repeat timing, arrival facing, bounded activity decoding and geometry, and GM policy decisions for map actions and templates. |
 | `src/main/` | Folder module for the live view: `main.titan` (state/lifecycle + pre-`app.create` `--policy` service), `scene.titan` (snapshots, events, concurrent spritesheet preload, walk/teleport/bloodsplat animation, quality/flame clock, frame loop), `draw.titan` (scene composition, DPR-capped GPU frame, templates, condition icons, CUI overlay pills), `input.titan` (pointer, keyboard, drag/right-click/teleport/template/surface gestures), `camera.titan` (projection, zoom/pan, Foundry rotation math), `load.titan` (bundle fetch, map atlas OPFS cache & tilesheet packing), `report.titan` (privacy-filtered stats and GM diagnostics), `walk.titan` (movement correlation and arrival), `tracker.titan` (visible figure targeting), `presence.titan` (transient overlays), and `switches.titan` (GM tile controls). |
 | `module/` | The shippable Foundry module: `module.json`, `scripts/{isomap,stage,bridge,scene,hud,map-actions,map-actions-patch,pull-view,wasm-runtime,token-config,movement,movement-reducer,presence,presence-reducer,tracker}.mjs` (`wasm-runtime.mjs` owns Wasm binding composition, OPFS mount, 2 s startup watchdog & ephemeral fallback), `styles/isomap.css`, `lang/en.json`, sample `maps/arcane-library.zip` and `tokens/kenney-adventurer.png`, and staged runtime `wasm/` artifacts (including `isomap.worker.mjs`). |
-| `tests/` | Foundry VTT V14 + Chromium Playwright runner (**75 cases**): 46 in `tests/run.mjs`, nine in `tests/lib/v2-tests.mjs`, one in `tests/lib/scifi-tests.mjs`, six in `tests/lib/cache-tests.mjs`, two in `tests/lib/reload-tests.mjs`, one each in `tests/lib/{frame,combat,pull,condition,switch,tracker,pose}-tests.mjs`, and two each in `tests/lib/{walk,presence}-tests.mjs`. Cache case 45 invokes the seven native `cache_unit_test.titan` tests. |
+| `tests/` | Foundry VTT V14 + Chromium Playwright runner (**76 cases**): 46 in `tests/run.mjs`, nine in `tests/lib/v2-tests.mjs`, one in `tests/lib/scifi-tests.mjs`, six in `tests/lib/cache-tests.mjs`, two in `tests/lib/reload-tests.mjs`, one each in `tests/lib/{frame,combat,pull,condition,switch,tracker,pose,studio}-tests.mjs`, and two each in `tests/lib/{walk,presence}-tests.mjs`. Cache case 45 invokes the seven native `cache_unit_test.titan` tests. |
+| `studio/` | Portable Titan editor and Tuner (`studio/src/studio/`), native-only MCP and file/EGL shims (`studio/native/`), static browser entry and confined file host (`studio/web/`), CPU, GUI, transport and cross-host tests (`studio/tests/`). |
+| `site/` | Static pages, templates and assets. `site/scripts/build.mjs` reads the five technical references from `doc/` and stages the site into `build/site/`. No Foundry or server API. |
 | `examples/scifi-dungeon/` | CC0 1.0 v2 map and seven token sheets for Test 55. Keep only the playable ZIP and seven PNGs under the example's `build/` directories in Git. Never ship `examples/` in the module archive. |
 | `tools/` | Native Titan `strip_source_map.titan`, `make_sample_map.titan`, and `make_sample_token.titan`. The two sample generators share CLI, cropping, and byte-space Lanczos code in `sample_art.titan`; runtime filtering stays linear. |
 | `doc/map-format.md`, `doc/spritesheet-format.md`, `README.md`, `shots/README.md` | Map bundle v1/v2 spec, spritesheet spec, user manual, and screenshot gallery (70 PNGs). |
@@ -38,11 +40,11 @@ make gen-check              # Check both pairs of generated files against their 
 make build                  # Compile in build/wasm/ and stage runtime files in module/wasm/
 make lint                   # Strict Titan lint for the app, packages, tools, and tests
 make check-js               # node --check on host and test scripts
-make test-packages          # 21 native cases: 6 archive, 6 image, 9 visibility
-make test-packages-browser  # The same 21 cases on browser-target Wasm in Node
+make test-packages          # 22 native cases: 6 archive, 7 image, 9 visibility
+make test-packages-browser  # The same 22 cases on browser-target Wasm in Node
 make test-unit              # Node host-policy tests, then native authority, input, pose, presence and tools
 make test-scifi             # Build and run only Foundry Test 55
-make test                   # Build, test-packages, test-unit, then all 75 Foundry runner cases
+make test                   # Build, test-packages, test-unit, then all 76 Foundry runner cases
 make assets                 # Explicitly regenerate the two checked-in Kenney samples
 make package                # Build build/release/foundry-isomap.zip and build/release/module.json
 ```
@@ -50,6 +52,18 @@ make package                # Build build/release/foundry-isomap.zip and build/r
 The Makefile uses repeated `-t` source trees. Each package must build and test independently without `src/`, `isomap.*`, or `main.*`; its LuaRocks 3.0 rockspec stages source in `dist/modules` for both targets. No separate rock installation is required for in-tree builds. `titanc --lint` checks named roots, not every imported module. Name folder modules `main` and `isomap.renderer` once each and retain `--lint-enable=all --lint-deny=warnings --lint-deny=hints`.
 
 Only `make assets` needs the unpacked `kenney_isometricDungeon` and `kenney_isometricLibrary` packs under `KENNEY_DIR` (default `~/Downloads`). Build, asset generation, tests, and packaging need no Python. The Python authoring utilities in `.agent/skills/` are separate from this workflow.
+
+### Standalone Studio and static site
+
+- Use `npm ci` before the site or Playwright checks. Keep target-specific build directories separate. After provider upgrades run `make clean clean-studio` before the joined build. Regenerate only `studio/src/studio/webio.d.ts` bindings with `make studio-gen`; never edit generated files by hand.
+- `make studio-gen-check studio-isolation studio-lint test-studio-unit test-studio-unit-browser` checks declarations, dependency direction, strict native/browser code and CPU behavior. `native_*` suites use the Linux shims only on native. Browser CPU suites run under `titan-browser-run --engine node` without a window.
+- `make studio-native studio-browser site` builds `build/studio/native/isomap-editor` and the browser apps. `make studio-install PREFIX=...` installs the executable and provider notices only on explicit request. `make test-studio-mcp test-studio-desktop` needs Mesa surfaceless EGL, Xvfb and xdotool. Set `STUDIO_BIN` to exercise an installed executable.
+- `make test-studio-browser test-site site-dry` checks the static output, production headers and custom-domain dry run. The browser needs hardware WebGL2 and JSPI. The Studio browser image must have no MCP, worker, persistent storage, capture grant or Foundry import. Local imports and exports must never produce network uploads.
+- Both Studio build targets check linked artifacts for forbidden Foundry symbols, including transitive dependencies. `site/scripts/privacy.mjs` pins the five audited browser SDK literals to Titan browser `0.6.7-1`. SDK upgrades fail closed: inspect the new binary's strings and update the exact exceptions and their tests, never allow arbitrary local paths.
+- Keep `serverInfo.version` in `studio/src/studio/mcp.native.titan` synchronized with the Studio release version.
+- `make test-studio-interop` drives real native and browser exports into Foundry Test 69. Without `STUDIO_INTEROP_DIR`, that case uses independent JS fixtures instead. With the variable set, missing or malformed artifacts must fail, not fall back.
+- Keep the editable source separate from the derived model, and use `studio.session` for validated edits and preview state across clients. Do not mark an export saved until the host accepts it. `frameGrid` requires 0.4.0; 0.3.4 ignores `lights[].optics`. Never transcode spritesheet pixels during metadata-only edits.
+- See [Studio](doc/studio.md), [MCP](doc/mcp.md) and the [tileset reference](doc/tileset-format.md). No deployment is implicit in these targets.
 
 ### E2E Test Harness (`tests/run.mjs`)
 
@@ -156,7 +170,7 @@ These are concrete traps we hit and solved against Foundry VTT V14 (build 14.369
 - Create and close CUI status-effect `draw.Image` textures outside `paint` callbacks (`View:prepare_icons` in `src/main/draw.titan`) to avoid `callback.reentry`, and retain the rasterized straight RGBA bytes so icons rebuild after WebGL2 context loss.
 - Client **Graphics quality** (`foundry-isomap.graphicsQuality`: `low` / `medium` [default] / `high`, mapped to `0/1/2` in `isomap.state`) caps only the 3D `Viewport:target_for` backing DPR (`0.85` / `1.0` / `2.0`), swaps `GroundMaps` transactionally (`1,024` / `1,280` / `2,048` px long-side cap), scales v2 light (`256` / `480` / `640`) and viewer (`6` / `8` / `12`) budgets, and pauses `flame_time` during active pan/drag on `Low`/`Medium` while keeping CUI overlays HiDPI-native.
 
-### Titan `0.6.6+` Compiler & Browser Packaging Rules
+### Titan `0.6.7+` Compiler & Browser Packaging Rules
 - **Validate JSON booleans by equality:** `v is boolean` tests convertibility by Lua truthiness, not a boolean tag. Use `v == true` / `v == false` or `jsonutil.flag_or`. Use explicit branches when `a and b or c` could fall through on `false` or `nil`.
 - **Avoid Wasm SjLj spill bloat:** In `--target browser` (`wasm-exnref` / SjLj), large functions containing many `catch` or `defer` blocks blow up generated Wasm size. Keep `catch`/`defer` inside small leaf helpers.
 - **Never edit generated bindings by hand:** Edit `src/isomap/bridge.d.ts` or `src/isomap/authority_host.d.ts`, then run `make gen && make gen-check` to regenerate and verify both `.browser.titan` and `.bindings.mjs` pairs.
@@ -173,7 +187,7 @@ These are concrete traps we hit and solved against Foundry VTT V14 (build 14.369
 ## Packaging and Local Deployment Checklist
 
 Before pushing or cutting a release:
-1. Run `make gen-check && make build && make lint && make check-js && make test-packages-browser && make test` (confirm `75 passed, 0 failed` and port `30614` free).
+1. Run `make gen-check && make build && make lint && make check-js && make test-packages-browser && make test` (confirm `76 passed, 0 failed` and port `30614` free).
 2. Run `make package` and confirm `build/release/foundry-isomap.zip` includes `wasm/isomap.worker.mjs` and `wasm/isomap/{bridge,authority_host}.bindings.mjs`, with no `examples/`, `tools/`, `.wasm.map`, `.titan-build.lock`, `.sqlite3.wasm`, or `*capture.bindings.mjs`.
 3. Update `README.md`, `doc/map-format.md`, `doc/spritesheet-format.md`, and `shots/README.md` if controls, formats, or screenshots changed.
 4. For local testing against Foundry data directories (e.g. `~/foundrydata` and `~/foundrydata-polis`), copy `module/.` into `<foundrydata>/Data/modules/foundry-isomap/` (without `.titan-build.lock` or `.wasm.map`).

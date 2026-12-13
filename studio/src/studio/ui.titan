@@ -1,0 +1,329 @@
+--- One application, two persistent workspaces. Only this owner enters the CUI
+-- drive or presents a frame. All document commands go through the shared session.
+local cui = import "cui"
+local app = import "cui.app"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local timer = import "timer"
+local str = import "string"
+local math = import "math"
+local forms = import "studio.forms"
+local chrome = import "studio.chrome"
+local canvas = import "studio.canvas"
+local mapui = import "studio.mapui"
+local projection = import "studio.projection"
+local imports = import "studio.importui"
+local palette = import "studio.palette"
+local tuner = import "studio.tunerui"
+local session = import "studio.session"
+local t = import "studio.types"
+local type Obj = t.Obj
+
+local record Studio
+  const window: app.App
+  const port: t.Port
+  const session: session.Session
+  const editor: mapui.Editor
+  const tuner: tuner.Panel
+  const palette: palette.Panel
+  const importer: imports.Panel
+  const surface: canvas.Surface
+  const native: boolean
+  const fit: projection.Fitter
+  const keys: chrome.Shortcuts
+  w: chrome.Workspace
+  ready: boolean
+  rendered: boolean
+  dirty: boolean
+  previous: string
+  selection: string
+  notice: string
+  failed: boolean
+  confirm: string
+  save: boolean
+  place: boolean
+end
+
+local function Studio:feedback(reply: t.Reply?, title: string)
+  if reply == nil then return end
+  self.w:feedback(reply,title)
+  if reply:ok() and reply.data["save"] == true then self.save = true end
+  self.window:request_redraw()
+end
+
+local function Studio:change(which: string)
+  self.surface:cancel()
+  self.importer:cancel()
+  self.confirm = ""
+  self:feedback(self.session:perform(t.Op("session",{["mode"]=which},{})), "")
+end
+
+local function Studio:open(batch: t.Batch)
+  const s = self.session
+  if batch.action == "mode" then self:change(batch.files[1].name); return end
+  self.port.status("busy", { ["busy"]=true, ["message"]="Reading local files…" })
+  defer self.port.status("busy", { ["busy"]=false })
+  self.surface:cancel()
+  const before? = s.map
+  const reply? = self.importer:offer(s,batch)
+  if s.map ~= before then self.w = chrome.Workspace(); self.editor:reset() end
+  self:feedback(reply,"Opened local files")
+  if self.importer.active then self.w.drawer="right"
+  elseif batch.action=="tokens" and reply~=nil and reply:ok() then
+    const files = t.array(reply.data["sheets"],"sheets")
+    self.w.sheet = t.text(t.object(files[1],"sheet")["id"],"id")
+    if self.place and s.live~=nil then
+      self.place=false
+      mapui.place(s,self.w,math.imin(5,s.live.live_model.cols-1),math.imin(5,s.live.live_model.rows-1),"top","preview")
+    else self.w:use("Token") end
+  elseif s.mode=="tuner" and s.sheet~=nil and s.sheet.raw then self.w.drawer="right" end
+  self.window:request_redraw()
+end
+
+local function Studio:export()
+  const s = self.session
+  self.save=false
+  self.port.status("busy",{["busy"]=true,["message"]="Preparing local export…"})
+  defer self.port.status("busy",{["busy"]=false})
+  if s.mode=="tuner" then self:feedback(self.tuner:export(s,self.port),"Saved PNG · source pixels preserved")
+  else self:feedback(self.editor:export(self.w,s,self.port),"Saved map bundle") end
+end
+
+local function Studio:action(action: string)
+  if action=="" then return end
+  const s,w=self.session,self.w
+  const editor=s.mode=="editor"
+  if action=="cancel" then
+    self.importer:cancel()
+    self.surface:cancel()
+    self.tuner:drag(s,0.0,0.0,false)
+    w.drawer,self.confirm="",""
+    self.editor:reset()
+    self.window:ui():focus_id(0)
+  elseif action=="save" then self.save=true
+  elseif action=="open" then self.port.choose(editor and "map" or "sheet")
+  elseif action=="new" then
+    if not editor then self:change("editor") end
+    self.editor:action(w,s,"new")
+  elseif action=="editor" or action=="tuner" then self:change(action)
+  elseif action=="path" or action=="save-path" then
+    if self.native then self.importer:path(action=="save-path"); w.drawer="right"
+    elseif action=="save-path" then self.save=true else self.port.choose(editor and "map" or "sheet") end
+  elseif action=="import" and not editor then self.port.choose("sheet")
+  elseif action=="left" or action=="right" then
+    w.drawer=w.drawer==action and "" or action
+  elseif action=="undo" or action=="redo" then
+    self.surface:cancel()
+    const target=editor and w.history or "sheet"
+    self:feedback(s:perform(t.Op("history",{["target"]=target,["op"]=action},{})),action .. " · " .. target)
+  elseif action=="in" or action=="out" or action=="fit" then
+    self.surface:magnify(s,action=="in" and 1.25 or (action=="out" and 0.8 or 0.0))
+  elseif action=="quit" or action=="close" then
+    local dirty=s:dirty()
+    if action=="close" then dirty=(editor and s.map~=nil and s.map.dirty) or (not editor and s.sheet~=nil and s.sheet.dirty) end
+    if dirty and self.confirm~=action then self.confirm=action; w.drawer="right"
+    elseif action=="quit" then self.window:quit()
+    else
+      self.confirm=""
+      self.surface:cancel()
+      self.importer:cancel()
+      self:feedback(s:perform(t.Op("session",{["reset"]=editor and "map" or "sheet",["discardDirty"]=true},{})),"Document closed")
+      if editor then self.w=chrome.Workspace(); self.editor:reset() end
+    end
+  elseif editor then
+    if chrome.is_tool(action) then self.editor:tool(w,action)
+    else self.editor:action(w,s,action) end
+  end
+  self.window:request_redraw()
+end
+
+local function Studio:left(ui:cui.Context,width:float,height:cui.Size)
+  layout.begin_column { ui=ui, id="assets", width=cui.px(width), height=height, bg=forms.PANEL, pad=12.0, gap=7.0, clip=true }
+  defer layout.end_column(ui)
+  if self.session.mode=="editor" then
+    const prior = self.palette.selected
+    self:feedback(self.palette:draw(ui,self.session,self.port),"Updated assets")
+    self.w.tile=self.palette.selected
+    if prior~=self.w.tile then
+      if self.w.tool=="Inspect" or self.w.tool=="Pick" then self.editor:tool(self.w,"Paint") end
+      self.w.drawer=""
+      self.window:request_redraw()
+    end
+  else self:feedback(self.tuner:source(ui,self.session),"Updated preview") end
+end
+
+local function Studio:right(ui:cui.Context,width:float,height:cui.Size)
+  const s,w=self.session,self.w
+  layout.begin_column { ui=ui,id="inspector",width=cui.px(width),height=height,bg=forms.PANEL,pad=12.0,gap=0.0,clip=true }
+  defer layout.end_column(ui)
+  local key=s.mode=="tuner" and "tuner" or w.tab
+  if self.importer.active then key="offer" end
+  if self.confirm~="" then key="confirm" end
+  layout.begin_scroll { ui=ui,id="scroll:"..key,width=cui.FILL,height=cui.FILL,gap=7.0,pad=0.0 }
+  defer layout.end_scroll(ui)
+  if self.confirm~="" then
+    forms.section(ui,"UNSAVED CHANGES")
+    forms.label(ui,self.confirm=="quit" and "Quit and discard unsaved work in both modes?" or "Discard this document’s unsaved changes?")
+    if forms.primary(ui,"Keep editing") then self.confirm="" end
+    if controls.button {ui=ui,label="Discard changes",variant=cui.BUTTON_DANGER} then self:action(self.confirm) end
+  elseif self.importer.active then
+    const old?=s.map
+    const reply?=self.importer:draw(ui,s,self.port)
+    if old~=s.map then self.w=chrome.Workspace(); self.editor:reset(); self.surface:cancel() end
+    self:feedback(reply,"Import complete")
+    if not self.importer.active then w.drawer=""; self.window:request_redraw() end
+  elseif s.mode=="editor" then self.editor:panel(ui,s,w,self.port,self.native)
+  else self:feedback(self.tuner:draw(ui,s,self.port),"Updated spritesheet") end
+  if not self.importer.active and self.confirm=="" then
+    if (s.mode=="editor" and s.map~=nil) or (s.mode=="tuner" and s.sheet~=nil) then
+      layout.separator(ui)
+      if forms.button(ui,"Close document") then self:action("close") end
+    end
+  end
+end
+
+local function Studio:body(ui:cui.Context,g:chrome.Geometry,dt:float)
+  const s,w=self.session,self.w
+  layout.begin_row {ui=ui,id="body",width=cui.FILL,height=cui.FILL,gap=0.0,pad=0.0,clip=true}
+  defer layout.end_row(ui)
+  if g.left>0 then self:left(ui,g.left,cui.FILL) end
+  const gesture?=self.surface:interact(ui,s,w,dt)
+  if gesture~=nil then
+    self.editor:release(s,w,gesture)
+    self.palette.selected=w.tile
+    ui:request_redraw()
+  end
+  if self.surface.grip_changed then
+    self:feedback(self.tuner:drag(s,self.surface.grip_dx,self.surface.grip_dy,self.surface.grip_commit),"Adjusted grounding")
+    if self.surface.grip_commit then self.surface.grip_dx,self.surface.grip_dy=0.0,0.0 end
+  end
+  if g.right>0 then self:right(ui,g.right,cui.FILL) end
+end
+
+local function Studio:layout(ui:cui.Context,dt:float)
+  const s=self.session
+  const size=ui:viewport_size()
+  layout.begin_column {ui=ui,id="studio",width=cui.FILL,height=cui.FILL,gap=0.0,pad=0.0,bg=forms.BAR}
+  defer layout.end_column(ui)
+  self:action(self.w:header(ui,s,size.x))
+  self:action(self.w:toolbar(ui,s,size.x))
+  const g=chrome.geometry(size.x,size.y,self.w.drawer)
+  self:body(ui,g,dt)
+  if g.bottom>0.0 then
+    if self.w.drawer=="left" then self:left(ui,size.x,cui.px(g.bottom))
+    elseif self.w.drawer=="right" then self:right(ui,size.x,cui.px(g.bottom)) end
+  end
+  self:action(self.w:footer(ui,size.x))
+end
+
+--- Only bounded numerical facts and closed enums cross the DOM boundary here.
+-- File names, tile ids, custom actions and other authored content stay in CUI.
+function selection(s:session.Session,w:chrome.Workspace,area:canvas.Area,fit:projection.Fitter):Obj
+  const d:Obj={ ["mode"]=s.mode,["viewport"]={area.x,area.y,area.w,area.h} as {float},
+    ["profile"]=w.check,["tool"]=w.tool,["layer"]=w.layer,["revision"]=0 }
+  if s.mode=="editor" and s.live~=nil then
+    const live=s.live
+    const cam=projection.camera(live,fit)
+    const m=live.live_model
+    d["revision"],d["camera"],d["tokens"]=s.map.revision,{cam.x,cam.y,cam.zoom} as {float},#live.sandbox.tokens
+    d["cols"],d["rows"],d["tileWidth"],d["tileHeight"]=m.cols,m.rows,m.half_w*2.0,m.half_h*2.0
+    d["viewMode"]=live.view.mode
+  elseif s.mode=="tuner" and s.sheet~=nil then
+    d["revision"],d["raw"],d["frame"]=s.sheet.revision,s.sheet.raw,s.sheet_view.frame
+    d["tileWidth"]=s.sheet_view.tile_width
+    const sheet=s:packed().sheet
+    d["anchor"]={sheet.anchor_x,sheet.anchor_y} as {float}
+  end
+  return d
+end
+
+local function Studio:report(ui:cui.Context,good:boolean)
+  const s,w=self.session,self.w
+  if not self.ready and good and self.rendered then
+    self.port.status("ready",{["mode"]=s.mode})
+    self.previous,self.ready=s.mode,true
+  end
+  if not self.ready then
+    self.rendered=good
+    if good then ui:request_redraw() end
+    return
+  end
+  if s.mode~=self.previous then
+    self.port.status("mode",{["mode"]=s.mode})
+    self.previous=s.mode
+    self.surface:cancel()
+    ui:request_redraw()
+  end
+  if s:dirty()~=self.dirty then
+    self.dirty=s:dirty()
+    self.port.status("dirty",{["dirty"]=self.dirty})
+  end
+  if self.notice~=w.notice or self.failed~=w.failed then
+    if self.failed and not w.failed then self.port.status("error",{["message"]=""}) end
+    self.notice,self.failed=w.notice,w.failed
+    if w.failed then self.port.status("error",{["message"]=w.notice})
+    elseif #w.issues>0 then self.port.status("issues",{["message"]=w.notice}) end
+  end
+  -- Camera hover alone never publishes activity. Fit bounds are cached by map revision.
+  if good and not self.native then
+    const facts=selection(s,w,self.surface.area,self.fit)
+    if s.mode=="tuner" then facts["profile"]=self.tuner:compatibility() end
+    const next_key=t.encode(facts)
+    if next_key~=self.selection then self.selection=next_key; self.port.status("selection",facts) end
+  end
+end
+
+local function Studio:frame(ui:cui.Context,dt:float)
+  const batch?=self.port.take()
+  if batch~=nil then self:open(batch) end
+  const s=self.session
+  const count=self.keys.count
+  self.keys.count=0
+  for i=1,count do self:action(self.keys:get(i)) end
+  if not self.surface:unavailable(ui) and s:advance(dt) then ui:request_redraw() end
+  if s.mode=="editor" then self.palette:prepare(ui,s); self.w.tile=self.palette.selected
+  else self.tuner:prepare(ui,s) end
+  self:layout(ui,dt)
+  self.keys.modal=self.importer:entering_path()
+  if self.save then self:export() end
+  const good=self.surface:render(ui,s,self.port)
+  if self.surface.area.w <= 0 or self.surface.area.h <= 0 then ui:request_redraw(); return end
+  self:report(ui,good)
+catch
+  if canvas.is_loss(error) then ui:request_wakeup(0.12)
+  elseif error is t.Issue then
+    const issue:t.Issue=error
+    self.w:feedback(t.success(nil,nil,{issue}),"")
+    self.port.status("error",{["message"]=issue.message})
+    self.failed,self.notice=true,self.w.notice
+    self.editor:reset()
+    ui:request_redraw()
+  else raise end
+end
+
+function run(s:session.Session,port:t.Port,options:Obj):integer
+  s:seal(false)
+  const window=app.create {title="Isometric Studio",width=1440,height=900,min_width=320,min_height=360,
+    renderer=app.RENDERER_OPENGL,theme=cui.THEME_DARK,accent=cui.ACCENT_AMBER}
+  defer window:close()
+  defer port.close()
+  port.attach(window)
+  const surface=canvas.Surface(window:ui())
+  defer surface:close()
+  const pal, sheet=palette.Panel(), tuner.Panel()
+  defer pal:close()
+  defer sheet:close()
+  const keys=chrome.Shortcuts(window:ui(),s,options["native"]==true)
+  defer window:ui():set_input_hook(nil)
+  const studio:Studio={ window=window,session=s,port=port,editor=mapui.Editor(),tuner=sheet,palette=pal,
+    importer=imports.Panel(),surface=surface,native=options["native"]==true,keys=keys,fit=projection.Fitter(),w=chrome.Workspace(),
+    ready=false,rendered=false,dirty=false,previous="",selection="",notice="",failed=false,confirm="",save=false,
+    place=options["placeFirst"]==true }
+  local last=timer.monotonic_ns()
+  while window:frame() do
+    const now=timer.monotonic_ns()
+    studio:frame(window:ui(), math.min(0.12, (now-last)/1.0e9))
+    last=now
+  end
+  return 0
+end

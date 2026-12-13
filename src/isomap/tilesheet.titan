@@ -22,13 +22,15 @@ local function align4(v: integer): integer
   return (v + 3) // 4 * 4
 end
 
--- Decodes archive entry `path` once; errors name the path and tile.
-local function decode_source(archive: zip.Archive, path: string, tile_name: string): img.Image
-  if archive:entry(path) == nil then
+-- Keep archive reads on their original byte slices; Studio already holds compressed PNG strings.
+local type Reader = function (string): img.Image?
+
+local function decode_source(read: Reader, path: string, tile_name: string): img.Image
+  const image? = read(path)
+  if image == nil then
     raise "isomap.tilesheet: the bundle has no " .. path .. " (tile " .. tile_name .. ")"
   end
-  const data, offset, length = archive:read_bytes(path)
-  return png.decode_bytes(data, offset, length)
+  return image
 catch
   const msg = strings.tostring(error)
   if strings.sub(msg, 1, 18) == "isomap.tilesheet: " then raise msg end
@@ -74,7 +76,7 @@ end
 
 -- V1 exact 3-level packing path: preserves 1:1 logical slots, per-tile anchors, and `atlas.pack`,
 -- while decoding each unique archive image path at most once.
-local function pack_v1(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
+local function pack_v1(read: Reader, map: model.Map, pawn_images: const? {img.Image},
                        ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
   const tiles = map.tiles
   const images: {img.Image} = {}
@@ -85,7 +87,7 @@ local function pack_v1(archive: zip.Archive, map: model.Map, pawn_images: const?
     const tile = tiles[i]
     local im? = decoded[tile.image]
     if im == nil then
-      const fresh = decode_source(archive, tile.image, tile.name)
+      const fresh = decode_source(read, tile.image, tile.name)
       decoded[tile.image] = fresh
       unique_images = unique_images + 1
       im = fresh
@@ -119,7 +121,7 @@ end
 -- preflights all unique normalized rects in a path group before slicing, deduplicates physical
 -- slots across aliases (`flipX`/anchor/whole-image rect), drops unreferenced full sources after
 -- each group, appends pawns/ring, and packs via `atlas.pack_map(..., atlas.MAX_LEVELS)`.
-local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
+local function pack_v2(read: Reader, map: model.Map, pawn_images: const? {img.Image},
                        ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
   const max_side = math.imin(limit, atlas.MAX_MAP_SIDE)
   const max_q3 = (max_side // 4) * 4
@@ -161,7 +163,7 @@ local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const?
     const path = paths[p]
     const group? = by_path[path]
     if group ~= nil and #group > 0 then
-      const src = decode_source(archive, path, tiles[group[1]].name)
+      const src = decode_source(read, path, tiles[group[1]].name)
       const seen: {string: integer} = {}
       const pending_x: {integer} = {}
       const pending_y: {integer} = {}
@@ -212,6 +214,22 @@ local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const?
   return layout, pawns, ring, #paths, unique_rects
 end
 
+local function pack_from(read: Reader, map: model.Map, pawn_images: const? {img.Image},
+                         ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+  if map.version < 2 then return pack_v1(read, map, pawn_images, ring_image, limit) end
+  return pack_v2(read, map, pawn_images, ring_image, limit)
+end
+
+--- Like `pack`, but read referenced PNGs lazily from an in-memory file collection.
+function pack_assets(map: model.Map, assets: {string: string}, pawn_images: const? {img.Image},
+                     ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+  return pack_from(function (path: string): img.Image?
+    const bytes? = assets[path]
+    if bytes == nil then return nil end
+    return png.decode(bytes)
+  end, map, pawn_images, ring_image, limit)
+end
+
 --- Decodes and packs all tiles of `map` from `archive`, assigns each logical tile's physical
 -- `slot` index, appends `pawn_images` and `ring_image`, and returns
 -- `(layout, pawns, ring, unique_images, unique_rects)`.
@@ -222,8 +240,9 @@ end
 -- automatic `5 -> 4 -> 3` safe fallback.
 function pack(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
               ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
-  if map.version < 2 then
-    return pack_v1(archive, map, pawn_images, ring_image, limit)
-  end
-  return pack_v2(archive, map, pawn_images, ring_image, limit)
+  return pack_from(function (path: string): img.Image?
+    if archive:entry(path) == nil then return nil end
+    const data, offset, length = archive:read_bytes(path)
+    return png.decode_bytes(data, offset, length)
+  end, map, pawn_images, ring_image, limit)
 end

@@ -1,0 +1,117 @@
+local test = import "test"
+local strings = import "string"
+local image = import "image"
+local png = import "image.png"
+local writer = import "image.png_writer"
+local sheets = import "isomap.sheet"
+local tuner = import "studio.tuner"
+local types = import "studio.types"
+local type Obj = types.Obj
+local const BLUE = "\0\0\xff\xff"
+local const RED = "\xff\0\0\xff"
+local const GREEN = "\0\xff\0\xff"
+local const CLEAR = "\0\0\0\0"
+local const GRID = [[{"frame":[2,2],"frameGrid":{"cols":2,"rows":2,"margin":[1,1],"gap":[1,1]},
+  "tile_size":64,"anchor":[1,2],"facings":["sw","se"],"animations":{"idle":{"start":0,"count":1},
+  "run":{"start":0,"count":2,"fps":9},"stun":{"start":1,"count":1,"loop":false}},"credit":"María","extra":[true,null]}]]
+
+local function obj(text: string): Obj return types.object(types.decode(text), "test") end
+local function rejected(fn: function()): boolean
+  fn()
+  return false
+catch
+  return error is types.Issue
+end
+
+local function padded(): types.File
+  const bg = strings.rep(GREEN, 7)
+  const row = GREEN .. RED .. RED .. GREEN .. BLUE .. BLUE .. GREEN
+  const alt = GREEN .. BLUE .. BLUE .. GREEN .. RED .. RED .. GREEN
+  return types.File("actor.png", writer.encode(image.Image(7, 7, bg .. row .. row .. bg .. alt .. alt .. bg,
+      { ["isomap"] = GRID, ["credit"] = "preserve" })))
+end
+
+function test_runtime_frame_grid(_: test.Context)
+  const f = padded()
+  const sheet = sheets.Sheet(png.decode(f.bytes))
+  const frames = sheet:frames({})
+  test.assert(#frames == 4 and frames[1].pixels == strings.rep(RED, 4) and frames[3].pixels == strings.rep(BLUE, 4))
+  test.assert(sheet:frame_of("stun", 5, 0.0) == 4)
+  const packed = sheet:pack(128.0, 512)
+  const _, _, w, h, ax, ay, bytes = packed:slot_at(2)
+  test.assert(w == 4 and h == 4 and ax == 2.0 and ay == 4.0 and bytes == strings.rep(BLUE, 16))
+  const restored? = sheets.restore_cached(7, 7, GRID, sheet.effective_scale, true, false, packed, 128.0, 512)
+  test.assert(restored ~= nil and restored.gap_x == 1 and restored.margin_y == 1 and restored.columns == 2)
+  const bad = { 'null', '{"cols":9223372036854775807,"rows":2}', '{"cols":1,"rows":1,"gap":[-1,0]}',
+    '{"cols":2,"rows":2,"margin":[0,4]}', '{"cols":2,"rows":2,"gap":[9223372036854775807,0]}' }
+  for i = 1, #bad do
+    const invalid = '{"frame":[2,2],"frameGrid":' .. bad[i] .. '}'
+    test.assert(sheets.restore_cached(7, 7, invalid, 1.0, true, false, packed, 128.0, 512) == nil)
+  end
+  const legacy = sheets.Sheet.from_meta(7, 7, '{"frame":[2,2],"animations":{"idle":{"count":0}}}')
+  test.assert(legacy.columns == 1 and legacy.frame_w == 7 and legacy.frame_h == 7)
+end
+
+function test_metadata_history_and_compatibility(_: test.Context)
+  const f = padded()
+  const doc = tuner.open(f)
+  test.assert(not doc.raw and not doc.dirty and #doc:validate() == 0)
+  const legacy = obj('{"compatibility":"0.3.4"}')
+  test.assert(doc:validate(legacy)[1].code == "incompatible" and rejected(function () doc:export(legacy) end))
+  doc:apply(obj('{"scale":2,"offset":[0.25,-0.5],"patch":{"animations":{"run":{"fps":15}}}}'))
+  const rev = doc.revision
+  const data = doc:export()
+  const art = png.decode(data)
+  test.assert(doc.dirty and data == doc:export() and art.pixels == doc.image.pixels and art.text["credit"] == "preserve")
+  const s = sheets.Sheet(art)
+  test.assert(s.anchor_x == 0.75 and s.anchor_y == 2.5 and s.tile_size == 32.0)
+  test.assert(s:fps_of("run") == 15.0 and s:count_of("run") == 2 and not s:loops("stun"))
+  const meta = obj(art.text["isomap"])
+  test.assert(meta["credit"] == "María" and types.array(meta["extra"], "extra")[2] == types.NULL)
+  doc:mark_saved(rev - 1)
+  test.assert(doc.dirty)
+  doc:mark_saved(rev)
+  test.assert(not doc.dirty and doc:undo() and doc.dirty)
+  test.assert(doc:redo() and not doc.dirty and doc:export() == data)
+  test.assert(doc:undo())
+  doc:apply(obj('{"heightTiles":0.5,"remove":["animations.stun"]}'))
+  test.assert(not doc:redo() and doc.meta["tile_size"] == 4.0)
+  test.assert(not sheets.Sheet(png.decode(doc:export())):has("stun"))
+end
+
+function test_raw_grid_and_confirmation(_: test.Context)
+  const source = image.Canvas(16, 32)
+  const art = image.Image(4, 5, strings.rep(RED, 20))
+  for row = 0, 3 do
+    for col = 0, 1 do source:blit(art, 8 * col + 2, 8 * row + 2) end
+  end
+  const raw = writer.encode(source:finish())
+  const doc = tuner.open(types.File("raw.png", raw))
+  const list = doc:detect()
+  test.assert(doc.raw and list[1]["cols"] == 2 and list[1]["rows"] == 4)
+  test.assert(rejected(function () doc:export() end))
+  doc:apply(obj('{"candidate":0}'))
+  test.assert(not doc.raw and doc.dirty and doc:undo() and doc.raw and rejected(function () doc:export() end))
+  test.assert(doc:redo())
+  const im = png.decode(doc:export(obj('{"compatibility":"0.3.4"}')))
+  const s = sheets.Sheet(im)
+  test.assert(im.pixels == source:finish().pixels and s.anchor_x == 4.0 and s.anchor_y == 7.0)
+  const diag = doc:inspect(obj('{"section":"bounds","row":3,"column":1}'))
+  const row = types.object(types.array(diag["frames"], "frames")[1], "row")
+  test.assert(types.encode(row["bbox"]) == "[2,2,4,5]" and row["edge"] == false)
+  const empty = tuner.open(types.File("empty.png", writer.encode(image.Image(1, 1, CLEAR))))
+  test.assert(empty.raw and empty:detect()[1]["confidence"] == 0)
+  test.assert(rejected(function () empty:apply(obj('{"candidate":0,"heightTiles":1}')) end))
+end
+
+function test_invalid_edit_is_atomic(_: test.Context)
+  const doc = tuner.open(padded())
+  const original = doc:export()
+  const bad = {
+    '{"patch":{"frameGrid":{"cols":3,"rows":2,"gap":[1,0]}}}',
+    '{"patch":{"animations":{"run":{"count":3}}}}',
+    '{"patch":{"facings":["sw","sw"]}}', '{"patch":{"animations":{"stun":{"loop":1}}}}',
+    '{"offset":[1,0],"patch":{"anchor":[1,2]}}', '{"scale":0}', '{"ifRevision":99}' }
+  for i = 1, #bad do test.assert(rejected(function () doc:apply(obj(bad[i])) end), bad[i]) end
+  test.assert(doc.revision == 0 and not doc.dirty and not doc:undo() and doc:export() == original)
+end

@@ -1,0 +1,142 @@
+// Scan the bytes we actually serve. No archive member is ever extracted to disk.
+import { createHash } from "node:crypto";
+import { crc32, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
+
+const MiB = 1024 ** 2;
+const png = Buffer.from("89504e470d0a1a0a", "hex");
+const sdkPath = /^\/tmp\/luarocks_titan-browser-0\.6\.7-1-\d+\/titan\/vendor\/lpeglabel\/lpl(vm|tree|code|cap)\.c$/;
+const maxExpanded = 256 * MiB;
+// Verbatim upstream OFL notice; the copyright line includes the author's address.
+const interLicense = "cc36dd53b88f8c7f138b9708e0c4b598816e4e52c7e252859e67e1e7edbcf117";
+const privatePatterns = [
+  ["local path", /\/(?:home|Users|private\/tmp|root)\/|[a-z]:[\\/]Users[\\/]|[\\/]\.ssh[\\/]/i],
+  // DNS labels are at most 63 characters. Titan C type names such as
+  // typedef@c-header-<64 hex digits>.typedef are not mailboxes.
+  ["email address", /[\w.+%-]{1,64}@(?:[a-z0-9-]{1,63}\.)+[a-z]{2,63}\b/i],
+  ["private key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/],
+  ["local user", /\b(?:username|user_name|logname)["']?\s*[:=]\s*["'][\w.-]+["']/i],
+  ["credential", /\b(?:gh[pousr]_[a-zA-Z0-9]{25,}|github_pat_[\w]{25,}|AKIA[A-Z0-9]{16}|sk-[a-zA-Z0-9_-]{24,}|Bearer\s+[\w.+/=-]{12,})/i],
+  ["credential assignment", /\b(?:api[_-]?key|(?:access|auth|cloudflare_api)[_-]?token|password|secret|client_secret)["']?\s*[:=]\s*["']?[^\s"'{};,<]{8,}/i],
+];
+
+function scanText(text, name, wasm = false) {
+  for (const [type, pattern] of privatePatterns) {
+    if (pattern.test(text)) throw Error(`Private ${type} in ${name}`);
+  }
+  const seen = new Set();
+  for (let at = text.indexOf("/tmp/"); at !== -1; at = text.indexOf("/tmp/", at + 1)) {
+    if (wasm && text[at - 1] === "\0") {
+      const end = text.indexOf("\0", at);
+      const literal = text.slice(at, end);
+      const key = literal === "/tmp/lua_%012llx" ? "lua" : sdkPath.exec(literal)?.[1];
+      if (end > at && key && !seen.has(key)) {
+        seen.add(key);
+        continue;
+      }
+    }
+    throw Error(`Private temporary path in ${name}`);
+  }
+}
+
+function scanPng(bytes, name) {
+  let pos = 8;
+  while (pos + 12 <= bytes.length) {
+    const size = bytes.readUInt32BE(pos);
+    const kind = bytes.toString("ascii", pos + 4, pos + 8);
+    const start = pos + 8, end = start + size;
+    if (end + 4 > bytes.length || crc32(bytes.subarray(pos + 4, end)) !== bytes.readUInt32BE(end)) {
+      throw Error(`Damaged PNG ${name}`);
+    }
+    pos = end + 4;
+    if (kind === "IEND") {
+      if (size || pos !== bytes.length) throw Error(`Trailing data in ${name}`);
+      return;
+    }
+    if (kind === "IDAT" || kind === "PLTE" || kind === "IHDR") continue;
+    const chunk = bytes.subarray(start, end);
+    const label = `${name} ${kind}`;
+    scanText(chunk.toString("latin1"), label);
+    if (kind !== "zTXt" && kind !== "iTXt" && kind !== "iCCP") continue;
+    const after = i => {
+      const zero = chunk.indexOf(0, i);
+      if (zero < 0) throw Error(`Bad PNG metadata in ${label}`);
+      return zero + 1;
+    };
+    let offset = after(0);
+    if (kind === "iTXt") {
+      const flag = chunk[offset++];
+      if (flag === 0) continue;
+      if (flag !== 1) throw Error(`Bad PNG compression flag in ${label}`);
+    }
+    if (chunk[offset++] !== 0) throw Error(`Unknown PNG compression in ${label}`);
+    if (kind === "iTXt") offset = after(after(offset));
+    const contents = inflateSync(chunk.subarray(offset), { maxOutputLength: 16 * MiB });
+    scanText(contents.toString("latin1"), label);
+  }
+  throw Error(`Incomplete PNG ${name}`);
+}
+
+// Public examples are classic ZIPs (stored or deflated); reject unknown layouts,
+// truncated records, unexpected names and expansion beyond the shared scan budget.
+function scanZip(bytes, name, budget, depth) {
+  const end = bytes.lastIndexOf(Buffer.from("504b0506", "hex"));
+  if (depth > 4 || end < 0 || end + 22 > bytes.length || end + 22 + bytes.readUInt16LE(end + 20) !== bytes.length
+      || bytes.readUInt32LE(end + 4) !== 0) throw Error(`Invalid ZIP ${name}`);
+  let pos = bytes.readUInt32LE(end + 16);
+  const count = bytes.readUInt16LE(end + 10);
+  if (count > 4096 || count !== bytes.readUInt16LE(end + 8) || pos + bytes.readUInt32LE(end + 12) !== end) {
+    throw Error(`Invalid ZIP directory ${name}`);
+  }
+  const names = new Set();
+  scanText(bytes.toString("latin1", end + 22), name);
+  for (let i = 0; i < count; ++i) {
+    if (pos + 46 > end || bytes.readUInt32LE(pos) !== 0x02014b50) throw Error(`Bad ZIP directory in ${name}`);
+    const method = bytes.readUInt16LE(pos + 10), crc = bytes.readUInt32LE(pos + 16);
+    const packed = bytes.readUInt32LE(pos + 20), size = bytes.readUInt32LE(pos + 24);
+    const len = bytes.readUInt16LE(pos + 28), offset = bytes.readUInt32LE(pos + 42);
+    const file = bytes.toString("utf8", pos + 46, pos + 46 + len);
+    const next = pos + 46 + len + bytes.readUInt16LE(pos + 30) + bytes.readUInt16LE(pos + 32);
+    if (!file || names.has(file) || /(^|\/)\.\.?\/|^\/|[\\\0]/.test(file) || next > end
+        || bytes.readUInt16LE(pos + 8) & 0x2041 || ![0, 8].includes(method)
+        || size > 64 * MiB || size > budget.left || offset + 30 > bytes.length
+        || bytes.readUInt32LE(offset) !== 0x04034b50 || bytes.readUInt16LE(offset + 8) !== method
+        || bytes.readUInt16LE(offset + 26) !== len || bytes.toString("utf8", offset + 30, offset + 30 + len) !== file) {
+      throw Error(`Invalid ZIP member in ${name}`);
+    }
+    budget.left -= size;
+    names.add(file);
+    const start = offset + 30 + len + bytes.readUInt16LE(offset + 28);
+    scanText(bytes.toString("latin1", pos + 46, next), name);
+    scanText(bytes.toString("latin1", offset + 30, start), name);
+    const raw = bytes.subarray(start, start + packed);
+    const contents = method === 0 ? raw : inflateRawSync(raw, { maxOutputLength: Math.max(1, size) });
+    if (contents.length !== size || raw.length !== packed || crc32(contents) !== crc) throw Error(`Invalid ZIP CRC in ${name}`);
+    inspect(contents, `${name}/${file}`, budget, depth + 1);
+    pos = next;
+  }
+  if (pos !== end) throw Error(`Unexpected ZIP data in ${name}`);
+}
+
+function inspect(bytes, name, budget, depth) {
+  if (bytes.subarray(0, 8).equals(png)) return scanPng(bytes, name);
+  if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) return scanZip(bytes, name, budget, depth);
+  if (/\.(?:png|zip)$/i.test(name)) throw Error(`Invalid file header: ${name}`);
+  scanText(bytes.toString("latin1"), name);
+}
+
+export function scanAsset(name, bytes) {
+  if (bytes.length > 25 * MiB) throw Error(`Exceeds Cloudflare asset limit: ${name}`);
+  scanText(name, "asset name");
+  if (name === "licenses/LICENSE-Inter.txt") {
+    if (createHash("sha256").update(bytes).digest("hex") !== interLicense) throw Error("Unexpected Inter license content");
+    return;
+  }
+  if (/^studio\/[0-9a-f]{64}\/isostudio\.wasm\.bin$/.test(name)) {
+    const wasm = gunzipSync(bytes, { maxOutputLength: 128 * MiB });
+    if (!WebAssembly.validate(wasm)) throw Error("Invalid Studio WebAssembly");
+    if (wasm.includes("tools/list") || wasm.includes("jsonrpc")) throw Error("MCP included in browser runtime");
+    scanText(wasm.toString("latin1"), name, true);
+  } else {
+    inspect(bytes, name, { left: maxExpanded }, 0);
+  }
+}

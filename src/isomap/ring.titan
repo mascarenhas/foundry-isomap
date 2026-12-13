@@ -1,0 +1,27 @@
+--- Soft-edged selection diamond for the runtime and Studio map atlases.
+local img = import "image"
+local math = import "math"
+local strings = import "string"
+
+local const RING_COLOR_R: integer = 255
+local const RING_COLOR_G: integer = 214
+local const RING_COLOR_B: integer = 120
+
+--- Premultiplied RGBA. Callers preflight the projection and atlas capacity before allocation.
+function image(w: integer, h: integer): img.Image
+  const out = strings.writer()
+  defer out:close()
+  const cx, cy = w * 0.5, h * 0.5
+  -- Distance to the diamond's edge in units of its half height.
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      const u = math.abs((x + 0.5 - cx) / cx) + math.abs((y + 0.5 - cy) / cy)
+      const d = math.abs(u - 0.86) * cy
+      local a = 0
+      if d < 2.6 then a = math.tointeger(math.floor(255.0 * math.min(1.0, 2.6 - d) + 0.5)) or 0 end
+      if u < 0.86 then a = math.max(a, 46) end
+      out:write(strings.char(RING_COLOR_R * a // 255, RING_COLOR_G * a // 255, RING_COLOR_B * a // 255, a))
+    end
+  end
+  return img.Image { width = w, height = h, pixels = out:drain(), text = {} }
+end

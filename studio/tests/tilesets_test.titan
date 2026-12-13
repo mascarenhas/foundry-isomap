@@ -1,0 +1,105 @@
+local test = import "test"
+local image = import "image"
+local png = import "image.png"
+local writer = import "image.png_writer"
+local zip = import "archive.zip"
+local zw = import "archive.zip_writer"
+local model = import "isomap.model"
+local tilesheet = import "isomap.tilesheet"
+local ts = import "studio.tilesets"
+local types = import "studio.types"
+local type Obj = types.Obj
+local const RED = "\xff\0\0\xff"
+local const BLUE = "\0\0\xff\xff"
+local const GREEN = "\0\xff\0\xff"
+local const CLEAR = "\0\0\0\0"
+local const META = [=[{"format":"foundry-isomap-tileset","version":1,"tileWidth":64,"tileHeight":32,
+    "grid":{"frame":[1,1],"margin":[1,0],"gap":[1,0]},"tiles":[
+      {"name":"ice","kind":"ground","cell":[1,0],"tags":["cold"]},
+      {"name":"alias","kind":"upright","piece":"pillar","rect":[3,0,1,1],"flipX":true},
+      {"name":"wall","kind":"wall","side":"custom","span":[[0,0],[1,1]],"twoSided":true,"cell":[0,0]}]}]=]
+
+local function sample(): types.File
+  return types.File("palette.png", writer.encode(image.Image(4, 1, GREEN .. RED .. CLEAR .. BLUE,
+    { ["isomap.tileset"] = META })))
+end
+
+local function field(c: types.Catalog, key: string): Obj return types.object(c.tiles[key], "tile") end
+
+local function tiny_map(tiles: Obj, version: integer): model.Map
+  const doc = types.object(types.decode([[{"format":"foundry-isomap","grid":{"cols":2,"rows":1},
+    "projection":{"tileWidth":64,"tileHeight":32},"cells":["##"]}]]), "map")
+  doc["tiles"], doc["version"] = tiles, version
+  return model.parse(types.encode(doc))
+end
+
+function test_abi_grid_and_aliases(_: test.Context)
+  const file = sample()
+  const cat = ts.compile({ file })
+  test.assert(cat.projection["tileWidth"] == 64 and cat.projection["tileHeight"] == 32)
+  const wall = types.object(cat.palette["wall"], "wall")
+  test.assert(wall["side"] == "custom" and wall["twoSided"] == true and wall["order"] == 2)
+  const ice = field(cat, "ice")
+  const path = types.text(ice["image"], "image")
+  test.assert(cat.assets[path] == file.bytes and types.array(ice["rect"], "rect")[1] == 3)
+  test.assert(types.array(ice["anchor"], "anchor")[2] == 0.5 and field(cat, "alias")["flipX"] == true)
+  const map = tiny_map(cat.tiles, 2)
+  cat.assets["unused.png"] = "not an image"
+  const ring = image.Image(1, 1, CLEAR)
+  const layout, pawns, index, nimages, nrects = tilesheet.pack_assets(map, cat.assets, {}, ring, 512)
+  test.assert(pawns == 3 and index == 3 and nimages == 1 and nrects == 2)
+  test.assert(map.tiles[1].slot == map.tiles[2].slot and map.tiles[1].slot ~= map.tiles[3].slot)
+  const z = zw.Writer()
+  z:add(path, file.bytes, 8)
+  const original, _, _, _, _ = tilesheet.pack(zip.open(z:finish()), map, {}, ring, 512)
+  for i = 1, 2 do
+    const _, _, _, _, _, _, data = layout:slot_at(i)
+    const _, _, _, _, _, _, expected = original:slot_at(i)
+    test.assert(data == expected and data == (i == 1 and BLUE or RED))
+  end
+  const legacy = tiny_map(cat.tiles, 1)
+  const legacy_layout, _, _, _, n = tilesheet.pack_assets(legacy, cat.assets, {}, ring, 512)
+  test.assert(n == 3 and legacy_layout:slot_count() == 4 and legacy_layout.sprites[1].w == 4.0)
+end
+
+function test_companion_and_bake(_: test.Context)
+  const a = types.File("a.png", writer.encode(image.Image(1, 1, RED)))
+  const b = types.File("b.png", writer.encode(image.Image(2, 1, GREEN .. BLUE)))
+  const first = ts.compile({ a, b })
+  const second = ts.compile({ b, a })
+  const path = types.text(field(first, "b")["image"], "image")
+  test.assert(first.assets[path] == second.assets[path] and types.encode(first.tiles) == types.encode(second.tiles))
+  const page = png.decode(first.assets[path])
+  test.assert(page.width == 5 and page.height == 1 and page.pixels == GREEN .. BLUE .. CLEAR .. CLEAR .. RED)
+  const json = types.File("set.json", [[{"format":"foundry-isomap-tileset","version":1,"tiles":[
+      {"name":"a2","image":"a.png","anchor":[-2,3]},
+      {"name":"b2","image":"b.png","kind":"wall","side":"se"}]}]])
+  const result = ts.compile({ json, b, a }, { ["bake"] = true, ["prefix"] = "sheets/test" })
+  test.assert(result.issues[1].code == "anchor_outside" and result.assets["sheets/test-0001.png"] ~= nil)
+  const explicit = ts.compile({ sample(), types.File("tiles.json", [[{"format":"foundry-isomap-tileset",
+      "version":1,"tiles":[{"name":"override"}]}]]) })
+  test.assert(explicit.issues[1].code == "metadata_precedence" and explicit.tiles["ice"] == nil)
+end
+
+local function invalid(files: {types.File}, options: Obj?): boolean
+  ts.compile(files, options)
+  return false
+catch
+  return error is types.Issue
+end
+
+function test_bad_tile_definitions(_: test.Context)
+  const f = sample()
+  test.assert(invalid({ f, types.File("sub/palette.png", f.bytes) }))
+  test.assert(invalid({ types.File("../tile.png", f.bytes) }))
+  const bad = {
+    '{"name":"f","cell":[0,0]}', '{"name":"f","rect":[0,0,1,2]}',
+    '{"name":"f","image":"bad.png"}', '{"name":"f"},{"name":"f"}',
+    '{"name":"f","rect":[9223372036854775807,0,1,1]}', '{"name":"f","kind":"wall","side":"custom"}',
+    '{"name":"f","kind":"ground","side":"se"}', '{"name":"f","tags":[false]}',
+    '{"name":"f","kind":"wall","side":"custom","span":[[0,0],[0,0]]}' }
+  for i = 1, #bad do
+    const metadata = types.decode('{"format":"foundry-isomap-tileset","version":1,"tiles":[' .. bad[i] .. ']}')
+    test.assert(invalid({ f }, { ["metadata"] = metadata }), bad[i])
+  end
+end

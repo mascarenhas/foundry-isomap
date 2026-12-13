@@ -101,6 +101,32 @@ function test_png_roundtrip_and_keywords(_: test.Context)
   test.assert(rejects(function () writer.encode(image.Image(1, 1, RED, { ["note"] = "a\0b" })) end))
 end
 
+function test_text_splice(_: test.Context)
+  const palette = chunk("PLTE", "\xff\0\0\0\xff\0") .. chunk("tRNS", "\0\x80")
+  -- Old exporters sometimes wrote a keyword with consecutive spaces.
+  const note = chunk("tEXt", "credit\0author") .. chunk("tEXt", "Image  Author\0Artist")
+  const old = chunk("tEXt", "sprite\0old")
+  const meta = '{"literal":"\\\\u1234","name":"Café \\u00a9 𝄞"}'
+  const escaped = '{"literal":"\\\\u1234","name":"Caf\\u00E9 \\u00a9 \\uD834\\uDD1E"}'
+  const base = fixture(3, 2, 1, "\0\0\1", note .. palette)
+  const input = fixture(3, 2, 1, "\0\0\1", old .. note .. old .. palette)
+  const actual = writer.replace_text(input, "sprite", meta)
+  test.assert(actual == strings.sub(base, 1, 33) .. chunk("tEXt", "sprite\0" .. escaped) .. strings.sub(base, 34))
+  test.assert(writer.replace_text(actual, "sprite", meta) == actual)
+  test.assert(png.decode(actual).text["credit"] == "author")
+  const raw = fixture(6, 2, 1, "\0\xde\xad\xbe\0\1\2\3\1")
+  const added = writer.replace_text(raw, "note", "\xe9")
+  test.assert(added == strings.sub(raw, 1, 33) .. chunk("tEXt", "note\0\xe9") .. strings.sub(raw, 34))
+  test.assert(rejects(function () writer.replace_text(raw .. "tail", "note", "x") end))
+  test.assert(rejects(function () writer.replace_text(strings.sub(raw, 1, -2), "note", "x") end))
+  test.assert(rejects(function () writer.replace_text(strings.sub(raw, 1, -2) .. "x", "note", "x") end))
+  test.assert(rejects(function () writer.replace_text(raw, "bad  key", "x") end))
+  test.assert(rejects(function () writer.replace_text(raw, "note", "x\0y") end))
+  const missing_separator = fixture(6, 1, 1, "\0" .. RED, chunk("tEXt", "Bad Keyword"))
+  test.assert(rejects(function () writer.replace_text(missing_separator, "note", "x") end))
+  test.assert(rejects(function () writer.replace_text(fixture(6, 1, 1, "\5" .. RED), "note", "x") end))
+end
+
 function test_linear_and_srgb(_: test.Context)
   const bw = image.Image(2, 1, BLACK .. WHITE)
   test.assert(rs.resize(bw, 1, 1).pixels == "\xbc\xbc\xbc\xff")

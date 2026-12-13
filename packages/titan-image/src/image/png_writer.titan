@@ -4,6 +4,8 @@ foreign import "string.h"
 local iteration = import "iteration"
 local strings = import "string"
 local image = import "image"
+local png = import "image.png"
+local json = import "json"
 local buf = import "archive.bytes"
 local deflate = import "archive.deflate_writer"
 
@@ -14,19 +16,23 @@ local function chunk(out: strings.StringWriter, kind: string, body: string)
   out:write(strings.pack(">I4", buf.crc32_string(payload)))
 end
 
+local function check_text(key: string, contents: string)
+  if #key < 1 or #key > 79 then raise "image.png_writer: keyword must contain 1..79 bytes" end
+  local space = true
+  for i = 1, #key do
+    const b = strings.byte(key, i) or 0
+    if b < 32 or (b >= 127 and b < 161) or (b == 32 and (space or i == #key)) then
+      raise "image.png_writer: invalid keyword"
+    end
+    space = b == 32
+  end
+  if strings.find(contents, "\0") ~= nil then raise "image.png_writer: NUL in tEXt" end
+end
+
 local function keywords(text: {string: string}): {string}
   const keys: {string} = {}
   for key, contents in iteration.pairs(text) do
-    if #key < 1 or #key > 79 then raise "image.png_writer: keyword must contain 1..79 bytes" end
-    local space = true
-    for i = 1, #key do
-      const b = strings.byte(key, i) or 0
-      if b < 32 or (b >= 127 and b < 161) or (b == 32 and (space or i == #key)) then
-        raise "image.png_writer: invalid keyword"
-      end
-      space = b == 32
-    end
-    if strings.find(contents, "\0") ~= nil then raise "image.png_writer: NUL in tEXt" end
+    check_text(key, contents)
     local pos = #keys + 1
     while pos > 1 and keys[pos - 1] > key do
       keys[pos] = keys[pos - 1]
@@ -35,6 +41,78 @@ local function keywords(text: {string: string}): {string}
     keys[pos] = key
   end
   return keys
+end
+
+local function is_json(s: string): boolean
+  json.decode(s)
+  return true
+catch
+  if error is json.Error then return false end
+  raise
+end
+
+-- tEXt is Latin-1. For JSON, escape literal non-ASCII code points without changing
+-- key order, whitespace or existing escapes. Ordinary non-JSON text stays byte-exact.
+local function ascii_json(s: string): string
+  local i = 1
+  while i <= #s and strings.byte(s, i) < 128 do i = i + 1 end
+  if i > #s or not is_json(s) then return s end
+  -- A successful JSON parse also verifies UTF-8, including continuation bytes.
+  const out = strings.writer()
+  defer out:close()
+  local start = 1
+  while i <= #s do
+    const b = strings.byte(s, i)
+    if b < 128 then
+      i = i + 1
+    else
+      if start < i then out:write(strings.sub(s, start, i - 1)) end
+      local n, cp = 1, b & 31
+      if b >= 240 then n, cp = 3, b & 7
+      elseif b >= 224 then n, cp = 2, b & 15 end
+      for j = 1, n do cp = (cp << 6) | (strings.byte(s, i + j) & 63) end
+      if cp <= 0xffff then
+        out:write(strings.format("\\u%04X", cp))
+      else
+        cp = cp - 65536
+        out:write(strings.format("\\u%04X\\u%04X", 0xd800 + (cp >> 10), 0xdc00 + (cp & 1023)))
+      end
+      i = i + n + 1
+      start = i
+    end
+  end
+  if start <= #s then out:write(strings.sub(s, start)) end
+  return out:drain()
+end
+
+--- Replace all tEXt chunks of one keyword with a single chunk following IHDR.
+-- The decoder verifies structure, CRCs, compressed data and pixel filters. Don't
+-- re-encode its premultiplied pixels: even invisible RGB and palette indices matter.
+function replace_text(source: string, key: string, text: string): string
+  check_text(key, text)
+  png.decode(source)
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.sub(source, 1, 33))
+  chunk(out, "tEXt", key .. "\0" .. ascii_json(text))
+  local at = 34
+  while true do
+    const size: integer = strings.unpack(">I4", source, at)
+    const kind = strings.sub(source, at + 4, at + 7)
+    const after = at + size + 12
+    local keep = true
+    if kind == "tEXt" then
+      const zero? = strings.find(source, "\0", at + 8)
+      if zero == nil or zero >= at + 8 + size then raise "image.png_writer: malformed tEXt" end
+      -- The source may contain nonstandard keywords. Only validate our replacement.
+      keep = zero - at - 8 ~= #key or strings.sub(source, at + 8, zero - 1) ~= key
+    end
+    if keep then out:write(strings.sub(source, at, after - 1)) end
+    at = after
+    if kind == "IEND" then break end
+  end
+  if at ~= #source + 1 then raise "image.png_writer: trailing bytes after IEND" end
+  return out:drain()
 end
 
 local function paeth(left: integer, up: integer, diagonal: integer): integer

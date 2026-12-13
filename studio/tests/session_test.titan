@@ -1,0 +1,171 @@
+--- Portable CPU integration. GPU capture, file I/O and interactive input have their own host gates.
+local test = import "test"
+local t = import "studio.types"
+local session = import "studio.session"
+local img = import "image"
+local png = import "image.png_writer"
+local decode = import "image.png"
+local str = import "string"
+local type Obj = t.Obj
+
+local function obj(json: string): Obj return t.object(t.decode(json), "fixture") end
+local function run(s: session.Session, name: string, args: string, files: {t.File}?): t.Reply
+  return s:perform(t.Op(name, obj(args), files or {}))
+end
+local function ok(s: session.Session, name: string, args: string, files: {t.File}?): t.Reply
+  const reply = run(s, name, args, files)
+  if not reply:ok() then
+    const issue = reply.issues[1]
+    raise name .. " " .. issue.code .. " " .. issue.path .. ": " .. issue.message
+  end
+  return reply
+end
+local function token(): t.File
+  const meta = [[{"frame":[4,4],"anchor":[2,4],"tile_size":128,"facings":["se","nw"],"animations":{"idle":{"start":0,"count":2,"fps":4}}}]]
+  return t.File("friend.png", png.encode(img.Image(8, 8, str.rep("\255\200\000\255", 64), { ["isomap"] = meta })))
+end
+local function fresh(): session.Session
+  const s = session.Session()
+  s:seal(false)
+  ok(s, "map_new", '{"cols":10,"rows":9}')
+  return s
+end
+
+function test_transaction_guards(_: test.Context)
+  const s = fresh()
+  const current = s.live
+  test.assert(not run(s, "map_new", '{"discardDirty":false}'):ok())
+  test.assert(not run(s, "map_open", '{"discardDirty":true}', {t.File("bad.zip", "broken")}):ok())
+  test.assert(s.live == current and s.map.dirty and s:revision("map") == 1)
+  const stale = run(s, "map_edit", '{"ifRevision":9,"ops":[{"op":"resize","cols":4,"rows":4,"crop":true}]}')
+  test.assert(not stale:ok() and stale.issues[1].code == "revision_conflict")
+  test.assert(not run(s, "map_edit", '{"ifRevision":1,"ops":[{"op":"resize","cols":7,"rows":6}]}'):ok())
+  const first = ok(s, "map_export", "{}")
+  ok(s, "map_edit", '{"ifRevision":1,"ops":[{"op":"resize","cols":7,"rows":6,"crop":true}]}')
+  s:mark_saved("map", t.whole(first.data["revision"], "revision"))
+  test.assert(s.map.dirty and s.live.live_model.cols == 7)
+  const out = ok(s, "map_export", "{}")
+  s:mark_saved("map", t.whole(out.data["revision"], "revision"))
+  test.assert(not s:dirty())
+  ok(s, "history", '{"target":"map","op":"undo"}')
+  test.assert(s:dirty() and s.live.live_model.cols == 10)
+  ok(s, "map_open", '{"discardDirty":true}', out.files)
+  test.assert(not s:dirty() and s.live.live_model.cols == 7 and s.live.live_model.rows == 6)
+end
+
+function test_real_sight_and_motion(_: test.Context)
+  const s = fresh()
+  ok(s, "map_edit", [[{"ops":[{"op":"add","collection":"walls","value":{"a":[4.5,-0.5],"b":[4.5,8.5],"move":true,"sight":true}}]}]])
+  const duplicates = run(s, "token_import", '{"replace":true}', {token(),token()})
+  test.assert(not duplicates:ok() and s.library["friend"] == nil)
+  ok(s, "token_import", "{}", {token()})
+  const added = ok(s, "token_edit", [[{"ops":[{"op":"add","id":"eye","value":{"x":1,"y":1,"sheet":"friend","sight":{"range":12}}},
+    {"op":"add","id":"target","value":{"x":6,"y":2,"width":2,"height":2}}]}]])
+  test.assert(#t.array(added.data["visible"], "visible") == 2 and s.live.figures[2].x == 6.5 and s.live.figures[1].texture == 1)
+  const sight = ok(s, "map_preview", '{"view":{"mode":"sight","viewer":"eye"},"explore":true}')
+  test.assert(#t.array(sight.data["polygon"], "polygon") > 3 and #s.live.visible == 1 and s.live.visible[1] == "eye")
+  test.assert(#t.array(added.data["visible"], "visible") == 2, "a later frame cannot rewrite a prior report")
+  test.assert(s.live.live_explored:count() > 0 and not s.live.live_explored:at(6.0, 2.0))
+  const before = s.live.sandbox.revision
+  const blocked = run(s, "token_edit", [[{"ops":[{"op":"step","id":"eye","dx":1,"dy":0},{"op":"move","id":"eye","x":6,"y":2}]}]])
+  test.assert(not blocked:ok() and blocked.issues[1].code == "blocked")
+  test.assert(s.live.sandbox.tokens[1]["x"] == 1 and s.live.sandbox.revision == before)
+  const move = ok(s, "token_edit", '{"ops":[{"op":"move","id":"eye","x":3,"y":1}]}')
+  test.assert(#t.array(move.data["routes"], "routes") == 1 and s.live.figures[1].x == 1.0)
+  test.assert(s:advance(0.12) and s.live.figures[1].x > 1.0 and s.live.figures[1].x < 3.0)
+  s:advance(1.0)
+  test.assert(s.live.figures[1].x == 3.0)
+  ok(s, "history", '{"target":"sandbox","op":"undo"}')
+  test.assert(s.live.figures[1].x == 1.0 and s.live.live_model == s.map:projection())
+end
+
+function test_sandbox_vs_authored(_: test.Context)
+  const s = fresh()
+  ok(s, "map_edit", [[{"ops":[{"op":"add","collection":"features","id":"gate","value":{"active":false}},
+    {"op":"add","collection":"switches","value":{"id":"lever","x":2,"y":3,"feature":"gate"}},
+    {"op":"add","collection":"lights","value":{"x":2,"y":3,"feature":"gate","radius":4,"color":[1,1,1]}}]}]])
+  const before = ok(s, "map_export", "{}").files[1].bytes
+  ok(s, "map_preview", '{"switch":"lever"}')
+  test.assert(s.live.live_model.lights[1].active and s.live.live_lighting:lit(s.live.live_model, 2.0, 2.0))
+  test.assert(before == ok(s, "map_export", "{}").files[1].bytes)
+  ok(s, "map_preview", '{"applyInitial":true}')
+  test.assert(ok(s, "map_export", "{}").files[1].bytes ~= before)
+  ok(s, "history", '{"target":"map","op":"undo"}')
+  test.assert(not s.live.live_model.lights[1].active)
+  const v = s.live.view
+  const check = s:with_map_capture(obj('{"view":{"width":512,"height":512},"region":[0,0,2,2]}'), function(live: t.Live): string
+    test.assert(not live.view.fit and live.view.width == 512)
+    return t.encode(live.view.center)
+  end)
+  test.assert(#check > 0 and s.live.view == v and v.fit and v.width == 1280)
+end
+
+function test_pick_uses_active_support(_: test.Context)
+  const s = fresh()
+  ok(s, "map_edit", [[{"ops":[
+    {"op":"add","collection":"features","id":"pit","value":{"active":false}},
+    {"op":"add","collection":"cellOverrides","value":{"x":2,"y":2,"terrain":"_","feature":"pit"}}
+  ]}]])
+  ok(s, "map_preview", '{"view":{"hiddenLayers":[0]},"features":{"pit":true}}')
+  test.assert(ok(s, "map_pick", '{"x":2,"y":2}').data["terrain"] == "_")
+  test.assert(not run(s, "token_edit", '{"ops":[{"id":"t","op":"add","value":{"x":2,"y":2}}]}'):ok())
+  ok(s, "map_preview", '{"view":{"hiddenLayers":[]}}')
+  test.assert(ok(s, "map_pick", '{"x":2,"y":2}').data["terrain"] == "_")
+  ok(s, "map_preview", '{"reset":true}')
+  test.assert(ok(s, "map_pick", '{"x":2,"y":2}').data["terrain"] == "#")
+end
+
+function test_raw_onboarding_and_capture_restore(_: test.Context)
+  const s = fresh()
+  const pixels = str.rep("\144\080\025\255", 16)
+  const raw = t.File("raw.png", png.encode(img.from_rgba(4, 4, pixels)))
+  const opened = ok(s, "sheet_open", "{}", {raw})
+  test.assert(opened.data["raw"] == true and not run(s, "sheet_export", "{}"):ok())
+  const guesses = ok(s, "sheet_detect", "{}")
+  test.assert(#t.array(guesses.data["candidates"], "candidates") > 0 and s.sheet.raw)
+  ok(s, "sheet_edit", '{"patch":{"frame":[4,4],"anchor":[2,3]}}')
+  test.assert(not s.sheet.raw and s.sheet.dirty)
+  ok(s, "history", '{"target":"sheet","op":"undo"}')
+  test.assert(s.sheet.raw and not run(s, "sheet_export", "{}"):ok())
+  ok(s, "history", '{"target":"sheet","op":"redo"}')
+  const out = ok(s, "sheet_export", "{}")
+  test.assert(decode.decode(out.files[1].bytes).pixels == pixels)
+  const old_view = s.sheet_view
+  do
+    s:with_sheet_capture(obj('{"view":{"compare":true}}'), function(_: t.SheetPreview, _: t.SheetView): string
+      raise "capture rejected"
+    end)
+    test.assert(false)
+  catch
+    test.assert(error == "capture rejected")
+  end
+  test.assert(s.sheet_view == old_view and not s.sheet_view.compare)
+end
+
+function test_tuner_preview_and_save_ack(_: test.Context)
+  const s = fresh()
+  ok(s, "sheet_open", "{}", {token()})
+  ok(s, "sheet_edit", '{"patch":{"anchor":[3,2]}}')
+  const result = ok(s, "sheet_preview", '{"view":{"compare":true,"play":true,"contact":true},"advanceSeconds":0.25}')
+  test.assert(result.data["frame"] == 1 and #t.array(result.data["frames"], "frames") == 2)
+  test.assert(s:reference().sheet.anchor_x == 2.0 and s:packed().sheet.anchor_x == 3.0)
+  test.assert(not run(s, "sheet_preview", '{"view":{"frame":99}}'):ok() and s.sheet_view.frame == 1)
+  const thumb = s:with_sheet_capture(obj('{"view":{"tileWidth":256,"frame":0}}'), function(p:t.SheetPreview, view:t.SheetView):string
+    const current, reference = p.layout.sprites[1], s:reference().layout.sprites[1]
+    test.assert(view.tile_width == 256 and current.w == 8.0 and current.ox == -6.0)
+    test.assert(reference.w == 8.0 and reference.ox == -4.0)
+    return p.key
+  end)
+  test.assert(s.sheet_view.frame == 1 and s.sheet_view.tile_width == 128 and thumb ~= s:packed().key)
+  const out = ok(s, "sheet_export", '{"registerAs":"pilot"}')
+  test.assert(s.library["pilot"] == nil and s.sheet.dirty)
+  ok(s, "session", '{"mode":"editor"}')
+  s:mark_saved("sheet", t.whole(out.data["revision"], "revision"))
+  test.assert(s.sheet.dirty and s.library["pilot"] == nil)
+  const again = ok(s, "sheet_export", '{"registerAs":"pilot"}')
+  s:mark_saved("sheet", t.whole(again.data["revision"], "revision"))
+  test.assert(not s.sheet.dirty and s.map.dirty and s.library["pilot"].bytes == out.files[1].bytes)
+  test.assert(decode.decode(out.files[1].bytes).pixels == decode.decode(token().bytes).pixels)
+  ok(s, "token_edit", '{"ops":[{"op":"add","id":"test","value":{"sheet":"pilot","x":2,"y":2}}]}')
+  test.assert(s.live.textures[1].sheet.anchor_y == 2.0)
+end

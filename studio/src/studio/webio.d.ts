@@ -1,0 +1,6 @@
+// Only local files and display state cross this boundary. Bytes are raw, not UTF-8.
+declare function connect(/** @titan-async-callback */ receive:
+  (action: string, batch: string, name: string, bytes: Uint8Array, last: boolean) => boolean): void;
+declare function chooseFiles(action: string): void;
+declare function saveFile(name: string, mime: string, bytes: Uint8Array): void;
+declare function publishStatus(topic: string, json: string): void;

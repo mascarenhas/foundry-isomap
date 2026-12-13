@@ -1,0 +1,337 @@
+--- Screen-space guide geometry. No CUI paint dependency: offscreen captures and
+-- the editor submit the same triangles. All colors here use straight alpha.
+local gpu = import "gpu"
+local batch = import "gpu.batch"
+local math = import "math"
+local maplib = import "isomap.model"
+local terrain = import "isomap.terrain"
+local lighting = import "isomap.lighting"
+local renderer = import "isomap.renderer"
+local projection = import "studio.projection"
+local types = import "studio.types"
+
+local const GRID = gpu.rgba(0.74, 0.9, 1.0, 0.28)
+local const GROUND = gpu.rgba(0.43, 0.76, 0.62, 0.18)
+local const VOID = gpu.rgba(0.34, 0.41, 0.52, 0.18)
+local const PIT = gpu.rgba(0.75, 0.35, 0.86, 0.52)
+local const WATER = gpu.rgba(0.1, 0.64, 0.9, 0.42)
+local const PROP = gpu.rgba(0.95, 0.56, 0.15, 0.38)
+local const GOLD = gpu.rgba(1.0, 0.76, 0.27, 0.98)
+local const GREEN = gpu.rgba(0.15, 1.0, 0.65, 1.0)
+local const RED = gpu.rgba(1.0, 0.31, 0.25, 0.96)
+local const VIOLET = gpu.rgba(0.84, 0.54, 1.0, 0.98)
+local const SKY = gpu.rgba(0.3, 0.82, 1.0, 0.95)
+local const LOS = gpu.rgba(0.27, 0.84, 1.0, 0.12)
+local const INK = gpu.rgba(0.03, 0.05, 0.09, 0.85)
+local const GHOST = gpu.rgba(0.46, 0.88, 0.95, 0.48)
+local const STONE = gpu.rgba(0.27, 0.38, 0.46, 1.0)
+local const PALE = gpu.rgba(0.78, 0.85, 0.89, 1.0)
+
+local function line(b: batch.Batch, x: float, y: float, u: float, v: float, weight: float, c: gpu.Color)
+  const dx, dy = u - x, v - y
+  const length = math.sqrt(dx * dx + dy * dy)
+  if length < 0.001 then return end
+  const a, d = -dy * weight * 0.5 / length, dx * weight * 0.5 / length
+  b:corners(x - a, y - d, u - a, v - d, u + a, v + d, x + a, y + d,
+            nil, nil, nil, nil, c.r, c.g, c.b, c.a)
+end
+
+local function stroke(b: batch.Batch, x: float, y: float, u: float, v: float, c: gpu.Color)
+  line(b, x, y, u, v, 4.0, INK)
+  line(b, x, y, u, v, 2.0, c)
+end
+
+local function diamond(b: batch.Batch, x: float, y: float, w: float, h: float, c: gpu.Color)
+  b:corners(x, y - h, x + w, y, x, y + h, x - w, y, nil, nil, nil, nil, c.r, c.g, c.b, c.a)
+end
+
+local function outline(b: batch.Batch, x: float, y: float, w: float, h: float, c: gpu.Color)
+  line(b, x, y - h, x + w, y, 1.0, c)
+  line(b, x + w, y, x, y + h, 1.0, c)
+  line(b, x, y + h, x - w, y, 1.0, c)
+  line(b, x - w, y, x, y - h, 1.0, c)
+end
+
+local function marker(b: batch.Batch, x: float, y: float, c: gpu.Color)
+  diamond(b, x, y, 8.0, 8.0, INK)
+  diamond(b, x, y, 5.5, 5.5, c)
+end
+
+local function terrain_color(kind: integer): gpu.Color
+  if kind == maplib.CELL_FLOOR then return GROUND end
+  if kind == maplib.CELL_PROP then return PROP end
+  if kind == maplib.CELL_WATER then return WATER end
+  if kind == maplib.CELL_PIT then return PIT end
+  return VOID
+end
+
+-- Limit the cell walk to the screen's inverse box, including both lift extremes.
+local function ground(b: batch.Batch, cam: projection.Camera, m: maplib.Map, grid: boolean, tint: boolean)
+  const hw, hh = m.half_w * cam.zoom, m.half_h * cam.zoom
+  const levels = m.lift_levels
+  local lo, hi = 0.0, 0.0
+  for i = 1, #levels do lo, hi = math.min(lo, levels[i]), math.max(hi, levels[i]) end
+  const left, top = cam:iso(-hw, -hh)
+  const right, bottom = cam:iso(cam.width + hw, cam.height + hh)
+  const x0, _ = m:ground(left, top + lo)
+  const x1, _ = m:ground(right, bottom + hi)
+  const _, y0 = m:ground(right, top + lo)
+  const _, y1 = m:ground(left, bottom + hi)
+  local sx, sy = maplib.cell_of(x0, y0)
+  local ex, ey = maplib.cell_of(x1, y1)
+  sx, sy = math.imax(0, sx), math.imax(0, sy)
+  ex, ey = math.imin(m.cols - 1, ex), math.imin(m.rows - 1, ey)
+  for y = sy, ey do
+    for x = sx, ex do
+      const px, py = cam:project(m, x * 1.0, y * 1.0, 0.0)
+      if px >= -hw and px <= cam.width + hw then
+        const support? = projection.surface(m, x, y, cam.plane)
+        const cy = py - (support ~= nil and support.lift or 0.0) * cam.zoom
+        if cy >= -hh and cy <= cam.height + hh then
+          if tint then
+            const kind = support ~= nil and support.terrain or maplib.CELL_VOID
+            diamond(b, px, cy, hw, hh, terrain_color(kind))
+          end
+          if grid and hh > 1.0 then
+            -- Shared edges are drawn once on a flat map. Expose both sides of a step.
+            line(b, px - hw, cy, px, cy - hh, 1.0, GRID)
+            line(b, px, cy - hh, px + hw, cy, 1.0, GRID)
+            if x == m.cols - 1 or lo ~= hi then line(b, px + hw, cy, px, cy + hh, 1.0, GRID) end
+            if y == m.rows - 1 or lo ~= hi then line(b, px, cy + hh, px - hw, cy, 1.0, GRID) end
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Intersect a fan edge with the line through one cone boundary. Splitting on
+-- both boundaries handles reflex cones (>180 degrees) as well as narrow ones.
+local function split(ax: float, ay: float, dx: float, dy: float, ux: float, uy: float): float
+  const det = dx * uy - dy * ux
+  if math.abs(det) < 1.0e-12 then return 1.0 end
+  const t = (ay * ux - ax * uy) / det
+  if t > 0.0 and t < 1.0 then return t end
+  return 1.0
+end
+
+-- Project the visible part of the viewer's range onto a single triangle of the
+-- LOS fan. Each chord lies inside this triangle: it cannot bridge an occluder.
+local function range_arc(b: batch.Batch, cam: projection.Camera, m: maplib.Map, v: lighting.Viewer, lift: float,
+                         ax: float, ay: float, bx: float, by: float)
+  const r = v.range
+  if r <= 0.0 then return end
+  const r2 = r * r
+  const a2, b2 = ax * ax + ay * ay, bx * bx + by * by
+  if a2 <= r2 and b2 <= r2 then return end
+  const start = math.atan(ay, ax)
+  const arc = math.atan(ax * by - ay * bx, ax * bx + ay * by)
+  -- Radial sides at a shadow discontinuity span essentially zero angle.
+  if math.abs(arc) < 1.0e-8 then return end
+  const steps = math.imax(1, math.ceil(math.abs(arc) * 24.0) as integer)
+  local px, py = 0.0, 0.0
+  local prev = false
+  for k = 0, steps do
+    const angle = start + arc * k / steps
+    const x, y = math.cos(angle) * r, math.sin(angle) * r
+    const inside = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) * arc >= -1.0e-9
+    if inside then
+      const u, w = cam:project(m, v.x + x, v.y + y, lift)
+      if prev then line(b, px, py, u, w, 1.5, GREEN) end
+      px, py = u, w
+    end
+    prev = inside
+  end
+end
+
+local function wedge(b: batch.Batch, cam: projection.Camera, m: maplib.Map, v: lighting.Viewer, lift: float,
+                     ax: float, ay: float, dx: float, dy: float, u: float, t: float)
+  if t - u < 1.0e-9 then return end
+  const mid = (u + t) * 0.5
+  const mx, my = ax + mid * dx, ay + mid * dy
+  if v.cone > -1.0 and mx * v.dir_x + my * v.dir_y < v.cone * math.sqrt(mx * mx + my * my) then return end
+  const x, y = cam:project(m, v.x, v.y, lift)
+  const x0, y0 = cam:project(m, v.x + ax + u * dx, v.y + ay + u * dy, lift)
+  const x1, y1 = cam:project(m, v.x + ax + t * dx, v.y + ay + t * dy, lift)
+  const a = b:vertex(x, y, 0.0, 0.0, LOS.r, LOS.g, LOS.b, LOS.a)
+  const s = b:vertex(x0, y0, 0.0, 0.0, LOS.r, LOS.g, LOS.b, LOS.a)
+  const e = b:vertex(x1, y1, 0.0, 0.0, LOS.r, LOS.g, LOS.b, LOS.a)
+  b:triangle(a, s, e)
+  line(b, x0, y0, x1, y1, 1.5, SKY)
+  range_arc(b, cam, m, v, lift, ax + u * dx, ay + u * dy, ax + t * dx, ay + t * dy)
+end
+
+local function sight(b: batch.Batch, cam: projection.Camera, live: types.Live)
+  const m, l = live.live_model, live.live_lighting
+  for i = 1, #l.viewers do
+    const v, f = l.viewers[i], l.viewer_fans[i]
+    const cx, cy = maplib.cell_of(v.x, v.y)
+    const s? = projection.surface(m, cx, cy, cam.plane)
+    local lift = s ~= nil and s.lift or 0.0
+    for k = 1, #live.figures do
+      if live.visible[k] == live.view.viewer then lift = live.figures[k].lift; break end
+    end
+    const sn = math.sqrt(math.max(0.0, 1.0 - v.cone * v.cone))
+    const rx, ry = v.dir_x * v.cone, v.dir_y * v.cone
+    const tx, ty = -v.dir_y * sn, v.dir_x * sn
+    local j = f.count
+    for k = 1, f.count do
+      const ax, ay = f.points[2 * j - 1] - v.x, f.points[2 * j] - v.y
+      const dx, dy = f.points[2 * k - 1] - f.points[2 * j - 1], f.points[2 * k] - f.points[2 * j]
+      local u, t = 1.0, 1.0
+      if v.cone > -1.0 then
+        u = split(ax, ay, dx, dy, rx + tx, ry + ty)
+        t = split(ax, ay, dx, dy, rx - tx, ry - ty)
+        if u > t then u, t = t, u end
+      end
+      wedge(b, cam, m, v, lift, ax, ay, dx, dy, 0.0, u)
+      if u < 1.0 then wedge(b, cam, m, v, lift, ax, ay, dx, dy, u, t) end
+      if t < 1.0 then wedge(b, cam, m, v, lift, ax, ay, dx, dy, t, 1.0) end
+      j = k
+    end
+  end
+end
+
+-- Radius/arc and its orientation in ground coordinates, never a screen-space circle.
+local function reach(b: batch.Batch, cam: projection.Camera, m: maplib.Map, l: maplib.Light)
+  const x, y = cam:project(m, l.x, l.y, l.lift)
+  const cone = l.cone > -1.0
+  const half = cone and math.acos(l.cone) or math.pi
+  const start = math.atan(l.dir_y, l.dir_x) - half
+  local prev_x, prev_y = x, y
+  for i = 0, 48 do
+    const a = start + (2.0 * half) * i / 48.0
+    const u, v = cam:project(m, l.x + math.cos(a) * l.radius, l.y + math.sin(a) * l.radius, l.lift)
+    if i > 0 or cone then line(b, prev_x, prev_y, u, v, 1.2, GOLD) end
+    prev_x, prev_y = u, v
+  end
+  if cone then line(b, prev_x, prev_y, x, y, 1.2, GOLD) end
+  marker(b, x, y, GOLD)
+end
+
+--- Tool overlays are explicit opt-ins. They do not modify map activity or visibility.
+function map(b: batch.Batch, cam: projection.Camera, live: types.Live, sc: renderer.Renderer?)
+  const m, enabled = live.live_model, live.view.overlays
+  const cap = cam.plane == 0 and m.band_count or cam.plane
+  if enabled["terrain"] or enabled["grid"] then
+    ground(b, cam, m, enabled["grid"] == true, enabled["terrain"] == true)
+  end
+  if enabled["sight"] then sight(b, cam, live) end
+  if enabled["walls"] then
+    for i = 1, m:wall_count() do
+      const ax, ay, bx, by, band, active, blocks, move = m:wall_at(i)
+      if active and band <= cap then
+        const cx, cy = maplib.cell_of((ax + bx) * 0.5, (ay + by) * 0.5)
+        const s? = projection.surface(m, cx, cy, band == 0 and cap or band)
+        const lift = s ~= nil and s.lift or 0.0
+        const x, y = cam:project(m, ax, ay, lift)
+        const u, v = cam:project(m, bx, by, lift)
+        stroke(b, x, y, u, v, blocks and RED or (move == terrain.WALL_MOVE_WALK and GOLD or SKY))
+      end
+    end
+  end
+  if enabled["doors"] then
+    for i = 1, #m.doors do
+      const d = m.doors[i]
+      if d.active and d.band <= cap then
+        const x, y = cam:project(m, d.ax, d.ay, d.lift)
+        const u, v = cam:project(m, d.bx, d.by, d.lift)
+        const c = d.state == maplib.OPEN and GREEN or (d.state == maplib.SECRET and VIOLET or GOLD)
+        stroke(b, x, y, u, v, c)
+        marker(b, (x + u) * 0.5, (y + v) * 0.5, c)
+      end
+    end
+  end
+  if enabled["lights"] then
+    for i = 1, #m.lights do
+      const l = m.lights[i]
+      if l.active and l.band <= cap then reach(b, cam, m, l) end
+    end
+  end
+  if enabled["links"] then
+    for i = 1, #m.links do
+      const k = m.links[i]
+      if k.active and k.fband <= cap and k.tband <= cap then
+        const a?, z? = m:surface_at(k.fx, k.fy, k.fband), m:surface_at(k.tx, k.ty, k.tband)
+        if a ~= nil and z ~= nil then
+          const x, y = cam:project(m, k.fx * 1.0, k.fy * 1.0, a.lift)
+          const u, v = cam:project(m, k.tx * 1.0, k.ty * 1.0, z.lift)
+          stroke(b, x, y, u, v, SKY)
+          marker(b, x, y, SKY)
+          marker(b, u, v, SKY)
+        end
+      end
+    end
+  end
+  if enabled["switches"] then
+    for i = 1, #m.switches do
+      const sw = m.switches[i]
+      const s?, d?, f? = m:surface_at(sw.x, sw.y, sw.band), sw.secret_door, sw.feature
+      if sw.band <= cap and s ~= nil and s.terrain ~= maplib.CELL_PIT and (d == nil or d.active) then
+        const px, py = m:iso(sw.x * 1.0, sw.y * 1.0)
+        if sc == nil or not sc:deck_covers(px, py - s.lift, sw.band, cam.plane) then
+          const x, y = cam:project(m, sw.x * 1.0, sw.y * 1.0, s.lift)
+          const on = (f ~= nil and f.active) or (d ~= nil and d.state ~= maplib.SECRET)
+          marker(b, x, y, on and GREEN or GOLD)
+        end
+      end
+    end
+  end
+  if enabled["selection"] then
+    for i = 1, #live.figures do
+      const f = live.figures[i]
+      if f.selected and f.band <= cap and f.alpha > 0.0 then
+        const x, y = cam:project(m, f.x, f.y, f.lift)
+        const size = math.max(1.0, f.ring) * cam.zoom
+        outline(b, x, y, m.half_w * size, m.half_h * size, GOLD)
+      end
+    end
+  end
+end
+
+--- Neutral control floor under the actual sprite. Grid and reference silhouette
+-- stay world-sized so changing an anchor or tile_size cannot move the guide.
+function floor(b: batch.Batch, pos: projection.SheetLayout, view: types.SheetView, has_reference: boolean)
+  const w, h = pos.tile * 0.5, pos.tile * 0.25
+  for i = 1, #pos.frames do
+    const x, y = pos.x + (i - 1) * pos.pitch, pos.y
+    diamond(b, x, y + 3.0, w, h, INK)
+    diamond(b, x, y, w, h, view.background == "light" and PALE or STONE)
+    if view.guides then
+      outline(b, x, y, w, h, SKY)
+      for j = 1, view.footprint - 1 do
+        const k = j / view.footprint
+        line(b, x + w * k, y - h + h * k, x - w + w * k, y + h * k, 1.0, GRID)
+        line(b, x - w * k, y - h + h * k, x + w - w * k, y + h * k, 1.0, GRID)
+      end
+    end
+    if view.compare and not has_reference then
+      local u = x + w * 0.67
+      if u + h * 0.4 >= pos.pitch * i then u = x - w * 0.67 end
+      const v = y + h * 0.2
+      diamond(b, u, v - w * 0.96, w * 0.12, w * 0.14, GHOST)
+      b:quad(u - w * 0.15, v - w * 0.8, w * 0.3, w * 0.36, nil, nil, nil, nil, GHOST.r, GHOST.g, GHOST.b, GHOST.a)
+      line(b, u, v - w * 0.46, u - w * 0.11, v, w * 0.11, GHOST)
+      line(b, u, v - w * 0.46, u + w * 0.11, v, w * 0.11, GHOST)
+    end
+  end
+end
+
+--- Crosshair at the exact drawn anchor, and a ruler in quarter tile widths.
+function feet(b: batch.Batch, pos: projection.SheetLayout, view: types.SheetView)
+  if not view.guides then return end
+  for i = 1, #pos.frames do
+    const x, y = pos.x + (i - 1) * pos.pitch, pos.y
+    stroke(b, x - 10.0, y, x + 10.0, y, GOLD)
+    stroke(b, x, y - 10.0, x, y + 10.0, GOLD)
+    const u = x - math.min(pos.pitch * 0.5 - 10.0, pos.tile * 0.55 + 8.0)
+    const quarter = pos.tile / (view.footprint * 4.0)
+    const ticks = math.imin(24, math.floor((y - 5.0) / math.max(quarter, 0.1)) as integer)
+    if ticks > 0 then
+      line(b, u, y, u, y - quarter * ticks, 1.0, SKY)
+      for k = 0, ticks do
+        line(b, u, y - quarter * k, u + (k % 4 == 0 and 8.0 or 4.0), y - quarter * k, 1.0, SKY)
+      end
+    end
+  end
+end
