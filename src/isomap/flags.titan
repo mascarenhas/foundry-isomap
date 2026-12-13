@@ -1,0 +1,121 @@
+--- Foundry flag codecs shared by the live snapshot reader and the GM's mutation planner.
+local geom = import "isomap.geometry"
+local ju = import "isomap.jsonutil"
+local iter = import "iteration"
+local json = import "json"
+local str = import "string"
+
+-- V1's storage boundary predates the v2 ASCII and reserved-word rules. Do not change it:
+-- old worlds may have literal flag keys that a v2 bundle would never be allowed to use.
+local function flat(id: string): boolean
+  const prefix = str.sub(id, 1, 2)
+  return id ~= "" and str.find(id, ".") == nil and prefix ~= "-=" and prefix ~= "=="
+      and id ~= "__proto__" and id ~= "prototype" and id ~= "constructor" and id ~= "toString"
+      and id ~= "valueOf" and id ~= "hasOwnProperty"
+end
+
+--- Flag bucket and literal key for one v1 door, compatible with encodeURIComponent + escaped periods.
+function legacy_key(id: string): (string, string)
+  if flat(id) then return "doors", id end
+  const w = str.writer()
+  w:write("k_")
+  for i = 1, #id do
+    const b = str.byte(id, i)
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+       or b == 45 or b == 95 or b == 33 or b == 126 or b == 42 or b == 39 or b == 40 or b == 41 then
+      w:write(str.char(b))
+    else
+      w:write(str.format("%%%02X", b))
+    end
+  end
+  return "doorsEncoded", w:drain()
+end
+
+local function digit(b: integer): integer
+  if b >= 48 and b <= 57 then return b - 48 end
+  if b >= 65 and b <= 70 then return b - 55 end
+  if b >= 97 and b <= 102 then return b - 87 end
+  return -1
+end
+
+-- As with decodeURIComponent, malformed percent escapes and invalid UTF-8 are not IDs.
+local function decoded(key: string): string?
+  if str.sub(key, 1, 2) ~= "k_" then return nil end
+  const w = str.writer()
+  local start = 3
+  while start <= #key do
+    const p? = str.find(key, "%", start)
+    if p == nil then w:write(str.sub(key, start)); break end
+    if p + 2 > #key then return nil end
+    const hi, lo = digit(str.byte(key, p + 1)), digit(str.byte(key, p + 2))
+    if hi < 0 or lo < 0 then return nil end
+    w:write(str.sub(key, start, p - 1))
+    w:write(str.char(hi * 16 + lo))
+    start = p + 3
+  end
+  const id = w:drain()
+  if id == "" or flat(id) then return nil end
+  json.encode(id) -- Validates UTF-8, including overlong encodings and partial sequences.
+  return id
+catch
+  if error is json.Error then return nil end
+  raise
+end
+
+function door_state(state: string, v2: boolean): boolean
+  return state == "open" or state == "closed" or state == "locked" or (v2 and state == "secret")
+end
+
+--- The host has already selected the relevant Level's v2 leaf maps.
+function doors(raw: {string: value}, v2: boolean): {string: string}
+  const out: {string: string} = {}
+  for id, v in iter.pairs(ju.object_or_empty(raw[v2 and "doorStates" or "doors"])) do
+    const s = ju.text_or(v, "")
+    if id ~= "" and (not v2 or geom.is_safe_id(id)) and door_state(s, v2) then out[id] = s end
+  end
+  if not v2 then
+    for key, v in iter.pairs(ju.object_or_empty(raw["doorsEncoded"])) do
+      const s = ju.text_or(v, "")
+      if door_state(s, false) then
+        const id? = decoded(key)
+        if id ~= nil then out[id] = s end
+      end
+    end
+  end
+  return out
+end
+
+function features(raw: {string: value}): {string: boolean}
+  const out: {string: boolean} = {}
+  for id, v in iter.pairs(ju.object_or_empty(raw["features"])) do
+    if (v == true or v == false) and geom.is_safe_id(id) then out[id] = v == true end
+  end
+  return out
+end
+
+--- Foundry colors cross the bridge as RGB24 integers, hex strings or null.
+function rgb(v: value, fallback: integer): integer
+  if v ~= nil and v is string then
+    const s = v as string
+    local a, b = 1, #s
+    while a <= b and str.byte(s, a) <= 32 do a = a + 1 end
+    while b >= a and str.byte(s, b) <= 32 do b = b - 1 end
+    if str.byte(s, a) == 35 then a = a + 1 end
+    const n = b - a + 1
+    if n ~= 3 and n ~= 6 then return fallback end
+    local result = 0
+    for i = a, b do
+      const d = digit(str.byte(s, i))
+      if d < 0 then return fallback end
+      if n == 3 then result = result * 256 + d * 17 else result = result * 16 + d end
+    end
+    return result
+  end
+  const n = ju.whole_or(v, -1)
+  if n < 0 or n > 0xffffff then return fallback end
+  return n
+end
+
+function rgba(v: value, fallback: integer): integer
+  return (rgb(v, fallback) << 8) | 255
+end

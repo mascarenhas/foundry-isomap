@@ -214,7 +214,8 @@ export async function runCacheTests({ run, browser, ids }) {
       const bin = path.join(tmp, "cache_unit_test");
       const jobs = String(Math.max(1, os.cpus().length));
       execFileSync("titanc", [
-        "-q", "-j", jobs, "--test", "--tree", "src;tests", "-o", tmp, "--exe", bin, "cache_unit_test",
+        "-q", "-j", jobs, "--test", "-t", "src", "-t", "packages/titan-archive/src", "-t", "packages/titan-image/src",
+        "-t", "packages/titan-visibility/src", "-t", "tests", "-o", tmp, "--exe", bin, "cache_unit_test",
       ], { cwd: repo, env, stdio: "pipe" });
       const out = execFileSync(bin, [], {
         cwd: repo,
@@ -978,7 +979,15 @@ export async function runCacheTests({ run, browser, ids }) {
         };
       });
       page2.on("pageerror", e => tab2Errors.push(String(e)));
-      page2.on("request", req => { if (req.url().includes("isomap.worker.mjs")) tab2WorkerReqs++; });
+      const imageFetches = { wasm: 0, trace: 0 };
+      let policyReads = 0;
+      page2.on("request", req => {
+        const url = new URL(req.url()).pathname;
+        if (url.endsWith("/isomap.worker.mjs")) tab2WorkerReqs++;
+        if (url.endsWith("/wasm/isomap.wasm")) imageFetches.wasm++;
+        if (url.endsWith("/wasm/isomap.wasm.trace")) imageFetches.trace++;
+        if (url.endsWith(`/${offMapRel}`)) policyReads++;
+      });
       await page2.goto(`${base}/game`);
       await page2.waitForFunction(() => globalThis.game?.ready === true, null, { timeout: 60000 });
       await waitStage(page2, ids.iso);
@@ -986,6 +995,7 @@ export async function runCacheTests({ run, browser, ids }) {
       assert.equal(st2.phase.state, "ready", "Tab 2 mounts cleanly despite OPFSStoreBusyError");
       assert.equal(st2.stats.cachePersistent, false, "Tab 2 falls back cleanly to ephemeral (non-persistent)");
       assert.equal(tab2WorkerReqs, 1, `Tab 2 tried storage worker once and omitted worker on fallback (${tab2WorkerReqs})`);
+      assert.deepEqual(imageFetches, { wasm: 1, trace: 1 }, "ephemeral retry reuses the initial compiled image");
       assert.equal(tab2Errors.length, 0, `Tab 2 had zero pageerror (${tab2Errors.join("; ")})`);
       const tab2WorkerMsgs = await page2.evaluate(() => globalThis.__isomapWorkerMsgs ?? []);
       assert.ok(tab2WorkerMsgs.some(m => m.errorName === "OPFSStoreBusyError"),
@@ -996,6 +1006,8 @@ export async function runCacheTests({ run, browser, ids }) {
       // Unmount Tab 1 (`Plain`) WHILE KEEPING TAB 1 OPEN -> proves `Stage#unmount()` (not tab destruction) releases lock!
       await waitPlain(page1, ids.plain);
       assert.equal(page1.isClosed(), false, "Tab 1 stays open on Plain during Tab 2 reacquisition");
+      // A document reload gets a fresh compiled image; mounting again within that page must not.
+      imageFetches.wasm = imageFetches.trace = 0;
       await page2.reload();
       await page2.waitForFunction(() => globalThis.game?.ready === true, null, { timeout: 60000 });
       await waitStage(page2, ids.iso);
@@ -1016,21 +1028,21 @@ export async function runCacheTests({ run, browser, ids }) {
         rows: 3,
         tiles: { f: { png: diamondSized(128, 64, [90, 95, 110, 255]), anchor: [64, 32] } },
         layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: floor3 }],
-        features: { gate: { active: false, gmOnly: true } },
+        features: { gate: { active: false, gmOnly: true }, lamp: { active: false, gmOnly: true } },
       }));
       const offCreated = await createScene(page2, { name: "OffScene Policy", relPath: offMapRel, cols: 3, rows: 3 });
       offSceneId = offCreated.sceneId;
       const workerReqsBeforePolicy = tab2WorkerReqs;
-      const policyReply = await page2.evaluate(async ({ sceneId, levelId }) => {
-        return game.users.activeGM.query("foundry-isomap.mapAction", {
-          op: "feature",
-          scene: sceneId,
-          levelId,
-          id: "gate",
-          active: true,
-        });
+      const policy = await page2.evaluate(async ({ sceneId, levelId }) => {
+        const replies = await Promise.all(["gate", "lamp"].map(id => game.users.activeGM.query("foundry-isomap.mapAction", {
+          op: "feature", scene: sceneId, levelId, id, active: true,
+        })));
+        return { replies, flags: game.scenes.get(sceneId).getFlag("foundry-isomap", "features")?.[levelId] };
       }, { sceneId: offSceneId, levelId: offCreated.levelId });
-      assert.equal(policyReply?.ok, true, `off-scene --policy mapAction succeeded (${JSON.stringify(policyReply)})`);
+      assert.ok(policy.replies.every(reply => reply?.ok), `parallel off-scene actions succeeded (${JSON.stringify(policy)})`);
+      assert.deepEqual(policy.flags, { gate: true, lamp: true }, "both policy decisions commit without losing a sibling flag");
+      assert.equal(policyReads, 1, "parallel off-scene actions share one policy ZIP read");
+      assert.deepEqual(imageFetches, { wasm: 1, trace: 1 }, "isolated off-scene owner reuses the live compiled image");
       assert.equal(tab2WorkerReqs, workerReqsBeforePolicy, "--policy spawned zero storage workers");
       assert.equal((await stageState(page2)).stats.cachePersistent, true, "live Stage OPFS unaffected by --policy");
 
@@ -1093,6 +1105,7 @@ export async function runCacheTests({ run, browser, ids }) {
       assert.equal(afterHeal.stats.sheetCacheHits, 1, "rebuilt sheet hits after corrupt recovery");
       assert.equal(afterHeal.stats.mapCacheMisses, 0);
       assert.equal(afterHeal.stats.sheetCacheMisses, 0);
+      assert.deepEqual(imageFetches, { wasm: 1, trace: 1 }, "two more stage mounts did not fetch the image or trace again");
 
       // 50d-2. Real over-cap hydration `RangeError` (same populated OPFS store, 64 KiB cap) -> clean ephemeral fallback!
       await waitPlain(page2, ids.plain);
@@ -1367,6 +1380,46 @@ export async function runCacheTests({ run, browser, ids }) {
       await waitStage(stalled.page, ids.iso);
       assert.equal((await stageState(stalled.page)).stats.cachePersistent, true,
         "remount after watchdog fallback cleanly reacquires persistent OPFS");
+
+      // Inject a TypeError *after* the real durable Wasm initialization. This
+      // name is retryable during OPFS startup only. Reaching a playable
+      // no-VFS Stage here would hide the actual initialization failure.
+      await waitPlain(stalled.page, ids.plain);
+      await stalled.page.route("**/modules/foundry-isomap/wasm/isomap.mjs", route => route.fulfill({
+        contentType: "text/javascript",
+        body: `
+          import create, { compile } from "./isomap.mjs?real-image";
+          export { compile };
+          globalThis.__isomapInitAttempts = [];
+          export default function(options) {
+            globalThis.__isomapInitAttempts.push(options.vfs ? "persistent" : "ephemeral");
+            const owner = create(options);
+            if (!options.vfs || globalThis.__isomapInitAttempts.length !== 1) return owner;
+            return {
+              async initialize() {
+                await owner.initialize();
+                throw new TypeError("post-storage initialization fault");
+              },
+              dispose: (...args) => owner.dispose(...args),
+            };
+          }
+        `,
+      }));
+      await stalled.page.reload();
+      await stalled.page.waitForFunction(() => globalThis.game?.ready === true, null, { timeout: 60000 });
+      await viewScene(stalled.page, ids.iso);
+      await stalled.page.waitForFunction(() => ["failed", "ready"].includes(
+        game.modules.get("foundry-isomap").api.stage?.state.phase.state));
+      const failed = await stageState(stalled.page);
+      assert.equal(failed.phase.state, "failed", "a post-storage initialization error must fail visibly, not retry");
+      assert.match(failed.phase.message, /post-storage initialization fault/);
+      assert.deepEqual(await stalled.page.evaluate(() => globalThis.__isomapInitAttempts), ["persistent"],
+        "no ephemeral attempt after the durable mount started successfully");
+      await waitPlain(stalled.page, ids.plain);
+      await viewScene(stalled.page, ids.iso);
+      await waitStage(stalled.page, ids.iso);
+      assert.equal((await stageState(stalled.page)).stats.cachePersistent, true,
+        "failed initialization released its OPFS handle for the next real mount");
     } finally {
       releaseStall?.();
       await stalled.context.unroute("**/isomap.worker.mjs*").catch(() => {});

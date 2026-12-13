@@ -2,7 +2,7 @@
 -- the spritesheet layout chunk. Strict accessors raise `PREFIX: WHAT must be ...`; lenient ones
 -- fall back to a default.
 --
--- Every type test checks `v ~= nil` first: in Titan, `nil is boolean` holds.
+-- A boolean cast uses Lua truthiness, so check the two JSON literals by equality instead.
 --
 -- `decode` is the only function here with a `catch`: keeping it a small leaf keeps the large
 -- parsers that call it free of the unwinding code a `catch` adds to the function holding it.
@@ -91,6 +91,7 @@ function text_or(v: value, default: string): string
 end
 
 function flag_or(v: value, default: boolean): boolean
-  if v ~= nil and v is boolean then return v as boolean end
+  if v == true then return true end
+  if v == false then return false end
   return default
 end

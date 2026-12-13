@@ -4,10 +4,10 @@
 // Token state of its own. The JavaScript side is module/scripts/bridge.mjs.
 
 /**
- * The viewed Scene as JSON: user, levelId, levelBase, paused, hudTokenId, settings, grid,
- * environment, active tool, door state overrides (flat v1 or Level-scoped v2), Level-scoped v2
- * feature overrides, level-scoped spell templates (plus visible V14 Region templates, with
- * optional v2 surface band), and every Token (position, size, elevation, surface, rotation,
+ * The viewed Scene as JSON: userId, levelId, levelBase, mapVersion, defaultAction, paused,
+ * hudTokenId, settings, grid, environment, active tool, flags (v1 doors + doorsEncoded or
+ * v2 doorStates + features, and Level-filtered templates), visible V14 Regions with raw
+ * shape coordinates, and every Token (position, size, elevation, surface, rotation,
  * disposition, sight, spritesheet, semiGhost, movementAction, committed move correlation,
  * effects, statuses, dead, ownership, control, moved).
  */
@@ -16,16 +16,15 @@ declare function snapshot(): string;
 /**
  * Subscribes to the page's events:
  * - `event("change", reason)` after each change of what `snapshot` returns
- * - `event("nudge", "dx,dy")` when the user steps controlled Tokens with the keyboard
+ * - `event("moveKey", "down:<direction>" | "up:<direction>" | "reset")` for movement keys
+ * - `event("hud", "refresh")` when opening a HUD, even if the same token was just closed
  * - `event("rotate", "-1" | "1")` when the user cycles controlled Token facings with Ctrl+Left/Right
  * - `event("clipboard", "cut" | "paste")` when the user triggers Cut/Paste teleport
  * - `event("templateConfig", json)` when template tool options (`coneAngle`, `lineWidth`) change
- * - `event("mods", payload)` when live modifier keys (`"0"`..`"3"`: `1` = Ctrl/Meta, `2` = Shift)
- *   change on the page, or `"up:<mask>"` on left-button `pointerup` to latch release-time modifiers
  * - `event("cancel", reason)` when Escape cancels an active drag, measurement, template tool, or cut buffer
  * - `event("surface", bandName)` when the client-local View surface selector changes ("" = Top)
  * - `event("traverse", bandName)` when the user triggers an explicit same-cell link transfer
- * - `event("drop", json)` (`{request, x, y}` canvas-relative px) to invert a v2 Actor drop point
+ * - `event("drop", json)` (`{request, x, y, shift}` canvas points) to invert a v2 Actor drop point
  * - `event("pointer", "enter" | "leave")` as the pointer enters and leaves the map
  * - `event("view", "fit")` to show the whole map again
  * - `event("fog", ...)` about the stored exploration ("load", "reset", "saved N", "failed N", "flush").
@@ -59,7 +58,8 @@ declare function releaseTokens(): void;
  * to the Token's movement tally flag. When `teleport` is true, dispatches position moves as a
  * Foundry V14 `"blink"` teleport action correlated on all clients. On v2 maps, non-empty `surface`
  * commits Level-qualified `flags.foundry-isomap.surface` atomically; pass `""` on every v1 or
- * rotation-only call to leave support unchanged.
+ * rotation-only call to leave support unchanged. `action` is the chosen Foundry action ID,
+ * or "" for a rotation or same-cell transfer.
  */
 declare function moveToken(
   id: string,
@@ -69,6 +69,7 @@ declare function moveToken(
   moved: number,
   teleport: boolean,
   surface: string,
+  action: string,
 ): void;
 
 /**
@@ -111,44 +112,19 @@ declare function clearTemplates(): void;
 declare function setDoor(id: string, state: string, expected: string): void;
 
 /**
- * The length, in the Scene's grid units, of the path through `waypoints`: a JSON array
- * [x0, y0, x1, y1, ...] of Scene pixel coordinates (`BaseGrid#measurePath`).
+ * `BaseGrid#measurePath` length in Scene grid units. The JSON array contains Scene pixel
+ * points `{x, y}` and on v2 an `elevation` in grid distance units on every point including 0.
  */
-declare function measurePath(waypoints: string): number;
+declare function measurePath(pointsJson: string): number;
 
-/**
- * The 3D length, in the Scene's grid units, of the v2 route through `pointsJson`: a JSON array
- * `[x0, y0, elevation0, x1, y1, elevation1, ...]` of Scene pixel `(x, y)` and Scene grid-unit
- * `elevation` (`z_cells * grid.distance`) triples, passed to `BaseGrid#measurePath` with
- * `elevation` on every waypoint including waypoint 0.
- */
-declare function measureRoute(pointsJson: string): number;
-
-/**
- * Private local GM-only callback supplying validated map policy JSON:
- * `{request, policy: {version, bands, doors, features} | null, error?}` (`request = 0` for the
- * live mounted GM stage; positive request ID for the off-scene `--policy` GM service). Ignored
- * for non-GM clients and never published to `stage.state` or `isomapState`.
- */
+/** Private live GM policy `{ok:true,policy:{version,bands,doors,features}}`; never public state. */
 declare function setMapPolicy(json: string): void;
 
-/**
- * Suspends the GM-only `--policy` Wasm service loop waiting for the next off-scene lookup job
- * JSON (`{request, url}` using a GM-local bundle URL) or `""` to shut down cleanly.
- */
-declare function nextPolicyRequest(): Promise<string>;
+/** V2 Actor drop result in Scene pixels, before applying the native token pivot. */
+declare function resolveDrop(request: TitanInt, sceneX: number, sceneY: number, band: string, ok: boolean): void;
 
-/**
- * Replies to a `watch("drop", {request, x, y})` request with the inverted cell coordinates
- * `(gx, gy)`, resolved support `band`, and whether the landing is valid (`ok`).
- */
-declare function resolveDrop(request: TitanInt, gx: number, gy: number, band: string, ok: boolean): void;
-
-/**
- * Updates the open authorized Token HUD anchor for Token `id` (`snapshot.hudTokenId`) using
- * ground cell center `(gx, gy)`, total map-pixel `lift`, and whether it is visible (`!occluded`).
- */
-declare function setHudAnchor(id: string, gx: number, gy: number, lift: number, visible: boolean): void;
+/** HUD anchor in canvas points, hidden while the Token is unseen or covered by another surface. */
+declare function setHudAnchor(id: string, canvasX: number, canvasY: number, visible: boolean): void;
 
 /**
  * Updates the client-local View surface selector UI on stacked v2 maps with JSON

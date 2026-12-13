@@ -9,7 +9,7 @@
 -- @module isomap.explored
 local math = import "math"
 local strings = import "string"
-local inflate = import "isomap.inflate"
+local buffers = import "archive.bytes"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 
@@ -23,9 +23,9 @@ record Explored
   const height: integer
   const texels: integer
   -- One byte per texel, row by row from ground y = -0.5: 255 explored, 0 not.
-  local const data: inflate.Bytes
+  local const data: buffers.Bytes
   -- Which texels the map's lights and token lights reach, as of `lit_revision` / `token_lit_revision`.
-  local const lit: inflate.Bytes
+  local const lit: buffers.Bytes
   local lit_revision: integer
   local token_lit_revision: integer
   -- The line of sight last filled.
@@ -43,14 +43,14 @@ function Explored.new(map: model.Map): Explored
   if texels > 8 then texels = 8 end
   if texels < 2 then texels = 2 end
   const w, h = map.cols * texels, map.rows * texels
-  return { width = w, height = h, texels = texels, data = inflate.bytes(w * h), lit = inflate.bytes(w * h),
+  return { width = w, height = h, texels = texels, data = buffers.bytes(w * h), lit = buffers.bytes(w * h),
            lit_revision = -1, token_lit_revision = -1, seen_revision = -1, seen_global = false, crossings = {},
            revision = 0 }
 end
 
 --- The grid as `width * height` bytes, for a single-channel texture.
 function Explored:pixels(): string
-  return inflate.text_of(self.data, 0, self.width * self.height)
+  return buffers.text_of(self.data, 0, self.width * self.height)
 end
 
 --- Forgets everything.

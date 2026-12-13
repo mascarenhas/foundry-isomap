@@ -3,29 +3,16 @@
 // documents or goes through their own APIs (Token#control, TokenDocument#move, TokenDocument#update,
 // sheets, BaseGrid#measurePath, FogExploration, CONFIG.queries), and each change reaches the
 // renderer back as an event.
-import {
-  SURFACE_FLAG, TEMPLATES_FLAG, dispatchTemplateOp, doorStates, doorStatesV2, featureOverridesV2,
-  isSafeId, packRGBA, pausedForUser, requestDoor, surfaceOf,
-} from "./map-actions.mjs";
+import { SURFACE_FLAG, dispatchTemplateOp, mapFlags, pausedForUser, requestDoor } from "./map-actions.mjs";
 import { MODULE_ID } from "./scene.mjs";
 import { semiGhostOf, spritesheetOf } from "./token-config.mjs";
-
-export { doorStates };
 
 const EXPLORED_FLAG = "explored";
 /** A FogExploration needs an image; Foundry's own fog replaces this empty one when it saves. */
 const NO_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
 const MOVED_FLAG = "moved";
-const TEMPLATE_KINDS = new Set(["circle", "cone", "line"]);
 const MAX_EFFECT_ICONS = 16;
 const MAX_ICON_CACHE = 256;
-const QUALITY_LEVELS = { low: 0, medium: 1, high: 2 };
-
-/** Maps the client `graphicsQuality` setting to 0 (low), 1 (medium, default), or 2 (high). */
-function graphicsQualityOf() {
-  const raw = game.settings.get(MODULE_ID, "graphicsQuality");
-  return Object.prototype.hasOwnProperty.call(QUALITY_LEVELS, raw) ? QUALITY_LEVELS[raw] : 1;
-}
 
 /** Document hooks after which the snapshot differs (updateToken, deleteToken, moveToken wired separately). */
 const CHANGE_HOOKS = [
@@ -38,13 +25,14 @@ const CHANGE_HOOKS = [
 /** Cached rasterized status-effect RGBA icon promises, keyed by `size\0url`. */
 const iconCache = new Map();
 
-/** Whether the Scene's global light applies at its darkness level. */
-function globalLight(scene) {
-  const light = scene.environment?.globalLight;
-  if (!light?.enabled) return false;
-  const darkness = scene.environment.darknessLevel ?? 0;
-  const { min = 0, max = 1 } = light.darkness ?? {};
-  return (darkness >= min) && (darkness <= max);
+/** The Color wrapper is local to Foundry; Titan receives RGB24 or null. */
+function rgb(color) {
+  return color == null || color.valid === false ? null : Number(color);
+}
+
+function surfaceOf(document, levelId) {
+  const surface = document.getFlag(MODULE_ID, SURFACE_FLAG);
+  return (surface?.levelId ?? null) === levelId ? surface?.band ?? "" : "";
 }
 
 /** Mirrors Foundry V14 `Region#isVisible` (`region.mjs:78-96`), omitting Region-layer-only visibilities. */
@@ -60,74 +48,36 @@ function regionVisible(region) {
   }
 }
 
-/**
- * Collects level-scoped spell templates from `flags.foundry-isomap.templates` plus read-only
- * visible V14 non-behavior `RegionDocument` circle/cone/line shapes on the viewed Level.
- */
-function templatesOf(scene, level, levelId, mapVersion) {
+/** Read-only Region shapes. Filter with Foundry permissions before passing any data to Titan. */
+function regionsOf(scene, level) {
   const out = [];
-  const stored = scene.getFlag(MODULE_ID, TEMPLATES_FLAG);
-  if (stored && typeof stored === "object") {
-    for (const [id, t] of Object.entries(stored)) {
-      if (!t || typeof t !== "object" || !TEMPLATE_KINDS.has(t.kind)) continue;
-      if ((t.levelId ?? null) !== (levelId ?? null)) continue;
-      const distance = Number(t.distance) || 0;
-      if (distance <= 0) continue;
-      out.push({
-        id,
-        kind: t.kind,
-        x: Number(t.x) || 0,
-        y: Number(t.y) || 0,
-        distance,
-        angle: Number(t.angle) || 0,
-        width: Number(t.width) || 0,
-        rotation: Number(t.rotation) || 0,
-        color: packRGBA(t.color, 0xff6b35, 255),
-        owner: game.user.isGM || (t.author === game.user.id),
-        surface: mapVersion >= 2 && isSafeId(t.surface) ? t.surface : "",
-      });
-    }
-  }
-
-  // Read-only projection of visible V14 non-behavior Region template shapes on this Level.
-  const dimensions = scene.dimensions;
-  const gridSize = scene.grid?.size || 100;
-  for (const region of scene.regions ?? []) {
+  for (const region of scene.regions) {
     if (level && !region.levels?.has(level.id)) continue;
-    if ((region.behaviors?.size ?? 0) > 0 || region.restriction?.enabled) continue;
-    if (!regionVisible(region)) continue;
-    const shapes = region.shapes ?? [];
-    // Skip Regions with subtracted hole shapes that cannot be faithfully represented per-shape.
-    if (shapes.some(s => s?.hole === true)) continue;
-    const color = packRGBA(region.color, 0xff6b35, 255);
-    for (let i = 0; i < shapes.length; i++) {
-      const shape = shapes[i];
-      if (!shape || shape.gridBased === true) continue;
-      if (shape.type !== "circle" && shape.type !== "cone" && shape.type !== "line") continue;
-      if (shape.type === "cone" && ((shape.curvature ?? "round") !== "round" || !(shape.angle > 0))) continue;
-      const distance = (shape.type === "line" ? shape.length : shape.radius) / gridSize;
-      if (!(distance > 0)) continue;
-      const width = shape.type === "line" ? (shape.width / gridSize) : 0;
-      if (shape.type === "line" && !(width > 0)) continue;
-      const angle = shape.type === "cone" ? shape.angle : 0;
-      // Foundry V14 shapes use 0° = +x clockwise (`shapes.mjs:392`); isomap uses 0° = +y clockwise.
-      const rotation = ((((shape.rotation ?? 0) - 90) % 360) + 360) % 360;
-      out.push({
-        id: `region:${region.id}:${i}`,
-        kind: shape.type,
-        x: (shape.x - dimensions.sceneX) / gridSize - 0.5,
-        y: (shape.y - dimensions.sceneY) / gridSize - 0.5,
-        distance,
-        angle,
-        width,
-        rotation,
-        color,
-        owner: false,
-        surface: "",
-      });
-    }
+    if (region.behaviors.size || region.restriction?.enabled || !regionVisible(region)) continue;
+    // Projecting only positive shapes would expose the subtracted area.
+    if (region.shapes.some(shape => shape.hole)) continue;
+    const shapes = region.shapes.map((shape, index) => {
+      const { type, x, y, radius, length, width, angle, rotation, curvature, gridBased } = shape;
+      return { index, type, x, y, radius, length, width, angle, rotation, curvature, gridBased };
+    });
+    out.push({ id: region.id, color: rgb(region.color), shapes });
   }
   return out;
+}
+
+function snapshotFlags(scene, levelId, v2) {
+  const flags = mapFlags(scene, levelId, v2);
+  const templates = Object.create(null);
+  const stored = scene.flags[MODULE_ID]?.templates;
+  if (stored) {
+    for (const [id, t] of Object.entries(stored)) {
+      if (t && (t.levelId ?? null) === levelId) templates[id] = t;
+    }
+  }
+  flags.templates = templates;
+  // JSON objects become unordered Titan maps. Preserve Foundry stacking and topmost picking.
+  flags.templateOrder = Object.keys(templates);
+  return flags;
 }
 
 /** Rasterizes a single image URL (SVG/WebP/PNG) into a `size` x `size` straight RGBA Uint8Array. */
@@ -212,43 +162,23 @@ function blinded(document) {
   return !!source && (source.isBlinded || source.suppressed || source.data?.disabled === true);
 }
 
-/** The sight a Token has: whether it sees at all, and Foundry's radius of it in grid cells. */
-function sightOf(document, distance) {
-  const sight = document.sight;
-  const sees = sight.enabled && (sight.visionMode !== "blindness") && !blinded(document);
-  const range = sight.range;
-  // `Token#getLightRadius`: 0 is 0; otherwise the range plus half the Token's smaller side.
-  let radius = -1;
-  if (range === 0) radius = 0;
-  else if (Number.isFinite(range)) radius = (range / distance) + (Math.min(document._source.width, document._source.height) / 2);
-  return { sees, radius, angle: sight.angle, visionMode: sight.visionMode, attenuation: sight.attenuation };
+/** Foundry determines blindness and source eligibility. Distances are in Scene units. */
+function sightOf(document) {
+  const { enabled, range, angle, visionMode, attenuation } = document.sight;
+  return { sees: enabled && visionMode !== "blindness" && !blinded(document), range, angle, visionMode, attenuation };
 }
 
-/**
- * Positive light emitted by `document` at the Scene's current darkness level, in grid cells,
- * mirroring Foundry V14 `Token#emitsLight` and `Token#getLightRadius`. Returns null when inactive.
- */
-function lightOf(document, scene, distance) {
+function lightOf(document) {
   const light = document.light;
   if (!light || document.hidden || light.negative || !(light.bright > 0 || light.dim > 0)) return null;
-  if (CONFIG.specialStatusEffects?.BURROW && document.hasStatusEffect(CONFIG.specialStatusEffects.BURROW)) {
-    return null;
-  }
+  const burrow = CONFIG.specialStatusEffects?.BURROW;
+  if (burrow && document.hasStatusEffect(burrow)) return null;
   const source = document.object?.light;
   if (source?.data?.disabled === true || source?.active === false) return null;
-  const darkness = scene.environment?.darknessLevel ?? 0;
+  const { bright, dim, angle, attenuation, alpha, luminosity } = light;
   const { min = 0, max = 1 } = light.darkness ?? {};
-  if (darkness < min || darkness > max) return null;
-  const half = Math.min(document._source.width, document._source.height) / 2;
-  const bright = light.bright > 0 ? (light.bright / distance) + half : 0;
-  const dim = light.dim > 0 ? (light.dim / distance) + half : 0;
-  const radius = Math.max(bright, dim);
-  const { angle, attenuation, alpha, luminosity } = light;
-  const hasColor = light.color != null;
-  const color = packRGBA(light.color, 0xffffff, 255);
-  const animType = light.animation?.type;
-  const flicker = animType === "torch" || animType === "flame" || animType === "pulse";
-  return { bright, dim, radius, angle, attenuation, alpha, luminosity, color, tinted: hasColor, flicker };
+  return { bright, dim, angle, attenuation, alpha, luminosity, min, max,
+    color: rgb(light.color), animation: light.animation?.type ?? "" };
 }
 
 /** Visible status-effect icons on `document`, mirroring Foundry V14 `Token#_drawEffects`. */
@@ -263,7 +193,7 @@ function effectsOf(document) {
     if (!show || !effect.img) continue;
     out.push({
       img: new URL(foundry.utils.getRoute(effect.img), location.href).href,
-      tint: packRGBA(effect.tint, 0xffffff, 255),
+      tint: rgb(effect.tint),
     });
   }
   return out;
@@ -286,8 +216,8 @@ export class Bridge {
    *   onHudRefresh?: () => void,
    *   getHudTokenId?: () => string,
    *   onMapPolicy?: (json: string) => void,
-   *   onResolveDrop?: (request: number, gx: number, gy: number, band: string, ok: boolean) => void,
-   *   onHudAnchor?: (id: string, gx: number, gy: number, lift: number, visible: boolean) => void,
+   *   onResolveDrop?: (request: number, sceneX: number, sceneY: number, band: string, ok: boolean) => void,
+   *   onHudAnchor?: (id: string, canvasX: number, canvasY: number, visible: boolean) => void,
    *   onSurfaceChoices?: (json: string) => void,
    *   onSceneGeometryChange?: () => void,
    * }} [uiHooks]
@@ -399,6 +329,7 @@ export class Bridge {
     this.hooks = [];
     game.socket.off("resetFog", this.onFogReset);
     this.lastMoves.clear();
+    this.listener?.release();
     this.listener = null;
   }
 
@@ -511,11 +442,6 @@ export class Bridge {
     } finally {
       this.selecting = false;
     }
-  }
-
-  /** A keyboard step of the controlled Tokens, in grid cells. */
-  nudge(dx, dy) {
-    this.send("nudge", `${dx},${dy}`);
   }
 
   /** Cycles controlled Tokens by one authored pose (-1 or +1). */
@@ -694,14 +620,19 @@ export class Bridge {
         owner: document.isOwner,
         controlled: document.object?.controlled === true,
         located: !level || document.locatedInLevel(level),
-        sight: sightOf(document, distance),
-        light: lightOf(document, scene, distance),
+        sight: sightOf(document),
+        light: lightOf(document),
         moved: (document.isOwner || game.user.isGM) ? Math.max(0, Number(document.getFlag(MODULE_ID, MOVED_FLAG)) || 0) : 0,
       });
     }
-    const diagonals = canvas.grid?.diagonals ?? game.settings.get("core", "gridDiagonals");
+    const diagonalRule = canvas.grid?.diagonals ?? game.settings.get("core", "gridDiagonals");
+    const global = scene.environment.globalLight;
+    const { min = 0, max = 1 } = global?.darkness ?? {};
     return JSON.stringify({
       scene: scene.id,
+      userId: this.userId,
+      mapVersion: this.mapVersion,
+      defaultAction,
       levelId: this.levelId ?? "",
       levelBase: level?.elevation?.base ?? 0,
       isGM: game.user.isGM,
@@ -709,22 +640,21 @@ export class Bridge {
       hudTokenId: this.getHudTokenId?.() ?? "",
       tokenVision: scene.tokenVision,
       darkness: scene.environment?.darknessLevel ?? 0,
-      globalLight: globalLight(scene),
+      globalLight: { enabled: Boolean(global?.enabled), min, max },
       gmGlobalLight: game.user.isGM && Boolean(game.settings.get(MODULE_ID, "gmGlobalLight")),
-      grid: { size: scene.grid.size, distance, units: scene.grid.units ?? "",
-              diagonals: diagonals !== CONST.GRID_DIAGONALS.ILLEGAL, diagonalRule: diagonals },
+      grid: { size: scene.grid.size, distance, units: scene.grid.units ?? "", diagonalRule },
       originX: dimensions.sceneX,
       originY: dimensions.sceneY,
       tool: tokenTools ? (controls.tool?.name ?? "select") : "select",
       fog: this.remembers,
       cutaway: game.settings.get(MODULE_ID, "cutaway"),
       flicker: game.settings.get(MODULE_ID, "flicker"),
-      quality: graphicsQualityOf(),
+      quality: game.settings.get(MODULE_ID, "graphicsQuality"),
+      perfMetrics: Boolean(game.settings.get(MODULE_ID, "perfMetrics")),
       unconstrained: game.user.isGM && tokenTools && controls.control.tools.unconstrainedMovement?.active === true,
-      userColor: packRGBA(game.user.color, 0xff6b35, 255),
-      doors: isV2 ? doorStatesV2(scene, this.levelId) : doorStates(scene),
-      features: isV2 ? featureOverridesV2(scene, this.levelId) : {},
-      templates: templatesOf(scene, level, this.levelId, this.mapVersion),
+      userColor: rgb(game.user.color),
+      flags: snapshotFlags(scene, this.levelId, isV2),
+      regions: regionsOf(scene, level),
       tokens,
     });
   }
@@ -782,7 +712,7 @@ export class Bridge {
     }
   }
 
-  moveToken(id, x, y, rotation, moved = 0, teleport = false, surface = "") {
+  moveToken(id, x, y, rotation, moved, teleport, surface, action) {
     const document = this.token(id);
     if (!document?.canUserModify(game.user, "update")) return;
     if (pausedForUser(game.user)) {
@@ -801,16 +731,12 @@ export class Bridge {
       ny = snapped.y;
     }
     const posChanged = nx !== currentX || ny !== currentY;
-    const targetSurface = (this.mapVersion >= 2 && typeof surface === "string" && surface !== "" && isSafeId(surface))
-      ? surface : "";
+    const targetSurface = this.mapVersion >= 2 ? surface : "";
     const prevSurface = this.mapVersion >= 2 ? surfaceOf(document, this.levelId) : "";
     const supportChanged = targetSurface !== "" && targetSurface !== prevSurface;
 
     const extra = {};
-    if (rotation >= 0) {
-      rotation = ((rotation % 360) + 360) % 360;
-      if (rotation !== document._source.rotation) extra.rotation = rotation;
-    }
+    if (rotation >= 0 && rotation !== document._source.rotation) extra.rotation = rotation;
     if (supportChanged) {
       extra[`flags.${MODULE_ID}.${SURFACE_FLAG}`] = { levelId: this.levelId, band: targetSurface };
     }
@@ -819,12 +745,12 @@ export class Bridge {
       extra[`flags.${MODULE_ID}.${MOVED_FLAG}`] = Math.round((prev + moved) * 100) / 100;
     }
     if (posChanged) {
-      const actions = CONFIG.Token.movement?.actions ?? {};
-      const defaultAction = CONFIG.Token.movement?.defaultAction ?? "walk";
-      const docAction = document.movementAction ?? defaultAction;
-      const action = teleport
-        ? "blink"
-        : (actions[docAction]?.teleport ? defaultAction : docAction);
+      // Reject stale intent rather than silently substituting a different action after planning.
+      const movement = CONFIG.Token.movement;
+      const defaultAction = movement?.defaultAction ?? "walk";
+      const current = document.movementAction ?? defaultAction;
+      if (teleport ? action !== "blink"
+        : action !== (movement?.actions?.[current]?.teleport ? defaultAction : current)) return;
       document.move(
         { x: nx, y: ny, action, snapped: true, ...extra },
         {
@@ -925,49 +851,8 @@ export class Bridge {
       .catch(error => console.error(`${MODULE_ID} |`, error));
   }
 
-  measurePath(waypoints) {
-    const flat = JSON.parse(waypoints);
-    const points = [];
-    for (let i = 0; i + 1 < flat.length; i += 2) points.push({ x: flat[i], y: flat[i + 1] });
-    if (points.length < 2) return 0;
-    return canvas.grid.measurePath(points).distance;
-  }
-
-  /** Measures a v2 3D route `[x0, y0, elev0, x1, y1, elev1, ...]` with elevation on every point including 0. */
-  measureRoute(pointsJson) {
-    let flat;
-    try {
-      flat = JSON.parse(pointsJson);
-    } catch {
-      return 0;
-    }
-    if (!Array.isArray(flat) || flat.length < 6) return 0;
-    const points = [];
-    for (let i = 0; i + 2 < flat.length; i += 3) {
-      const x = Number(flat[i]);
-      const y = Number(flat[i + 1]);
-      const elevation = Number(flat[i + 2]);
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(elevation)) return 0;
-      points.push({ x, y, elevation });
-    }
-    if (points.length < 2) return 0;
-    return canvas.grid.measurePath(points).distance;
-  }
-
-  setMapPolicy(json) {
-    this.onMapPolicy?.(json);
-  }
-
-  nextPolicyRequest() {
-    return Promise.resolve("");
-  }
-
-  resolveDrop(request, gx, gy, band, ok) {
-    this.onResolveDrop?.(request, gx, gy, band, ok);
-  }
-
-  setHudAnchor(id, gx, gy, lift, visible) {
-    this.onHudAnchor?.(id, gx, gy, lift, visible);
+  measurePath(pointsJson) {
+    return canvas.grid.measurePath(JSON.parse(pointsJson)).distance;
   }
 
   setSurfaceChoices(json) {
@@ -1000,8 +885,8 @@ export class Bridge {
       controlToken: (id, additive) => this.controlToken(id, additive),
       controlTokens: (idsJson, additive) => this.controlTokens(idsJson, additive),
       releaseTokens: () => this.releaseTokens(),
-      moveToken: (id, x, y, rotation, moved, teleport, surface) =>
-        this.moveToken(id, x, y, rotation, moved, teleport, surface),
+      moveToken: (id, x, y, rotation, moved, teleport, surface, action) =>
+        this.moveToken(id, x, y, rotation, moved, teleport, surface, action),
       resetMovement: id => this.resetMovement(id),
       openTokenHud: id => this.openTokenHud(id),
       openActorSheet: id => this.openActorSheet(id),
@@ -1011,12 +896,10 @@ export class Bridge {
       removeTemplate: id => this.removeTemplate(id),
       clearTemplates: () => this.clearTemplates(),
       setDoor: (id, state, expected) => this.setDoor(id, state, expected),
-      measurePath: waypoints => this.measurePath(waypoints),
-      measureRoute: pointsJson => this.measureRoute(pointsJson),
-      setMapPolicy: json => this.setMapPolicy(json),
-      nextPolicyRequest: () => this.nextPolicyRequest(),
-      resolveDrop: (request, gx, gy, band, ok) => this.resolveDrop(request, gx, gy, band, ok),
-      setHudAnchor: (id, gx, gy, lift, visible) => this.setHudAnchor(id, gx, gy, lift, visible),
+      measurePath: pointsJson => this.measurePath(pointsJson),
+      setMapPolicy: json => this.onMapPolicy(json),
+      resolveDrop: (request, sceneX, sceneY, band, ok) => this.onResolveDrop(request, sceneX, sceneY, band, ok),
+      setHudAnchor: (id, canvasX, canvasY, visible) => this.onHudAnchor(id, canvasX, canvasY, visible),
       setSurfaceChoices: json => this.setSurfaceChoices(json),
       notify: (level, message) => this.notify(level, message),
       localize: (key, data) => this.localize(key, data),

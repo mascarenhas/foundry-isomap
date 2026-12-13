@@ -39,6 +39,15 @@ Hooks.once("init", () => {
     },
     onChange: () => currentStage()?.bridge?.changed("setting"),
   });
+  game.settings.register(MODULE_ID, "perfMetrics", {
+    name: "ISOMAP.Settings.PerfMetrics.Name", hint: "ISOMAP.Settings.PerfMetrics.Hint",
+    scope: "client", config: true, type: Boolean, default: false,
+    onChange: () => {
+      const stage = currentStage();
+      stage?.syncPerfMetrics();
+      stage?.bridge?.changed("setting");
+    },
+  });
   game.settings.register(MODULE_ID, "flicker", {
     name: "ISOMAP.Settings.Flicker.Name", hint: "ISOMAP.Settings.Flicker.Hint",
     scope: "client", config: true, type: Boolean, default: true,

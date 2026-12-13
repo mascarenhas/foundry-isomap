@@ -23,12 +23,13 @@
 local async = import "async"
 local iteration = import "iteration"
 local math = import "math"
-local strings = import "string"
 local timer = import "timer"
 local atlas = import "isomap.atlas"
 local jsonutil = import "isomap.jsonutil"
-local png = import "isomap.png"
-local resample = import "isomap.resample"
+local img = import "image"
+local png = import "image.png"
+local resample = import "image.resample"
+local sheetfit = import "isomap.sheetfit"
 
 local const NAMES: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
 
@@ -62,7 +63,7 @@ record Sheet
   --- Whether `pack` had to clamp or ignore `tile_size` due to preflight limits.
   clamped: boolean
   -- Optional source PNG (present for `Sheet(image)`, `nil` for `Sheet.from_meta` / warm cache hits).
-  local const image: png.Image?
+  local const image: img.Image?
   -- The row of each facing (1 .. 8).
   local const rows: {integer}
   -- Authored facings in clockwise order, independent of PNG row order.
@@ -84,7 +85,7 @@ catch
   return nil
 end
 
-local function single(width: integer, height: integer, meta_text: string, image: png.Image?): Sheet
+local function single(width: integer, height: integer, meta_text: string, image: img.Image?): Sheet
   const idle = Anim { start = 0, count = 1, fps = 1.0, loop = true }
   const anims: {string: Anim} = { ["idle"] = idle, ["run"] = idle }
   return {
@@ -180,7 +181,7 @@ local function parse_tile_size(doc: {string: value}): float
   return ts
 end
 
-local function build_sheet(width: integer, height: integer, text: string?, image: png.Image?): Sheet
+local function build_sheet(width: integer, height: integer, text: string?, image: img.Image?): Sheet
   if width < 1 or height < 1 then
     raise "isomap.sheet: invalid sheet dimensions " .. width .. " x " .. height
   end
@@ -246,7 +247,7 @@ function Sheet:turn(facing: integer, delta: integer): integer
 end
 
 --- Builds a runtime `Sheet` metadata/animation descriptor from source dimensions and optional raw
--- `isomap` `tEXt` chunk without retaining or constructing a `png.Image` (used on warm cache hits
+-- `isomap` `tEXt` chunk without retaining or constructing a `img.Image` (used on warm cache hits
 -- and memory-lean cold decodes). Raises only on non-positive dimensions; invalid chunks fall back
 -- to a single frame identically to `Sheet(image)`.
 function Sheet.from_meta(width: integer, height: integer, text: string?): Sheet
@@ -254,38 +255,24 @@ function Sheet.from_meta(width: integer, height: integer, text: string?): Sheet
 end
 
 --- Reads the layout of `image`. Never raises on valid images: an unusable chunk makes a single frame.
-function Sheet.new(image: png.Image): Sheet
+function Sheet.new(image: img.Image): Sheet
   return build_sheet(image.width, image.height, image.text["isomap"], image)
 end
 
--- Extracts frame `(col, row)` (0-based) from `im` as a standalone `png.Image`.
-local function Sheet:slice_frame_of(im: png.Image, col: integer, row: integer): png.Image
-  const fw, fh = self.frame_w, self.frame_h
-  if col == 0 and row == 0 and im.width == fw and im.height == fh then
-    return png.Image { width = fw, height = fh, pixels = im.pixels, text = {} }
-  end
-  const w = strings.writer()
-  for y = 0, fh - 1 do
-    const start = ((row * fh + y) * im.width + col * fw) * 4
-    w:write(strings.sub(im.pixels, start + 1, start + fw * 4))
-  end
-  return png.Image { width = fw, height = fh, pixels = w:drain(), text = {} }
-end
-
-local function Sheet:frames_of(im: png.Image, anchors: {float}, budget: integer): {png.Image}
+local function Sheet:frames_of(im: img.Image, anchors: {float}, budget: integer): {img.Image}
   if im.width ~= self.orig_w or im.height ~= self.orig_h then
     raise "isomap.sheet: source image size mismatch"
   end
   const total = self.columns * self.lines
-  if total > resample.MAX_FRAMES then
-    raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. resample.MAX_FRAMES
+  if total > sheetfit.MAX_FRAMES then
+    raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. sheetfit.MAX_FRAMES
   end
-  const out: {png.Image} = {}
+  const out: {img.Image} = {}
   local ly = (budget > 0) and timer.monotonic_ns() or 0
   for row = 0, self.lines - 1 do
     for col = 0, self.columns - 1 do
       const n = #out + 1
-      out[n] = self:slice_frame_of(im, col, row)
+      out[n] = img.crop(im, col * self.frame_w, row * self.frame_h, self.frame_w, self.frame_h)
       anchors[2 * n - 1], anchors[2 * n] = self.anchor_x, self.anchor_y
       if budget > 0 and n < total then
         const now = timer.monotonic_ns()
@@ -301,7 +288,7 @@ end
 
 --- Every frame of the grid as its own image, row by row (frame `(column, row)` is number
 -- `row * columns + column + 1`), each with the sheet's anchor (`x`, `y` pairs in `anchors`).
-function Sheet:frames(anchors: {float}): {png.Image}
+function Sheet:frames(anchors: {float}): {img.Image}
   const im? = self.image
   if im == nil then raise "isomap.sheet: frames() requires a Sheet constructed with an image" end
   return self:frames_of(im, anchors, 0)
@@ -310,7 +297,7 @@ end
 --- Preflights, slices/resamples (streaming one frame at a time when rescaling), and packs all
 -- frames of `image` into an `atlas.Layout` fitting within `limit`. Optional `yield_ns` (`> 0`)
 -- yields cooperatively between frames and resample stripes (default `0` = never yield).
-function Sheet:pack_image(image: png.Image, target_tile_w: float, limit: integer, yield_ns: integer?): atlas.Layout
+function Sheet:pack_image(image: img.Image, target_tile_w: float, limit: integer, yield_ns: integer?): atlas.Layout
   if image.width ~= self.orig_w or image.height ~= self.orig_h then
     raise "isomap.sheet: source image size mismatch"
   end
@@ -319,11 +306,11 @@ function Sheet:pack_image(image: png.Image, target_tile_w: float, limit: integer
   self.effective_scale = 1.0
   self.rescaled = false
   self.clamped = false
-  if total < 1 or total > resample.MAX_FRAMES then
-    raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. resample.MAX_FRAMES
+  if total < 1 or total > sheetfit.MAX_FRAMES then
+    raise "isomap.sheet: spritesheet has " .. total .. " frames; the limit is " .. sheetfit.MAX_FRAMES
   end
   if self.tile_size > 0.0 then
-    const nw, nh, eff_scale, ok = resample.plan_scale(self.frame_w, self.frame_h, total, self.tile_size,
+    const nw, nh, eff_scale, ok = sheetfit.plan_scale(self.frame_w, self.frame_h, total, self.tile_size,
                                                       target_tile_w, limit)
     if ok then
       self.effective_scale = eff_scale
@@ -331,7 +318,7 @@ function Sheet:pack_image(image: png.Image, target_tile_w: float, limit: integer
       if math.abs(eff_scale - 1.0) > 1.0e-4 then self.clamped = true end
       if nw ~= self.frame_w or nh ~= self.frame_h then
         const plan = resample.Plan(self.frame_w, self.frame_h, nw, nh)
-        const frames: {png.Image} = {}
+        const frames: {img.Image} = {}
         const anchors: {float} = {}
         const ax = self.anchor_x * (nw / (self.frame_w * 1.0))
         const ay = self.anchor_y * (nh / (self.frame_h * 1.0))
@@ -339,7 +326,8 @@ function Sheet:pack_image(image: png.Image, target_tile_w: float, limit: integer
         for row = 0, self.lines - 1 do
           for col = 0, self.columns - 1 do
             const n = #frames + 1
-            frames[n] = plan:resize(self:slice_frame_of(image, col, row), budget)
+            const frame = img.crop(image, col * self.frame_w, row * self.frame_h, self.frame_w, self.frame_h)
+            frames[n] = plan:resize(frame, budget)
             anchors[2 * n - 1], anchors[2 * n] = ax, ay
             if budget > 0 and n < total then
               const now = timer.monotonic_ns()
@@ -358,7 +346,7 @@ function Sheet:pack_image(image: png.Image, target_tile_w: float, limit: integer
     end
     self.clamped = true
   end
-  if not resample.fits_pack(self.frame_w, self.frame_h, total, limit) then
+  if not sheetfit.fits_pack(self.frame_w, self.frame_h, total, limit) then
     raise "isomap.sheet: " .. total .. " frames of " .. self.frame_w .. " x " .. self.frame_h
           .. " do not fit in a " .. limit .. " x " .. limit .. " atlas"
   end
@@ -389,16 +377,16 @@ end
 function restore_cached(orig_w: integer, orig_h: integer, text: string?, effective_scale: float,
                         rescaled: boolean, clamped: boolean, layout: atlas.Layout,
                         target_tile_w: float, limit: integer): Sheet?
-  if orig_w < 1 or orig_h < 1 or orig_w > png.MAX_SIDE or orig_h > png.MAX_SIDE then return nil end
-  if orig_w * orig_h > png.MAX_PIXELS then return nil end
+  if orig_w < 1 or orig_h < 1 or orig_w > img.MAX_SIDE or orig_h > img.MAX_SIDE then return nil end
+  if orig_w * orig_h > img.MAX_PIXELS then return nil end
   if not is_finite(effective_scale) or effective_scale <= 0.0
-     or effective_scale > resample.MAX_EFFECTIVE_SCALE then
+     or effective_scale > sheetfit.MAX_EFFECTIVE_SCALE then
     return nil
   end
   if layout.level_count ~= atlas.MIN_LEVELS or layout.width > limit or layout.height > limit then return nil end
   const s = Sheet.from_meta(orig_w, orig_h, text)
   const total = s.columns * s.lines
-  if total < 1 or total > resample.MAX_FRAMES or layout:slot_count() ~= total then return nil end
+  if total < 1 or total > sheetfit.MAX_FRAMES or layout:slot_count() ~= total then return nil end
 
   local exp_fw = s.frame_w
   local exp_fh = s.frame_h
@@ -409,7 +397,7 @@ function restore_cached(orig_w: integer, orig_h: integer, text: string?, effecti
   local exp_clamped = false
 
   if s.tile_size > 0.0 then
-    const nw, nh, eff, ok = resample.plan_scale(s.frame_w, s.frame_h, total, s.tile_size, target_tile_w, limit)
+    const nw, nh, eff, ok = sheetfit.plan_scale(s.frame_w, s.frame_h, total, s.tile_size, target_tile_w, limit)
     if ok then
       exp_eff = eff
       exp_rescaled = true
@@ -422,10 +410,10 @@ function restore_cached(orig_w: integer, orig_h: integer, text: string?, effecti
       end
     else
       exp_clamped = true
-      if not resample.fits_pack(s.frame_w, s.frame_h, total, limit) then return nil end
+      if not sheetfit.fits_pack(s.frame_w, s.frame_h, total, limit) then return nil end
     end
   else
-    if not resample.fits_pack(s.frame_w, s.frame_h, total, limit) then return nil end
+    if not sheetfit.fits_pack(s.frame_w, s.frame_h, total, limit) then return nil end
   end
 
   if rescaled ~= exp_rescaled or clamped ~= exp_clamped then return nil end

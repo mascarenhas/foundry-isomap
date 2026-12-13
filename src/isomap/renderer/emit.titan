@@ -86,8 +86,8 @@ local function Renderer:rebuild_deck_index()
   const span_y = math.max(1.0, max_y - min_y)
   const cell_w = math.max(64.0, map.half_w * 2.0)
   const cell_h = math.max(64.0, map.half_h * 4.0)
-  const cols = geom.imax(1, geom.imin(MAX_DECK_BINS, math.tointeger(math.ceil(span_x / cell_w)) or 1))
-  const rows = geom.imax(1, geom.imin(MAX_DECK_BINS, math.tointeger(math.ceil(span_y / cell_h)) or 1))
+  const cols = math.imax(1, math.imin(MAX_DECK_BINS, math.tointeger(math.ceil(span_x / cell_w)) or 1))
+  const rows = math.imax(1, math.imin(MAX_DECK_BINS, math.tointeger(math.ceil(span_y / cell_h)) or 1))
   const inv_w = cols * 1.0 / span_x
   const inv_h = rows * 1.0 / span_y
   self.deck_bin_cols, self.deck_bin_rows = cols, rows
@@ -256,10 +256,10 @@ function Renderer:deck_overlaps(x0: float, y0: float, x1: float, y1: float, band
               if sw > 0 and sh > 0 then
                 const ix0, iy0 = math.max(rx0, ox0), math.max(ry0, oy0)
                 const ix1, iy1 = math.min(rx1, ox1), math.min(ry1, oy1)
-                const lx0 = geom.imax(0, geom.imin(sw - 1, math.tointeger(math.floor(ix0 - ox0)) or 0))
-                const lx1 = geom.imax(lx0, geom.imin(sw - 1, (math.tointeger(math.ceil(ix1 - ox0)) or sw) - 1))
-                const ly0 = geom.imax(0, geom.imin(sh - 1, math.tointeger(math.floor(iy0 - oy0)) or 0))
-                const ly1 = geom.imax(ly0, geom.imin(sh - 1, (math.tointeger(math.ceil(iy1 - oy0)) or sh) - 1))
+                const lx0 = math.imax(0, math.imin(sw - 1, math.tointeger(math.floor(ix0 - ox0)) or 0))
+                const lx1 = math.imax(lx0, math.imin(sw - 1, (math.tointeger(math.ceil(ix1 - ox0)) or sw) - 1))
+                const ly0 = math.imax(0, math.imin(sh - 1, math.tointeger(math.floor(iy0 - oy0)) or 0))
+                const ly1 = math.imax(ly0, math.imin(sh - 1, (math.tointeger(math.ceil(iy1 - oy0)) or sh) - 1))
                 const flip: boolean = dflip[idx] == true
                 const sx0 = flip and (sw - 1 - lx1) or lx0
                 const sx1 = flip and (sw - 1 - lx0) or lx1
@@ -351,8 +351,8 @@ function Renderer:deck_overlaps_diamond(cx: float, cy: float, hw: float, hh: flo
                 const flip: boolean = dflip[idx] == true
                 -- Fast O(1) center check for solid decks covering `(cx, cy)`.
                 if cx >= ox0 and cx < ox1 and cy >= oy0 and cy < oy1 then
-                  const ctx = geom.imax(0, geom.imin(sw - 1, math.tointeger(math.floor(cx - ox0)) or 0))
-                  const cty = geom.imax(0, geom.imin(sh - 1, math.tointeger(math.floor(cy - oy0)) or 0))
+                  const ctx = math.imax(0, math.imin(sw - 1, math.tointeger(math.floor(cx - ox0)) or 0))
+                  const cty = math.imax(0, math.imin(sh - 1, math.tointeger(math.floor(cy - oy0)) or 0))
                   if math.abs((ox0 + ctx + 0.5) - cx) * inv_hw + math.abs((oy0 + cty + 0.5) - cy) * inv_hh
                      < DIAMOND_LIMIT then
                     const csx = flip and (sw - 1 - ctx) or ctx
@@ -360,8 +360,8 @@ function Renderer:deck_overlaps_diamond(cx: float, cy: float, hw: float, hh: flo
                   end
                 end
                 const iy0, iy1 = math.max(ry0, oy0), math.min(ry1, oy1)
-                const ly0 = geom.imax(0, geom.imin(sh - 1, math.tointeger(math.floor(iy0 - oy0)) or 0))
-                const ly1 = geom.imax(ly0, geom.imin(sh - 1, (math.tointeger(math.ceil(iy1 - oy0)) or sh) - 1))
+                const ly0 = math.imax(0, math.imin(sh - 1, math.tointeger(math.floor(iy0 - oy0)) or 0))
+                const ly1 = math.imax(ly0, math.imin(sh - 1, (math.tointeger(math.ceil(iy1 - oy0)) or sh) - 1))
                 const max_x = (sw - 1) * 1.0
                 for ty = ly0, ly1 do
                   const dy_norm = math.abs((oy0 + ty + 0.5) - cy) * inv_hh
@@ -488,6 +488,27 @@ local function Renderer:emit_ground_band(b: integer, vx0: float, vy0: float, vx1
   end
 end
 
+-- Miter joins for the two projected grid directions (+half_w, half_h), (-half_w, half_h).
+-- Their bisectors are vertical at A/C and horizontal at B/D even on non-square footprints.
+local function Renderer:emit_hover(f: Frame)
+  const m, batch = self.map, self.batch
+  const x, y, w, h = f.hover_x, f.hover_y, f.hover_w * 0.5, f.hover_h * 0.5
+  const lift = f.hover_lift
+  const ax, at = m:iso(x - w, y - h)
+  const bx, bt = m:iso(x + w, y - h)
+  const cx, ct = m:iso(x + w, y + h)
+  const dx, dt = m:iso(x - w, y + h)
+  const ay, by, cy, dy = at - lift, bt - lift, ct - lift, dt - lift
+  const hw, hh = m.half_w, m.half_h
+  const edge = 0.75 / f.zoom * math.sqrt(hw * hw + hh * hh)
+  const mx, my = edge / hh, edge / hw
+  const alpha = 102.0 / 255.0
+  batch:poly_quad(-1, ax, ay - my, bx + mx, by, bx - mx, by, ax, ay + my, lift, alpha)
+  batch:poly_quad(-1, bx + mx, by, cx, cy + my, cx, cy - my, bx - mx, by, lift, alpha)
+  batch:poly_quad(-1, cx, cy + my, dx - mx, dy, dx + mx, dy, cx, cy - my, lift, alpha)
+  batch:poly_quad(-1, dx - mx, dy, ax, ay - my, ax, ay + my, dx + mx, dy, lift, alpha)
+end
+
 -- Places figures belonging to band `b` in that band's piece depth order (`place`), updates
 -- same-band whole-piece cutaway fades, sorts `band_order`, and appends to global `self.drawn`.
 local function Renderer:place_figures_band(f: Frame, b: integer, figures: {Figure}, blank: boolean)
@@ -511,7 +532,7 @@ local function Renderer:place_figures_band(f: Frame, b: integer, figures: {Figur
     else
       place[k] = pre_place
       low[k] = pre_place
-      high[k] = geom.imax(pre_place, p_last) + 1
+      high[k] = math.imax(pre_place, p_last) + 1
     end
   end
   if not blank then
@@ -792,7 +813,7 @@ local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float
     batch:clear_eyes()
     for k = 1, count do
       const fg = figures[k]
-      const fb = v2 and geom.imax(1, geom.imin(map.band_count, fg.band)) or 1
+      const fb = v2 and math.imax(1, math.imin(map.band_count, fg.band)) or 1
       if fb == b then
         bfigs[#bfigs + 1] = k
         if fg.selected then
@@ -806,7 +827,10 @@ local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float
     end
     batch:new_section()
     self.band_main_first[b] = batch.runs + 1
-    if not blank then self:emit_ground_band(b, vx0, vy0, vx1, vy1) end
+    if not blank then
+      self:emit_ground_band(b, vx0, vy0, vx1, vy1)
+      if f.hover_band == b then self:emit_hover(f) end
+    end
     self:place_figures_band(f, b, figures, blank)
     const nfigs = #bfigs
     const p_first = map.piece_band_first[b]

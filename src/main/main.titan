@@ -31,21 +31,24 @@ local timer = import "timer"
 local iteration = import "iteration"
 local atlas = import "isomap.atlas"
 local atlascodec = import "isomap.atlascodec"
+local authority = import "isomap.authority"
+local authority_host = import "isomap.authority_host"
 local bloodsplat = import "isomap.bloodsplat"
 local bridge = import "isomap.bridge"
 local cache = import "isomap.cache"
 local explored = import "isomap.explored"
 local geometry = import "isomap.geometry"
 local jsonutil = import "isomap.jsonutil"
+local keys = import "isomap.keys"
 local lighting = import "isomap.lighting"
 local model = import "isomap.model"
 local pawn = import "isomap.pawn"
-local png = import "isomap.png"
+local image = import "image"
 local renderer = import "isomap.renderer"
 local sheets = import "isomap.sheet"
 local state = import "isomap.state"
 local tilesheet = import "isomap.tilesheet"
-local zip = import "isomap.zip"
+local zip = import "archive.zip"
 
 local const CANVAS_ID: string = "isomap"
 local const WHEEL_ID: string = "isomap#wheel"
@@ -145,11 +148,12 @@ local record CutItem
   const height: float
 end
 
--- A pending v2 Actor drop request (`watch("drop", {request, x, y})`).
+-- Actor drops arrive through the DOM, not the CUI pointer queue.
 local record DropRequest
   const request: integer
   const x: float
   const y: float
+  const shift: boolean
 end
 
 -- A spritesheet being fetched (`sheet` is nil), ready, or failed. Diagnostics are deferred to
@@ -267,15 +271,8 @@ local record View
   stale: boolean
   -- Something changed that the next frame shows (not an animation: the picture is settled).
   needs_redraw: boolean
-  nudge_x: integer
-  nudge_y: integer
+  const movement: keys.Movement
   rotate_steps: integer
-  -- Live modifier bitmask from the page (`1 = Ctrl/Meta`, `2 = Shift`), valid even when the
-  -- CUI canvas does not hold keyboard focus.
-  page_mods: integer
-  -- Modifier bitmask latched from the browser's `pointerup` (`"up:<mask>"`), or `-1` when none.
-  -- Preserves exact release-moment Ctrl/Shift even if `keyup` fires before the next rAF frame.
-  release_mods: integer
   -- Set by `event("cancel", ...)` from JS priority Escape; processed before pointer release.
   cancel_pending: boolean
   -- After canceling a held left-button gesture, ignore the old press until left is released.
@@ -389,6 +386,7 @@ local record View
   -- Hover.
   hover_x: integer
   hover_y: integer
+  hover_band: integer
   hover_lift: float
   hover_token: string
   hover_door: string
@@ -422,34 +420,15 @@ local record View
   pointer_inside: boolean
   -- What the page was last told.
   const report: Report
-end
-
--- An error value as text for the user.
-local function error_text(e: value): string
-  if e ~= nil and e is string then return e as string end
-  if e ~= nil and e is gpu.Error then
-    const g: gpu.Error = e
-    return g.operation .. ": " .. g.message
-  end
-  if e ~= nil and e is cui.Error then
-    const c: cui.Error = e
-    return c.operation .. ": " .. c.message
-  end
-  if e ~= nil and e is async.Error then
-    const wrapped: async.Error = e
-    return error_text(wrapped.error)
-  end
-  if e ~= nil and e is async.OperationError then
-    const o: async.OperationError = e
-    return o.operation .. ": " .. o.message
-  end
-  return "unexpected error"
+  -- Allocated only while the local user is collecting frame diagnostics.
+  perf: PerfWindow?
 end
 
 -- The text of an error for a notice: without the name of the module that raised it.
 local function reason_of(e: value): string
-  const text = error_text(e)
-  if strings.sub(text, 1, 6) == "isomap" then
+  const text = strings.tostring(e)
+  if strings.sub(text, 1, 6) == "isomap" or strings.sub(text, 1, 8) == "archive."
+     or strings.sub(text, 1, 6) == "image." then
     const at? = strings.find(text, ": ", 1, true)
     if at ~= nil then return strings.sub(text, at + 2) end
   end
@@ -526,80 +505,14 @@ local function close_icons(v: View)
   end
 end
 
--- Serializes immutable authored map policy for GM-only validation (`bridge.set_map_policy`).
-local function encode_map_policy(request_id: integer, map: model.Map): string
-  const bands: {value} = {}
-  for b = 1, map.band_count do bands[b] = map.band_names[b] end
-  const features: {value} = {}
-  for i = 1, #map.features do
-    const f = map.features[i]
-    features[i] = { ["id"] = f.id, ["label"] = f.label, ["active"] = f.initial, ["gmOnly"] = f.gm_only } as {string: value}
-  end
-  const doors: {value} = {}
-  for i = 1, #map.doors do
-    const d = map.doors[i]
-    const feat_id = (d.gate >= 1 and d.gate <= #map.features) and map.features[d.gate].id or ""
-    doors[i] = { ["id"] = d.id, ["initial"] = d.initial, ["feature"] = feat_id,
-                 ["invertFeature"] = d.gate_invert } as {string: value}
-  end
-  const policy: {string: value} = {
-    ["version"] = map.version, ["bands"] = bands, ["doors"] = doors, ["features"] = features }
-  return json.encode({ ["request"] = request_id, ["policy"] = policy } as {string: value})
-end
-
-local function encode_policy_error(request_id: integer, message: string): string
-  return strings.format('{"request":%d,"policy":null,"error":%s}', request_id, json.encode(message))
-end
-
--- Leaf helpers for `--policy` off-scene GM validation service (keeps `catch` out of loops).
-local function pull_policy_request(): string
-  return bridge.next_policy_request()
-catch
-  return ""
-end
-
-local function decode_policy_request(raw: string): (integer, string, boolean)
-  const doc = jsonutil.decode(raw, "isomap.main", "policyRequest")
-  if doc ~= nil and doc is {string: value} then
-    const obj = doc as {string: value}
-    const req = jsonutil.whole_or(obj["request"], 0)
-    const url = jsonutil.text_or(obj["url"], "")
-    if req > 0 and url ~= "" then return req, url, true end
-  end
-  return 0, "", false
-catch
-  return 0, "", false
-end
-
-local function parse_policy_bundle(url: string): (model.Map?, string)
+-- Only the headless GM owner is allowed to fetch a policy. The host calls this through
+-- callTask, which can cancel the request without closing the reusable instance.
+local function load_policy(url: string): model.Map
   const archive = zip.open(fetch(url))
-  if archive:entry("map.json") == nil then return nil, "the bundle has no map.json" end
-  return model.parse(archive:read("map.json")), ""
-catch
-  return nil, reason_of(error)
-end
-
--- Headless GM-only `--policy` loop: parses bundle `map.json` without creating a WebGL context or
--- decoding PNGs, replying via `bridge.set_map_policy` until `next_policy_request` returns `""`.
-local function run_policy_service(): integer
-  while true do
-    const raw = pull_policy_request()
-    if raw == "" then return 0 end
-    const req, url, ok = decode_policy_request(raw)
-    if ok then
-      const map?, err = parse_policy_bundle(url)
-      if map ~= nil then
-        bridge.set_map_policy(encode_map_policy(req, map))
-      else
-        bridge.set_map_policy(encode_policy_error(req, err))
-      end
-    end
-  end
-  return 0
+  return model.parse(archive:read("map.json"))
 end
 
 local function run(args: {string}): integer
-  if flag(args, "--policy") then return run_policy_service() end
   const url? = option(args, "--map=")
   if url == nil then fail("no --map=URL argument") end
   publish("phase", { ["state"] = "starting" })
@@ -638,7 +551,10 @@ local function run(args: {string}): integer
   -- `View.stale` stays true so the first `refresh()` re-reads live Foundry state after preload.
   const initial_snap = state.parse(bridge.snapshot())
   if initial_snap.is_gm then
-    bridge.set_map_policy(encode_map_policy(0, map))
+    authority_host.register_authority(function (job: string): string
+      return authority.dispatch(job)
+    end)
+    bridge.set_map_policy(authority.policy(map))
   end
   const vp = made_host:viewport(true)
   viewport = vp
@@ -660,13 +576,19 @@ local function run(args: {string}): integer
   publish("phase", { ["state"] = "ready" })
   run_loop(window, view)
   return 0
-
 end
 
 function main(args: {string}): integer
-  return run(args)
-catch
-  const message = error_text(error)
-  bridge.publish("phase", json.encode({ ["state"] = "failed", ["message"] = message } as {string: value}))
-  return 1
+  if flag(args, "--policy") then
+    authority_host.register_authority(function (job: string): string
+      return authority.dispatch(job, load_policy)
+    end)
+    return 0
+  end
+  do
+    return run(args)
+  catch
+    bridge.publish("phase", json.encode({ ["state"] = "failed", ["message"] = strings.tostring(error) } as {string: value}))
+    return 1
+  end
 end

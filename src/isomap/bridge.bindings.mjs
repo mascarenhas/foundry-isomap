@@ -3,7 +3,7 @@
 export const requestedImports = Object.freeze([]);
 export const requestedRoots = Object.freeze([]);
 export const requestedGlobalAnchors = Object.freeze([]);
-export const requiredCustomBindings = Object.freeze(["addTemplate", "clearTemplates", "controlToken", "controlTokens", "explored", "loadIcon", "localize", "measurePath", "measureRoute", "moveToken", "nextPolicyRequest", "notify", "openActorSheet", "openTokenHud", "openTokenSheet", "publish", "releaseTokens", "removeTemplate", "resetMovement", "resolveDrop", "saveExplored", "setDoor", "setHudAnchor", "setMapPolicy", "setSurfaceChoices", "snapshot", "watch"]);
+export const requiredCustomBindings = Object.freeze(["addTemplate", "clearTemplates", "controlToken", "controlTokens", "explored", "loadIcon", "localize", "measurePath", "moveToken", "notify", "openActorSheet", "openTokenHud", "openTokenSheet", "publish", "releaseTokens", "removeTemplate", "resetMovement", "resolveDrop", "saveExplored", "setDoor", "setHudAnchor", "setMapPolicy", "setSurfaceChoices", "snapshot", "watch"]);
 
 const __dts_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");
 
@@ -198,7 +198,6 @@ export function createReflection(roots = {}, options = {}) {
   const bindingPolicies = Object.create(null);
   const bindingsAsync = { __proto__: null,
     ["loadIcon"]: { ownership: "detachable" },
-    ["nextPolicyRequest"]: { ownership: "detachable" },
   };
   return { version: 1, brands, bindingCaps, bindingPolicies, bindingsAsync };
 }

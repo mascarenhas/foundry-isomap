@@ -1,11 +1,13 @@
 # Visual Gallery
 
-All 70 screenshots captured by the end-to-end suite (`node tests/run.mjs`) against Foundry VTT
-V14 in headless Chrome (hardware WebGL2 by default, plus dedicated SwiftShader software-WebGL2
-and no-WebGL2 cases), rendering `modules/foundry-isomap/maps/arcane-library.zip`,
-`modules/foundry-isomap/tokens/kenney-adventurer.png`, and synthetic `version: 1` and `version: 2`
-test bundles. Each full, unfiltered test run refreshes every image.
-Sample art is from [Kenney](https://www.kenney.nl) (CC0 1.0).
+The end-to-end suite captures all 70 screenshots in Foundry VTT V14 using headless Chrome.
+It uses hardware WebGL2 by default and tests software WebGL2 and missing WebGL2 separately.
+A full, unfiltered run (`node tests/run.mjs`) refreshes every image.
+
+The Arcane Library and Adventurer use [Kenney](https://www.kenney.nl) art (CC0 1.0).
+The lighting and scale tests also use synthetic fixtures. Sections 18–21 show the
+[Sci-Fi Dungeon map and tokens](../examples/scifi-dungeon/README.md)
+([CC0 1.0](../examples/scifi-dungeon/LICENSE)). Run `make test-scifi` to refresh those four images.
 
 ## 1. WebGL2 renderer lifecycle and acceleration notices
 
@@ -339,36 +341,33 @@ into unseen fog.
 
 ![Green circular spell templates clipped strictly to seen corridor cells at a closed door](35-templates-fog-clipped.png)
 
-## 18. Multi-elevation stacked surfaces (`version: 2`)
+## 18. Sci-Fi Dungeon: a catwalk above the lake
 
-A `version: 2` stacked dungeon showing a `+1.5`-cell `passUnder` catwalk suspended over a `-1.5`-cell
-sunken blue lake, with the Hero standing on the catwalk above the Goblin on the base surface,
-signed-elevation stairs/dais/cistern, and the client-local **Surface** selector bar.
+With **Surface** set to **Top**, Duster, Wraith, and Doc stand on the deck. A ladder leads
+down to the lake, 3 m below. Sparky's cyan token light illuminates the water beside the miner.
 
-![Multi-elevation v2 stacked catwalk over sunken lake with Hero above Goblin and Surface selector](37-stacked-dungeon.png)
+![Three adventurers on a steel catwalk, with a miner and the 2 × 2 Sparky token in the water](55-scifi-catwalk.png)
 
-## 19. Emissive, unlit, and premultiplied additive materials (`version: 2`)
+## 19. Sci-Fi Dungeon: pod-bay lasers
 
-Zoomed Gamemaster view of a dark room under Token Vision with zero local lights: an ordinary
-beacon stays dark beside `emissive: 0.5` and `unlit: true` beacons and premultiplied
-`blend: "additive"` white and green energy strips (the GM retains faint ghost illumination
-outside the room, while the separate player sight test verifies byte-black occlusion behind the
-sight wall).
+Green laser curtains cross the floor between the cryopods. The additive strips brighten at
+their intersections and pass behind the central boulder. A mercenary and a maintenance android
+stand near the angled back wall.
 
-![Dark room comparing ordinary, emissive, unlit beacons and additive energy strips under Token Vision](39-bevel-emissive.png)
+![Intersecting green beams around a boulder, two figures, and cryopods in the pod bay](55-scifi-pod-bay.png)
 
-## 20. Secret doors and GM Map Features (`version: 2`)
+## 20. Sci-Fi Dungeon: map features and secret doors
 
-The Gamemaster's **Map Features & Secret Doors** dialog toggling `bridgeSwitch` active—extending
-the green retractable bridge over the pit at `(11, 6)` so the Hero stands on it, swapping the
-console sprite, activating the feature-gated door, and managing the revealed secret door.
+The GM has enabled **Modular Bridge (Area 2 -> 3)**, placing the metal grating across the gap
+on the right. The dialog lists three secret doors. The revealed vent `secret_vent_15` is
+closed and can be concealed again.
 
-![GM Map Features and Secret Doors dialog open with active retractable bridge and revealed secret door](40-secret-features.png)
+![Map Features & Secret Doors dialog with the bridge override checked and Re-conceal available for the vent](55-scifi-features.png)
 
-## 21. Large-map stress and adaptive lighting (`76 × 54`, `version: 2`)
+## 21. Sci-Fi Dungeon: full map
 
-A `76 × 54` `version: 2` multi-room dungeon with 448 walls, 12 doors, and 40 dynamic lights
-rendered at the default **Medium** Graphics quality preset (12 soft-shadow samples per light,
-16 texels per cell, and 5-level map mipmaps).
+The GM's view fits the `76 × 54` map on screen at **Medium** graphics quality. With the
+default features restored, 22 of the map's 29 lights are active. Cyan harvester arcs trace
+the central catwalks, and the pod bay glows green in the lower right.
 
-![76 by 54 version 2 dungeon with 448 walls, 12 doors, and 40 dynamic lights](43-stress-76x54.png)
+![Full dungeon with rooms and catwalks around the lake, green pod-bay lasers, and three gold secret-door markers](55-scifi-overview.png)

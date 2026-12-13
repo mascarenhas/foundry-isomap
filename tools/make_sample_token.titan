@@ -1,0 +1,77 @@
+--- Build the Kenney adventurer PNG and its embedded animation description.
+local io = import "io"
+local json = import "json"
+local path = import "path"
+local art = import "sample_art"
+local image = import "image"
+local writer = import "image.png_writer"
+
+local const FACINGS: const {string} = { "ne", "e", "se", "s", "sw", "w", "nw", "n" }
+local const COLUMNS = 11
+local const CREDITS = "Kenney (www.kenney.nl), Isometric Dungeon pack, CC0 1.0"
+
+local record Idle
+  const start: integer
+  const count: integer
+end
+
+local record Run
+  const start: integer
+  const count: integer
+  const fps: integer
+end
+
+local record Animations
+  const idle: Idle
+  const run: Run
+end
+
+local record Metadata
+  const frame: {integer}
+  const anchor: {float}
+  const facings: const {string}
+  const animations: Animations
+  const credits: string
+end
+
+local function metadata(box: image.Rect): string
+  -- The soles stand at (128,452) in each untrimmed source frame.
+  return json.encode(Metadata { frame = { box.w // 2, box.h // 2 },
+      anchor = { (128 - box.x) / 2, (452 - box.y) / 2 }, facings = FACINGS,
+      animations = Animations(Idle(0, 1), Run(1, COLUMNS - 1, 14)), credits = CREDITS })
+end
+
+local function frame(dir: string, row: integer, column: integer): image.Image
+  const name = column == 0 and "Idle0" or "Run" .. (column - 1)
+  return art.load(path.join(dir, "Male_" .. row .. "_" .. name .. ".png"))
+end
+
+-- Keep just one source image at a time. All facings share one crop (no gait jitter).
+local function frame_bounds(dir: string): image.Rect
+  local box: image.Rect? = nil
+  for row = 0, #FACINGS - 1 do
+    for col = 0, COLUMNS - 1 do box = art.bounds(frame(dir, row, col), box) end
+  end
+  if box == nil then raise "empty spritesheet" end
+  return box
+end
+
+function main(args: {string}): integer
+  const opts? = art.options(args, "make_sample_token", "module/tokens/kenney-adventurer.png")
+  if opts == nil then return 0 end
+  const dir = path.join(opts.kenney, "kenney_isometricDungeon", "Characters", "Male")
+  const box = frame_bounds(dir)
+  const plan = art.half_plan(box)
+  const canvas = image.Canvas(COLUMNS * plan.dst_w, #FACINGS * plan.dst_h)
+  for row = 0, #FACINGS - 1 do
+    for col = 0, COLUMNS - 1 do
+      const cell = art.half(frame(dir, row, col), box, plan)
+      canvas:blit(cell, col * plan.dst_w, row * plan.dst_h)
+    end
+  end
+  const data = writer.encode(canvas:finish({ ["isomap"] = metadata(box) }))
+  art.write(opts.out, data)
+  io.print(opts.out .. ": " .. #data .. " bytes, " .. canvas.width .. "x" .. canvas.height
+           .. ", frame " .. plan.dst_w .. "x" .. plan.dst_h)
+  return 0
+end

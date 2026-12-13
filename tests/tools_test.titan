@@ -1,0 +1,146 @@
+--- Native sample-tool tests; no downloaded art or generated assets required.
+local test = import "test"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local json = import "json"
+local image = import "image"
+local png = import "image.png"
+local writer = import "image.png_writer"
+local zip = import "archive.zip"
+local zw = import "archive.zip_writer"
+local art = import "sample_art"
+local map = import "make_sample_map.titan"
+local token = import "make_sample_token.titan"
+
+local function rejects(fn: function()): boolean
+  fn()
+  return false
+catch
+  return true
+end
+
+function test_sample_options(_: test.Context)
+  const defaults = art.options({}, "map", "module/maps/default.zip")
+  test.assert(defaults.kenney == path.join(os.homedir(), "Downloads") and defaults.out == "module/maps/default.zip")
+  const opts = art.options({ "--out=some map.zip", "--kenney", "/tmp/art packs" }, "map", "default")
+  test.assert(opts.kenney == "/tmp/art packs" and opts.out == "some map.zip")
+  test.assert(rejects(function () art.options({ "--kenney", "--out", "archive.zip" }, "map", "default") end))
+  test.assert(rejects(function () art.options({ "--out" }, "map", "default") end))
+  test.assert(rejects(function () art.options({ "--download" }, "map", "default") end))
+end
+
+function test_floorplan_regions_and_hash(_: test.Context)
+  test.assert(map.cell_hash(0, 0) == 0 and map.cell_hash(13, 8) == 151553659)
+  test.assert(map.cell_hash(6, 15) == 3132973980 and map.cell_hash(199, 199) == 1544640807)
+  const p = map.parse([[
+    size 3 2
+    # Weighted floors and a later, overlapping room.
+    region old floor_a*2,floor_b back front
+    region new wood library stoneWall
+    room old 0 0 1 1
+    room new 1 1 2 1
+    light 1.5 1 28 0.3 0.5 0.95 4.25
+  ]])
+  const old = p.regions["old"]
+  test.assert(#old.floors == 3 and old.floors[1] == "floor_a" and old.floors[2] == "floor_a" and old.floors[3] == "floor_b")
+  test.assert(p:at(1, 1) == p.regions["new"] and p:at(0, 1) == old and p:at(2, 0) == nil)
+  test.assert(p.lights[1].x == 1.5 and p.lights[1].radius == 4.25 and p.lights[1].color[3] == 0.95)
+  const layout = map.build(p)
+  test.assert(layout.cells[1] == "##." and layout.cells[2] == "###")
+  -- Depth 1 ties follow the row-major input order (1,0), (0,1).
+  const a: map.Flat = layout.floor.tiles[2]
+  const b: map.Flat = layout.floor.tiles[3]
+  test.assert(a.x == 1 and a.y == 0 and b.x == 0 and b.y == 1)
+  test.assert(rejects(function () map.parse("size 2 2\nroom absent 0 0 1 1") end))
+  test.assert(rejects(function () map.parse("size 2 2\nregion a tile*0 wall wall") end))
+  test.assert(rejects(function () map.parse("size 2 2\ndoor id gate 0 0 W locked") end))
+  test.assert(rejects(function () map.parse("size 2 2\nregion r floor wall wall\nroom r 0 0 2 2") end))
+end
+
+local function has_piece(layout: map.Layout, tile: string, x: integer, y: integer, cutaway: boolean): boolean
+  for i = 1, #layout.structure.tiles do
+    const p: map.Piece = layout.structure.tiles[i]
+    if p.x == x and p.y == y and p.tile == tile and p.cutaway == cutaway then return true end
+  end
+  return false
+end
+
+local const ROOM = "size 4 3\nregion r floor wallBooks stoneWall\nroom r 0 0 3 2\n"
+
+function test_closed_book_corner_and_merged_runs(_: test.Context)
+  const layout = map.build(map.parse(ROOM))
+  test.assert(has_piece(layout, "stoneWallCorner_S", 0, 0, true))
+  test.assert(not has_piece(layout, "wallBooks_S", 0, 0, true) and not has_piece(layout, "wallBooks_E", 0, 0, true))
+  test.assert(has_piece(layout, "stoneWallCorner_N", 3, 2, true) and has_piece(layout, "wallBooks_S", 1, 0, true))
+  test.assert(has_piece(layout, "stoneWallColumn_W", 3, 0, true) and has_piece(layout, "stoneWallColumn_E", 0, 2, true))
+  test.assert(#layout.walls == 4)
+  const h, v = layout.walls[1], layout.walls[4]
+  test.assert(h.a[1] == -0.5 and h.b[1] == 3.5 and h.a[2] == -0.5 and h.b[2] == -0.5)
+  test.assert(v.a[2] == -0.5 and v.b[2] == 2.5 and v.a[1] == 3.5 and v.b[1] == 3.5)
+end
+
+function test_openings_and_posts(_: test.Context)
+  const layout = map.build(map.parse(ROOM .. "open arch 0 0 E\ndoor n gate 2 0 S locked\ndoor m door 0 1 E closed"))
+  test.assert(#layout.doors == 2 and has_piece(layout, "stoneWallArchway_E", 0, 0, true))
+  test.assert(has_piece(layout, "stoneWallColumn_S", 0, 0, true) and not has_piece(layout, "stoneWallCorner_S", 0, 0, true))
+  const a, b = layout.doors[1], layout.doors[2]
+  test.assert(a.id == "n" and a.state == "locked" and a.tiles["open"] == "stoneWallGateOpen_S")
+  test.assert(a.a[1] == 1.72 and a.b[1] == 2.28 and a.a[2] == -0.5 and a.depth == 1.5)
+  test.assert(b.a[2] == 0.72 and b.b[2] == 1.28 and b.a[1] == -0.5 and b.tiles["closed"] == "stoneWallDoorClosed_E")
+  test.assert(layout.walls[3].b[1] == a.a[1] and layout.walls[4].a[1] == a.b[1])
+  test.assert(layout.walls[5].b[2] == b.a[2] and layout.walls[6].a[2] == b.b[2])
+  test.assert(not has_piece(layout, "wallBooks_S", 2, 0, true))
+end
+
+function test_solids_and_sight_boxes(_: test.Context)
+  const layout = map.build(map.parse(ROOM .. [[
+    pillar column 0 1
+    prop bookcase 1 1 tall solid
+    prop chest 2 1 solid
+    rug carpet 3 1
+  ]]))
+  test.assert(layout.cells[2] == "xxx#" and #layout.rugs.tiles == 1)
+  test.assert(#layout.walls == 12 and not layout.walls[5].move and layout.walls[5].sight)
+  test.assert(layout.walls[5].a[1] == -0.17 and layout.walls[5].b[1] == 0.17)
+  test.assert(layout.walls[9].a[1] == 0.58 and layout.walls[9].a[2] == 0.78 and layout.walls[9].b[1] == 1.42)
+  test.assert(has_piece(layout, "bookcase", 1, 1, true) and has_piece(layout, "chest", 2, 1, false))
+end
+
+function test_bundle_roundtrip(_: test.Context)
+  const p = map.parse(map.LEVEL)
+  const layout = map.build(p)
+  const names = map.sorted_names(layout)
+  for i = 2, #names do test.assert(names[i - 1] < names[i]) end
+  test.assert(#names == 63 and #layout.walls == 101 and #layout.doors == 4 and #p.lights == 8)
+  const doc = map.document(p, layout, {})
+  const archive = zw.Writer()
+  archive:add("map.json", doc, 8)
+  const parsed: {string: value} = json.decode(zip.open(archive:finish()):read("map.json"))
+  const layers: {value} = parsed["layers"]
+  const layer: {string: value} = layers[3]
+  const pieces: {value} = layer["tiles"]
+  test.assert(#layers == 3 and layer["kind"] == "upright" and #pieces == 202 and layer["buckets"] == nil)
+  test.assert(map.document(p, map.build(p), {}) == doc)
+end
+
+function test_even_alpha_union_and_token_metadata(_: test.Context)
+  const c = image.Canvas(8, 8)
+  c:blit(image.Image(1, 1, "\1\0\0\1"), 3, 1)
+  const frame = c:finish()
+  const a = art.bounds(frame)
+  test.assert(a.x == 2 and a.y == 0 and a.w == 2 and a.h == 2)
+  const b = image.Canvas(8, 8)
+  b:blit(image.Image(1, 1, "\0\xff\0\xff"), 6, 6)
+  const box = art.bounds(b:finish(), a)
+  test.assert(box.x == 2 and box.y == 0 and box.w == 6 and box.h == 8)
+  const half = art.half(b:finish(), box, art.half_plan(box))
+  test.assert(half.width == 3 and half.height == 4)
+  const meta = token.metadata(image.Rect(66, 308, 124, 158))
+  const png_bytes = writer.encode(image.Image(3, 4, half.pixels, { ["isomap"] = meta }))
+  const read = png.decode(png_bytes)
+  test.assert(read.pixels == half.pixels and read.text["isomap"] == meta)
+  const fields: {string: value} = json.decode(meta)
+  test.assert(json.encode(fields["frame"]) == "[62,79]" and json.encode(fields["anchor"]) == "[31.0,72.0]")
+  test.assert(strings.find(meta, '"run":{"start":1,"count":10,"fps":14}') ~= nil)
+end

@@ -6,7 +6,7 @@
 local gpu = import "gpu"
 local math = import "math"
 local strings = import "string"
-local png = import "isomap.png"
+local img = import "image"
 
 --- One sprite: its rectangle in the atlas (level-1 pixels), the offset of its top-left corner
 -- from its anchor, and its texture coordinates (v = 0 at the atlas's first row).
@@ -23,7 +23,7 @@ end
 
 -- Where an image goes in the atlas.
 local record Slot
-  const image: png.Image
+  const image: img.Image
   const x: integer
   const y: integer
 end
@@ -57,18 +57,8 @@ local function align_q(v: integer, q: integer): integer
   return (v + q - 1) // q * q
 end
 
-local function imin(a: integer, b: integer): integer
-  if a < b then return a end
-  return b
-end
-
-local function imax(a: integer, b: integer): integer
-  if a > b then return a end
-  return b
-end
-
 -- Indices `1 .. #images` stably sorted by descending image height.
-local function sort_tallest(images: {png.Image}): {integer}
+local function sort_tallest(images: {img.Image}): {integer}
   const n = #images
   const a: {integer} = {}
   for i = 1, n do a[i] = i end
@@ -116,7 +106,7 @@ local function sort_tallest(images: {png.Image}): {integer}
 end
 
 -- Builds a `Layout` from finalized slot coordinates.
-local function build_layout(images: {png.Image}, anchors: {float}, xs: {integer}, ys: {integer},
+local function build_layout(images: {img.Image}, anchors: {float}, xs: {integer}, ys: {integer},
                             width: integer, height: integer, level_count: integer): Layout
   const sprites: {Sprite} = {}
   const slots: {Slot} = {}
@@ -139,8 +129,8 @@ end
 
 --- Packs `images` (anchors as x, y pairs in `anchors`) into one 3-level atlas at most `limit`
 -- pixels wide and high. Raises when they do not fit. Preserves exact v0.1/v0.2 3-level geometry
--- for v1 maps, character spritesheets, bloodsplats, and `resample.fits_pack`.
-function pack(images: {png.Image}, anchors: {float}, limit: integer): Layout
+-- for v1 maps, character spritesheets, bloodsplats, and `sheetfit.fits_pack`.
+function pack(images: {img.Image}, anchors: {float}, limit: integer): Layout
   if #anchors < 2 * #images then
     raise "isomap.atlas: expected " .. (2 * #images) .. " anchor values; got " .. #anchors
   end
@@ -185,7 +175,7 @@ end
 
 -- Attempts shelf packing with slot/gap/width/height alignment `q` within `max_side`.
 -- Reuses `order`, `xs`, `ys` without copying or decoding pixel data.
-local function try_pack_shelves(images: {png.Image}, order: {integer}, widest: integer, max_side: integer,
+local function try_pack_shelves(images: {img.Image}, order: {integer}, widest: integer, max_side: integer,
                                 q: integer, xs: {integer}, ys: {integer}): (boolean, integer, integer)
   const max_q = (max_side // q) * q
   if max_q < q then return false, 0, 0 end
@@ -245,7 +235,7 @@ end
 -- i.e. 16 / 8 / 4 px). Aligns slot starts, gaps, and both final `width` and `height` to `q` before
 -- checking the dimension limit so repeated `>> 1` halving never drifts UVs on the last row.
 -- Retries do not copy or redecode pixels; raises only when 3 levels cannot fit.
-function pack_map(images: {png.Image}, anchors: {float}, limit: integer, max_level: integer): Layout
+function pack_map(images: {img.Image}, anchors: {float}, limit: integer, max_level: integer): Layout
   if #anchors < 2 * #images then
     raise "isomap.atlas: expected " .. (2 * #images) .. " anchor values; got " .. #anchors
   end
@@ -258,8 +248,8 @@ function pack_map(images: {png.Image}, anchors: {float}, limit: integer, max_lev
     if im.width > widest then widest = im.width end
     if im.height > tallest then tallest = im.height end
   end
-  const max_side = imin(limit, MAX_MAP_SIDE)
-  const start_level = imax(MIN_LEVELS, imin(MAX_LEVELS, max_level))
+  const max_side = math.imin(limit, MAX_MAP_SIDE)
+  const start_level = math.imax(MIN_LEVELS, math.imin(MAX_LEVELS, max_level))
   const order = sort_tallest(images)
   const xs: {integer} = {}
   const ys: {integer} = {}
@@ -344,7 +334,7 @@ end
 function validate_slots(xs: const? {integer}, ys: const? {integer}, ws: const? {integer}, hs: const? {integer},
                         width: integer, height: integer, level_count: integer, limit: integer): boolean
   if level_count < MIN_LEVELS or level_count > MAX_LEVELS then return false end
-  const max_side = imin(limit, MAX_MAP_SIDE)
+  const max_side = math.imin(limit, MAX_MAP_SIDE)
   const q = 1 << (level_count - 1)
   if max_side < q + q then return false end
   if width < q or height < q or width > max_side or height > max_side then return false end
@@ -387,7 +377,7 @@ end
 
 --- Rebuilds a validated `Layout` from pre-packed slot coordinates and pixel buffers using
 -- `build_layout` for exact UVs and offsets. Raises if any invariant fails.
-function restore(images: {png.Image}, anchors: {float}, xs: {integer}, ys: {integer},
+function restore(images: {img.Image}, anchors: {float}, xs: {integer}, ys: {integer},
                  width: integer, height: integer, level_count: integer, limit: integer): Layout
   const n = #images
   if n < 1 or #anchors ~= 2 * n or #xs ~= n or #ys ~= n then
@@ -496,7 +486,7 @@ end
 -- Uploads `layout` into `levels[1]` and draws `layout.level_count - 1` reduced levels; what is
 -- made only for that goes into `temporary` (closed by the caller).
 local function build_levels(dev: gpu.Device, layout: Layout, levels: {gpu.Texture}, temporary: {function()})
-  const count = imax(1, layout.level_count)
+  const count = math.imax(1, layout.level_count)
   const full = dev:create_texture(layout.width, layout.height)
   levels[1] = full
   for i = 1, #layout.slots do

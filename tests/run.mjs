@@ -16,6 +16,7 @@ import { diamond, mapBundle, png, publish, spritesheet } from "./lib/bundle.mjs"
 import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
 import { runCacheTests } from "./lib/cache-tests.mjs";
+import { runScifiTests } from "./lib/scifi-tests.mjs";
 import { runV2Tests } from "./lib/v2-tests.mjs";
 import { stackedDungeonFixture } from "./lib/v2-fixtures.mjs";
 import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/world.mjs";
@@ -54,6 +55,9 @@ try {
       }
       if (game.settings.get(MODULE_ID, "gmGlobalLight")) {
         await game.settings.set(MODULE_ID, "gmGlobalLight", false);
+      }
+      if (game.settings.get(MODULE_ID, "perfMetrics")) {
+        await game.settings.set(MODULE_ID, "perfMetrics", false);
       }
       if (!game.settings.get(MODULE_ID, "flicker")) {
         await game.settings.set(MODULE_ID, "flicker", true);
@@ -114,6 +118,15 @@ try {
     if (select) await select_(select);
     await page.mouse.move(720, 860);
     await settle(page);
+  }
+
+  // CUI's hidden textarea must not receive this keydown. On the first modified gesture
+  // the renderer can learn the modifier only from pointer events, not a focused key.
+  async function holdFromToolbar(key) {
+    const button = page.locator('#scene-controls button.tool[data-tool="select"]');
+    await button.focus();
+    assert.ok(await button.evaluate(el => document.activeElement === el), `${key} starts on Foundry's toolbar`);
+    await page.keyboard.down(key);
   }
 
   /** Controls Token `name` through Foundry (not through the map). */
@@ -494,11 +507,14 @@ try {
     await page.waitForFunction(() => canvas.tokens.controlled[0]?.document.name === "Goblin");
     assert.deepEqual(await controlled(page), ["Goblin"]);
     await page.waitForTimeout(500);
-    await page.keyboard.down("Shift");
-    await click(page, await cellPoint(page, 5, 5, 16));
-    await page.keyboard.up("Shift");
+    await holdFromToolbar("Shift");
+    try {
+      await click(page, await cellPoint(page, 5, 5, 16));
+    } finally {
+      await page.keyboard.up("Shift");
+    }
     await page.waitForFunction(() => canvas.tokens.controlled.length === 2);
-    assert.deepEqual(await controlled(page), ["Goblin", "Hero"]);
+    assert.deepEqual(await controlled(page), ["Goblin", "Hero"], "unfocused Shift-click adds to the selection");
     // A click on the empty floor releases.
     await click(page, await cellPoint(page, 6, 3));
     await page.waitForFunction(() => canvas.tokens.controlled.length === 0);
@@ -1835,7 +1851,7 @@ try {
     await reset({ globalLight: true, select: "Hero" });
     // 1. Ctrl+Left-Drag ignores walls & closed doors and adds 0 to movement tally.
     let tpPreview = null;
-    await page.keyboard.down("Control");
+    await holdFromToolbar("Control");
     try {
       await drag(page, await cellPoint(page, 5, 5, 16), await cellPoint(page, 14, 6), { hold: async () => {
         await waitStats(page, "s => s.pathTeleport && s.pathOk");
@@ -1844,7 +1860,7 @@ try {
     } finally {
       await page.keyboard.up("Control");
     }
-    assert.equal(tpPreview.pathTeleport, true);
+    assert.equal(tpPreview.pathTeleport, true, "unfocused Ctrl-drag previews a teleport");
     await waitTokenCell(page, T.Hero, 14, 6);
     await settle(page);
     assert.equal((await tokenData(page, T.Hero)).moved, 0, "Ctrl+Left-Drag teleport adds 0 to movement tally");
@@ -1879,9 +1895,10 @@ try {
         await moveTo(page, toSim, 8);
         await waitStats(page, "s => s.pathTeleport && s.pathOk");
       } finally {
-        // Release mouse and Control back-to-back with ZERO wait (same rAF frame).
-        await page.mouse.up({ button: "left" });
-        await page.keyboard.up("Control");
+        // Start just after a frame boundary and send both real inputs in order, with
+        // no round trip between them. The drop must use Ctrl as of pointerup.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+        await Promise.all([page.mouse.up({ button: "left" }), page.keyboard.up("Control")]);
       }
     } finally {
       await page.keyboard.up("Control");
@@ -2522,6 +2539,39 @@ try {
     await page.click('#scene-controls button.tool[data-tool="clearTemplates"]');
     await waitStats(page, "s => s.templates === 0");
 
+    // Same footprint, same IDs and colors, opposite creation order. The last layer must be
+    // both visibly on top and the one removed by a right-click away from the label.
+    await page.click('#scene-controls button.tool[data-tool="templateCircle"]');
+    await waitStats(page, "s => s.tool === 'templateCircle' && s.mode === 'full'");
+    const overlap = await cellPoint(page, 6, 5);
+    const stack = async order => {
+      await page.evaluate(async ({ module, order }) => {
+        for (const id of order) {
+          await canvas.scene.update({ [`flags.${module}.templates.${id}`]: {
+            levelId: canvas.level.id, author: game.user.id, kind: "circle", x: 5, y: 5,
+            distance: 2.5, angle: 0, rotation: 0, width: 0, color: id === "zRed" ? "#ff0000" : "#00ff00",
+          } });
+        }
+      }, { module: MODULE_ID, order });
+      await waitStats(page, "s => s.templates === 2");
+      await page.mouse.move(720, 860);
+      await settle(page);
+      const rgb = mean(decodeShot(await page.screenshot()), overlap.x, overlap.y, 3);
+      await click(page, overlap, { button: "right" });
+      await waitStats(page, "s => s.templates === 1");
+      const kept = await page.evaluate(module => Object.keys(canvas.scene.getFlag(module, "templates")), MODULE_ID);
+      assert.deepEqual(kept, [order[0]], "the topmost template was removed");
+      await click(page, overlap, { button: "right" });
+      await waitStats(page, "s => s.templates === 0");
+      return rgb;
+    };
+    const greenTop = await stack(["zRed", "aGreen"]);
+    const redTop = await stack(["aGreen", "zRed"]);
+    assert.ok(greenTop[1] > redTop[1] + 5 && redTop[0] > greenTop[0] + 5,
+      `overlay paint follows insertion order: ${greenTop} vs ${redTop}`);
+    await page.click('#scene-controls button.tool[data-tool="select"]');
+    await waitStats(page, "s => s.tool === 'select'");
+
     // 2. GM + two Players: auth, spoofed/cross-player delete, pause, clear isolation, hidden-nav Scene, concurrent adds & 7/8 cap.
     const p2Id = await page.evaluate(async goblinActorId => {
       const u = await User.create({ name: "Player Two", role: CONST.USER_ROLES.PLAYER });
@@ -2924,7 +2974,68 @@ try {
     }
   }
 
-  await run("51. GM Global Light: local full-map illumination, selection, privacy and stacked toolbar", async () => {
+  await run("51. GM Global Light: local full-map illumination, selection, performance metrics, privacy and stacked toolbar", async () => {
+    const checkMetrics = async (client, gm) => {
+      const bar = client.locator(".isomap-perf-bar");
+      const toggle = bar.locator(".isomap-perf-toggle");
+      const readout = bar.locator(".isomap-perf-readout");
+      const copy = bar.locator(".isomap-perf-copy");
+      const enabled = () => client.evaluate(id => game.settings.get(id, "perfMetrics"), MODULE_ID);
+      assert.equal(await enabled(), false);
+      assert.equal(await bar.isVisible(), gm);
+      assert.equal(await readout.isVisible(), false);
+      assert.equal(await copy.isVisible(), false);
+      assert.equal((await stageState(client)).perf, undefined);
+      if (gm) {
+        assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+        await toggle.click();
+      } else {
+        await client.evaluate(id => game.settings.set(id, "perfMetrics", true), MODULE_ID);
+      }
+      await client.waitForFunction(id => !!game.modules.get(id).api.stage.state.perf, MODULE_ID);
+      // Generate real input frames even with idle lights. Require a subsequent sample, not
+      // just the first report (which has no inter-frame interval yet).
+      await moveTo(client, { x: 735, y: 525 }, 25);
+      await client.waitForFunction(id => game.modules.get(id).api.stage.state.perf?.dtP50 > 0, MODULE_ID);
+      assert.equal(await enabled(), true);
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+      assert.ok(await bar.isVisible() && await readout.isVisible() && await copy.isVisible());
+      assert.match(await readout.innerText(), /\d+\s*fps.*ms.*cpu/i);
+      const { perf, stats } = await stageState(client);
+      for (const key of ["fps", "activeFps", "dtP50", "dtP95", "dtMax", "workP50", "workMax",
+        "inMs", "compMs", "emitMs", "gpuMs", "ovlMs", "targetW", "targetH", "quads", "pieces"]) {
+        assert.ok(Number.isFinite(perf[key]) && perf[key] >= 0, `${key}: ${perf[key]}`);
+      }
+      assert.ok(perf.dtP50 <= perf.dtP95 && perf.dtP95 <= perf.dtMax && perf.dtMax <= 500);
+      assert.ok(perf.workMax >= perf.workP50 && perf.workMax > 0 && perf.activeFps >= perf.fps);
+      assert.ok(perf.targetW > 0 && perf.targetH > 0 && perf.quads > 0);
+      assert.equal(perf.quality, "medium");
+      assert.equal(perf.mode, stats.mode);
+      assert.ok(!("workP50" in stats) && !("fps" in stats), "opt-in samples stay off the stats topic");
+      for (const k of ["lightRebuilds", "activeLights", "tokenLights", "mapTexels"]) {
+        if (gm) assert.ok(Number.isFinite(perf[k]), `missing GM diagnostic: ${k}`);
+        else assert.ok(!(k in perf), `leaked GM diagnostic: ${k}`);
+      }
+      if (gm) {
+        assert.equal(perf.targetW, stats.targetWidth);
+        assert.equal(perf.targetH, stats.targetHeight);
+        assert.equal(perf.activeLights, stats.activeLights);
+      }
+      for (const button of [toggle, copy]) {
+        const blocked = await button.evaluate(el => {
+          const { x, y, width, height } = el.getBoundingClientRect();
+          const top = document.elementFromPoint(x + width / 2, y + height / 2);
+          return el.contains(top) ? null : top?.outerHTML.slice(0, 150) ?? "outside viewport";
+        });
+        assert.equal(blocked, null, `expanded ${gm ? "GM" : "player"} gauge blocked by ${blocked}`);
+      }
+      await toggle.click();
+      await client.waitForFunction(id => !game.settings.get(id, "perfMetrics")
+        && !game.modules.get(id).api.stage.state.perf, MODULE_ID);
+      assert.equal(await bar.isVisible(), gm);
+      assert.equal(await readout.isVisible(), false);
+      assert.equal(await copy.isVisible(), false);
+    };
     await reset({ darkness: 1, fog: true });
     await page.evaluate(id => game.settings.set(id, "flicker", false), MODULE_ID);
     const sun = page.locator(".isomap-top-bar .isomap-gm-light-btn");
@@ -2946,6 +3057,7 @@ try {
       await waitStage(p, ids.iso);
       await waitStats(p, "s => s.mode === 'sight'");
       assert.equal(await p.locator(".isomap-gm-light-bar").isVisible(), false);
+      await checkMetrics(p, false);
       assert.equal(await p.evaluate(id => game.settings.get(id, "gmGlobalLight"), MODULE_ID), false);
       // A stale GM setting on a shared browser must not grant the player light or diagnostics.
       assert.equal(await p.evaluate(async id => {
@@ -2975,13 +3087,16 @@ try {
       await page.waitForSelector(".isomap-template-options:not([hidden])");
       await page.waitForSelector(".isomap-surface-bar:not([hidden])");
       await settle(page);
-      const [surface, gmLight, options, sidebar, controls] = await page.evaluate(() =>
-        [".isomap-surface-bar", ".isomap-gm-light-bar", ".isomap-template-options", "#sidebar", "#scene-controls"]
+      const [perf, surface, gmLight, options, sidebar, controls] = await page.evaluate(() =>
+        [".isomap-perf-bar", ".isomap-surface-bar", ".isomap-gm-light-bar", ".isomap-template-options", "#sidebar", "#scene-controls"]
           .map(s => document.querySelector(s).getBoundingClientRect().toJSON()));
+      assert.ok(perf.width > 0 && perf.left > controls.right && perf.right < surface.left && perf.right < sidebar.left);
+      assert.ok(perf.top > options.bottom && Math.max(perf.top, surface.top) < Math.min(perf.bottom, surface.bottom));
       assert.ok(surface.width > 0 && gmLight.width > 0 && surface.right < gmLight.left);
       assert.ok(Math.max(surface.top, gmLight.top) < Math.min(surface.bottom, gmLight.bottom));
       assert.ok(Math.min(surface.top, gmLight.top) > options.bottom);
       assert.ok(surface.left > controls.right && gmLight.right < sidebar.left);
+      await checkMetrics(page, true);
       await sun.click();
       await waitStats(page, "s => s.gmGlobalLight");
     });
@@ -3270,6 +3385,33 @@ try {
         `${rotation}° must display ${expected}, saw ${actual.map(Math.round)}`);
     };
     await pose(0);
+    // The diamond's back point crosses the opaque red pose, its front point is bare
+    // floor. Neither a completely missing outline nor a CUI overlay can pass both probes.
+    await page.evaluate(async id => {
+      await game.settings.set(id, "flicker", false);
+      canvas.tokens.releaseAll();
+    }, MODULE_ID);
+    await waitStats(page, "s => s.controlled === 0 && !s.hoverToken");
+    await settle(page);
+    const back = await cellPoint(page, 4.5, 4.5);
+    const front = await cellPoint(page, 5.5, 5.5);
+    // Use the unobstructed side of (6,5), away from the upright walls in column 7.
+    const floor = await cellPoint(page, 5.8, 5.5);
+    const before = decodeShot(await page.screenshot());
+    const edgeDelta = (image, point) => difference(before, image,
+      point.x - 6, point.y - 5, point.x + 6, point.y + 5);
+    assert.ok(mean(before, back.x, back.y)[0] > 200, "back point lies on the opaque red sprite");
+    await moveTo(page, await cellPoint(page, 5, 5, 36));
+    await waitStats(page, `s => s.hoverToken === "${T.Hero}"`);
+    const hovered = decodeShot(await page.screenshot());
+    assert.ok(edgeDelta(hovered, back) < 0.5, "opaque token covers the back of its hover outline");
+    assert.ok(edgeDelta(hovered, front) > 3, "front of token footprint is highlighted on bare floor");
+    await moveTo(page, await cellPoint(page, 6, 5));
+    await waitStats(page, "s => s.hoverCell && !s.hoverToken && !s.hoverDoor");
+    const bare = decodeShot(await page.screenshot());
+    assert.ok(edgeDelta(bare, floor) > 3 && edgeDelta(hovered, floor) < 0.5,
+      `empty cell lights its own edge: ${edgeDelta(bare, floor)} vs ${edgeDelta(hovered, floor)} on Hero hover`);
+    await select_("Hero");
     for (const [key, angles] of [["ArrowRight", [90, 180, 270, 0]], ["ArrowLeft", [270, 180, 90, 0]]]) {
       for (const angle of angles) {
         await page.keyboard.press(`Control+${key}`);
@@ -3376,6 +3518,7 @@ try {
     }
   });
 
+  await runScifiTests({ run, browser, ids });
   await runCacheTests({ run, browser, ids });
 
   failures = summary();

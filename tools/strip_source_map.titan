@@ -1,0 +1,55 @@
+--- Remove sourceMappingURL only. All other sections, including their LEB encodings, stay intact.
+local fs = import "fs"
+local strings = import "string"
+
+-- `limit` is the first byte outside the containing section (or file).
+local function leb(data: string, pos: integer, limit: integer): (integer, integer)
+  local n = 0
+  for shift = 0, 28, 7 do
+    if pos >= limit then raise "truncated WebAssembly length" end
+    const b = strings.byte(data, pos)
+    if shift == 28 and b > 15 then raise "WebAssembly length exceeds u32" end
+    n = n | ((b & 127) << shift)
+    if b < 128 then return n, pos + 1 end
+    pos = pos + 1
+  end
+  raise "invalid WebAssembly length"
+end
+
+local function strip(data: string): string
+  if strings.sub(data, 1, 8) ~= "\0asm\1\0\0\0" then raise "expected a WebAssembly v1 module" end
+  const out = strings.writer()
+  local from, pos = 1, 9
+  while pos <= #data do
+    const size, body = leb(data, pos + 1, #data + 1)
+    const next_pos = body + size
+    if next_pos > #data + 1 then raise "truncated WebAssembly section" end
+    if strings.byte(data, pos) == 0 then
+      const length, name = leb(data, body, next_pos)
+      if name + length > next_pos then raise "truncated WebAssembly custom section name" end
+      if length == 16 and strings.sub(data, name, name + length - 1) == "sourceMappingURL" then
+        out:write(strings.sub(data, from, pos - 1))
+        from = next_pos
+      end
+    end
+    pos = next_pos
+  end
+  if from == 1 then return data end
+  out:write(strings.sub(data, from))
+  return out:drain()
+end
+
+function main(args: {string}): integer
+  if #args ~= 2 then raise "usage: strip_source_map IN.wasm OUT.wasm" end
+  const data = strip(fs.read_file(args[1]))
+  const target = args[2]
+  const tmp = target .. ".tmp"
+  do
+    fs.write_file(tmp, data)
+    fs.rename(tmp, target)
+  catch
+    if fs.stat(tmp) ~= nil then fs.unlink(tmp) end
+    raise
+  end
+  return 0
+end

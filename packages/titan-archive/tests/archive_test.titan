@@ -1,0 +1,135 @@
+local test = import "test"
+local strings = import "string"
+local buf = import "archive.bytes"
+local deflate = import "archive.deflate"
+local writer = import "archive.deflate_writer"
+local zip = import "archive.zip"
+local zw = import "archive.zip_writer"
+
+local function rejects(fn: function()): boolean
+  fn()
+  return false
+catch
+  return true
+end
+
+function test_ranges_and_checksums(_: test.Context)
+  const s = "123456789"
+  const data = buf.bytes_of("xy" .. s .. "\0z", 2, 12)
+  test.assert(buf.text_of(data, 1, 9) == s and buf.text_of(data, 10, 1) == "\0")
+  test.assert(buf.crc32(data, 1, 9) == 0xcbf43926 and buf.crc32_string(s) == 0xcbf43926)
+  test.assert(buf.adler32(data, 1, 9) == 0x091e01de and buf.adler32_string(s) == 0x091e01de)
+  test.assert(buf.text_of(buf.bytes(7), 0, 7) == strings.rep("\0", 7))
+  test.assert(#buf.bytes_of("", 1, 0) == 0 and buf.text_of(data, #data, 0) == "")
+  test.assert(rejects(function () buf.text_of(data, 2, 0x7fffffffffffffff) end))
+  test.assert(rejects(function () buf.bytes_of(s, 0, 1) end))
+  test.assert(rejects(function () buf.crc32(data, -1, 1) end))
+end
+
+local function expand(s: string, size: integer): string
+  const d = buf.bytes_of(s)
+  return deflate.inflate(d, 0, #d, size) as string
+end
+
+function test_external_vectors(_: test.Context)
+  -- Node zlib.deflateRawSync('abcde'.repeat(2000)), dynamic with overlapping copies.
+  const encoded = "\xed\xc4\x47\x0d\x00\x00\x08\x04\x30\xad\xc7\xf0\x6f\x01\x1d\x24\xed\xa3\xa9"
+                  .. "\x9e\x8d\x24\x49\x92\x24\x49\x92\x24\x49\x92\x24\x49\x92\x24\x49\xbf\x3b"
+  test.assert(expand(encoded, 10000) == strings.rep("abcde", 2000))
+  test.assert(expand("\x01\x03\x00\xfc\xffabc", 3) == "abc")
+  test.assert(expand("\xcb\x48\xcd\xc9\xc9\x07\0", 5) == "hello")
+  test.assert(expand("\x03\0", 0) == "")
+  test.assert(rejects(function () expand(encoded, 9999) end))
+  test.assert(rejects(function () expand(encoded, 10001) end))
+  test.assert(rejects(function () expand(strings.sub(encoded, 1, -2), 10000) end))
+  test.assert(rejects(function () expand("\x07", 0) end))
+  test.assert(rejects(function () expand("\x01\x01\x00\xff\xffx", 1) end))
+  test.assert(rejects(function () expand("\x03\x02\0", 3) end))
+  test.assert(rejects(function () expand("\xfd\xff\xff\xff", 0) end))
+end
+
+local function noise(n: integer): string
+  const d = buf.bytes(n)
+  local seed = 251
+  for k = 0, n - 1 do
+    seed = (seed * 1664525 + 1013904223) & 0xffffffff
+    d[k] = (seed >> 24) as foreign unsigned char
+  end
+  return d as string
+end
+
+local function roundtrip(s: string): integer
+  const raw = writer.raw(s)
+  test.assert(expand(raw, #s) == s)
+  const compressed = writer.zlib(s)
+  const d = buf.bytes_of("prefix" .. compressed .. "tail")
+  const out = deflate.inflate_zlib(d, 6, #compressed, #s, 1)
+  test.assert((out as string) == s)
+  test.assert(strings.sub(compressed, 3, -5) == raw)
+  return ((strings.byte(raw, 1) or 0) >> 1) & 3
+end
+
+function test_block_choices_and_windows(_: test.Context)
+  test.assert(roundtrip("") == 1 and roundtrip("tiny") == 1)
+  const text = strings.rep("compressed bytes are not always text\0\xff", 2500)
+  test.assert(roundtrip(text) == 2 and #writer.raw(text) < #text // 100)
+  test.assert(roundtrip(noise(65535)) == 0 and roundtrip(noise(65536)) == 0)
+  const window = noise(32768)
+  test.assert(roundtrip(window .. window .. window) == 2)
+  test.assert(#writer.raw(window .. window .. window) < 35000)
+end
+
+function test_invalid_zlib(_: test.Context)
+  const z = buf.bytes_of(writer.zlib("abc"))
+  z[#z - 1] = 0
+  test.assert(rejects(function () deflate.inflate_zlib(z, 0, #z, 3) end))
+  test.assert(rejects(function () deflate.inflate_zlib(buf.bytes_of("\x78\x20xxxx"), 0, 6, 0) end))
+  test.assert(rejects(function () deflate.inflate_zlib(buf.bytes_of("\x78\x00xxxx"), 0, 6, 0) end))
+  test.assert(rejects(function () deflate.inflate(z, 9, 0x7fffffffffffffff, 0) end))
+end
+
+function test_archive_roundtrip(_: test.Context)
+  const w = zw.Writer()
+  test.assert(#zip.open(w:finish()).names == 0)
+  w:add("one.txt", "one", 0)
+  test.assert(zip.open(w:finish()):read("one.txt") == "one")
+  w:add("café/two.bin", strings.rep("\0two", 2000), 8)
+  w:add("empty", "", 8)
+  const data = w:finish()
+  test.assert(w:finish() == data)
+  const a = zip.open(data)
+  test.assert(#a.names == 3 and a.names[2] == "café/two.bin" and a:entry("missing") == nil)
+  const d, off, len = a:read_bytes("one.txt")
+  test.assert(#d == #data and off == 37 and len == 3 and buf.text_of(d, off, len) == "one")
+  test.assert(a:read("café/two.bin") == strings.rep("\0two", 2000) and a:read("empty") == "")
+  test.assert(rejects(function () a:read("absent") end))
+  test.assert(rejects(function () w:add("one.txt", "", 0) end))
+  test.assert(rejects(function () w:add("a/../b", "", 0) end))
+  test.assert(rejects(function () w:add("/b", "", 0) end))
+  test.assert(rejects(function () w:add("x", "", 7) end))
+  test.assert(rejects(function () zip.open(strings.sub(data, 2)) end))
+  test.assert(rejects(function () zip.open(strings.sub(data, 1, off) .. "x" .. strings.sub(data, off + 2)):read("one.txt") end))
+end
+
+function test_descriptor_and_comment(_: test.Context)
+  -- Independent local header with descriptor flag, payload, signed descriptor,
+  -- directory and archive comment. Directory sizes supersede local zeros.
+  const crc = 0xcbf43926
+  const name = "n"
+  const entry = strings.pack("<I4I2I2I2I2I2I4I4I4I2I2", 0x04034b50, 20, 8, 0, 0, 0, 0, 0, 0, 1, 0)
+                .. name .. "123456789" .. strings.pack("<I4I4I4I4", 0x08074b50, crc, 9, 9)
+  const cd = strings.pack("<I4I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4", 0x02014b50, 20, 20, 8, 0, 0, 0,
+                          crc, 9, 9, 1, 0, 0, 0, 0, 0, 0) .. name
+  const last = strings.pack("<I4I2I2I2I2I4I4I2", 0x06054b50, 0, 0, 1, 1, #cd, #entry, 4) .. "PK\x05\x06"
+  test.assert(zip.open(entry .. cd .. last):read(name) == "123456789")
+  -- Keep the directory flags unchanged (descriptor present, unencrypted).
+  -- The file name is ASCII, so setting UTF-8 only locally changes no bytes.
+  const local_flags = function (flags: integer): string
+    return strings.sub(entry, 1, 6) .. strings.pack("<I2", flags) .. strings.sub(entry, 9) .. cd .. last
+  end
+  test.assert(zip.open(local_flags(0x0808)):read(name) == "123456789", "allow local UTF-8 hint")
+  test.assert(rejects(function () zip.open(local_flags(0x0009)) end), "reject local encryption mismatch")
+  test.assert(rejects(function () zip.open(local_flags(0x0000)) end), "reject missing local descriptor bit")
+  test.assert(rejects(function () zip.open(entry .. cd .. strings.sub(last, 1, -2)) end))
+  test.assert(rejects(function () zip.open(entry .. strings.sub(cd, 1, 8) .. "\1" .. strings.sub(cd, 10) .. last) end))
+end

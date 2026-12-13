@@ -30,6 +30,10 @@
         "Medium": "Medium",
         "High": "High"
       },
+      "PerfMetrics": {
+        "Name": "Performance metrics",
+        "Hint": "Show frame times and rendering costs on this device. Use the copy button to save a diagnostic snapshot."
+      },
       "Flicker": {
         "Name": "Flickering lights",
         "Hint": "Animate the flames of an isometric map's lights."
@@ -68,6 +72,14 @@
       "Tooltip": "Illuminate the entire map for the Gamemaster when no sighted token is selected (client-only; does not affect players)."
     },
 
+    "Perf": {
+      "Tooltip": "Show performance metrics",
+      "HideTooltip": "Hide performance metrics",
+      "Readout": "Active frames per second, median and maximum frame time, CPU work (input, emit, GPU submission, overlay), render target, quads, and browser frame rate / longest gap.",
+      "CopyTooltip": "Copy performance metrics as JSON",
+      "Copied": "Performance metrics copied",
+      "CopyFailed": "Could not copy performance metrics. Check your browser's clipboard permissions."
+    },
     "Templates": {
       "Circle": "Spell template: Circle",
       "Cone": "Spell template: Cone",

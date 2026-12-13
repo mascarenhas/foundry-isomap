@@ -1,0 +1,70 @@
+--- Movement key chords, using monotonic milliseconds supplied by the caller. A tap survives
+-- release until consumed; a held key schedules repeats independent of host key-repeat settings.
+local math = import "math"
+local strings = import "string"
+
+local const BITS: {string: integer} = {
+  ["up"] = 1, ["down"] = 2, ["left"] = 4, ["right"] = 8,
+  ["up-left"] = 16, ["up-right"] = 32, ["down-left"] = 64, ["down-right"] = 128 }
+
+record Movement
+  local held: integer
+  local tapped: integer
+  local due: integer
+  local last_step: integer
+end
+
+function Movement.new(): Movement
+  return { held = 0, tapped = 0, due = -1, last_step = -190 }
+end
+
+function Movement:reset()
+  self.held, self.tapped, self.due, self.last_step = 0, 0, -1, -190
+end
+
+-- Sum each distinct direction once, including overlapping numpad and cardinal bindings.
+local function direction(mask: integer): (integer, integer)
+  local x, y = 0, 0
+  for i = 0, 7 do
+    const key = mask & (1 << i)
+    if key & (4 | 16 | 64) ~= 0 then x = x - 1 end
+    if key & (8 | 32 | 128) ~= 0 then x = x + 1 end
+    if key & (1 | 16 | 32) ~= 0 then y = y - 1 end
+    if key & (2 | 64 | 128) ~= 0 then y = y + 1 end
+  end
+  return math.imax(-1, math.imin(x, 1)), math.imax(-1, math.imin(y, 1))
+end
+
+function Movement:event(payload: string, now: integer)
+  if payload == "reset" then self:reset(); return end
+  const up = strings.sub(payload, 1, 3) == "up:"
+  if not up and strings.sub(payload, 1, 5) ~= "down:" then return end
+  const bit = BITS[strings.sub(payload, up and 4 or 6)] or 0
+  if up then
+    self.held = self.held & ~bit
+    if self.held == 0 and self.tapped == 0 then self.due = -1 end
+    return
+  end
+  if bit == 0 or self.held & bit ~= 0 then return end
+  self.held = self.held | bit
+  self.tapped = self.tapped | bit
+  const x, y = direction(self.held | self.tapped)
+  if x ~= 0 and y ~= 0 then
+    self.due = math.imax(now, self.last_step + 60)
+  elseif self.due < 0 then
+    self.due = math.imax(now + 100, self.last_step + 125)
+  end
+end
+
+--- Consume at most one step, even after a late frame. Returns dx, dy and the next wakeup
+-- delay in milliseconds (0 if idle).
+function Movement:step(now: integer): (integer, integer, integer)
+  if self.due < 0 then return 0, 0, 0 end
+  if now < self.due then return 0, 0, self.due - now end
+  const x, y = direction(self.held | self.tapped)
+  self.tapped = 0
+  if x ~= 0 or y ~= 0 then self.last_step = now end
+  if self.held == 0 then self.due = -1; return x, y, 0 end
+  self.due = now + 190
+  return x, y, 190
+end

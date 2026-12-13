@@ -76,7 +76,7 @@ Author every tile (individually or inside a `4×4` `2048×2048` Nano Banana shee
 
 ### Mandatory Post-Process & Slicing Pipeline (Builder Contract)
 1. **Background Removal:** Pure transparent alpha `(0, 0, 0, 0)` outside tile silhouette; clean matte edges (no white/black halo fringing!).
-2. **Tight-Crop & `0.5×` Lanczos Downsample (matching `tools/make_sample_map.py`):**
+2. **Tight-Crop & `0.5×` Lanczos Downsample (matching `tools/make_sample_map.titan`):**
    - Compute opaque bounding box `(x0, y0, x1, y1)`; round `x0, y0` down to even and `x1, y1` up to even.
    - Crop and resize by `0.5` with `Image.LANCZOS`.
    - Zero RGB channels wherever `alpha == 0` (`(0, 0, 0, 0)`).

@@ -1,0 +1,128 @@
+local math = import "math"
+local test = import "test"
+local vis = import "visibility"
+local segments = import "visibility.segments"
+
+-- Intersection coordinates may differ by a last bit, and either endpoint order is valid.
+local function at(points: const? {float}, i: integer, x: float, y: float): boolean
+  return math.abs(points[i] - x) < 1.0e-8 and math.abs(points[i + 1] - y) < 1.0e-8
+end
+
+local function expect_segments(actual: const? {float}, expected: const? {float})
+  test.assert(#actual == #expected, "unexpected split count: " .. #actual // 4)
+  for i = 1, #expected, 4 do
+    const x, y, u, v = expected[i], expected[i + 1], expected[i + 2], expected[i + 3]
+    local matches = 0
+    for j = 1, #actual, 4 do
+      if (at(actual, j, x, y) and at(actual, j + 2, u, v))
+          or (at(actual, j, u, v) and at(actual, j + 2, x, y)) then
+        matches = matches + 1
+      end
+    end
+    test.assert(matches == 1, "missing or repeated edge from " .. x .. "," .. y .. " to " .. u .. "," .. v)
+  end
+end
+
+function test_crossings_and_junctions(_: test.Context)
+  -- Intersection on a bin corner, one T-junction and a coincident endpoint.
+  const pieces = segments.split(6, 6, { 0,0, 5,5, 0,5, 5,0, 1,1, 1,4, 1,4, 0,4 })
+  expect_segments(pieces, { 0,0, 1,1, 1,1, 2.5,2.5, 2.5,2.5, 5,5,
+                             0,5, 1,4, 1,4, 2.5,2.5, 2.5,2.5, 5,0, 1,1, 1,4, 1,4, 0,4 })
+  expect_segments(segments.split(6, 6, pieces), pieces)
+end
+
+function test_collinear_and_reversed(_: test.Context)
+  -- Collinear overlaps, reversed duplicate and a parallel line just beside them.
+  const pieces = segments.split(8, 3, { 0,1, 5,1, 7,1, 3,1, 5,1, 0,1, 2,1, 4,1, 0,1.001, 7,1.001 })
+  expect_segments(pieces, { 0,1, 2,1, 2,1, 3,1, 3,1, 4,1, 4,1, 5,1, 5,1, 7,1, 0,1.001, 7,1.001 })
+end
+
+function test_split_outliers_and_degenerate_segments(_: test.Context)
+  -- Binning is not clipping. A crossing outside the grid must still be split.
+  const pieces = segments.split(1, 1, { -4,-1, -2,-1, -3,-2, -3,1, -3,1, -3,1, -3,-1, -3,-1 })
+  expect_segments(pieces, { -4,-1, -3,-1, -3,-1, -2,-1, -3,-2, -3,-1, -3,-1, -3,1 })
+  test.assert(#segments.split(2, 2, {}) == 0)
+  test.assert(#segments.split(2, 2, { 1,1, 1,1 }) == 0)
+end
+
+function test_occlusion_from_both_sides(_: test.Context)
+  const s = vis.Scratch()
+  const points: {float} = {}
+  const wall: {float} = { 5,-10, 5,20 }
+  for side = -1, 1, 2 do
+    const n = vis.polygon(s, wall, 5 + side, 3, 0, 0, 10, 6, points)
+    test.assert(vis.contains(points, n, 5 + side * 4.9, 5.9))
+    test.assert(not vis.contains(points, n, 5 - side * 0.001, 3))
+    test.assert(not vis.contains(points, n, 5 + side, 6.01))
+    for k = 1, n do
+      const x, y = points[2 * k - 1], points[2 * k]
+      test.assert(x >= -1.0e-8 and x <= 10.00000001 and y >= -1.0e-8 and y <= 6.00000001)
+      test.assert((x - 5) * side >= -1.0e-8, "ray passed the clipped wall")
+    end
+  end
+end
+
+function test_angle_wrap_and_endpoint_rays(_: test.Context)
+  -- Looking west: a wall straddles -pi/pi. At x=1 its shadow covers y=3..7.
+  const s = vis.Scratch()
+  const points: {float} = {}
+  const n = vis.polygon(s, { 3,6, 3,4 }, 5, 5, 0, 0, 10, 10, points)
+  test.assert(not vis.contains(points, n, 1, 5))
+  for side = -1, 1, 2 do
+    test.assert(not vis.contains(points, n, 1, 5 + side * 1.99))
+    test.assert(vis.contains(points, n, 1, 5 + side * 2.01))
+  end
+  test.assert(vis.contains(points, n, 4, 5))
+end
+
+function test_crossed_walls_close_quadrant(_: test.Context)
+  const pieces = segments.split(10, 10, { 5,0, 5,10, 0,5, 10,5 })
+  const points: {float} = {}
+  const n = vis.polygon(vis.Scratch(), pieces, 2, 2, 0, 0, 10, 10, points)
+  test.assert(vis.contains(points, n, 4.99, 4.99))
+  test.assert(not vis.contains(points, n, 5.01, 5.01))
+  test.assert(not vis.contains(points, n, 5.01, 4.99))
+  test.assert(not vis.contains(points, n, 4.99, 5.01))
+end
+
+function test_scratch_reuse_after_large_fan(_: test.Context)
+  const s = vis.Scratch()
+  const walls: {float} = {}
+  for i = 1, 100 do
+    const p = 4 * i
+    walls[p - 3], walls[p - 2], walls[p - 1], walls[p] = i, 0.0, i, 3.0
+  end
+  const out: {float} = {}
+  const n = vis.polygon(s, walls, 0.5, 1, 0, 0, 101, 3, out)
+  test.assert(not vis.contains(out, n, 1.1, 1))
+  const m = vis.polygon(s, { 3,1, 3,1, 20,1, 20,3 }, 0.5, 1, 0, 0, 5, 3, out)
+  test.assert(vis.contains(out, m, 4.99, 2.99))
+  test.assert(not vis.contains(out, m, 5.01, 1))
+  const k = vis.polygon(s, {}, 0.5, 1, 0, 0, 1, 2, out)
+  test.assert(vis.contains(out, k, 0.9, 0.1))
+  test.assert(not vis.contains(out, k, 1.2, 1))
+  test.assert(vis.polygon(s, {}, 0, 0, 0, 0, 0, 1, out) == 0)
+end
+
+function test_contains_concavity_and_boundary(_: test.Context)
+  const points: {float} = { 0,0, 3,0, 3,1, 1,1, 1,3, 0,3, 100,100 }
+  test.assert(vis.contains(points, 6, 0.5, 2))
+  test.assert(vis.contains(points, 6, 2, 0.5))
+  test.assert(not vis.contains(points, 6, 2, 2))
+  test.assert(vis.contains(points, 6, 0, 0))
+  test.assert(not vis.contains(points, 6, 3, 0.5))
+  test.assert(not vis.contains(points, 6, 0.5, 3))
+  test.assert(not vis.contains(points, 6, 1, 1))
+  test.assert(not vis.contains(points, 2, 2, 0))
+  test.assert(not vis.contains({}, 0, 0, 0))
+end
+
+function test_rejects_invalid_inputs(_: test.Context)
+  local message: value = nil
+  do segments.split(0, 5, {}) catch message = error end
+  test.assert(message == "visibility.segments: invalid grid dimensions")
+  do segments.split(2, 2, { 1,1, 2 }) catch message = error end
+  test.assert(message == "visibility.segments: expected segment quadruples")
+  do vis.polygon(vis.Scratch(), { 1,2 }, 1, 1, 0, 0, 2, 2, {}) catch message = error end
+  test.assert(message == "visibility: expected segment quadruples")
+end

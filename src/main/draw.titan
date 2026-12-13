@@ -472,22 +472,55 @@ local function View:renderer_for(dev: gpu.Device): renderer.Renderer
   return made
 end
 
+local function View:hover_figure(sc: renderer.Renderer): renderer.Figure?
+  for i = 1, #self.figure_ids do
+    if self.figure_ids[i] == self.hover_token then
+      const fg = self.figures[i]
+      if fg.alpha > 0.0 and not self:figure_covered(sc, fg) then return fg end
+    end
+  end
+  return nil
+end
+
+-- Only the ground-band pass paints hover outlines. A token uses its live visual footprint,
+-- which can be displaced from the cell under the cursor during a walk or a flight.
+local function View:hover_footprint(sc: renderer.Renderer): (integer, float, float, float, float, float)
+  if self.mode ~= renderer.MODE_BLANK and #self.path < 4 and (self.gesture == IDLE or self.gesture == PRESSED)
+     and self.hover_tally == "" and self.hover_template == "" and self.hover_door == "" then
+    if self.hover_token ~= "" then
+      const t? = self:token(self.hover_token)
+      const fg? = self:hover_figure(sc)
+      if t ~= nil and fg ~= nil then return fg.band, fg.x, fg.y, t.width, t.height, fg.lift end
+    elseif self.hover_x >= 0 then
+      return self.hover_band, self.hover_x * 1.0, self.hover_y * 1.0, 1.0, 1.0, self.hover_lift
+    end
+  end
+  return 0, 0.0, 0.0, 0.0, 0.0, 0.0
+end
+
 local function View:draw_into(target: gpu.Target, dev: gpu.Device, dt: float)
   const sc = self:renderer_for(dev)
   sc:configure(self.quality)
+  const perf? = self.perf
+  local start = 0
+  if perf ~= nil then start = timer.monotonic_ns() end
   const ar, ag, ab = self:compose(sc)
   local remembered: explored.Explored? = nil
   if self.snap.fog and self.mode == renderer.MODE_SIGHT then
     self.memory:reveal(self.map, self.light, self.snap.global_light)
     remembered = self.memory
   end
+  if perf ~= nil then perf.compose_ms = (timer.monotonic_ns() - start) / 1.0e6 end
   self:ensure_seen_cache()
   const flicker = self.snap.flicker and not self.still
   const plane = (self.map.version >= 2) and self:effective_plane() or 0
+  const band, x, y, w, h, lift = self:hover_footprint(sc)
   sc:render(target, renderer.Frame { cam_x = self.cam_x, cam_y = self.cam_y, zoom = self.zoom, width = self.width,
                                      height = self.height, mode = self.mode, plane = plane, ambient_r = ar,
                                      ambient_g = ag, ambient_b = ab, ghost = self.snap.is_gm and 0.07 or 0.0,
-                                     cutaway = self.snap.cutaway, flicker = flicker,
+                                     cutaway = self.snap.cutaway, flicker = flicker, perf = perf ~= nil,
+                                     hover_band = band, hover_x = x, hover_y = y, hover_w = w, hover_h = h,
+                                     hover_lift = lift,
                                      time = self.still and 0.0 or self.flame_time, dt = dt }, self.figures, self.light,
             remembered)
 end
@@ -541,7 +574,6 @@ local const INK: cui.Color = cui.rgba(0x0b0c10d8)
 local const GOOD: cui.Color = cui.rgba(0x8fe3a2ff)
 local const BAD: cui.Color = cui.rgba(0xff6b5eff)
 local const TELEPORT_COLOR: cui.Color = cui.rgba(0xb48cffff)
-local const HOVER: cui.Color = cui.rgba(0xffffff66)
 local const DOOR_COLOR: cui.Color = cui.rgba(0xffd27aff)
 local const TALLY_COLOR: cui.Color = cui.rgba(0x9bd4ffff)
 local const TALLY_HOVER: cui.Color = cui.rgba(0xe0f2ffff)
@@ -621,26 +653,19 @@ local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text
   label_box(ui, d, x, y, text, color, size)
 end
 
--- The outline of a `w` x `h` footprint centered at `(x, y)` drawn at explicit pixel `lift`.
-local function View:footprint_diamond_at_lift(d: draw.DrawList, x: float, y: float, w: float, h: float, lift: float,
-                                              color: cui.Color, thickness: float)
+-- The drag/ruler destination stays above the scene so it remains legible at a blocked cell.
+local function View:diamond_at_lift(d: draw.DrawList, x: integer, y: integer, lift: float, color: cui.Color,
+                                    thickness: float)
   const m = self.map
-  const hw, hh = w * 0.5, h * 0.5
-  const ax, ay = m:iso(x - hw, y - hh)
-  const bx, by = m:iso(x + hw, y - hh)
-  const cx, cy = m:iso(x + hw, y + hh)
-  const ex, ey = m:iso(x - hw, y + hh)
+  const ax, ay = m:iso(x - 0.5, y - 0.5)
+  const bx, by = m:iso(x + 0.5, y - 0.5)
+  const cx, cy = m:iso(x + 0.5, y + 0.5)
+  const ex, ey = m:iso(x - 0.5, y + 0.5)
   const p1x, p1y = self:canvas_point(ax, ay - lift)
   const p2x, p2y = self:canvas_point(bx, by - lift)
   const p3x, p3y = self:canvas_point(cx, cy - lift)
   const p4x, p4y = self:canvas_point(ex, ey - lift)
   d:polyline({ p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y }, thickness, color, true)
-end
-
--- The outline of cell (x, y) drawn at explicit pixel `lift`.
-local function View:diamond_at_lift(d: draw.DrawList, x: integer, y: integer, lift: float, color: cui.Color,
-                                    thickness: float)
-  self:footprint_diamond_at_lift(d, x * 1.0, y * 1.0, 1.0, 1.0, lift, color, thickness)
 end
 
 -- Filled horizontal strip of contiguous cells `(x0..x1, y)` at constant pixel `lift` (1 convex
@@ -1668,7 +1693,7 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     return
   end
 
-  -- 4. Hover hints (door state, token nameplate, or floor cell diamond).
+  -- 4. Hover labels stay on top; the outline has already been painted on the floor.
   if self.gesture ~= IDLE and self.gesture ~= PRESSED then return end
 
   if self.hover_tally ~= "" or self.hover_template ~= "" then return end
@@ -1687,25 +1712,14 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
       const door_text = (door.state == model.SECRET) and self:text("DoorReveal") or self:text("Door." .. door.state)
       label(ui, d, x, y, door_text, DOOR_COLOR, 13.0)
     end
-  elseif self.hover_token ~= "" then
+  elseif self.hover_token ~= "" and sc ~= nil then
     const t? = self:token(self.hover_token)
-    if t ~= nil and sc ~= nil then
-      for k = 1, #self.figure_ids do
-        if self.figure_ids[k] == t.id then
-          const fg = self.figures[k]
-          if not self:figure_covered(sc, fg) then
-            self:footprint_diamond_at_lift(d, fg.x, fg.y, t.width, t.height, fg.lift, HOVER, 1.5)
-            if t.name ~= "" then
-              const px, py = map:iso(fg.x, fg.y)
-              const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
-              const dy = t.moved > 0.0 and 40.0 or 14.0
-              label(ui, d, x, y - dy, t.name, WHITE, 13.0)
-            end
-          end
-        end
-      end
+    const fg? = self:hover_figure(sc)
+    if t ~= nil and t.name ~= "" and fg ~= nil then
+      const px, py = map:iso(fg.x, fg.y)
+      const x, y = self:canvas_point(px + fg.ox + fg.w * 0.5, py + fg.oy - fg.lift)
+      const dy = t.moved > 0.0 and 40.0 or 14.0
+      label(ui, d, x, y - dy, t.name, WHITE, 13.0)
     end
-  elseif self.hover_x >= 0 then
-    self:diamond_at_lift(d, self.hover_x, self.hover_y, self.hover_lift, HOVER, 1.5)
   end
 end

@@ -10,7 +10,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.3.1).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.3.2).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -91,15 +91,18 @@ illumination, doors, templates, and fog.
 |---|---|
 | ![Walls near the selected Hero fade while far walls stay solid](shots/10-cutaway-falloff.png) | ![The selected Goblin stands behind an opaque wall and renders as a red silhouette](shots/17-selected-silhouette-cutaway-off.png) |
 
-| Stacked v2 catwalk over sunken lake | GM Map Features & Secret Doors |
+| Sci-Fi Dungeon: catwalk over the lake | GM Map Features & Secret Doors |
 |---|---|
-| ![Multi-elevation v2 catwalk suspended over a sunken lake with Surface selector](shots/37-stacked-dungeon.png) | ![GM Map Features and Secret Doors dialog toggling a retractable bridge](shots/40-secret-features.png) |
+| ![Three adventurers on the catwalk above a miner and Sparky in the water, with Top selected](shots/55-scifi-catwalk.png) | ![The GM has deployed the modular bridge between Areas 2 and 3 and revealed a secret vent](shots/55-scifi-features.png) |
 
 | Simplified Token HUD and condition icons | Spell area templates clipped against fog |
 |---|---|
 | ![Simplified right-click Token HUD with the Status Effects palette open](shots/29-token-hud-conditions.png) | ![Spell area template clipped strictly to seen cells at a closed door](shots/35-templates-fog-clipped.png) |
 
-Browse all 70 end-to-end screenshots in [the visual gallery](shots/README.md).
+Browse all 70 screenshots in [the visual gallery](shots/README.md). The
+[Sci-Fi Dungeon example](examples/scifi-dungeon/README.md) includes the v2 map and seven
+token spritesheets under [CC0 1.0](examples/scifi-dungeon/LICENSE). They are available in
+the repository, not in the module ZIP.
 
 ## Installing
 
@@ -339,6 +342,12 @@ to Foundry's own bindings.
     flicker clock during active pan, zoom/inertia, and token or template drags on **Low** and
     **Medium** to reduce per-frame lighting work on large dungeons and integrated GPUs. Text,
     condition icons, and overlays always remain HiDPI-sharp. Takes effect immediately.
+  - **Performance metrics** (default: off): GMs can also click the gauge in the top bar, to
+    the left of the Surface selector. Players first enable it here. Pan or zoom to see frame
+    rates, frame times, rendering resolution and quad count. Click **Copy** to share a local
+    diagnostic snapshot. Active frame rates and frame-time percentiles skip pauses over
+    500 ms; raw FPS includes them. GPU timing measures command submission, not how long
+    the graphics card takes to finish.
   - **Flickering lights** (default: on): animates map lights and token lights with torch, flame,
     or pulse animations. Takes effect immediately.
   - **Wall cutaway** (default: on): fades walls and tall furniture near selected tokens where
@@ -413,19 +422,9 @@ centered error card over the stage whose text can be selected and copied.
 
 ## How it works
 
-```text
-Foundry VTT page                                      WebAssembly (Titan)
-┌─────────────────────────────────────────┐          ┌──────────────────────────────────────────┐
-│ scripts/isomap.mjs        hooks, keys   │          │ src/main/           view, input, overlay │
-│ scripts/scene.mjs         controls, UI  │  bridge  │ src/isomap/         model, geometry,     │
-│ scripts/stage.mjs         canvas, WebGL │◄────────►│                     terrain, tilesheet   │
-│ scripts/wasm-runtime.mjs  Wasm, OPFS    │          │ src/isomap/         zip, png, resample   │
-│ scripts/bridge.mjs        Foundry API   │          │ src/isomap/         cache, atlascodec    │
-│ scripts/map-actions.mjs   GM queries    │          │ src/isomap/         lighting, sight, fog │
-│ scripts/hud.mjs           HUD, surface  │          │ src/isomap/         sheet, bloodsplat    │
-│ scripts/token-config.mjs  token flags   │          │ src/isomap/renderer per-band, stencil    │
-└─────────────────────────────────────────┘          └──────────────────────────────────────────┘
-```
+Foundry owns the documents. The JavaScript host in `module/scripts/` connects Foundry's
+hooks, controls, and document APIs to the Titan view in `src/main/`. Titan interprets gestures,
+plans routes, and renders the Scene.
 
 - **Mounting:** On `canvasReady`, if the viewed Level's background points to a `.zip` bundle,
   the module mounts `#isomap-stage` over `#board` (at `--z-index-canvas`, beneath Foundry's
@@ -433,18 +432,23 @@ Foundry VTT page                                      WebAssembly (Titan)
   On `canvasTearDown`, it flushes pending fog exploration, disposes the Wasm instance and HUD, and
   removes the stage. Foundry's `#board` stays alive and hidden underneath so `canvas.tokens`
   remains authoritative for selection.
-- **The bridge:** [`src/isomap/bridge.d.ts`](src/isomap/bridge.d.ts) defines the entire JS↔Wasm
-  boundary, compiled to Titan bindings via `titan-dts-gen`. The renderer reads the Scene as a
-  JSON snapshot and sends user actions (`controlToken`, `releaseTokens`, `moveToken`,
-  `resetMovement`, `openTokenHud`, `openActorSheet`, `openTokenSheet`, `loadIcon`, `addTemplate`,
-  `removeTemplate`, `clearTemplates`, `setDoor`, `measurePath`, `measureRoute`, `setMapPolicy`,
-  `nextPolicyRequest`, `resolveDrop`, `setHudAnchor`, `setSurfaceChoices`, `saveExplored`,
-  `localize`, `notify`, `publish`) back to Foundry.
-- **Bundle decoding, spritesheet resampling, and OPFS atlas cache:** Pure-Titan ZIP, DEFLATE, and
-  PNG decoders unpack `map.json`, shared tilesheet sub-rects (deduplicated by path and rect), and
-  spritesheets in WebAssembly, optionally resampling spritesheets in linear premultiplied RGBA
-  (Lanczos-3 / Mitchell-Netravali) and packing them into mipmapped texture atlases (up to 5 levels
-  on v2 maps with `16 → 8 → 4` px safe fallback). Live stages mount a single Titan-side OPFS
+- **Live view:** [`bridge.d.ts`](src/isomap/bridge.d.ts) defines 25 bindings. The host sends a
+  Scene snapshot and input events. Titan converts Scene units and reads flags in `state.titan`
+  and `flags.titan`, combines movement keys in `keys.titan`, and asks Foundry to measure paths
+  and apply changes. The host checks permissions against the live documents.
+- **GM decisions:** [`authority_host.d.ts`](src/isomap/authority_host.d.ts) defines one private
+  binding, `registerAuthority`. The active GM's `authority.titan` checks door, feature, and
+  spell-template requests and returns proposed flag changes. `map-actions.mjs` authenticates
+  requests, rechecks access and state, and writes the changes. For another Scene or Level,
+  a separate `--policy` instance can read the map without a canvas, WebGL, or persistent storage.
+  `wasm-runtime.mjs` shares the result of `compile()` across instances on the same page, not
+  their mutable state.
+- **Bundle decoding and spritesheets:** Titan's ZIP, DEFLATE, and PNG readers unpack `map.json`,
+  shared tilesheets, and spritesheets. The renderer deduplicates tiles by path and rectangle.
+  `sheetfit.titan` checks the target frame size and memory budget before `image.resample`
+  filters frames in linear premultiplied RGBA. The renderer packs the images into mipmapped
+  texture atlases (up to five levels on v2 maps).
+- **Atlas cache:** Live stages mount a single Titan-side OPFS
   directory (`foundry-isomap.cache` at `/cache`, backed by one `isomap.worker.mjs` Web Worker and
   a `160 MiB` hydration ceiling; no JS IndexedDB, SQLite binary, or COOP/COEP headers) storing CPU
   base-level `atlas.Layout` slots—encoded per slot as raw premultiplied RGBA8 or transparent-zero
@@ -477,9 +481,9 @@ Foundry VTT page                                      WebAssembly (Titan)
 
 ## Building
 
-Building the WebAssembly renderer requires the **Titan 0.6.5+ browser SDK** (`titanc` and
-`titan-dts-gen` on `PATH`) plus the released `titan-cui` (`0.3.0`) and `titan-gpu` (`0.1.0`)
-browser provider rocks:
+Use **Titan 0.6.6+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
+Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
+**`titan-cui-browser` 0.3.2+** and **`titan-gpu-browser` 0.1.1+**:
 
 ```sh
 luarocks install titan-cui-browser
@@ -494,31 +498,57 @@ uninstalled local provider trees instead, override `CUI_PROVIDER`, `GPU_PROVIDER
 
 ```sh
 make build        # compiles into build/wasm/ and stages runtime files into module/wasm/
-make gen          # regenerates src/isomap/bridge.{browser.titan,bindings.mjs} from bridge.d.ts
-make gen-check    # verifies generated bridge files match src/isomap/bridge.d.ts
-make lint         # runs titanc --lint (--lint-enable=all, warnings/hints denied) for browser
-make check-js     # syntax-checks module/scripts/*.mjs and tests/**/*.mjs with node --check
-make assets       # rebuilds sample map & spritesheet (needs Kenney packs in ~/Downloads + Pillow)
+make gen          # regenerates the live and private authority bindings
+make gen-check    # checks both sets of generated files against their .d.ts declarations
+make lint         # checks Titan app, packages, tools, and tests; denies warnings and hints
+make check-js     # syntax-checks the host and test scripts with node --check
+make assets       # optional: rebuilds the two Kenney samples from the unpacked packs
 make install FOUNDRY_DATA=~/foundrydata   # symlinks module/ into a Foundry data directory
 make package      # creates build/release/foundry-isomap.zip and build/release/module.json
 ```
 
-`make build` strips the `sourceMappingURL` section from the staged `module/wasm/isomap.wasm`
-using `tools/strip_source_map.py`, stages the Titan VFS worker (`module/wasm/isomap.worker.mjs`)
-alongside `isomap.{mjs,wasm,wasm.trace}` and `*.bindings.mjs`, and keeps `.wasm.map` and
-`.titan-build.lock` inside `build/wasm/` (with zero `.sqlite3.wasm` or `capture.bindings.mjs`).
-`module/wasm/` is a build product and is not committed.
+`make build` uses the native Titan tool `tools/strip_source_map.titan` to remove
+`sourceMappingURL` from the staged Wasm. The generated `module/wasm/` directory contains
+`isomap.{mjs,wasm,wasm.trace,worker.mjs}` and `*.bindings.mjs`, not source maps or build locks.
+`make package` requires `zip` and ships only `module/`, not the examples or tools.
+
+Builds and tests use the checked-in samples. To regenerate them, unpack `kenney_isometricDungeon`
+and `kenney_isometricLibrary` under `~/Downloads`, or run `make assets KENNEY_DIR=/path/to/packs`
+with their parent directory. The native Titan tools `tools/make_sample_map.titan` and
+`tools/make_sample_token.titan` share `tools/sample_art.titan`. Building, regenerating the
+samples, testing, and packaging require no Python. The optional Python scripts in
+`.agent/skills/` are for authors creating maps and spritesheets independently of the build.
+
+### Reusable Titan packages
+
+The Makefile uses the source trees directly. Each package also has a LuaRocks source rockspec
+and independent native and browser-target tests.
+
+| Package | Public modules and purpose |
+|---|---|
+| [titan-archive](packages/titan-archive/) | `archive.bytes`, ZIP, DEFLATE, and zlib readers and writers |
+| [titan-image](packages/titan-image/) | `image`, `image.png`, `image.png_writer`, and `image.resample` for RGBA manipulation, metadata, and filtering; depends on `titan-archive` |
+| [titan-visibility](packages/titan-visibility/) | `visibility.segments` splits intersecting walls; `visibility` computes visibility polygons and point containment |
 
 ## Testing
 
 ```sh
 npm install
-TITAN_CHROME=/path/to/chrome make test    # or: TITAN_CHROME=... node tests/run.mjs [filter]
+export TITAN_CHROME=/path/to/chrome
+make test                   # build, native package and application tests, then the Foundry suite
+make test-packages          # 21 native tests across the three packages
+make test-packages-browser  # the same 21 tests compiled to Wasm and run in Node.js
+make test-unit              # 17 native tests: authority, input, and sample tools
+make test-scifi             # build and run just the Sci-Fi Dungeon case
 ```
 
-The end-to-end suite (`61` tests across `tests/run.mjs`, `tests/lib/v2-tests.mjs`, and
-`tests/lib/cache-tests.mjs`, including the native `tests/cache_unit_test.titan` unit suite) starts
-a scratch Foundry VTT **V14** server on port `30614` (override with `ISOMAP_FOUNDRY_PORT`) using:
+The Foundry runner has **62 cases**: 46 in `tests/run.mjs`, nine in `tests/lib/v2-tests.mjs`,
+one in `tests/lib/scifi-tests.mjs`, and six in `tests/lib/cache-tests.mjs`. Cache case 45 runs
+seven native tests from `tests/cache_unit_test.titan`. After building, pass a name substring
+to run a subset, for example `node tests/run.mjs "55. Sci-Fi Dungeon"`.
+
+Use a free port for the scratch Foundry VTT **V14** server (default `30614`, override with
+`ISOMAP_FOUNDRY_PORT`). The runner reuses a server already listening there. Set:
 - `TITAN_CHROME` — path to Chrome or `chrome-headless-shell` (required).
 - `FOUNDRY_ROOT` — local Foundry VTT V14 install (default: `~/foundryvtt`, read-only).
 - `FOUNDRY_LICENSE` — Foundry license file (default: `~/foundrydata/Config/license.json`,
@@ -526,11 +556,14 @@ a scratch Foundry VTT **V14** server on port `30614` (override with `ISOMAP_FOUN
 - `ISOMAP_TEST_WEBGL=software` — optional; runs the main suite on SwiftShader instead of the
   host GPU.
 
-Every full, unfiltered run verifies Foundry document state and rendered pixels on the real module,
-sample map, sample spritesheet, and synthetic v2 dungeon fixtures, and refreshes all 70
-screenshots in `shots/` ([gallery](shots/README.md)).
+`make test-scifi` uses the prebuilt [Sci-Fi Dungeon](examples/scifi-dungeon/) and all seven
+spritesheets. It checks cold and warm atlas loads, token picking and lighting, swimming under
+the catwalk, feature toggles, and secret doors. A full, unfiltered run also checks the Kenney
+samples and synthetic fixtures and refreshes all 70 [gallery screenshots](shots/README.md).
 
 ## Credits
 
 The sample map (`arcane-library.zip`) and sample spritesheet (`kenney-adventurer.png`) are built
 from Kenney's [Isometric Dungeon and Isometric Library packs](https://www.kenney.nl) (CC0 1.0).
+The Sci-Fi Dungeon map and character art shown here come from the
+[CC0 1.0 example project](examples/scifi-dungeon/README.md).

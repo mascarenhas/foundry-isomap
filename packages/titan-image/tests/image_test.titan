@@ -1,0 +1,143 @@
+local test = import "test"
+local strings = import "string"
+local async = import "async"
+local buf = import "archive.bytes"
+local deflate = import "archive.deflate_writer"
+local image = import "image"
+local png = import "image.png"
+local writer = import "image.png_writer"
+local rs = import "image.resample"
+
+local const RED = "\xff\0\0\xff"
+local const GREEN = "\0\xff\0\xff"
+local const BLUE = "\0\0\xff\xff"
+local const CLEAR = "\0\0\0\0"
+local const WHITE = "\xff\xff\xff\xff"
+local const BLACK = "\0\0\0\xff"
+
+local function rejects(fn: function()): boolean
+  fn()
+  return false
+catch
+  return true
+end
+
+-- Construct test-only layouts that the RGBA writer cannot produce.
+local function chunk(tag: string, s: string): string
+  return strings.pack(">I4", #s) .. tag .. s .. strings.pack(">I4", buf.crc32_string(tag .. s))
+end
+
+local function fixture(color: integer, w: integer, h: integer, raw: string, before: string?): string
+  const compressed = deflate.zlib(raw)
+  return "\x89PNG\r\n\x1a\n" .. chunk("IHDR", strings.pack(">I4I4BBBBB", w, h, 8, color, 0, 0, 0))
+         .. (before or "") .. chunk("IDAT", strings.sub(compressed, 1, 3))
+         .. chunk("IDAT", strings.sub(compressed, 4)) .. chunk("IEND", "")
+end
+
+function test_color_types_and_transparency(_: test.Context)
+  const pal = chunk("PLTE", "\xff\0\0\0\xff\0\0\0\xff") .. chunk("tRNS", "\0\x80")
+  const sample = fixture(3, 3, 1, "\0\0\1\2", pal)
+  const data = buf.bytes_of("offset!" .. sample .. "unused")
+  const decoded = png.decode_bytes(data, 7, #sample)
+  test.assert(decoded.pixels == CLEAR .. "\0\x80\0\x80" .. BLUE)
+  test.assert(png.decode(fixture(0, 2, 1, "\0\x7f\xff", chunk("tRNS", "\0\x7f"))).pixels == CLEAR .. WHITE)
+  test.assert(png.decode(fixture(2, 2, 1, "\0\xff\0\0\0\xff\0", chunk("tRNS", "\0\xff\0\0\0\0"))).pixels == CLEAR .. GREEN)
+  test.assert(png.decode(fixture(4, 1, 1, "\0\x80\x40")).pixels == "\x20\x20\x20\x40")
+  test.assert(png.decode(fixture(6, 1, 1, "\0\xff\xfe\xfd\0")).pixels == CLEAR)
+  test.assert(rejects(function () png.decode(fixture(3, 1, 1, "\0\3", pal)) end))
+  test.assert(rejects(function () png.decode(fixture(3, 1, 1, "\0\0")) end))
+end
+
+function test_filters(_: test.Context)
+  -- Each row decodes to the 8-bit grayscale values [10, 20, 30].
+  const raw = "\0\10\20\30\1\10\10\10\2\0\0\0\3\5\5\5\4\0\0\0"
+  const sample = fixture(0, 3, 5, raw)
+  test.assert(png.decode(sample).pixels == strings.rep("\10\10\10\xff\20\20\20\xff\30\30\30\xff", 5))
+  test.assert(rejects(function () png.decode(fixture(0, 1, 1, "\5\0")) end))
+  test.assert(rejects(function () png.decode(strings.sub(sample, 1, -2)) end))
+  test.assert(rejects(function () png.decode(strings.sub(sample, 1, -2) .. "\0") end))
+  test.assert(rejects(function () png.decode(fixture(6, 8192, 8192, "\0")) end))
+  test.assert(rejects(function () png.decode(fixture(6, 1, 1, "\0" .. RED, chunk("IHDR", ""))) end))
+  test.assert(rejects(function () png.decode_bytes(buf.bytes(12), 5, 0x7fffffffffffffff) end))
+end
+
+function test_canvas_crop_and_alpha(_: test.Context)
+  const pic = image.Image(3, 2, RED .. GREEN .. WHITE .. BLUE .. BLACK .. WHITE)
+  const tile = image.crop(pic, 0, 0, 2, 2)
+  test.assert(tile.pixels == RED .. GREEN .. BLUE .. BLACK)
+  test.assert(image.crop(pic, 0, 0, 3, 2) == pic)
+  const canvas = image.Canvas(5, 4)
+  test.assert(image.bbox(canvas:finish()) == nil)
+  canvas:blit(tile, 1, 2)
+  const snapshot = canvas:finish()
+  const rect = image.bbox(snapshot)
+  test.assert(rect.x == 1 and rect.y == 2 and rect.w == 2 and rect.h == 2)
+  canvas:blit(image.Image(1, 1, CLEAR), 1, 2)
+  test.assert(image.crop(snapshot, 1, 2, 2, 2).pixels == tile.pixels)
+  test.assert(image.crop(canvas:finish(), 1, 2, 2, 2).pixels == CLEAR .. GREEN .. BLUE .. BLACK)
+  test.assert(image.alpha_clean(tile) == tile)
+  test.assert(image.alpha_clean(image.Image(2, 1, "\1\2\3\0" .. BLUE)).pixels == CLEAR .. BLUE)
+  test.assert(rejects(function () canvas:blit(tile, 4, 0) end))
+  test.assert(rejects(function () image.crop(pic, -1, 0, 1, 1) end))
+  test.assert(rejects(function () image.Image(2, 2, RED) end))
+  test.assert(rejects(function () image.Canvas(0x7fffffffffffffff, 2) end))
+end
+
+function test_png_roundtrip_and_keywords(_: test.Context)
+  const im = image.from_rgba(3, 1, "\x7f\xff\x01\x01" .. "\xfe\x82\xff\x80" .. "\xff\xff\xff\0",
+                             { ["zz"] = "\xff", ["note"] = "sample" })
+  test.assert(im.pixels == "\0\1\0\1\x7f\x41\x80\x80" .. CLEAR)
+  test.assert(image.to_premul(image.to_rgba(im)) == im.pixels)
+  const raw = writer.encode(im)
+  const decoded = png.decode(raw)
+  test.assert(decoded.pixels == im.pixels and decoded.text["note"] == "sample" and decoded.text["zz"] == "\xff")
+  const a = strings.find(raw, "tEXtnote\0")
+  const b = strings.find(raw, "tEXtzz\0")
+  test.assert(a < b and writer.encode(decoded) == raw)
+  const bad = { "", " leading", "trailing ", "double  space", "\x7f", "\0", strings.rep("a", 80) }
+  for k = 1, #bad do
+    test.assert(rejects(function () writer.encode(image.Image(1, 1, RED, { [bad[k]] = "x" })) end))
+  end
+  test.assert(rejects(function () writer.encode(image.Image(1, 1, RED, { ["note"] = "a\0b" })) end))
+end
+
+function test_linear_and_srgb(_: test.Context)
+  const bw = image.Image(2, 1, BLACK .. WHITE)
+  test.assert(rs.resize(bw, 1, 1).pixels == "\xbc\xbc\xbc\xff")
+  test.assert(rs.resize(bw, 1, 1, 0, rs.SRGB).pixels == "\x80\x80\x80\xff")
+  const faded = image.Image(2, 1, RED .. CLEAR)
+  const half = rs.Plan(2, 1, 1, 1, rs.SRGB):resize(faded)
+  test.assert(half.pixels == "\x80\0\0\x80")
+  const smooth = rs.Plan(2, 1, 5, 3):resize(faded)
+  for k = 1, #smooth.pixels, 4 do
+    test.assert(strings.byte(smooth.pixels, k) == strings.byte(smooth.pixels, k + 3))
+  end
+  const frames = rs.resize_batch({ bw, faded }, 1, 1, 1, rs.SRGB)
+  test.assert(frames[1].pixels == "\x80\x80\x80\xff" and frames[2].pixels == half.pixels)
+  test.assert(rs.resize(faded, 2, 1).pixels == faded.pixels)
+  test.assert(rejects(function () rs.resize(bw, 0, 1) end))
+  test.assert(rejects(function () rs.Plan(400, 4096, 512, 2) end))
+  test.assert(rejects(function () rs.Plan(1, 1, 1, 1, 5) end))
+  test.assert(rejects(function () rs.Plan(1, 2, 4, 4):resize(faded) end))
+end
+
+function test_scheduler_and_stripes(_: test.Context)
+  const pixels = strings.rep(GREEN .. RED, 128 * 128)
+  const sample = writer.encode(image.Image(256, 128, pixels))
+  local done = false
+  local ticks = 0
+  const ticker = async.run(function (): integer
+    while not done do
+      ticks = ticks + 1
+      async.yield()
+    end
+    return ticks
+  end)
+  const im = png.decode(sample, 1)
+  const checkpoint = ticks
+  const smaller = rs.resize(im, 75, 63, 1)
+  done = true
+  async.join(ticker)
+  test.assert(checkpoint > 0 and ticks > checkpoint)
+  test.assert(im.pixels == pixels and smaller.pixels == rs.resize(im, 75, 63).pixels)
+end

@@ -9,6 +9,7 @@
 local math = import "math"
 local strings = import "string"
 local iteration = import "iteration"
+local segments = import "visibility.segments"
 local jsonutil = import "isomap.jsonutil"
 local geom = import "isomap.geometry"
 local terrain = import "isomap.terrain"
@@ -1031,7 +1032,8 @@ local function parse_doors(p: Parser, doc: {string: value}, pieces: {Piece}): {D
     const open_tile = p:tile_of(door_tiles["open"], what .. ".tiles.open")
     const closed_tile = p:tile_of(door_tiles["closed"], what .. ".tiles.closed")
     const kname = text(d["kind"], what .. ".kind")
-    const k? = v2 and V2_KINDS[kname] or V1_KINDS[kname]
+    const kinds = v2 and V2_KINDS or V1_KINDS
+    const k? = kinds[kname]
     if k == nil then fail(what .. " has an unknown kind") end
     const kind = k or PROP
     local ax, ay, bx, by = 0.0, 0.0, 0.0, 0.0
@@ -1250,8 +1252,9 @@ end
 
 -- Whether `base_terrain ~= CELL_VOID` is satisfiable under fixed partial assignment `val`
 -- (`1` = true, `-1` = false, `0` = free). Mutates `val` in place while scanning `ovs` top-down.
-local function base_non_void_under(base_cell: integer, ovs: {CellOverride}, val: {integer},
+local function base_non_void_under(base_cell: integer, ovs: {CellOverride}?, val: {integer},
                                    feat_slot: {integer: integer}): boolean
+  if ovs == nil then return base_cell ~= CELL_VOID end
   for j = #ovs, 1, -1 do
     const co = ovs[j]
     if co.terrain ~= CELL_VOID then
@@ -1382,8 +1385,11 @@ end
 
 -- Whether `base_terrain ~= CELL_VOID` AND all band-1 floor flats are inactive (default base lift 0.0)
 -- is satisfiable under fixed partial assignment `val`. Mutates `val` in place while scanning `ovs`.
-local function base_default_conflict(nf: integer, base_cell: integer, ovs: {CellOverride}, val: {integer},
+local function base_default_conflict(nf: integer, base_cell: integer, ovs: {CellOverride}?, val: {integer},
                                      base_flats: {Flat}, feat_slot: {integer: integer}): boolean
+  if ovs == nil then
+    return base_cell ~= CELL_VOID and twosat_all_base_inactive(nf, val, 0, base_flats, feat_slot)
+  end
   for j = #ovs, 1, -1 do
     const co = ovs[j]
     if co.terrain ~= CELL_VOID then
@@ -1458,14 +1464,12 @@ local function validate_v2_surfaces(cols: integer, rows: integer, band_names: {s
       end
     end
   end
-  const empty_fls: {Flat} = {}
-  const empty_ovs: {CellOverride} = {}
   const val: {integer} = {}
   for c = 1, n do
     if has_deck[c] then
       const cx, cy = (c - 1) % cols, (c - 1) // cols
-      const fls = cell_flats[c] or empty_fls
-      const ovs = cell_ovs[c] or empty_ovs
+      const fls = cell_flats[c]
+      const ovs? = cell_ovs[c]
       const feat_slot: {integer: integer} = {}
       local nf = 0
       const base_flats: {Flat} = {}
@@ -1482,7 +1486,9 @@ local function validate_v2_surfaces(cols: integer, rows: integer, band_names: {s
           deck_flats[#deck_flats + 1] = fl
         end
       end
-      for i = 1, #ovs do nf = add_local_feat(feat_slot, nf, ovs[i].gate) end
+      if ovs ~= nil then
+        for i = 1, #ovs do nf = add_local_feat(feat_slot, nf, ovs[i].gate) end
+      end
 
       -- 1. Deck-vs-deck uniqueness and strictly increasing elevation across all compatible pairs.
       for i = 1, #deck_flats do
@@ -1560,8 +1566,8 @@ local function sort_flats_v2(flats: {Flat})
   while width < n do
     local lo = 1
     while lo <= n do
-      const mid = geom.imin(lo + width, n + 1)
-      const hi = geom.imin(lo + 2 * width, n + 1)
+      const mid = math.imin(lo + width, n + 1)
+      const hi = math.imin(lo + 2 * width, n + 1)
       local i, j, k = lo, mid, lo
       while i < mid and j < hi do
         if flat_less(from[j], from[i]) then
@@ -1609,8 +1615,8 @@ local function sort_pieces(pieces: {Piece})
   while width < n do
     local lo = 1
     while lo <= n do
-      const mid = geom.imin(lo + width, n + 1)
-      const hi = geom.imin(lo + 2 * width, n + 1)
+      const mid = math.imin(lo + width, n + 1)
+      const hi = math.imin(lo + 2 * width, n + 1)
       local i, j, k = lo, mid, lo
       while i < mid and j < hi do
         if piece_less(from[j], from[i]) then
@@ -2384,7 +2390,7 @@ function Map:sight_segments(): {float}
       const d = self.doors[i]
       if d:blocks_sight() then push4(s, d.ax, d.ay, d.bx, d.by) end
     end
-    self.sight_cache = geom.split_segments(self.cols, self.rows, s)
+    self.sight_cache = segments.split(self.cols, self.rows, s)
     self.sight_cache_revision = self.sight_revision
   end
   return self.sight_cache
@@ -2396,10 +2402,10 @@ local function Map:block_band_bits(band: integer, ax: float, ay: float, bx: floa
   const cols, rows = self.cols, self.rows
   const n = cols * rows
   const off = (band - 1) * n
-  const x0 = geom.imax(0, (math.tointeger(math.floor(math.min(ax, bx))) or 0) - 1)
-  const x1 = geom.imin(cols - 1, (math.tointeger(math.ceil(math.max(ax, bx))) or 0) + 1)
-  const y0 = geom.imax(0, (math.tointeger(math.floor(math.min(ay, by))) or 0) - 1)
-  const y1 = geom.imin(rows - 1, (math.tointeger(math.ceil(math.max(ay, by))) or 0) + 1)
+  const x0 = math.imax(0, (math.tointeger(math.floor(math.min(ax, bx))) or 0) - 1)
+  const x1 = math.imin(cols - 1, (math.tointeger(math.ceil(math.max(ax, bx))) or 0) + 1)
+  const y0 = math.imax(0, (math.tointeger(math.floor(math.min(ay, by))) or 0) - 1)
+  const y1 = math.imin(rows - 1, (math.tointeger(math.ceil(math.max(ay, by))) or 0) + 1)
   const bfull, bwalk = self.blocked_full, self.blocked_walk
   for y = y0, y1 do
     for x = x0, x1 do
@@ -2489,8 +2495,8 @@ end
 --- The integer cell footprint (top-left cell `ox, oy` and size `w, h` in whole cells, at least 1)
 -- of a token of size (`width`, `height`) centered at ground point (`gx`, `gy`).
 function footprint(width: float, height: float, gx: float, gy: float): (integer, integer, integer, integer)
-  const w = geom.imax(1, math.tointeger(math.ceil(width - 1.0e-6)) or 1)
-  const h = geom.imax(1, math.tointeger(math.ceil(height - 1.0e-6)) or 1)
+  const w = math.imax(1, math.tointeger(math.ceil(width - 1.0e-6)) or 1)
+  const h = math.imax(1, math.tointeger(math.ceil(height - 1.0e-6)) or 1)
   const ox = math.tointeger(math.floor(gx - w * 0.5 + 1.0)) or 0
   const oy = math.tointeger(math.floor(gy - h * 0.5 + 1.0)) or 0
   return ox, oy, w, h
@@ -2955,10 +2961,9 @@ local function Map:line_clear_band(x0: integer, y0: integer, x1: integer, y1: in
   const adx = dx < 0 and -dx or dx
   const ady = dy < 0 and -dy or dy
   const cols = self.cols
-  const off = (band - 1) * cols * self.rows
-  const slift = self.surf_lift
-  const v1_lifts = self.lifts
-  const base_lift = (self.version == 1) and v1_lifts[y0 * cols + x0 + 1] or slift[off + y0 * cols + x0 + 1]
+  const off = self.version == 1 and 0 or (band - 1) * cols * self.rows
+  const lifts = self.version == 1 and self.lifts or self.surf_lift
+  const base_lift = lifts[off + y0 * cols + x0 + 1]
   const low_blocks = terrain.low_barrier_blocks(mode)
   local cx, cy = x0, y0
   local steps_x, steps_y = 0, 0
@@ -2987,12 +2992,8 @@ local function Map:line_clear_band(x0: integer, y0: integer, x1: integer, y1: in
     end
     if not self:footprint_step_same_band(cx, cy, band, w, h, step_x, step_y, mode, false) then return false end
     cx, cy = cx + step_x, cy + step_y
-    if self.version == 1 then
-      if v1_lifts[cy * cols + cx + 1] ~= base_lift then return false end
-    else
-      if slift[off + cy * cols + cx + 1] ~= base_lift then return false end
-      if avoid_water and self:footprint_has_water(cx, cy, band, w, h) then return false end
-    end
+    if lifts[off + cy * cols + cx + 1] ~= base_lift then return false end
+    if avoid_water and self.version >= 2 and self:footprint_has_water(cx, cy, band, w, h) then return false end
   end
   for j = 0, h - 1 do
     for i = 0, w - 1 do
@@ -3403,7 +3404,7 @@ local function Map:astar_surface(sx: integer, sy: integer, sb: integer, tx: inte
           if self:footprint_link_open(cx, cy, band, dx, dy, nb, w, h, mode) then
             const dst_lift = slift[(nb - 1) * n + tc]
             const dz = math.abs(dst_lift - src_lift) / tile_h
-            const vcost = geom.imax(terrain.STRAIGHT_COST,
+            const vcost = math.imax(terrain.STRAIGHT_COST,
                                     math.tointeger(math.floor(dz * terrain.STRAIGHT_COST + 0.5))
                                     or terrain.STRAIGHT_COST)
             const wpen = (penalize_water and self:footprint_has_water(nx, ny, nb, w, h)) and terrain.WATER_PENALTY or 0
@@ -3504,7 +3505,7 @@ local function Map:astar_surface(sx: integer, sy: integer, sb: integer, tx: inte
                                 penalize_water) then
           best = seg_end
         else
-          const hi = geom.imin(seg_end - 1, anchor + 32)
+          const hi = math.imin(seg_end - 1, anchor + 32)
           for j = hi, anchor + 2, -1 do
             if self:line_clear_band(px[anchor], py[anchor], px[j], py[j], pb[anchor], w, h, mode, penalize_water) then
               best = j

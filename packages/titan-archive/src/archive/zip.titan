@@ -1,0 +1,140 @@
+--- Reads ZIP archives held in memory: the central directory, and entries that are stored or
+-- deflated (the two methods every ZIP tool writes). No ZIP64, encryption or multi-disk archives.
+-- @module archive.zip
+local strings = import "string"
+local buf = import "archive.bytes"
+local deflate = import "archive.deflate"
+
+--- The largest entry this reads, uncompressed: 64 MiB.
+const MAX_ENTRY: integer = 67108864
+
+--- One file in the archive.
+record Entry
+  const name: string
+  --- Uncompressed size in bytes.
+  const size: integer
+  local const method: integer
+  local const packed: integer
+  local const offset: integer
+  local const crc: integer
+end
+
+--- An opened archive.
+record Archive
+  local const data: buf.Bytes
+  local const entries: {string: Entry}
+  --- Entry names in directory order.
+  const names: const {string}
+end
+
+local function u16(d: buf.Bytes, at: integer): integer
+  return (d[at] as integer) | ((d[at + 1] as integer) << 8)
+end
+
+local function u32(d: buf.Bytes, at: integer): integer
+  return u16(d, at) | (u16(d, at + 2) << 16)
+end
+
+-- The offset of the end-of-central-directory record: 22 bytes plus a comment of up to 65535
+-- that ends the archive exactly (so a signature inside the comment is not taken for it); or -1.
+local function find_end(d: buf.Bytes): integer
+  const n = #d
+  local at = n - 22
+  const stop = (n - 22 - 65535 > 0) and (n - 22 - 65535) or 0
+  while at >= stop do
+    if u32(d, at) == 0x06054b50 and at + 22 + u16(d, at + 20) == n then return at end
+    at = at - 1
+  end
+  return -1
+end
+
+--- Opens the archive in `data`. Raises `archive.zip: ...` when it is not a readable ZIP file.
+function open(data: string): Archive
+  const d = buf.bytes_of(data)
+  const eocd = find_end(d)
+  if eocd < 0 then raise "archive.zip: not a ZIP archive (no end-of-central-directory record)" end
+  if u16(d, eocd + 4) ~= 0 or u16(d, eocd + 6) ~= 0 or u16(d, eocd + 8) ~= u16(d, eocd + 10) then
+    raise "archive.zip: multi-disk archives are not supported"
+  end
+  const count = u16(d, eocd + 10)
+  local p = u32(d, eocd + 16)
+  if count == 0xFFFF or p == 0xFFFFFFFF or u32(d, eocd + 12) == 0xFFFFFFFF then
+    raise "archive.zip: ZIP64 archives are not supported"
+  end
+  const directory = p
+  if directory + u32(d, eocd + 12) ~= eocd then raise "archive.zip: damaged directory size" end
+  const entries: {string: Entry} = {}
+  const names: {string} = {}
+  for _ = 1, count do
+    if p + 46 > eocd or u32(d, p) ~= 0x02014b50 then raise "archive.zip: damaged central directory" end
+    if u16(d, p + 34) ~= 0 then raise "archive.zip: multi-disk entry" end
+    const crc = u32(d, p + 16)
+    const flags = u16(d, p + 8)
+    const method = u16(d, p + 10)
+    const packed = u32(d, p + 20)
+    const size = u32(d, p + 24)
+    const name_len, extra_len, comment_len = u16(d, p + 28), u16(d, p + 30), u16(d, p + 32)
+    const header = u32(d, p + 42)
+    if name_len == 0 or p + 46 + name_len + extra_len + comment_len > eocd then
+      raise "archive.zip: damaged central directory"
+    end
+    const name = buf.text_of(d, p + 46, name_len)
+    if flags & 0x2041 ~= 0 then raise "archive.zip: " .. name .. " is encrypted" end
+    if method ~= 0 and method ~= 8 then raise "archive.zip: unsupported method " .. method .. " for " .. name end
+    if packed == 0xFFFFFFFF or size == 0xFFFFFFFF or header == 0xFFFFFFFF then
+      raise "archive.zip: " .. name .. " is a ZIP64 entry, which is not supported"
+    end
+    -- Only encryption and the descriptor bit affect how the payload is read.
+    -- Some writers set tuning or filename-encoding hints in just one header.
+    if header + 30 > directory or u32(d, header) ~= 0x04034b50 or (u16(d, header + 6) & 0x0009) ~= (flags & 0x0009)
+       or u16(d, header + 8) ~= method or u16(d, header + 26) ~= name_len then
+      raise "archive.zip: damaged local header for " .. name
+    end
+    const start = header + 30 + name_len + u16(d, header + 28)
+    if start + packed > directory or buf.text_of(d, header + 30, name_len) ~= name
+       or (method == 0 and packed ~= size) then
+      raise "archive.zip: damaged entry " .. name
+    end
+    -- With bit 3, local sizes/CRC may be zero: the directory is authoritative.
+    if flags & 8 == 0 and (u32(d, header + 14) ~= crc or u32(d, header + 18) ~= packed
+       or u32(d, header + 22) ~= size) then
+      raise "archive.zip: inconsistent local header for " .. name
+    end
+    if strings.sub(name, -1) ~= "/" then
+      if entries[name] ~= nil then raise "archive.zip: duplicate entry " .. name end
+      entries[name] = Entry { name = name, size = size, method = method, packed = packed, offset = start, crc = crc }
+      names[#names + 1] = name
+    end
+    p = p + 46 + name_len + extra_len + comment_len
+  end
+  if p ~= eocd then raise "archive.zip: inconsistent directory entry count" end
+  return Archive { data = d, entries = entries, names = names as const {string} }
+end
+
+--- The entry named `name`, or nil.
+function Archive:entry(name: string): Entry?
+  return self.entries[name]
+end
+
+--- The contents of the entry named `name` as a buffer, the offset where they start in it and
+-- their length: a stored entry is read in place in the archive's own buffer (do not change it),
+-- a deflated one is a new buffer. Raises when there is none or it cannot be decoded.
+function Archive:read_bytes(name: string): (buf.Bytes, integer, integer)
+  const e? = self.entries[name]
+  if e == nil then raise "archive.zip: no file named " .. name .. " in the archive" end
+  if e.size > MAX_ENTRY then
+    raise "archive.zip: " .. name .. " is " .. e.size .. " bytes uncompressed; the limit is " .. MAX_ENTRY
+  end
+  local d, at = self.data, e.offset
+  if e.method == 8 then
+    d, at = deflate.inflate(d, at, e.packed, e.size), 0
+  end
+  if buf.crc32(d, at, e.size) ~= e.crc then raise "archive.zip: CRC mismatch in " .. name end
+  return d, at, e.size
+end
+
+--- The contents of the entry named `name`. Raises when there is none or it cannot be decoded.
+function Archive:read(name: string): string
+  const b, offset, length = self:read_bytes(name)
+  return buf.text_of(b, offset, length)
+end

@@ -3,8 +3,8 @@
 -- Drawn here pixel by pixel (3 x 3 samples each) at the tiles' resolution, so it stays crisp.
 -- @module isomap.pawn
 local math = import "math"
-local inflate = import "isomap.inflate"
-local png = import "isomap.png"
+local buffers = import "archive.bytes"
+local img = import "image"
 
 --- Image size and the pixel that stands on the token's ground point.
 const WIDTH: integer = 104
@@ -162,14 +162,14 @@ local function channel(sum: float): foreign unsigned char
 end
 
 -- The pawn of disposition `disposition` from the layers of its facing.
-local function tint(l: const? {float}, disposition: integer): png.Image
+local function tint(l: const? {float}, disposition: integer): img.Image
   const c = (disposition - 1) * 3
   const cr, cg, cb = COLORS[c + 1], COLORS[c + 2], COLORS[c + 3]
   -- Each layer's color.
   const red: {float} = { cr, 0.05, math.min(1.0, cr * 1.15 + 0.1), 0.42 + 0.3 * cr, 0.55 + 0.35 * cr, 0.06 }
   const green: {float} = { cg, 0.05, math.min(1.0, cg * 1.15 + 0.1), 0.42 + 0.3 * cg, 0.55 + 0.35 * cg, 0.06 }
   const blue: {float} = { cb, 0.07, math.min(1.0, cb * 1.15 + 0.1), 0.45 + 0.3 * cb, 0.58 + 0.35 * cb, 0.09 }
-  const out = inflate.bytes(WIDTH * HEIGHT * 4)
+  const out = buffers.bytes(WIDTH * HEIGHT * 4)
   local o, i = 0, 0
   for _ = 1, WIDTH * HEIGHT do
     local r, g, b = 0.0, 0.0, 0.0
@@ -186,20 +186,20 @@ local function tint(l: const? {float}, disposition: integer): png.Image
     o = o + 4
     i = i + LAYERS + 1
   end
-  return png.Image { width = WIDTH, height = HEIGHT, pixels = inflate.text_of(out, 0, WIDTH * HEIGHT * 4), text = {} }
+  return img.Image { width = WIDTH, height = HEIGHT, pixels = buffers.text_of(out, 0, WIDTH * HEIGHT * 4), text = {} }
 end
 
 --- The placeholder image of a token of `disposition` (1 .. 4: secret, hostile, neutral, friendly)
 -- facing `facing` (1 .. 8).
-function image(disposition: integer, facing_index: integer): png.Image
+function image(disposition: integer, facing_index: integer): img.Image
   return tint(layers(facing_index), disposition)
 end
 
 --- All the placeholder images: for each disposition (1 .. 4), its eight facings (1 .. 8).
-function images(): {png.Image}
+function images(): {img.Image}
   const per_facing: {{float}} = {}
   for f = 1, FACINGS do per_facing[f] = layers(f) end
-  const out: {png.Image} = {}
+  const out: {img.Image} = {}
   for d = 1, DISPOSITIONS do
     for f = 1, FACINGS do out[#out + 1] = tint(per_facing[f], d) end
   end
