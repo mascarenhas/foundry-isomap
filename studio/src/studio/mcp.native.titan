@@ -1,0 +1,267 @@
+--- Native stdio transport. File access, command schemas and capture belong to
+-- the tool adapter; protocol parsing never constructs the GUI or a GPU device.
+foreign import "safeio.h"
+foreign import "string.h"
+local buf = import "archive.bytes"
+local str = import "string"
+local iter = import "iteration"
+local types = import "studio.types"
+local base64 = import "studio.base64"
+
+type Obj = types.Obj
+type Dispatch = function (string, Obj): Obj
+const MAX_LINE = 4 * 1024 * 1024
+local const CHUNK = 65536
+-- A worst-case 2 Mi-pixel RGBA PNG occupies just over 10.67 MiB after base64.
+local const MAX_RESPONSE = 16 * 1024 * 1024
+local const VERSION = "2025-11-25"
+
+--- A tool failure is MCP content, not a JSON-RPC protocol error. Don't serialize
+-- private File bytes into JSON text; only explicit capture responses use base64.
+function result(reply: types.Reply, inline: boolean?): Obj
+  local data = reply.data
+  if #reply.issues > 0 then
+    const annotated: Obj = {}
+    for k, v in iter.pairs(data) do annotated[k] = v end
+    annotated["issues"] = reply.issues
+    data = annotated
+  end
+  const content: {Obj} = { { ["type"] = "text", ["text"] = types.encode(data) } }
+  if inline == true and reply:ok() then
+    for i = 1, #reply.files do
+      content[#content + 1] = { ["type"] = "image", ["mimeType"] = "image/png",
+                                 ["data"] = base64.encode(reply.files[i].bytes) }
+    end
+  end
+  return { ["isError"] = not reply:ok(), ["content"] = content }
+end
+
+local function failure(id: value, code: integer, message: string): string
+  const problem: Obj = { ["code"] = code, ["message"] = message }
+  return types.encode({ ["jsonrpc"] = "2.0", ["id"] = id, ["error"] = problem } as Obj)
+end
+
+local function success(id: value, body: Obj): string
+  const encoded = types.encode({ ["jsonrpc"] = "2.0", ["id"] = id, ["result"] = body } as Obj)
+  if #encoded > MAX_RESPONSE then
+    return failure(id, -32603, "Response exceeds 16 MiB; use pagination or inline:false")
+  end
+  return encoded
+end
+
+local function protocol(requested: string): string
+  if requested == "2025-06-18" or requested == "2025-03-26" then return requested end
+  return VERSION
+end
+
+local record Request
+  const id: value
+  const method: string
+  const params: Obj
+  cancelled: boolean
+end
+
+record Server
+  local const catalog: {Obj}
+  local const names: {string: boolean}
+  local const dispatch: Dispatch
+  local negotiated: boolean
+  local ready: boolean
+  local const pending: {Request}
+  local partial: buf.Bytes?
+  local length: integer
+  local draining: boolean
+end
+
+function Server.new(catalog: {Obj}, dispatch: Dispatch): Server
+  const names: {string: boolean} = {}
+  for i = 1, #catalog do
+    const name = types.text(catalog[i]["name"], "name")
+    if name == "" or names[name] == true then types.invalid("name", "Invalid or duplicate tool name") end
+    names[name] = true
+  end
+  return { catalog = catalog, names = names, dispatch = dispatch, negotiated = false, ready = false,
+           pending = {}, partial = nil, length = 0, draining = false }
+end
+
+function Server:close()
+  self.partial = nil
+end
+
+local function call(dispatch: Dispatch, name: string, args: Obj): Obj
+  return dispatch(name, args)
+catch
+  if error is types.Issue then
+    const problem: types.Issue = error
+    return result(types.Reply({}, {}, { problem }))
+  end
+  raise
+end
+
+local function Server:answer(req: Request): string?
+  const id, method, params = req.id, req.method, req.params
+  if id == nil then
+    if method == "notifications/initialized" and self.negotiated then self.ready = true end
+    return nil
+  end
+  if req.cancelled then return failure(id, -32800, "Request cancelled") end
+  if method == "ping" then return success(id, {}) end
+  if method == "initialize" then
+    if self.negotiated then return failure(id, -32600, "Already initialized") end
+    if not (params["protocolVersion"] is string) or not (params["capabilities"] is Obj)
+       or not (params["clientInfo"] is Obj) then return failure(id, -32602, "Invalid initialize parameters") end
+    const info = params["clientInfo"] as Obj
+    if not (info["name"] is string) or not (info["version"] is string) then
+      return failure(id, -32602, "Invalid clientInfo")
+    end
+    self.negotiated = true
+    return success(id, {
+      ["protocolVersion"] = protocol(params["protocolVersion"] as string),
+      ["serverInfo"] = { ["name"] = "isomap-editor", ["version"] = "0.4.0" } as Obj,
+      ["capabilities"] = { ["tools"] = { ["listChanged"] = false } as Obj } as Obj
+    })
+  end
+  if method ~= "tools/list" and method ~= "tools/call" then return failure(id, -32601, "Method not found") end
+  if not self.ready then return failure(id, -32002, "Server not initialized") end
+  if method == "tools/list" then
+    if params["cursor"] ~= nil then return failure(id, -32602, "Invalid tools cursor") end
+    return success(id, { ["tools"] = self.catalog })
+  end
+  const name, args = params["name"], params["arguments"]
+  if not (name is string) or self.names[name as string] ~= true then
+    return failure(id, -32602, "Unknown tool")
+  end
+  if args ~= nil and not (args is Obj) then return failure(id, -32602, "Tool arguments must be an object") end
+  const arguments: Obj = args ~= nil and (args as Obj) or {}
+  return success(id, call(self.dispatch, name as string, arguments))
+catch
+  -- A failed invocation must not break framing, leak paths or poison the next call.
+  if req.id == nil then return nil end
+  return failure(req.id, -32603, "Internal server error")
+end
+
+-- One raw read bounds the queue. Cancellation applies only to still-pending
+-- requests, never to a future use of an id or a transaction already committed.
+local function Server:accept(line: string): string?
+  -- LF was consumed by the framer. Ignore only JSON whitespace, after the
+  -- length check, so an unbounded stream of spaces still hits MAX_LINE.
+  local start = 1
+  while start <= #line do
+    const byte = str.byte(line, start)
+    if byte ~= 32 and byte ~= 9 and byte ~= 13 then break end
+    start = start + 1
+  end
+  if start > #line then return nil end
+  const raw = types.decode(line)
+  if not (raw is Obj) then return failure(types.NULL, -32600, "Invalid request") end
+  const msg = raw as Obj
+  const id, method, params = msg["id"], msg["method"], msg["params"]
+  if msg["jsonrpc"] ~= "2.0" or not (method is string)
+     or (id ~= nil and not (id is integer or id is string)) then
+    return failure(types.NULL, -32600, "Invalid request")
+  end
+  if params ~= nil and not (params is Obj) then
+    if id == nil then return nil end
+    return failure(id, -32602, "Expected named parameters")
+  end
+  const obj: Obj = params ~= nil and (params as Obj) or {}
+  if id == nil and method == "notifications/cancelled" then
+    const target = obj["requestId"]
+    for i = 1, #self.pending do
+      const r = self.pending[i]
+      if r.id ~= nil and r.id == target and r.method ~= "initialize" then r.cancelled = true end
+    end
+  elseif id ~= nil or method == "notifications/initialized" then
+    self.pending[#self.pending + 1] = Request(id, method as string, obj, false)
+  end
+  return nil
+catch
+  if error is types.Issue then return failure(types.NULL, -32700, "Parse error") end
+  raise
+end
+
+-- Accumulate only split lines. A string writer retaining one value per one-byte
+-- read would let fragmentation, rather than the wire limit, determine peak RAM.
+local function Server:fragment(chunk: string, pos: integer, count: integer)
+  const needed = self.length + count
+  const part? = self.partial
+  if part == nil or #part < needed then
+    local size = CHUNK
+    while size < needed do size = size * 2 end
+    const larger: buf.Bytes = foreign unsigned char.new_array(size)
+    if part ~= nil then
+      const previous: buf.Bytes = part
+      ffi.memcpy(larger, previous, self.length as foreign size_t)
+    end
+    self.partial = larger
+  end
+  const buffer: buf.Bytes = self.partial
+  const dest: foreign *unsigned char = buffer
+  const src: foreign const *char = chunk
+  ffi.memcpy(dest + self.length, src + (pos - 1), count as foreign size_t)
+  self.length = needed
+end
+
+--- Feed at most one transport read. The callback receives complete JSON lines,
+-- excluding the delimiter. Oversized requests emit one error, then drain in-place.
+function Server:feed(chunk: string, emit: function (string))
+  if #chunk > CHUNK then raise "MCP input exceeds transport chunk size" end
+  local pos = 1
+  while pos <= #chunk do
+    const nl? = str.find(chunk, "\n", pos)
+    const last = (nl or (#chunk + 1)) - 1
+    if not self.draining then
+      const count = last - pos + 1
+      if self.length + count > MAX_LINE then
+        self.draining = true
+        self.partial = nil
+        emit(failure(types.NULL, -32700, "Request exceeds 4 MiB"))
+      elseif self.length == 0 and nl ~= nil then
+        const problem? = self:accept(str.sub(chunk, pos, last))
+        if problem ~= nil then emit(problem) end
+      else
+        if count > 0 then self:fragment(chunk, pos, count) end
+        if nl ~= nil then
+          const problem? = self:accept(buf.text_of(self.partial, 0, self.length))
+          if problem ~= nil then emit(problem) end
+        end
+      end
+    end
+    if nl == nil then break end
+    self.length = 0
+    self.draining = false
+    pos = nl + 1
+  end
+  for i = 1, #self.pending do
+    const reply? = self:answer(self.pending[i])
+    if reply ~= nil then emit(reply) end
+  end
+  for i = #self.pending, 1, -1 do self.pending[i] = nil end
+end
+
+function Server:finish(emit: function (string))
+  if self.length ~= 0 then self:feed("\n", emit) end
+end
+
+--- The raw pipe reader never lets libuv pre-buffer an arbitrarily long line.
+function serve(catalog: {Obj}, dispatch: Dispatch): integer
+  const fd = ffi.studio_protocol_open()
+  if fd < 0 then raise "Cannot reserve protocol output" end
+  defer ffi.studio_close(fd)
+  const server = Server(catalog, dispatch)
+  defer server:close()
+  const send = function (line: string)
+    if ffi.studio_write_all(fd, line, (#line) as foreign int) < 0 or ffi.studio_write_all(fd, "\n", 1) < 0 then
+      raise "MCP output closed"
+    end
+  end
+  const bytes: buf.Bytes = foreign unsigned char.new_array(CHUNK)
+  while true do
+    const n = ffi.studio_read_some(0, bytes, CHUNK as foreign int)
+    if n < 0 then raise "MCP input closed" end
+    if n == 0 then break end
+    server:feed(buf.text_of(bytes, 0, n as integer), send)
+  end
+  server:finish(send)
+  return 0
+end

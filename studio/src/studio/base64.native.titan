@@ -1,0 +1,63 @@
+--- RFC 4648 standard alphabet, padded, no line wrapping. MCP images are binary.
+local bytes = import "archive.bytes"
+local gc = import "gc"
+local const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function encode(source: string): string
+  const n = #source
+  const out: bytes.Bytes = foreign unsigned char.new_array((n + 2) // 3 * 4)
+  const src: foreign const *unsigned char = source
+  const table: foreign const *unsigned char = alphabet
+  local k = 0
+  for i = 0, n - 1, 3 do
+    local x = (src[i] as integer) << 16
+    if i + 1 < n then x = x | ((src[i + 1] as integer) << 8) end
+    if i + 2 < n then x = x | (src[i + 2] as integer) end
+    out[k] = table[x >> 18]
+    out[k + 1] = table[(x >> 12) & 63]
+    if i + 1 < n then out[k + 2] = table[(x >> 6) & 63] else out[k + 2] = 61 end
+    if i + 2 < n then out[k + 3] = table[x & 63] else out[k + 3] = 61 end
+    k = k + 4
+  end
+  gc.keep_alive(source)
+  return bytes.text_of(out, 0, k)
+end
+
+local function digit(c: integer): integer
+  if c >= 65 and c <= 90 then return c - 65 end
+  if c >= 97 and c <= 122 then return c - 71 end
+  if c >= 48 and c <= 57 then return c + 4 end
+  if c == 43 then return 62 end
+  if c == 47 then return 63 end
+  raise "Invalid base64 character or padding"
+end
+
+function decode(source: string): string
+  const n = #source
+  if n % 4 ~= 0 then raise "Invalid base64 length" end
+  const out: bytes.Bytes = foreign unsigned char.new_array(n // 4 * 3)
+  const src: foreign const *unsigned char = source
+  local k = 0
+  for i = 0, n - 1, 4 do
+    const a, b = digit(src[i] as integer), digit(src[i + 1] as integer)
+    const tail = i == n - 4
+    const pad2, pad1 = tail and src[i + 2] == 61, tail and src[i + 3] == 61
+    const c = pad2 and 0 or digit(src[i + 2] as integer)
+    const d = pad1 and 0 or digit(src[i + 3] as integer)
+    if (pad2 and (not pad1 or b & 15 ~= 0)) or (pad1 and c & 3 ~= 0) then
+      raise "Invalid base64 padding bits"
+    end
+    out[k] = ((a << 2) | (b >> 4)) as foreign unsigned char
+    k = k + 1
+    if not pad2 then
+      out[k] = (((b & 15) << 4) | (c >> 2)) as foreign unsigned char
+      k = k + 1
+    end
+    if not pad1 then
+      out[k] = (((c & 3) << 6) | d) as foreign unsigned char
+      k = k + 1
+    end
+  end
+  gc.keep_alive(source)
+  return bytes.text_of(out, 0, k)
+end

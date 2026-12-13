@@ -1,0 +1,149 @@
+--- Compact field primitives for Studio. Drafts own the text buffers and only
+-- produce an edit on Apply; no widget ever mutates an authored JSON branch.
+local cui = import "cui"
+local controls = import "cui.controls"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local t = import "studio.types"
+local iter = import "iteration"
+local math = import "math"
+local strings = import "string"
+
+const PANEL: cui.Color = cui.rgb(0x1a202a)
+const BAR: cui.Color = cui.rgb(0x111722)
+const AMBER: cui.Color = cui.rgb(0xf5bf68)
+const CYAN: cui.Color = cui.rgb(0x82dfdf)
+const PLAIN: cui.Color = cui.rgb(0xe7edf6)
+const QUIET: cui.Color = cui.rgb(0xabb8c9)
+const DANGER: cui.Color = cui.rgb(0xff9482)
+
+function label(ui: cui.Context, text: string, color: cui.Color?)
+  controls.text { ui = ui, text = text, size = 13.0, color = color or PLAIN, width = cui.FILL }
+end
+
+function section(ui: cui.Context, title: string)
+  layout.gap(ui, 4.0)
+  controls.text { ui = ui, text = title, color = AMBER, size = 12.0, font = cui.FONT_MONO, nowrap = true }
+end
+
+function button(ui: cui.Context, title: string, active: boolean?, disabled: boolean?): boolean
+  return controls.button { ui = ui, label = title, size = cui.SIZE_SM, disabled = disabled == true,
+    variant = active == true and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY }
+end
+
+function primary(ui: cui.Context, title: string, disabled: boolean?): boolean
+  return controls.button { ui = ui, label = title, variant = cui.BUTTON_PRIMARY, disabled = disabled == true, width = cui.FILL }
+end
+
+function action(ui: cui.Context, icon: string, hint: string, disabled: boolean?): boolean
+  return controls.icon_button { ui = ui, icon = icon, tooltip = hint, variant = cui.BUTTON_GHOST,
+    size = cui.SIZE_MD, disabled = disabled == true }
+end
+
+function index(items: const? {string}, name: string): integer
+  for i = 1, #items do if items[i] == name then return i end end
+  return 0
+end
+
+function choose(ui: cui.Context, title: string, items: {string}, name: string, search: boolean?): string
+  const changed, i = inputs.select { ui = ui, id = title, items = items, index = index(items, name),
+    searchable = search == true, label = title, width = cui.FILL, disabled = #items == 0 }
+  if changed and i > 0 then return items[i] end
+  return name
+end
+
+function toggle(ui: cui.Context, title: string, initial: boolean): boolean
+  const _, current = controls.checkbox(ui, title, initial)
+  return current
+end
+
+function number(ui: cui.Context, title: string, initial: float, lo: float, hi: float, step: float?, places: integer?): float
+  const _, result = inputs.number { ui = ui, id = title, label = title, value = initial, min = lo, max = hi,
+    step = step or 1.0, decimals = places or 2, width = cui.FILL }
+  return result
+end
+
+function integer_field(ui: cui.Context, title: string, initial: integer, lo: integer, hi: integer): integer
+  return math.tointeger(math.floor(number(ui, title, initial, lo, hi, 1.0, 0) + 0.5)) or initial
+end
+
+function pair(ui: cui.Context, title: string, fields: {value}, lo: float, hi: float, whole: boolean?)
+  layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+  defer layout.end_row(ui)
+  for i = 1, 2 do
+    const key = title .. (i == 1 and " X" or " Y")
+    if whole == true then fields[i] = integer_field(ui, key, t.whole(fields[i], key, 0), math.tointeger(lo), math.tointeger(hi))
+    else fields[i] = number(ui, key, t.number(fields[i], key, 0.0), lo, hi, 0.25, 3) end
+  end
+end
+
+function color(ui: cui.Context, title: string, fields: {value}, maximum: float?)
+  const channels = { " R", " G", " B" }
+  layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 4.0 }
+  defer layout.end_row(ui)
+  for i = 1, 3 do
+    const key = title .. channels[i]
+    fields[i] = number(ui, key, t.number(fields[i], key, 1.0), 0.0, maximum or 1.0, 0.05, 2)
+  end
+end
+
+function keys(obj: t.Obj): {string}
+  const names: {string} = {}
+  for name, _ in iter.pairs(obj) do names[#names + 1] = name end
+  local stride = #names // 2
+  while stride > 0 do
+    for i = stride + 1, #names do
+      local j = i
+      const name = names[i]
+      while j > stride and names[j-stride] > name do names[j] = names[j-stride]; j = j-stride end
+      names[j] = name
+    end
+    stride = stride // 2
+  end
+  return names
+end
+
+--- A bounded, stateful editing surface identified by a document revision and selection.
+record Draft
+  const key: string
+  const data: t.Obj
+  local const buffers: {string: cui.TextBuffer}
+end
+
+function Draft.new(key: string, source: t.Obj?): Draft
+  local data: t.Obj = {}
+  if source ~= nil then data = t.object(t.decode(t.encode(source)), "entry") end
+  return { key = key, data = data, buffers = {} }
+end
+
+function Draft:buffer(id: string, initial: string): cui.TextBuffer
+  const existing? = self.buffers[id]
+  if existing ~= nil then return existing end
+  const created = cui.TextBuffer(initial, math.imax(#initial + 1, 128), math.imax(#initial + 1, 262144))
+  self.buffers[id] = created
+  return created
+end
+
+function Draft:field(ui: cui.Context, id: string, title: string, initial: string?, height: float?): string
+  const buf = self:buffer(id, initial or "")
+  if height == nil then inputs.input { ui = ui, id = id, label = title, buffer = buf, width = cui.FILL }
+  else inputs.textarea { ui = ui, id = id, label = title, buffer = buf, width = cui.FILL, height = height } end
+  return buf:text()
+end
+
+--- Only emit changes; omit defaults that were not present, avoiding accidental resets of inherited fields.
+function changes(before: t.Obj, after: t.Obj): (t.Obj, {string})
+  const set, unset = {} as t.Obj, {} as {string}
+  for key, v in iter.pairs(after) do
+    if before[key] == nil or t.encode(before[key]) ~= t.encode(v) then set[key] = v end
+  end
+  for key, _ in iter.pairs(before) do if after[key] == nil then unset[#unset + 1] = key end end
+  return set, unset
+end
+
+function clipped(text: string, limit: integer): string
+  if #text <= limit then return text end
+  local last = limit
+  while last > 0 and ((strings.byte(text, last + 1) or 0) & 0xc0) == 0x80 do last = last - 1 end
+  return strings.sub(text, 1, last) .. "…"
+end

@@ -20,3 +20,4 @@ build/
 *.relocation
 node_modules/
 module/wasm/
+/site/.cloudflare/

@@ -1,0 +1,70 @@
+--- Small malformed fixtures exercise import preflight without giant allocations.
+local test = import "test"
+local maps = import "studio.maps"
+local t = import "studio.types"
+local history = import "studio.history"
+local strings = import "string"
+local bytes = import "archive.bytes"
+local zw = import "archive.zip_writer"
+local image = import "image"
+local pw = import "image.png_writer"
+
+local const MANIFEST = [[{"format":"foundry-isomap","version":2,"grid":{"cols":2,"rows":1},
+  "projection":{"tileWidth":128,"tileHeight":64},"cells":["##"],
+  "tiles":{"foo":{"image":"art.png","anchor":[1,1]}},"extra":{"opaque":[null,123,null]}}]]
+
+local function bundle(pixels: string): string
+  const out = zw.Writer()
+  out:add("art.png", pixels, 0)
+  out:add("map.json", MANIFEST, 8)
+  return out:finish()
+end
+
+local function refused(data: string, expected: string): boolean
+  maps.open(data)
+  return false
+catch
+  if error is t.Issue then return strings.find((error as t.Issue).message, expected) ~= nil end
+  if error is string then return strings.find(error as string, expected) ~= nil end
+  raise
+end
+
+function test_corrupt_or_unbounded_assets(_: test.Context)
+  const raw = pw.encode(image.from_rgba(1, 1, "\255\127\0\255"))
+  const archive = bundle(raw)
+  -- A directory entry is trusted only after the actual payload satisfies CRC.
+  const at = strings.find(archive, raw) or 0
+  test.assert(at > 0)
+  const flip = strings.sub(archive, 1, at - 1) .. "x" .. strings.sub(archive, at + 1)
+  test.assert(refused(flip, "CRC"))
+  -- Both local and central names are valid and match. The Studio must still
+  -- reject the archive because it escapes the logical bundle namespace.
+  const a = strings.find(archive, "art.png") or 0
+  const b = strings.find(archive, "art.png", a + 7) or 0
+  test.assert(a > 0 and b > a)
+  const traversal = strings.sub(archive, 1, a - 1) .. "../x.io" .. strings.sub(archive, a + 7, b - 1) .. "../x.io" .. strings.sub(archive, b + 7)
+  test.assert(refused(traversal, "non-canonical"))
+  const header = "IHDR" .. strings.pack(">I4I4", 8192, 8192) .. strings.sub(raw, 25, 29)
+  const huge = strings.sub(raw, 1, 12) .. header .. strings.pack(">I4", bytes.crc32_string(header)) .. strings.sub(raw, 34)
+  test.assert(refused(bundle(huge), "unsupported image size"))
+  const ok = maps.open(archive)
+  test.assert(t.encode(ok.source["extra"]) == '{"opaque":[null,123,null]}')
+  test.assert(maps.open(ok:export()).assets["art.png"] == raw)
+end
+
+function test_history_eviction_and_branch(_: test.Context)
+  const journal = history.Journal()
+  const assets: {string: string} = {}
+  local prev = history.State({}, assets, 1, 2)
+  for i = 2, 103 do
+    const next_state = history.State({ ["id"] = i }, assets, i, 10)
+    journal:push(prev, next_state)
+    prev = next_state
+  end
+  test.assert(journal:undo_count() == 100 and journal:target(-100).source["id"] == 3)
+  const branch = journal:target(-2)
+  journal:move(-2)
+  test.assert(journal:redo_count() == 2 and journal:target(2).serial == 103)
+  journal:push(branch, history.State({ ["id"] = 321 }, assets, 105, 14))
+  test.assert(journal:redo_count() == 0 and journal:target(-1).source["id"] == 101)
+end

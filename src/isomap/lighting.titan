@@ -399,7 +399,8 @@ function Lighting:lit(map: model.Map, x: float, y: float): boolean
     const l = map.lights[k]
     if l.active then
       const lx, ly = x - l.x, y - l.y
-      if lx * lx + ly * ly <= l.radius * l.radius * LIT_SHARE * LIT_SHARE then
+      if lx * lx + ly * ly <= l.radius * l.radius * LIT_SHARE * LIT_SHARE
+         and in_cone_dir(l.x, l.y, l.dir_x, l.dir_y, l.cone, x, y) then
         const lf? = self.light_fans[k]
         if lf ~= nil and lf.count >= 3 and sight.contains(lf.points, lf.count, x, y) then return true end
       end

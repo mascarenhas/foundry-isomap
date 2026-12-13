@@ -1,0 +1,658 @@
+--- The single Studio command boundary for native tools and interactive clients.
+local t = import "studio.types"
+local maps = import "studio.maps"
+local edits = import "studio.edits"
+local history = import "studio.history"
+local tilesets = import "studio.tilesets"
+local tuner = import "studio.tuner"
+local sim = import "studio.simulation"
+local projection = import "studio.projection"
+local views = import "studio.views"
+local sheets = import "isomap.sheet"
+local explored = import "isomap.explored"
+local model = import "isomap.model"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local type Obj = t.Obj
+local type Library = {string: t.File}
+
+const COMMANDS: const {string} = {
+  "map_open", "map_new", "map_tileset", "map_bake", "map_inspect", "map_edit", "map_pick",
+  "map_validate", "map_export", "token_import", "token_edit", "map_preview", "map_capture",
+  "sheet_open", "sheet_detect", "sheet_inspect", "sheet_edit", "sheet_validate", "sheet_preview",
+  "sheet_capture", "sheet_export", "history", "session"
+}
+local const known: {string: boolean} = {}
+
+local record Pending
+  const target: string
+  const revision: integer
+  const library: Library?
+end
+
+record Session
+  mode: string
+  name: string
+  map: maps.Document?
+  sheet: tuner.Document?
+  library: Library
+  live: t.Live?
+  sheet_view: t.SheetView
+  limit: integer
+  local stage: sim.Stage
+  local animation: boolean
+  local clock: views.Clock
+  local baseline: Obj?
+  local prior: t.SheetPreview?
+  local prior_width: integer
+  local journal: history.Journal
+  local pending: Pending?
+  local const handlers: {string: t.Handler}
+  local sealed: boolean
+  local busy: boolean
+end
+
+local function check_mode(mode: string)
+  if mode ~= "editor" and mode ~= "tuner" then t.invalid("mode", "Expected editor or tuner") end
+end
+
+function Session:dirty(): boolean
+  return (self.map ~= nil and self.map.dirty) or (self.sheet ~= nil and self.sheet.dirty)
+end
+
+function Session:revision(target: string): integer
+  if target == "map" and self.map ~= nil then return self.map.revision end
+  if target == "sheet" and self.sheet ~= nil then return self.sheet.revision end
+  if target == "sandbox" and self.live ~= nil then return self.live.sandbox.revision end
+  return 0
+end
+
+local function Session:document(): maps.Document
+  if self.map == nil then raise t.Issue("error", "no_map", "map", "Open or create a map first") end
+  return self.map
+end
+
+local function Session:tuning(): tuner.Document
+  if self.sheet == nil then raise t.Issue("error", "no_sheet", "sheet", "Open a spritesheet first") end
+  return self.sheet
+end
+
+local function Session:discard(which: string, args: Obj)
+  const map_dirty = self.map ~= nil and self.map.dirty and (which == "all" or which == "map")
+  const sheet_dirty = self.sheet ~= nil and self.sheet.dirty and (which == "all" or which == "sheet")
+  if (map_dirty or sheet_dirty) and not t.flag(args["discardDirty"], "discardDirty", false) then
+    raise t.Issue("error", "unsaved", which, "Save current changes or confirm discard")
+  end
+end
+
+local function ops_of(v: value): {Obj}
+  const values = t.array(v, "ops")
+  if #values < 1 or #values > 4096 then t.invalid("ops", "Expected 1..4096 operations") end
+  const ops: {Obj} = {}
+  for i = 1, #values do ops[i] = t.object(values[i], "ops[" .. (i - 1) .. "]") end
+  return ops
+end
+
+local function single(op: t.Op): t.File
+  if #op.files ~= 1 then t.invalid("files", "Supply a single input file") end
+  return op.files[1]
+end
+
+local function Session:summary(): Obj
+  const names: {string} = {}
+  for key, _ in iter.pairs(self.library) do
+    local i = #names + 1
+    while i > 1 and names[i - 1] > key do names[i] = names[i - 1]; i = i - 1 end
+    names[i] = key
+  end
+  return { ["mode"] = self.mode, ["dirty"] = self:dirty(), ["map"] = self.name,
+    ["sheet"] = self.sheet ~= nil and self.sheet.file.name or "", ["library"] = names,
+    ["mapDirty"] = self.map ~= nil and self.map.dirty, ["sheetDirty"] = self.sheet ~= nil and self.sheet.dirty,
+    ["mapRevision"] = self:revision("map"), ["sheetRevision"] = self:revision("sheet"),
+    ["sandboxRevision"] = self:revision("sandbox") }
+end
+
+local function snapshot(box: t.Sandbox): history.State
+  const state: Obj = { ["tokens"] = box.tokens, ["doors"] = box.doors, ["features"] = box.features }
+  return history.State(state, {}, box.revision, #t.encode(state))
+end
+
+local function initial(doc: maps.Document): t.View
+  const m = doc:projection()
+  if m.version < 2 then return t.View() end
+  const settings = edits.field(edits.field(doc.source, "studio"), "preview")
+  return views.map_view(t.View(), { ["darkness"] = settings["darkness"], ["globalLight"] = settings["globalLight"],
+    ["sky"] = settings["sky"] }, m, #edits.list(doc.source, "layers"))
+end
+
+--- A new live binding invalidates GPU objects only on model or texture identity changes.
+local function Session:activate(doc: maps.Document, box: t.Sandbox, v: t.View, stage: sim.Stage,
+                                reuse: boolean, remember: boolean)
+  const previous? = self.live
+  local scene = doc:projection()
+  if previous ~= nil and reuse and previous.view.hidden_layers == v.hidden_layers then scene = previous.live_model
+  else scene = views.derived(doc.source, scene, v.hidden_layers) end
+  const live = t.Live(scene, doc.layout, doc.pawns, doc.ring, box, v, previous)
+  if previous ~= nil then
+    live.generation = previous.generation
+    if reuse and previous.view.viewer == v.viewer then live.live_explored = previous.live_explored end
+    if reuse and previous.sandbox.sheets == box.sheets then
+      live.textures = previous.textures
+      for id, index in iter.pairs(self.stage.textures) do stage.textures[id] = index end
+    end
+  end
+  if remember and live.live_explored == nil then live.live_explored = explored.Explored(scene) end
+  if not remember then live.live_explored = nil end
+  if not sim.viewer(box, v) then v.viewer, v.mode = "", "gm" end
+  self.animation = sim.refresh(live, stage, true)
+  self.map, self.name, self.live, self.stage = doc, scene.name, live, stage
+end
+
+function Session:refresh_live()
+  const live? = self.live
+  if live ~= nil then self.animation = sim.refresh(live, self.stage, true) end
+end
+
+local function Session:reproject(doc: maps.Document, ops: {Obj}?)
+  const old = self.live
+  const box = sim.copy(old.sandbox)
+  const v = old.view
+  if ops ~= nil then
+    for i = 1, #ops do
+      const op = ops[i]
+      if op["op"] == "rename" and op["id"] ~= nil then
+        const id, to = t.text(op["id"], "id"), t.text(op["to"], "to")
+        if op["collection"] == "surfaces" then
+          for j = 1, #box.tokens do
+            if box.tokens[j]["surface"] == id then
+              const tok = edits.copy(box.tokens[j])
+              tok["surface"], box.tokens[j] = to, tok
+            end
+          end
+          if v.plane == id then v.plane = to end
+        elseif op["collection"] == "doors" then box.doors[to], box.doors[id] = box.doors[id], nil
+        elseif op["collection"] == "features" then box.features[to], box.features[id] = box.features[id], nil end
+      end
+    end
+  end
+  if doc:projection():band_of(v.plane) < 1 then v.plane = "top" end
+  self:activate(doc, box, v, sim.Stage(self.limit), false, false)
+  self.journal = history.Journal()
+end
+
+local function Session:open_map(op: t.Op): t.Reply
+  const q = op.args
+  local doc: maps.Document? = nil
+  if op.name == "map_open" then
+    self:discard("map", q)
+    const file = single(op)
+    if q["repair"] ~= nil then doc = maps.draft(file.bytes):build(ops_of(q["repair"]), self.limit)
+    else doc = maps.open(file.bytes, self.limit) end
+  elseif op.name == "map_new" then
+    self:discard("map", q)
+    doc = maps.new_blank(q, self.limit)
+  else
+    const spec = edits.copy(q)
+    const target = t.text(q["target"], "target", "new")
+    if target == "append" then
+      const current = self:document()
+      spec["bake"] = op.name == "map_bake"
+      if spec["prefix"] == nil then spec["prefix"] = "sheets/studio-" .. current.revision end
+      current:append(tilesets.compile(op.files, spec))
+      self:reproject(current)
+      return t.success(current:inspect(), nil, current.issues)
+    end
+    if target ~= "new" then t.invalid("target", "Expected new or append") end
+    self:discard("map", q)
+    if op.name == "map_bake" then doc = maps.bake(op.files, spec, self.limit)
+    else doc = maps.from_tileset(op.files, spec, self.limit) end
+  end
+  const box = t.Sandbox()
+  box.sheets = self.library
+  self:activate(doc, box, initial(doc), sim.Stage(self.limit), false, false)
+  self.journal, self.mode = history.Journal(), "editor"
+  return t.success(doc:inspect(), nil, doc.issues)
+end
+
+local function Session:install_library(library: Library)
+  if self.live ~= nil then
+    const box = sim.copy(self.live.sandbox)
+    box.sheets = library
+    self:activate(self:document(), box, self.live.view, sim.Stage(self.limit), true, self.live.live_explored ~= nil)
+  end
+  self.library = library
+end
+
+local function add_asset(lib: Library, id: string, file: t.File, replace: boolean)
+  if id == "" or #id > 128 or str.find(id, "/") ~= nil or str.find(id, "\\") ~= nil then
+    t.invalid("names", "Use a short logical sheet id")
+  end
+  if lib[id] ~= nil and not replace then t.invalid("names", "Duplicate sheet id: " .. id) end
+  lib[id] = file
+end
+
+local function clone_library(lib: Library): Library
+  const result: Library = {}
+  for key, file in iter.pairs(lib) do result[key] = file end
+  return result
+end
+
+local function budget(lib: Library)
+  local n, bytes = 0, 0
+  for _, file in iter.pairs(lib) do
+    n = n + 1
+    t.check_size(n, bytes, #file.bytes)
+    bytes = bytes + #file.bytes
+  end
+end
+
+local function Session:import_tokens(op: t.Op): t.Reply
+  const files, q = op.files, op.args
+  if #files == 0 then t.invalid("files", "No token files") end
+  const names = edits.list(q, "names")
+  if q["names"] ~= nil and #names ~= #files then t.invalid("names", "Expected an id per file") end
+  const replace = t.flag(q["replace"], "replace", false)
+  const lib, results = clone_library(self.library), {} as {Obj}
+  const added: {string: boolean} = {}
+  local tile = 128.0
+  if self.live ~= nil then tile = self.live.live_model.half_w * 2.0 end
+  for i = 1, #files do
+    const file = files[i]
+    local id = file.name
+    if str.lower(str.sub(id, -4)) == ".png" then id = str.sub(id, 1, -5) end
+    if #names > 0 then id = t.text(names[i], "names") end
+    if added[id] then t.invalid("names", "Two input files have the same sheet id: " .. id) end
+    added[id] = true
+    add_asset(lib, id, file, replace)
+    const doc = tuner.open(file)
+    if doc.raw then t.invalid("files", "Confirm the raw sprite grid in Tuner first: " .. file.name) end
+    const pack = doc:pack(tile, self.limit)
+    results[i] = { ["id"] = id, ["cols"] = pack.sheet.columns, ["rows"] = pack.sheet.lines,
+      ["atlasWidth"] = pack.layout.width, ["atlasHeight"] = pack.layout.height,
+      ["effectiveScale"] = pack.sheet.effective_scale, ["clamped"] = pack.sheet.clamped }
+  end
+  budget(lib)
+  self:install_library(lib)
+  return t.success({ ["sheets"] = results, ["revision"] = self:revision("sandbox") })
+end
+
+local function Session:token_edit(q: Obj): t.Reply
+  const doc = self:document()
+  const old = self.live
+  const box, stage = sim.copy(old.sandbox), sim.Stage(self.limit)
+  for id, slot in iter.pairs(self.stage.textures) do stage.textures[id] = slot end
+  sim.edit(old, stage, box, ops_of(q["ops"]))
+  self.journal:push(snapshot(old.sandbox), snapshot(box))
+  self:activate(doc, box, old.view, stage, true, old.live_explored ~= nil)
+  return t.success(sim.report(self.live, stage))
+end
+
+local function Session:history(q: Obj): t.Reply
+  const target, op = t.text(q["target"], "target"), t.text(q["op"], "op")
+  const count = t.whole(q["count"], "count", 1)
+  if count < 1 or count > 100 or (op ~= "undo" and op ~= "redo") then t.invalid("history", "Use undo or redo with count 1..100") end
+  if target == "sheet" then
+    const doc = self:tuning()
+    if op == "undo" then doc:undo(count) else doc:redo(count) end
+    return self:sheet_changed()
+  elseif target == "map" then
+    const doc = self:document()
+    if op == "undo" then doc:undo(count) else doc:redo(count) end
+    self:reproject(doc)
+    return t.success(doc:inspect(), nil, doc.issues)
+  elseif target == "sandbox" then
+    const doc = self:document()
+    const offset = op == "undo" and -count or count
+    const state = self.journal:target(offset)
+    const box = t.Sandbox()
+    box.sheets, box.revision = self.library, self.live.sandbox.revision + 1
+    box.tokens, box.doors, box.features = state.source["tokens"], state.source["doors"], state.source["features"]
+    self:activate(doc, box, self.live.view, sim.Stage(self.limit), true, false)
+    self.journal:move(offset)
+    return t.success(sim.report(self.live, self.stage))
+  end
+  return t.failure("invalid_argument", "target", "Unknown history target")
+end
+
+local function initial_ops(doc: maps.Document, box: t.Sandbox): {Obj}
+  const m, ops = doc:projection(), {} as {Obj}
+  for i = 1, #m.features do
+    const f = m.features[i]
+    const active? = box.features[f.id]
+    if active ~= nil and active ~= f.initial then
+      ops[#ops + 1] = { ["op"] = "update", ["collection"] = "features", ["id"] = f.id, ["set"] = { ["active"] = active } as Obj }
+    end
+  end
+  for i = 1, #m.doors do
+    const d = m.doors[i]
+    const state? = box.doors[d.id]
+    if state ~= nil and state ~= d.initial then
+      ops[#ops + 1] = { ["op"] = "update", ["collection"] = "doors", ["id"] = d.id, ["set"] = { ["state"] = state } as Obj }
+    end
+  end
+  return ops
+end
+
+local function Session:next_view(doc: maps.Document, q: Obj): t.View
+  const v = views.map_view(self.live.view, edits.field(q, "view"), doc:projection(), #edits.list(doc.source, "layers"))
+  if (v.mode == "sight" or v.viewer ~= "") and not sim.viewer(self.live.sandbox, v) then
+    t.invalid("view.viewer", "Choose a test token as viewer")
+  end
+  v.time = v.time + views.bounded(t.number(q["advanceSeconds"], "advanceSeconds", 0.0), 0.0, 86400.0, "advanceSeconds")
+  return v
+end
+
+local function Session:map_preview(q: Obj): t.Reply
+  const doc, old = self:document(), self.live
+  const v = self:next_view(doc, q)
+  const reset = t.flag(q["reset"], "reset", false)
+  const apply = t.flag(q["applyInitial"], "applyInitial", false)
+  const remember = t.flag(q["explore"], "explore", not reset and old.live_explored ~= nil)
+  const toggled = reset or q["switch"] ~= nil or q["doors"] ~= nil or q["features"] ~= nil
+  if toggled or apply then
+    const box = sim.copy(old.sandbox)
+    if reset then box.doors, box.features = {}, {} end
+    sim.override(old, box, q)
+    local rebuild = false
+    if apply then
+      const ops = initial_ops(doc, box)
+      if #ops > 0 then doc:apply(ops); rebuild = true end
+      box.doors, box.features = {}, {}
+      self.journal = history.Journal()
+    else self.journal:push(snapshot(old.sandbox), snapshot(box)) end
+    self:activate(doc, box, v, sim.Stage(self.limit), not rebuild, remember)
+  elseif v.hidden_layers ~= old.view.hidden_layers then
+    self:activate(doc, old.sandbox, v, sim.Stage(self.limit), false, remember)
+  else
+    if not remember or v.viewer ~= old.view.viewer then old.live_explored = nil end
+    if remember and old.live_explored == nil then old.live_explored = explored.Explored(old.live_model) end
+    old.view = v
+    self:refresh_live()
+  end
+  return t.success(sim.report(self.live, self.stage))
+end
+
+local function Session:map_command(op: t.Op): t.Reply
+  const name, q = op.name, op.args
+  if name == "map_new" or name == "map_open" or name == "map_tileset" or name == "map_bake" then return self:open_map(op) end
+  if name == "token_import" then return self:import_tokens(op) end
+  if name == "token_edit" then return self:token_edit(q) end
+  if name == "map_preview" then return self:map_preview(q) end
+  const doc = self:document()
+  if name == "map_inspect" then
+    if q["section"] == "preview" then return t.success(sim.report(self.live, self.stage)) end
+    if q["section"] == "tokens" then
+      const all = self.live.sandbox.tokens
+      const offset, limit = t.whole(q["offset"], "offset", 0), t.whole(q["limit"], "limit", 100)
+      if offset < 0 or limit < 1 or limit > 1000 then t.invalid("offset", "Invalid page") end
+      const result: {Obj} = {}
+      for i = 1, #all do
+        if q["id"] == nil or q["id"] == all[i]["id"] then
+          if i > offset and #result < limit then result[#result + 1] = all[i] end
+        end
+      end
+      return t.success({ ["total"] = #all, ["offset"] = offset, ["items"] = result })
+    end
+    return t.success(doc:inspect(q))
+  elseif name == "map_edit" then
+    const ops = ops_of(q["ops"])
+    doc:apply(ops)
+    self:reproject(doc, ops)
+    return t.success(doc:inspect(), nil, doc.issues)
+  elseif name == "map_pick" then return t.success(doc:pick(q, self.live.live_model))
+  elseif name == "map_validate" then return t.success(doc:inspect(), nil, doc:validate(q))
+  end
+  const data = doc:export(t.text(q["compatibility"], "compatibility", "current"))
+  self.pending = Pending("map", doc.revision, nil)
+  return t.success({ ["revision"] = doc.revision, ["bytes"] = #data }, { t.File("map.zip", data) }, doc:validate(q))
+end
+
+--- Mark saved only after a successful host write. A later command invalidates the pending ticket.
+function Session:mark_saved(target: string, revision: integer)
+  const p? = self.pending
+  if p == nil or p.target ~= target or p.revision ~= revision or revision ~= self:revision(target) then return end
+  self.pending = nil
+  if target == "map" then self:document():mark_saved(revision)
+  else
+    if p.library ~= nil then self:install_library(p.library) end
+    self:tuning():mark_saved(revision)
+  end
+end
+
+function Session:packed(): t.SheetPreview
+  return self:tuning():pack(self.sheet_view.tile_width, self.limit)
+end
+
+function Session:reference(): t.SheetPreview?
+  const meta? = self.baseline
+  if not self.sheet_view.compare or meta == nil or self.sheet == nil or self.sheet.raw then return nil end
+  const w = self.sheet_view.tile_width
+  if self.prior == nil or self.prior_width ~= w then
+    const im = self.sheet.image
+    const s = sheets.Sheet.from_meta(im.width, im.height, t.encode(meta))
+    self.prior = t.SheetPreview("reference", s, s:pack_image(im, w, self.limit))
+    self.prior_width = w
+  end
+  return self.prior
+end
+
+local function Session:sheet_changed(): t.Reply
+  const doc = self:tuning()
+  if doc.raw then self.baseline, self.prior = nil, nil
+  elseif self.baseline == nil then self.baseline = doc.meta end
+  const v = self.sheet_view
+  const s = sheets.Sheet.from_meta(doc.image.width, doc.image.height, t.encode(doc.meta))
+  if not s:has(v.animation) then v.animation = "idle" end
+  if v.frame >= s:count_of(v.animation) then v.frame = 0 end
+  local issues = doc.issues
+  if doc.raw then
+    -- A raw image is a successful onboarding, not a rejected open. The original
+    -- diagnostics continue to be hard errors on validation and export.
+    issues = {}
+    for i = 1, #doc.issues do
+      const item = doc.issues[i]
+      issues[i] = t.Issue("warning", item.code, item.path, item.message)
+    end
+  end
+  return t.success(doc:inspect({ ["tileWidth"] = v.tile_width, ["limit"] = self.limit }), nil, issues)
+end
+
+local function Session:sheet_command(op: t.Op): t.Reply
+  const q, name = op.args, op.name
+  if name == "sheet_open" then
+    self:discard("sheet", q)
+    local file: t.File? = nil
+    if q["id"] ~= nil then
+      if #op.files ~= 0 then t.invalid("id", "Choose a sheet file or library id, not both") end
+      file = self.library[t.text(q["id"], "id")]
+      if file == nil then t.invalid("id", "Sheet not in library") end
+    else file = single(op) end
+    const doc = tuner.open(file)
+    self.sheet, self.mode, self.sheet_view = doc, "tuner", t.SheetView()
+    self.baseline, self.prior, self.clock = nil, nil, views.Clock(0.0, 0.0)
+    return self:sheet_changed()
+  end
+  const doc = self:tuning()
+  if name == "sheet_inspect" then return t.success(doc:inspect(q)) end
+  if name == "sheet_detect" then return t.success({ ["candidates"] = doc:detect(q) }) end
+  if name == "sheet_edit" then doc:apply(q); return self:sheet_changed() end
+  if name == "sheet_validate" then return t.success({ ["revision"] = doc.revision }, nil, doc:validate(q)) end
+  if name == "sheet_preview" then
+    const v = views.sheet_view(self.sheet_view, edits.field(q, "view"))
+    const p = doc:pack(v.tile_width, self.limit)
+    projection.contact_frames(p.sheet, v)
+    const clock = views.Clock(0.0, 0.0)
+    const dt = views.bounded(t.number(q["advanceSeconds"], "advanceSeconds", 0.0), 0.0, 86400.0, "advanceSeconds")
+    if dt > 0.0 then clock:advance(v, p, dt) end
+    const layout = projection.sheet(p, v)
+    self.sheet_view, self.clock = v, clock
+    if not v.compare then self.prior = nil end
+    return t.success({ ["animation"] = v.animation, ["facing"] = v.facing, ["frame"] = v.frame,
+      ["frames"] = layout.frames, ["scale"] = layout.scale, ["ground"] = { layout.x, layout.y } as {float},
+      ["anchor"] = { p.sheet.anchor_x, p.sheet.anchor_y } as {float}, ["tileWidth"] = v.tile_width,
+      ["footprint"] = v.footprint, ["play"] = v.play })
+  end
+  const data = doc:export(q)
+  local lib: Library? = nil
+  if q["registerAs"] ~= nil then
+    const id = t.text(q["registerAs"], "registerAs")
+    lib = clone_library(self.library)
+    add_asset(lib, id, t.File(id .. ".png", data), true)
+    budget(lib)
+  end
+  self.pending = Pending("sheet", doc.revision, lib)
+  return t.success({ ["revision"] = doc.revision, ["bytes"] = #data }, { t.File(doc.file.name, data) }, doc:validate(q))
+end
+
+function Session:advance(dt: float): boolean
+  if self.busy or dt <= 0.0 then return false end
+  if self.mode == "tuner" then
+    const v = self.sheet_view
+    if self.sheet == nil or not (v.play or v.turntable) then return false end
+    self.clock:advance(v, self:packed(), dt)
+    return true
+  end
+  if self.live == nil or not self.animation then return false end
+  self.live.view.time = self.live.view.time + dt
+  self.animation = sim.refresh(self.live, self.stage, false)
+  return true
+end
+
+local function Session:restore_capture(old: t.Live, stage: sim.Stage)
+  for key, idx in iter.pairs(stage.textures) do self.stage.textures[key] = idx end
+  sim.restore_sources(old)
+end
+
+--- Temporary capture view. Reuse the CPU runtime but never write exploration or
+-- animation state back to the interactive session, including on a renderer error.
+function Session:with_map_capture(args: Obj, draw: function (t.Live): string): string
+  const doc = self:document()
+  const v, old = self:next_view(doc, args), self.live
+  local m = old.live_model
+  if v.hidden_layers ~= old.view.hidden_layers then m = views.derived(doc.source, doc:projection(), v.hidden_layers) end
+  const live = t.Live(m, doc.layout, doc.pawns, doc.ring, old.sandbox, v, old)
+  const stage = sim.Stage(self.limit)
+  -- The renderer indexes registered textures by slot. A capture may bring a
+  -- previously unseen token into view; keep that cache and its lookup in sync.
+  live.textures = old.textures
+  for key, idx in iter.pairs(self.stage.textures) do stage.textures[key] = idx end
+  for key, leg in iter.pairs(self.stage.motions) do stage.motions[key] = leg end
+  if v.viewer == old.view.viewer then live.live_explored = old.live_explored end
+  defer self:restore_capture(old, stage)
+  sim.refresh(live, stage, true, true)
+  if args["region"] ~= nil then
+    const r = t.array(args["region"], "region")
+    if #r ~= 4 then t.invalid("region", "Expected [x,y,width,height]") end
+    const cam = projection.region(live, t.whole(r[1], "x"), t.whole(r[2], "y"), t.whole(r[3], "width"), t.whole(r[4], "height"))
+    projection.set_camera(live, cam.x, cam.y, cam.zoom)
+  end
+  return draw(live)
+end
+
+function Session:with_sheet_capture(args: Obj, draw: function (t.SheetPreview, t.SheetView): string): string
+  const old, before?, width = self.sheet_view, self.prior, self.prior_width
+  defer self.sheet_view = old
+  defer self.prior = before
+  defer self.prior_width = width
+  self.sheet_view = views.sheet_view(old, edits.field(args, "view"))
+  const packed = self:packed()
+  projection.contact_frames(packed.sheet, self.sheet_view)
+  return draw(packed, self.sheet_view)
+end
+
+local function Session:control(q: Obj): t.Reply
+  const mode, reset = t.text(q["mode"], "mode", self.mode), t.text(q["reset"], "reset", "")
+  check_mode(mode)
+  self:discard(reset, q)
+  if reset == "all" or reset == "map" then
+    self.map, self.live, self.name, self.journal = nil, nil, "", history.Journal()
+    self.stage, self.animation = sim.Stage(self.limit), false
+  elseif reset == "sandbox" then
+    const doc = self:document()
+    const box = t.Sandbox()
+    box.sheets = self.library
+    self:activate(doc, box, initial(doc), sim.Stage(self.limit), false, false)
+    self.journal = history.Journal()
+  elseif reset ~= "" and reset ~= "sheet" then t.invalid("reset", "Unknown reset target") end
+  if reset == "all" or reset == "sheet" then
+    self.sheet, self.prior, self.baseline = nil, nil, nil
+    self.sheet_view = t.SheetView()
+  end
+  if reset == "all" then self.library = {} end
+  self.mode = mode
+  return t.success(self:summary())
+end
+
+function Session:register(name: string, handler: t.Handler)
+  if self.sealed or self.busy then raise "studio.session: registration closed" end
+  if known[name] ~= true then raise "studio.session: unknown command " .. name end
+  if self.handlers[name] ~= nil then raise "studio.session: duplicate command " .. name end
+  self.handlers[name] = handler
+end
+
+function Session.new(mode: string?, limit: integer?): Session
+  const selected = mode or "editor"
+  check_mode(selected)
+  const s: Session = { name = "", mode = selected, map = nil, sheet = nil, live = nil, stage = sim.Stage(limit or 8192),
+    sheet_view = t.SheetView(), clock = views.Clock(0.0, 0.0), prior = nil, baseline = nil, prior_width = 0,
+    animation = false, library = {}, journal = history.Journal(), limit = limit or 8192, pending = nil,
+    handlers = {}, sealed = false, busy = false }
+  const map_handler = t.Handler(function(): integer return s:revision("map") end, function(op: t.Op): t.Reply return s:map_command(op) end)
+  const sheet_handler = t.Handler(function(): integer return s:revision("sheet") end, function(op: t.Op): t.Reply return s:sheet_command(op) end)
+  const token_handler = t.Handler(function(): integer return s:revision("sandbox") end, map_handler.perform)
+  for i = 1, #COMMANDS do
+    const name = COMMANDS[i]
+    if name == "session" then s:register(name, t.Handler(map_handler.revision, function(op: t.Op): t.Reply return s:control(op.args) end))
+    elseif name == "history" then s:register(name, t.Handler(map_handler.revision, function(op: t.Op): t.Reply return s:history(op.args) end))
+    elseif name == "token_edit" or name == "token_import" then s:register(name, token_handler)
+    elseif name ~= "map_capture" and name ~= "sheet_capture" then
+      s:register(name, str.sub(name, 1, 6) == "sheet_" and sheet_handler or map_handler)
+    end
+  end
+  return s
+end
+
+function Session:seal(capture: boolean)
+  for i = 1, #COMMANDS do
+    const name = COMMANDS[i]
+    if capture or (name ~= "sheet_capture" and name ~= "map_capture") then
+      if self.handlers[name] == nil then raise "studio.session: missing handler for " .. name end
+    end
+  end
+  self.sealed = true
+end
+
+function Session:perform(op: t.Op): t.Reply
+  if self.busy then return t.failure("busy", "", "Another Studio operation is in progress") end
+  self.pending = nil
+  if known[op.name] ~= true then return t.failure("unknown_command", "name", "Unknown Studio command") end
+  const handler? = self.handlers[op.name]
+  if handler == nil then return t.failure("unavailable", "name", "Command unavailable on this host") end
+  self.busy = true
+  defer self.busy = false
+  if op.args["ifRevision"] ~= nil then
+    const expected = t.whole(op.args["ifRevision"], "ifRevision")
+    if expected < 0 or expected ~= handler.revision() then
+      return t.failure("revision_conflict", "ifRevision", "Document changed; inspect the current revision")
+    end
+  end
+  local total = 0
+  for i = 1, #op.files do
+    const bytes = #op.files[i].bytes
+    t.check_size(i, total, bytes)
+    total = total + bytes
+  end
+  return handler.perform(op)
+catch
+  if error is t.Issue then
+    const issue: t.Issue = error
+    return t.Reply { data = {}, files = {}, issues = { issue } }
+  end
+  if error is string then return t.failure("invalid_input", "", error as string) end
+  raise
+end
+
+do
+  for i = 1, #COMMANDS do known[COMMANDS[i]] = true end
+end

@@ -1,0 +1,29 @@
+--- Native-only entry. The MCP branch never enters CUI or opens a desktop window.
+local session = import "studio.session"
+local nativeio = import "studio.nativeio"
+local tools = import "studio.tools"
+local ui = import "studio.ui"
+local str = import "string"
+
+local const USAGE = "Usage: isomap-editor [--editor] [map.zip [--token sheet.png]] | --tuner [sheet.png] | --mcp [--root DIRECTORY]"
+
+function main(args: {string}): integer
+  if args[1] == "--mcp" or args[1] == "mcp" then
+    local root = "."
+    if #args == 3 and args[2] == "--root" and args[3] ~= "" then root = args[3]
+    elseif #args ~= 1 then raise USAGE end
+    return tools.run(session.Session(), root)
+  end
+  local first, mode = 1, "editor"
+  if args[1] == "--editor" or args[1] == "--tuner" then
+    first, mode = 2, str.sub(args[1], 3)
+  end
+  if #args >= first and str.sub(args[first], 1, 1) == "-" then raise USAGE end
+  local companion: string? = nil
+  if #args > first then
+    if mode ~= "editor" or #args ~= first + 2 or args[first + 1] ~= "--token" or args[first + 2] == "" then raise USAGE end
+    companion = args[first + 2]
+  end
+  return ui.run(session.Session(mode), nativeio.port(args[first], companion),
+                { ["native"] = true, ["placeFirst"] = companion ~= nil })
+end

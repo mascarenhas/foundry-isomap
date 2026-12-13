@@ -182,8 +182,13 @@ record Light
   const r: float
   const g: float
   const b: float
-  --- Reach in cells.
+  --- Outer dim radius in cells. The color above already includes intensity.
   const radius: float
+  const intensity: float
+  const attenuation: float
+  const dir_x: float
+  const dir_y: float
+  const cone: float
   const phase: float
   const lift: float
   const band: integer
@@ -1119,6 +1124,21 @@ local function parse_doors(p: Parser, doc: {string: value}, pieces: {Piece}): {D
   return doors
 end
 
+-- Match token lights: the outer share fades, and the stored cone is a cosine
+-- (-2 disables angular clipping). A zero-intensity light stays off across gate changes.
+local function parse_optics(raw: value, radius: float, what: string): (float, float, float, float, float)
+  const spec = object(raw, what)
+  const bright = opt_finite(spec["bright"], 0.0, what .. ".bright")
+  if bright < 0.0 or bright > radius then fail(what .. ".bright must be between 0 and radius") end
+  const intensity = opt_finite(spec["intensity"], 1.0, what .. ".intensity")
+  if intensity < 0.0 or intensity > 16.0 then fail(what .. ".intensity must be between 0 and 16") end
+  const angle = opt_finite(spec["angle"], 360.0, what .. ".angle")
+  if angle <= 0.0 or angle > 360.0 then fail(what .. ".angle must be greater than 0 and at most 360") end
+  const direction = opt_finite(spec["direction"], 0.0, what .. ".direction") % 360.0 * math.pi / 180.0
+  const cone = angle < 360.0 and math.cos(angle * math.pi / 360.0) or -2.0
+  return intensity, 1.0 - bright / radius, -math.sin(direction), math.cos(direction), cone
+end
+
 local function parse_lights(p: Parser, doc: {string: value}): {Light}
   const lights: {Light} = {}
   const list_v = list(doc["lights"], "lights")
@@ -1153,10 +1173,16 @@ local function parse_lights(p: Parser, doc: {string: value}): {Light}
       if not (halo_radius > 0.0) then fail(what .. ".haloRadius must be more than 0") end
       gate, inv = p:parse_gate(l, what)
     end
+    local intensity, attenuation, dir_x, dir_y, cone = 1.0, 1.0, 1.0, 0.0, -2.0
+    if v2 and l["optics"] ~= nil then
+      intensity, attenuation, dir_x, dir_y, cone = parse_optics(l["optics"], radius, what .. ".optics")
+    end
     const phase = flicker and ((i - 1) * 1.7) or STEADY_PHASE
-    lights[i] = Light { x = lx, y = ly, height = height, r = cr, g = cg, b = cb, radius = radius, phase = phase,
+    lights[i] = Light { x = lx, y = ly, height = height, r = cr * intensity, g = cg * intensity, b = cb * intensity,
+                        radius = radius, intensity = intensity, attenuation = attenuation,
+                        dir_x = dir_x, dir_y = dir_y, cone = cone, phase = phase,
                         lift = lift, band = band, flicker = flicker, halo = halo, halo_radius = halo_radius,
-                        gate = gate, gate_invert = inv, active = true, dirty_revision = 1 }
+                        gate = gate, gate_invert = inv, active = intensity > 0.0, dirty_revision = 1 }
   end
   return lights
 end
@@ -2030,7 +2056,7 @@ function parse(source: string): Map
     end
     for i = 1, #lights do
       const l = lights[i]
-      l.active = gate_active(cf, l.gate, l.gate_invert)
+      l.active = l.intensity > 0.0 and gate_active(cf, l.gate, l.gate_invert)
     end
     for i = 1, #links do
       const lk = links[i]
@@ -2101,6 +2127,18 @@ end
 --- The iso-plane position (tile image pixels) of ground point (`x`, `y`).
 function Map:iso(x: float, y: float): (float, float)
   return (x - y) * self.half_w, (x + y) * self.half_h
+end
+
+--- Authored segments including transparent movement barriers. Unlike sight_segments(),
+-- these are not split, and do not include door leaves or an implicit map boundary.
+function Map:wall_count(): integer
+  return #self.walls
+end
+
+--- Endpoints, band (0 = all), effective state and blocker properties, in file order.
+function Map:wall_at(i: integer): (float, float, float, float, integer, boolean, boolean, integer)
+  const w = self.walls[i]
+  return w.ax, w.ay, w.bx, w.by, w.band, w.active, w.sight, w.move
 end
 
 --- The ground point under iso-plane position (`px`, `py`).
@@ -2406,7 +2444,7 @@ function Map:apply_state(door_overrides: {string: string}, feature_overrides: {s
     const next_lrev = self.light_revision + 1
     for i = 1, #self.lights do
       const l = self.lights[i]
-      const na = gate_active(feats, l.gate, l.gate_invert)
+      const na = l.intensity > 0.0 and gate_active(feats, l.gate, l.gate_invert)
       if na ~= l.active then
         l.active = na
         l.dirty_revision = next_lrev

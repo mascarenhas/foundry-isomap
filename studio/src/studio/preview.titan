@@ -1,0 +1,242 @@
+--- One preview per device epoch. All projection and guide drawing is independent
+-- of the window system: an offscreen capture uses the same passes as the editor.
+local gpu = import "gpu"
+local batch = import "gpu.batch"
+local gmath = import "gpu.math"
+local math = import "math"
+local atlas = import "isomap.atlas"
+local explored = import "isomap.explored"
+local lighting = import "isomap.lighting"
+local model = import "isomap.model"
+local renderer = import "isomap.renderer"
+local types = import "studio.types"
+local projection = import "studio.projection"
+local guides = import "studio.guides"
+
+local const DARK = gpu.rgba(0.06, 0.08, 0.11, 1.0)
+local const LIGHT = gpu.rgba(0.93, 0.95, 0.96, 1.0)
+local const BLACK = gpu.rgba(0.0, 0.0, 0.0, 1.0)
+local const WHITE = gpu.rgba(1.0, 1.0, 1.0, 1.0)
+
+record Scene
+  local const dev: gpu.Device
+  local const colors: gpu.Pipeline
+  local const sprites: gpu.Pipeline
+  local const sampler: gpu.Sampler
+  local const batch: batch.Batch
+  local const fit: projection.Fitter
+  local map: model.Map?
+  local layout: atlas.Layout?
+  local memory: explored.Explored?
+  local light: lighting.Lighting?
+  local const sheets: {types.SheetPreview}
+  local picture: renderer.Renderer?
+  local sheet_image: atlas.Textures?
+  local sheet_layout: atlas.Layout?
+  local before: types.SheetPreview?
+  local before_image: atlas.Textures?
+  local closed: boolean
+end
+
+function Scene.new(dev: gpu.Device): Scene
+  local ready = false
+  const colors = batch.pipeline(dev, gpu.BLEND_ALPHA, false)
+  defer if not ready then colors:close() end
+  const sprites = batch.pipeline(dev, gpu.BLEND_PREMULTIPLIED, true)
+  defer if not ready then sprites:close() end
+  const sampler = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  defer if not ready then sampler:close() end
+  const scene: Scene = { dev = dev, colors = colors, sprites = sprites, sampler = sampler, batch = batch.new(),
+                         fit = projection.Fitter(), map = nil, layout = nil, memory = nil, light = nil,
+                         sheets = {}, picture = nil,
+                         sheet_image = nil, sheet_layout = nil, before = nil, before_image = nil, closed = false }
+  ready = true
+  return scene
+end
+
+function Scene:device(): gpu.Device
+  return self.dev
+end
+
+--- Set or clear a before/after comparison. Keep at most the current and
+-- original sheet atlases; when neither changed no upload is needed.
+function Scene:reference(initial: types.SheetPreview?)
+  if self.before == initial then return end
+  const old? = self.before_image
+  if old ~= nil then old:close() end
+  self.before_image, self.before = nil, initial
+end
+
+function Scene:close()
+  if self.closed then return end
+  self.closed = true
+  self:reference(nil)
+  const sc?, tex? = self.picture, self.sheet_image
+  if sc ~= nil then sc:close() end
+  if tex ~= nil then tex:close() end
+  self.batch:close()
+  self.sampler:close()
+  self.sprites:close()
+  self.colors:close()
+  self.picture, self.sheet_image, self.map, self.layout, self.sheet_layout = nil, nil, nil, nil, nil
+  self.memory, self.light = nil, nil
+  for i = #self.sheets, 1, -1 do self.sheets[i] = nil end
+end
+
+--- Whether a higher band covers a projected point, in iso px, in the last map view.
+function Scene:deck_covers(px: float, py: float, band: integer, plane: integer): boolean
+  const sc? = self.picture
+  return sc ~= nil and sc:deck_covers(px, py, band, plane)
+end
+
+local function Scene:check(target: gpu.Target)
+  if self.closed then raise "studio.preview: closed scene" end
+  if not self.dev:is_live() then raise gpu.Error("gpu.lost", "The preview device is no longer live") end
+  if not target:is_usable() then raise "studio.preview: unusable target" end
+end
+
+local function Scene:compatible(live: types.Live): boolean
+  -- Fan and explored-texture revisions are meaningful only within their owner.
+  if self.memory ~= live.live_explored or self.light ~= live.live_lighting then return false end
+  if self.map ~= live.live_model or self.layout ~= live.layout or #self.sheets > #live.textures then return false end
+  for i = 1, #self.sheets do
+    const old, new_sheet = self.sheets[i], live.textures[i]
+    if old.layout ~= new_sheet.layout or old.key ~= new_sheet.key then return false end
+  end
+  return true
+end
+
+-- Renderer:sheet appends its textures. Matching indices are part of Figure's
+-- contract, so replacement, removal or reorder retires the old renderer.
+local function Scene:map_renderer(live: types.Live): renderer.Renderer
+  local sc? = self.picture
+  if sc == nil or not self:compatible(live) then
+    if sc ~= nil then sc:close() end
+    self.picture = nil
+    for i = #self.sheets, 1, -1 do self.sheets[i] = nil end
+    sc = renderer.Renderer(self.dev, live.live_model, live.layout, live.ring)
+    self.picture, self.map, self.layout = sc, live.live_model, live.layout
+    self.memory, self.light = live.live_explored, live.live_lighting
+  end
+  const picture: renderer.Renderer = sc
+  for i = #self.sheets + 1, #live.textures do
+    const sheet = live.textures[i]
+    if picture:sheet(sheet.key, sheet.layout) ~= i then types.invalid("textures", "Duplicate sheet key") end
+    self.sheets[i] = sheet
+  end
+  return picture
+end
+
+-- Same linear ambient levels as Foundry, with an optional Studio sky tint.
+local function ambient(v: types.View): (float, float, float)
+  if v.global_light then return 1.0, 1.0, 1.0 end
+  if v.mode == "sight" then return 0.0, 0.0, 0.0 end
+  const d = v.darkness
+  return (1.0 - 0.9 * d) ^ 2.2 * v.sky[1], (1.0 - 0.885 * d) ^ 2.2 * v.sky[2],
+         (1.0 - 0.84 * d) ^ 2.2 * v.sky[3]
+end
+
+--- Uses the exact CPU model, visibility and figures committed by the session.
+-- Settle cutaway in this frame: a paused inspection and a first capture agree.
+function Scene:render(target: gpu.Target, live: types.Live)
+  self:check(target)
+  if not target.depth then raise "studio.preview: map render requires a depth/stencil target" end
+  const sc = self:map_renderer(live)
+  const v = live.view
+  const cam = projection.camera(live, self.fit)
+  const ar, ag, ab = ambient(v)
+  const f = renderer.Frame {
+    cam_x = cam.x, cam_y = cam.y, zoom = cam.zoom, width = cam.width, height = cam.height,
+    mode = v.mode == "sight" and renderer.MODE_SIGHT or renderer.MODE_FULL,
+    ambient_r = ar, ambient_g = ag, ambient_b = ab, ghost = 0.0,
+    cutaway = v.cutaway, flicker = v.flicker, perf = false, hover_band = 0, hover_x = 0.0,
+    hover_y = 0.0, hover_w = 0.0, hover_h = 0.0, hover_lift = 0.0, time = v.time,
+    dt = 1.0, plane = cam.plane }
+  sc:render(target, f, live.figures, live.live_lighting, live.live_explored)
+  const b = self.batch
+  b:clear()
+  guides.map(b, cam, live, sc)
+  if b:index_count() == 0 then return end
+  b:upload(self.dev, gmath.ortho(0.0, cam.width, cam.height, 0.0, -1.0, 1.0))
+  self.dev:pass(target, function (pass: gpu.Pass)
+    pass:set_pipeline(self.colors)
+    b:draw(pass)
+  end)
+end
+
+local function Scene:texture(layout: atlas.Layout): atlas.Textures
+  const old? = self.sheet_image
+  if old ~= nil and self.sheet_layout == layout then return old end
+  const tex = atlas.Textures(self.dev, layout)
+  if old ~= nil then old:close() end
+  self.sheet_image, self.sheet_layout = tex, layout
+  return tex
+end
+
+--- The atlas is premultiplied. Draw the floor, sprite row, then anchor handles
+-- in a single pass using a different blend state for the straight-RGBA guides.
+-- dx/dy are transient art drag displacements in original source pixels; leave
+-- the contact floor, foot point and before image stationary until the edit commits.
+function Scene:render_sheet(target: gpu.Target, packed: types.SheetPreview, view: types.SheetView,
+                            dx: float?, dy: float?)
+  self:check(target)
+  const pos = projection.sheet(packed, view)
+  const tex = self:texture(packed.layout)
+  const b = self.batch
+  b:clear()
+  const before? = self.before
+  local previous: {integer}? = nil
+  if view.compare and before ~= nil then
+    previous = projection.reference_frames(before.sheet, packed.sheet, view, #pos.frames)
+  end
+  guides.floor(b, pos, view, previous ~= nil)
+  const floor_end = b:index_count()
+  local ghost: gpu.Texture? = nil
+  const density = math.min(target.width / view.width, target.height / view.height)
+  if previous ~= nil and before ~= nil then
+    const scale = before.sheet:draw_scale(view.tile_width * 0.5) * pos.tile / view.tile_width
+    const level = atlas.level_for(scale * density)
+    if before.layout == packed.layout then
+      ghost = tex:at(level)
+    else
+      if self.before_image == nil then self.before_image = atlas.Textures(self.dev, before.layout) end
+      ghost = self.before_image:at(level)
+    end
+    for i = 1, #previous do
+      const sp = before.layout.sprites[previous[i]]
+      b:quad(pos.x + (i - 1) * pos.pitch + sp.ox * scale, pos.y + sp.oy * scale,
+             sp.w * scale, sp.h * scale, sp.u0, sp.v0, sp.u1, sp.v1, 0.2, 0.52, 0.58, 0.58)
+    end
+  end
+  const first = b:index_count()
+  const x, y = pos.x + (dx or 0.0) * pos.source_x, pos.y + (dy or 0.0) * pos.source_y
+  for i = 1, #pos.frames do
+    const sp = packed.layout.sprites[pos.frames[i]]
+    b:quad(x + (i - 1) * pos.pitch + sp.ox * pos.scale, y + sp.oy * pos.scale,
+           sp.w * pos.scale, sp.h * pos.scale, sp.u0, sp.v0, sp.u1, sp.v1)
+  end
+  const after = b:index_count()
+  guides.feet(b, pos, view)
+  const count = b:index_count() - after
+  b:upload(self.dev, gmath.ortho(0.0, view.width, view.height, 0.0, -1.0, 1.0))
+  const mip = atlas.level_for(pos.scale * density)
+  local bg = DARK
+  if view.background == "light" then bg = LIGHT
+  elseif view.background == "black" then bg = BLACK
+  elseif view.background == "white" then bg = WHITE end
+  self.dev:pass(target, function (pass: gpu.Pass)
+    pass:set_pipeline(self.colors)
+    b:draw(pass, 0, floor_end)
+    pass:set_pipeline(self.sprites)
+    if ghost ~= nil then
+      pass:set_texture(0, ghost, self.sampler)
+      b:draw(pass, floor_end, first - floor_end)
+    end
+    pass:set_texture(0, tex:at(mip), self.sampler)
+    b:draw(pass, first, after - first)
+    if count > 0 then
+      pass:set_pipeline(self.colors)
+      b:draw(pass, after, count)
+    end
+  end, bg)
+end

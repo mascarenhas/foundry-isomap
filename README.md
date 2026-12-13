@@ -10,12 +10,27 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.3.4).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.4.0).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
 
 ![The sample Arcane Library map rendered isometrically as the Gamemaster sees it](shots/01-gm-full-map.png)
+
+## Build maps and align token art
+
+[Isometric Studio](https://foundry-isomap.mascarenhas.site/) runs separately from Foundry.
+Open the [Map Editor](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi)
+to edit a ZIP, import a tileset, bake loose tiles or test a character's sight around a door.
+Use the [Spritesheet Tuner](https://foundry-isomap.mascarenhas.site/tuner/?sample=kenney)
+to align a character's feet, inspect facing rows and adjust animation timing without
+re-encoding the pixels. The browser runs the tools locally; it does not upload your files.
+
+The Linux executable includes both workspaces and a display-free MCP server. See the
+[Studio guide](doc/studio.md), [tileset format](doc/tileset-format.md) and
+[MCP tool reference](doc/mcp.md). Module **0.4.0** adds v2 light `optics` and explicit
+spritesheet `frameGrid` spacing. For an older game, validate against **0.3.4** before
+exporting: that version ignores optics and cannot read spaced frames correctly.
 
 ## Highlights
 
@@ -567,9 +582,9 @@ plans routes, and renders the Scene.
 
 ## Building
 
-Use **Titan 0.6.6+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
+Use **Titan 0.6.7+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
 Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
-**`titan-cui-browser` 0.3.2+** and **`titan-gpu-browser` 0.1.1+**:
+**`titan-cui-browser` 0.3.3+** and **`titan-gpu-browser` 0.2.0+**:
 
 ```sh
 luarocks install titan-cui-browser
@@ -605,6 +620,25 @@ with their parent directory. The native Titan tools `tools/make_sample_map.titan
 samples, testing, and packaging require no Python. The optional Python scripts in
 `.agent/skills/` are for authors creating maps and spritesheets independently of the build.
 
+### Standalone Studio and the static site
+
+Install the matching native **`titan-cui` 0.3.3+** and **`titan-gpu` 0.2.0+** providers for
+desktop and MCP builds. Linux offscreen rendering uses Mesa's `libEGL.so.1` and OpenGL ES 3;
+it works without a display. Install Node dependencies with `npm ci` to generate the site.
+
+```sh
+make studio-native       # build/studio/native/isomap-editor
+make studio-install      # binary and notices under the Titan prefix; override with PREFIX=...
+make studio-gen-check    # verify Studio's separate web file bindings
+make studio-browser      # shared Wasm image for both workspaces
+make site                # static HTML, docs, examples and apps in build/site/
+make clean-studio        # remove Studio and generated site outputs
+```
+
+Serve `build/site/` over HTTP with its `_headers` rules, not as local `file:` URLs.
+`make site-dry` uses the Cloudflare `cf` CLI for an assets-only dry run. It does not publish.
+Studio and the site are never part of the Foundry module ZIP.
+
 ### Reusable Titan packages
 
 The Makefile uses the source trees directly. Each package also has a LuaRocks source rockspec
@@ -622,14 +656,21 @@ and independent native and browser-target tests.
 npm install
 export TITAN_CHROME=/path/to/chrome
 make test                   # build, native package and application tests, then the Foundry suite
-make test-packages          # 21 native tests across the three packages
-make test-packages-browser  # the same 21 tests compiled to Wasm and run in Node.js
+make test-packages          # 22 native tests across the three packages
+make test-packages-browser  # the same 22 tests compiled to Wasm and run in Node.js
 make test-unit              # Native Titan application tests and Node host-policy tests
 make test-scifi             # build and run just the Sci-Fi Dungeon case
+make studio-lint test-studio-unit test-studio-unit-browser
+make test-studio-mcp test-studio-desktop  # real Linux binary, headless EGL and Xvfb
+make test-studio-browser test-site        # real browser UI, downloads, links and privacy
+make test-studio-interop                  # MCP → browser → MCP → Foundry artifact checks
 ```
 
-The Foundry runner has **75 cases**, including multi-client tests for movement rollback,
+The Foundry runner has **76 cases**, including multi-client tests for movement rollback,
 conditions, shared pointers and paths, map switches, Combat Tracker actions and facing.
+Case 69 checks beam lighting and spaced animation frames using independent fixtures, so
+`make test` needs no Studio installation. The interop target repeats that case on exports
+from both Studio hosts. Native desktop checks also require `xvfb-run` and `xdotool`.
 `reset()` deletes scratch Combats, restores token and user permissions and clears
 temporary controls. Cache case 45 also runs seven native cache tests. After building,
 pass one or more name substrings, for example `node tests/run.mjs "61." "62."`.

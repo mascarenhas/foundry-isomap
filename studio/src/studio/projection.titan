@@ -1,0 +1,244 @@
+--- Shared editor, capture and pointer transforms. All screen coordinates are local
+-- logical points. A high-DPI target changes sampling, never the projection.
+local math = import "math"
+local model = import "isomap.model"
+local sheets = import "isomap.sheet"
+local types = import "studio.types"
+
+record Camera
+  const x: float
+  const y: float
+  const zoom: float
+  const width: float
+  const height: float
+  const plane: integer
+end
+
+function Camera:project(map: model.Map, gx: float, gy: float, lift: float): (float, float)
+  const px, py = map:iso(gx, gy)
+  return self.width * 0.5 + (px - self.x) * self.zoom, self.height * 0.5 + (py - lift - self.y) * self.zoom
+end
+
+function Camera:iso(x: float, y: float): (float, float)
+  return self.x + (x - self.width * 0.5) / self.zoom, self.y + (y - self.height * 0.5) / self.zoom
+end
+
+--- A missing floor still returns ground coordinates for painting the first tile.
+function Camera:pick(map: model.Map, x: float, y: float): (float, float, integer, float, boolean)
+  const px, py = self:iso(x, y)
+  if map.version >= 2 then return map:pick_surface(px, py, self.plane) end
+  const gx, gy = map:pick_ground(px, py)
+  const cx, cy = model.cell_of(gx, gy)
+  return gx, gy, 1, map:floor_lift(cx, cy), map:is_floor(cx, cy)
+end
+
+function plane(map: model.Map, name: string): integer
+  if name == "top" then return 0 end
+  const index = map:band_of(name)
+  if index < 0 then types.invalid("view.plane", "Unknown surface: " .. name) end
+  return index
+end
+
+--- Highest active support at or below the requested display plane.
+function surface(map: model.Map, x: integer, y: integer, cap: integer): model.Surface?
+  if cap == 0 then return map:surface_at(x, y, 0) end
+  for i = cap, 1, -1 do
+    const s? = map:surface_at(x, y, i)
+    if s ~= nil then return s end
+  end
+  return nil
+end
+
+-- Remember the exact iso-plane anchor for local slides. Re-resolving the height
+-- on every pointer event would make the camera jump when crossing a deck edge.
+function set_camera(live: types.Live, cx: float, cy: float, zoom: float)
+  if not (zoom > 0.0 and zoom - zoom == 0.0) then types.invalid("view.zoom", "Expected positive zoom") end
+  const gx, gy = live.live_model:ground(cx, cy)
+  live.view.center = { gx, gy, 0.0 }
+  live.view.fit, live.view.zoom = false, zoom
+end
+
+local record Bounds
+  x0: float
+  y0: float
+  x1: float
+  y1: float
+end
+
+local function Bounds:extend(x: float, y: float, w: float, h: float)
+  self.x0, self.y0 = math.min(self.x0, x), math.min(self.y0, y)
+  self.x1, self.y1 = math.max(self.x1, x + w), math.max(self.y1, y + h)
+end
+
+local function Bounds:tile(live: types.Live, tile: integer, x: integer, y: integer, dx: float, dy: float,
+                           lift: float, flip: boolean)
+  const m = live.live_model
+  const t = m.tiles[tile]
+  const s = live.layout.sprites[t.slot]
+  const px, py = m:iso(x + dx, y + dy)
+  const ax = flip and (s.w - t.anchor_x) or t.anchor_x
+  self:extend(px - ax, py - lift - t.anchor_y, s.w, s.h)
+end
+
+-- Fit is based on the authored grid (including empty cells), plus art overhang.
+-- Keep the static part separate so playback does not rescan a large map every frame.
+local function bounds(live: types.Live, cap: integer, x: integer, y: integer, w: integer, h: integer): Bounds
+  const m = live.live_model
+  const right, bottom = x + w, y + h
+  const box = Bounds((x - bottom) * m.half_w, (x + y - 1) * m.half_h,
+                     (right - y) * m.half_w, (right + bottom - 1) * m.half_h)
+  for i = 1, #m.flats do
+    const a = m.flats[i]
+    if a.active and (cap == 0 or a.band <= cap) and a.x >= x and a.x < right and a.y >= y and a.y < bottom then
+      box:tile(live, a.tile, a.x, a.y, a.dx, a.dy, a.lift, a.flip_x)
+      if a.floor then
+        const gx, gy = m:iso(a.x * 1.0, a.y * 1.0)
+        box:extend(gx - m.half_w, gy - a.lift - m.half_h, 2.0 * m.half_w, 2.0 * m.half_h)
+      end
+    end
+  end
+  for i = 1, #m.pieces do
+    const a = m.pieces[i]
+    if a.active and (cap == 0 or a.band <= cap) and a.x >= x and a.x < right and a.y >= y and a.y < bottom then
+      box:tile(live, a.tile, a.x, a.y, a.dx, a.dy, a.lift, a.flip_x)
+    end
+  end
+  return box
+end
+
+local function fit(live: types.Live, base: Bounds, cap: integer, x: integer, y: integer, w: integer, h: integer): Camera
+  const m, v = live.live_model, live.view
+  const box = Bounds(base.x0, base.y0, base.x1, base.y1)
+  for i = 1, #live.figures do
+    const f = live.figures[i]
+    if (cap == 0 or f.band <= cap) and f.x >= x - 0.5 and f.x < x + w - 0.5
+       and f.y >= y - 0.5 and f.y < y + h - 0.5 then
+      const px, py = m:iso(f.x, f.y)
+      box:extend(px + f.ox, py + f.oy - f.lift, f.w, f.h)
+    end
+  end
+  const zoom = 0.94 * math.min(v.width / (box.x1 - box.x0), v.height / (box.y1 - box.y0))
+  return Camera((box.x0 + box.x1) * 0.5, (box.y0 + box.y1) * 0.5, zoom, v.width, v.height, cap)
+end
+
+--- Fit an integer rectangle of cells, including its visible elevated artwork.
+function region(live: types.Live, x: integer, y: integer, w: integer, h: integer): Camera
+  const m = live.live_model
+  if x < 0 or y < 0 or w < 1 or h < 1 or x > m.cols - w or y > m.rows - h then
+    types.invalid("region", "Expected a positive rectangle within the map")
+  end
+  const cap = plane(m, live.view.plane)
+  return fit(live, bounds(live, cap, x, y, w, h), cap, x, y, w, h)
+end
+
+record Fitter
+  local map: model.Map?
+  local revision: integer
+  local cap: integer
+  local box: Bounds?
+end
+
+function Fitter.new(): Fitter
+  return { map = nil, revision = -1, cap = -1, box = nil }
+end
+
+function camera(live: types.Live, cache: Fitter?): Camera
+  const m, v = live.live_model, live.view
+  const cap = plane(m, v.plane)
+  const c? = v.center
+  if c == nil and v.fit then
+    if cache == nil then return region(live, 0, 0, m.cols, m.rows) end
+    if cache.map ~= m or cache.revision ~= m.revision or cache.cap ~= cap then
+      cache.box = bounds(live, cap, 0, 0, m.cols, m.rows)
+      cache.map, cache.revision, cache.cap = m, m.revision, cap
+    end
+    return fit(live, cache.box, cap, 0, 0, m.cols, m.rows)
+  end
+  local gx, gy, lift = (m.cols - 1) * 0.5, (m.rows - 1) * 0.5, 0.0
+  if c ~= nil then
+    gx, gy = c[1], c[2]
+    if #c == 3 then lift = c[3]
+    else
+      const x, y = model.cell_of(gx, gy)
+      const s? = surface(m, x, y, cap)
+      if s ~= nil then lift = s.lift end
+    end
+  end
+  const px, py = m:iso(gx, gy)
+  return Camera(px, py - lift, v.zoom, v.width, v.height, cap)
+end
+
+local const FACES: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+
+function facing(name: string): integer
+  for i = 1, #FACES do if name == FACES[i] then return i end end
+  types.invalid("view.facing", "Unknown facing: " .. name)
+  return 0
+end
+
+--- Clockwise from the requested facing, emitting each actual source row once.
+function contact_frames(sheet: sheets.Sheet, view: types.SheetView): {integer}
+  const count = sheet:count_of(view.animation)
+  if count < 1 then types.invalid("view.animation", "Unknown animation: " .. view.animation) end
+  if view.frame < 0 or view.frame >= count then types.invalid("view.frame", "Frame outside animation") end
+  local f = facing(view.facing)
+  const frames: {integer} = {}
+  for i = 1, 8 do
+    const frame = sheet:frame_of(view.animation, f, 0.0) + view.frame
+    if i > 1 and frame == frames[1] then break end
+    frames[i] = frame
+    if not view.contact then break end
+    f = sheet:turn(f, 1)
+  end
+  return frames
+end
+
+--- Map contacts by canonical facing, not physical row index: reordering rows is
+-- itself a tuneable property. A missing old animation has no valid comparison.
+function reference_frames(before: sheets.Sheet, after: sheets.Sheet, view: types.SheetView,
+                          count: integer): {integer}?
+  if before:count_of(view.animation) <= view.frame then return nil end
+  local f = facing(view.facing)
+  const frames: {integer} = {}
+  for i = 1, count do
+    frames[i] = before:frame_of(view.animation, f, 0.0) + view.frame
+    f = after:turn(f, 1)
+  end
+  return frames
+end
+
+record SheetLayout
+  --- First diamond's foot point, packed-image multiplier and pitch between facings.
+  const x: float
+  const y: float
+  const scale: float
+  const tile: float
+  const pitch: float
+  const frames: {integer}
+  --- Logical points per unscaled source pixel, accounting for integer resampling.
+  const source_x: float
+  const source_y: float
+end
+
+function sheet(packed: types.SheetPreview, view: types.SheetView): SheetLayout
+  const s = packed.sheet
+  const frames = contact_frames(s, view)
+  const pitch = view.width / #frames
+  const sp = packed.layout.sprites[frames[1]]
+  const size = view.footprint * view.tile_width * 1.0
+  const ratio = s:draw_scale(view.tile_width * 0.5) * view.footprint
+  -- Only auto-fit contact strips; ordinary tuning must keep the floor still as
+  -- anchors and scale change, or an apparent grounding fix can be illusory.
+  local zoom = view.zoom
+  local y = view.height * 0.64
+  if view.contact then
+    const above = math.max(size * 0.25, -sp.oy * ratio)
+    const below = math.max(size * 0.25, (sp.oy + sp.h) * ratio)
+    const width = math.max(size, 2.0 * math.max(-sp.ox, sp.w + sp.ox) * ratio)
+    zoom = zoom * 0.9 * math.min(pitch / width, view.height / (above + below))
+    y = (view.height + (above - below) * zoom) * 0.5
+  end
+  const scale = zoom * ratio
+  return SheetLayout(pitch * 0.5, y, scale, size * zoom, pitch, frames,
+                     scale * sp.w / s.frame_w, scale * sp.h / s.frame_h)
+end

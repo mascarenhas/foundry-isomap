@@ -100,8 +100,8 @@ local function Renderer:update_light_fans(light: lighting.Lighting)
         const f? = light.light_soft[base + sample]
         if f ~= nil and f.count >= 2 then
           const seed = ((((i - 1) * 16 + sample - 1) * 53) % 977) * 1.0
-          write_fan(vs, ix, f, l.x, l.y, l.r * share, l.g * share, l.b * share, l.radius, 1.0, 0.0, -2.0, 1.0, seed,
-                    phase)
+          write_fan(vs, ix, f, l.x, l.y, l.r * share, l.g * share, l.b * share, l.radius, l.dir_x, l.dir_y,
+                    l.cone, math.max(l.attenuation, 0.02), seed, phase)
         end
       end
     end

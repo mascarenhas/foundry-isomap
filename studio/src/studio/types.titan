@@ -1,0 +1,257 @@
+--- Portable values crossing Studio's document, presentation and host boundaries.
+-- Binary strings travel in File, never through the JSON object encoder.
+local app = import "cui.app"
+local gpu = import "gpu"
+local json = import "json"
+local atlas = import "isomap.atlas"
+local explored = import "isomap.explored"
+local lighting = import "isomap.lighting"
+local model = import "isomap.model"
+local renderer = import "isomap.renderer"
+local sheets = import "isomap.sheet"
+
+type Obj = {string: value}
+local record Null end
+const NULL: value = Null()
+const MAX_FILE_BYTES = 64 * 1024 * 1024
+const MAX_BATCH_BYTES = 128 * 1024 * 1024
+const MAX_BATCH_FILES = 256
+
+record File
+  const name: string
+  const bytes: string
+end
+
+record Issue
+  const severity: string
+  const code: string
+  const path: string
+  const message: string
+end
+
+record Reply
+  const data: Obj
+  const files: {File}
+  const issues: {Issue}
+end
+
+function Reply:ok(): boolean
+  for i = 1, #self.issues do
+    if self.issues[i].severity == "error" then return false end
+  end
+  return true
+end
+
+function success(data: Obj?, files: {File}?, issues: {Issue}?): Reply
+  return Reply { data = data or {}, files = files or {}, issues = issues or {} }
+end
+
+function failure(code: string, path: string, message: string): Reply
+  return Reply { data = {}, files = {}, issues = { Issue("error", code, path, message) } }
+end
+
+--- Structured error for leaf validators. Dispatch handles these, not cancellation or device loss.
+function invalid(path: string, message: string)
+  raise Issue("error", "invalid_argument", path, message)
+end
+
+--- Keep absent properties distinct from explicit nulls, even at the tail of arrays.
+function decode(source: string): value
+  return json.decode(source, nil, json.DecodeOption.null_value(NULL))
+catch
+  if error is json.Error then
+    const cause: json.Error = error
+    raise Issue("error", "invalid_json", "$", cause.message)
+  end
+  raise
+end
+
+function encode(data: value): string
+  return json.encode(data, json.EncodeOption.null_value(NULL))
+end
+
+function object(v: value, path: string): Obj
+  if v ~= nil and v is Obj then return v as Obj end
+  raise Issue("error", "invalid_argument", path, "Expected an object")
+end
+
+function array(v: value, path: string): {value}
+  if v ~= nil and v is {value} then return v as {value} end
+  raise Issue("error", "invalid_argument", path, "Expected an array")
+end
+
+function text(v: value, path: string, fallback: string?): string
+  if v == nil and fallback ~= nil then return fallback end
+  if v ~= nil and v is string then return v as string end
+  raise Issue("error", "invalid_argument", path, "Expected a string")
+end
+
+function flag(v: value, path: string, fallback: boolean?): boolean
+  if v == nil and fallback ~= nil then return fallback end
+  if v == true then return true end
+  if v == false then return false end
+  raise Issue("error", "invalid_argument", path, "Expected a boolean")
+end
+
+function number(v: value, path: string, fallback: float?): float
+  if v == nil and fallback ~= nil then return fallback end
+  if v ~= nil and v is float then
+    const x = v as float
+    if x - x == 0.0 then return x end
+  end
+  raise Issue("error", "invalid_argument", path, "Expected a finite number")
+end
+
+function whole(v: value, path: string, fallback: integer?): integer
+  if v == nil and fallback ~= nil then return fallback end
+  if v ~= nil and v is integer then return v as integer end
+  raise Issue("error", "invalid_argument", path, "Expected a whole number")
+end
+
+record Op
+  const name: string
+  const args: Obj
+  const files: {File}
+end
+
+--- A handler closes over its concrete document. The revision is sampled immediately
+-- before dispatch, not when a menu action, browser import or tool call was queued.
+record Handler
+  const revision: function (): integer
+  const perform: function (Op): Reply
+end
+
+record Batch
+  const action: string
+  const files: {File}
+end
+
+--- Validate both incremental browser deliveries and the assembled command.
+function check_size(count: integer, previous_bytes: integer, bytes: integer)
+  if count > MAX_BATCH_FILES or bytes > MAX_FILE_BYTES or bytes > MAX_BATCH_BYTES - previous_bytes then
+    raise Issue("error", "file_limit", "files", "Maximum 256 files, 64 MiB per file and 128 MiB per batch")
+  end
+end
+
+--- GUI transport, not the native MCP filesystem. Attach once after app.create;
+-- choose starts a picker and take returns each finished batch once. Save returns
+-- false on cancel. A missing fallback device in a browser means wait for restore.
+record Port
+  const attach: function (app.App)
+  const choose: function (string)
+  const take: function (): Batch?
+  const save: function (File, string): boolean
+  const status: function (string, Obj)
+  const fallback: function (): gpu.Device?
+  const close: function ()
+end
+
+record Catalog
+  const tiles: Obj
+  const assets: {string: string}
+  const palette: Obj
+  const projection: Obj
+  const issues: {Issue}
+end
+
+function Catalog.new(tiles: Obj, assets: {string: string}, palette: Obj, projection: Obj): Catalog
+  return { tiles = tiles, assets = assets, palette = palette, projection = projection, issues = {} }
+end
+
+--- Camera coordinates are ground cell centers; zoom is points per iso pixel.
+record View
+  width: integer
+  height: integer
+  fit: boolean
+  center: {float}?
+  zoom: float
+  plane: string
+  cutaway: boolean
+  mode: string
+  viewer: string
+  global_light: boolean
+  darkness: float
+  sky: {float}
+  flicker: boolean
+  time: float
+  overlays: {string: boolean}
+  hidden_layers: {integer: boolean}
+end
+
+function View.new(): View
+  return { width = 1280, height = 800, fit = true, center = nil, zoom = 1.0,
+           plane = "top", cutaway = true, mode = "gm", viewer = "", global_light = false,
+           darkness = 0.3, sky = { 1.0, 1.0, 1.0 }, flicker = false, time = 0.0,
+           overlays = {}, hidden_layers = {} }
+end
+
+record SheetView
+  width: integer
+  height: integer
+  tile_width: integer
+  footprint: integer
+  zoom: float
+  background: string
+  animation: string
+  frame: integer
+  facing: string
+  play: boolean
+  speed: float
+  turntable: boolean
+  contact: boolean
+  guides: boolean
+  compare: boolean
+end
+
+function SheetView.new(): SheetView
+  return { width = 1280, height = 800, tile_width = 128, footprint = 1, zoom = 1.0,
+           background = "dark", animation = "idle", frame = 0, facing = "se", play = false,
+           speed = 1.0, turntable = false, contact = false, guides = true, compare = false }
+end
+
+--- A key identifies a packed revision, not just the file name. No GPU resources.
+record SheetPreview
+  const key: string
+  const sheet: sheets.Sheet
+  const layout: atlas.Layout
+end
+
+--- Runtime overrides, test tokens in authored order, and original in-memory token PNGs.
+-- The tokens use the same validated zero-based fields as token_edit, never Foundry documents.
+record Sandbox
+  tokens: {Obj}
+  doors: {string: string}
+  features: {string: boolean}
+  sheets: {string: File}
+  revision: integer
+end
+
+function Sandbox.new(): Sandbox
+  return { tokens = {}, doors = {}, features = {}, sheets = {}, revision = 0 }
+end
+
+--- One CPU scene owned by the session. GPU consumers upload textures in array order
+-- (Figure.texture = 1-based slot, 0 = map atlas) and must not construct another LOS model.
+record Live
+  const live_model: model.Map
+  const live_lighting: lighting.Lighting
+  live_explored: explored.Explored?
+  const layout: atlas.Layout
+  const pawns: integer
+  const ring: integer
+  const sandbox: Sandbox
+  view: View
+  textures: {SheetPreview}
+  figures: {renderer.Figure}
+  visible: {string}
+  generation: integer
+end
+
+function Live.new(map: model.Map, layout: atlas.Layout, pawns: integer, ring: integer,
+                  sandbox: Sandbox, view: View, previous: Live?): Live
+  local light: lighting.Lighting? = nil
+  if previous ~= nil and previous.live_model == map then light = previous.live_lighting end
+  return { live_model = map, live_lighting = light or lighting.Lighting(), live_explored = nil,
+           layout = layout, pawns = pawns, ring = ring, sandbox = sandbox, view = view,
+           textures = {}, figures = {}, visible = {}, generation = 0 }
+end

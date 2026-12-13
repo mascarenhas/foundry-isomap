@@ -199,6 +199,37 @@ function Renderer:deck_covers(px: float, py: float, band: integer, plane: intege
   return false
 end
 
+-- One-off CPU queries before a GPU owner exists (for example, a Studio switch).
+-- Use the same projected bounds and effective alpha as the renderer's deck index.
+local function placement_covers(m: model.Map, layout: atlas.Layout, px: float, py: float,
+                                tile: integer, x: integer, y: integer, dx: float, dy: float,
+                                lift: float, flip: boolean, alpha: float): boolean
+  if alpha < 0.5 then return false end
+  const slot, left, top, right, bottom, _, _, _, _, mirrored =
+    resolve_placement(m, layout, tile, x, y, dx, dy, lift, flip)
+  return px >= left and px < right and py >= top and py < bottom
+         and alpha_at_flipped(layout, slot, px - left, py - top, mirrored) * alpha >= 128.0
+end
+
+--- Device-free equivalent of Renderer:deck_covers. Linear in higher-band placements;
+-- for repeated screen-space picking use the renderer's spatial index instead.
+function deck_covers_point(m: model.Map, layout: atlas.Layout, px: float, py: float,
+                           band: integer, plane: integer): boolean
+  for b = math.imax(2, band + 1), max_band_of(m, plane) do
+    for i = m.flat_band_first[b], m.flat_band_last[b] do
+      const f = m.flats[i]
+      if f.active and not f.material.additive and placement_covers(m, layout, px, py, f.tile, f.x, f.y,
+         f.dx, f.dy, f.lift, f.flip_x, f.material.alpha) then return true end
+    end
+    for i = m.piece_band_first[b], m.piece_band_last[b] do
+      const p = m.pieces[i]
+      if p.active and not p.material.additive and placement_covers(m, layout, px, py, p.tile, p.x, p.y,
+         p.dx, p.dy, p.lift, p.flip_x, p.material.alpha * p.alpha) then return true end
+    end
+  end
+  return false
+end
+
 --- Whether active transformed opaque non-additive art on any rendered band above `band`
 -- (`band + 1 .. max_band(plane)`) overlaps iso-plane rectangle (`x0`, `y0`)-(`x1`, `y1`) with
 -- opaque pixels (preserving holes in decks). Uses exact conservative texel coverage over every

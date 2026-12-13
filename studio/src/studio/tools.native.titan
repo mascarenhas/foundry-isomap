@@ -1,0 +1,421 @@
+--- MCP catalog and path-to-bytes adapter. The same schemas advertised by
+-- tools/list guard the wire before any file or workspace operation.
+local t = import "studio.types"
+local session = import "studio.session"
+local io = import "studio.nativeio"
+local mcp = import "studio.mcp"
+local headless = import "studio.headless"
+local preview = import "studio.preview"
+local gpu = import "gpu"
+local path = import "path"
+local iter = import "iteration"
+local str = import "string"
+local type Obj = t.Obj
+
+local const text: Obj = { ["type"] = "string" }
+local const id: Obj = { ["type"] = "string", ["minLength"] = 1 }
+local const flag: Obj = { ["type"] = "boolean" }
+local const number: Obj = { ["type"] = "number" }
+local const index: Obj = { ["type"] = "integer", ["minimum"] = 0 }
+local const positive: Obj = { ["type"] = "number", ["exclusiveMinimum"] = 0 }
+local const raw: Obj = { ["type"] = "object", ["description"] = "Authored map fields; validated by the document parser, extension fields preserved." }
+
+local function range(lo: float, hi: float, whole: boolean?): Obj
+  return { ["type"] = whole == true and "integer" or "number", ["minimum"] = lo, ["maximum"] = hi }
+end
+
+local function choice(names: {string}): Obj
+  return { ["type"] = "string", ["enum"] = names }
+end
+
+local function obj(fields: Obj, required: {string}?): Obj
+  return { ["type"] = "object", ["properties"] = fields, ["required"] = required or {}, ["additionalProperties"] = false }
+end
+
+local function dictionary(item: Obj): Obj
+  return { ["type"] = "object", ["additionalProperties"] = item }
+end
+
+local function list(item: Obj, lo: integer, hi: integer): Obj
+  return { ["type"] = "array", ["minItems"] = lo, ["maxItems"] = hi, ["items"] = item }
+end
+
+local function variant(op: string, fields: Obj, required: {string}?): Obj
+  fields["op"] = choice({op})
+  const keys = required or {}
+  keys[#keys + 1] = "op"
+  return obj(fields, keys)
+end
+
+--- Distinct operation discriminants avoid ambiguous fall-through between
+-- collection selectors, surface brushes and authored properties.
+local function edits(): Obj
+  const grid = range(1, 200, true)
+  const point = list(index, 2, 2)
+  const rect = list(index, 4, 4)
+  const terrain = choice({"#", ".", "x", "~", "_"})
+  const unset = list(id, 1, 1024)
+  const ops: {Obj} = {
+    variant("properties", { ["set"] = raw, ["unset"] = unset }),
+    variant("resize", { ["cols"] = grid, ["rows"] = grid, ["crop"] = flag }, {"cols", "rows"}),
+    variant("upgrade", { ["renames"] = dictionary(id) })
+  }
+  const brushes = {"terrain", "elevation", "paint", "erase", "rect", "fill"}
+  for i = 1, #brushes do
+    const op = brushes[i]
+    const fields: Obj = { ["layer"] = index, ["at"] = point, ["points"] = list(point, 1, 40000), ["rect"] = rect }
+    const required: {string} = {}
+    if op == "terrain" or op == "elevation" then
+      fields["surface"], fields["value"] = id, op == "terrain" and terrain or number
+      if op == "terrain" then fields["fill"] = flag end
+      required[1] = "value"
+    else
+      required[1] = "layer"
+      if op ~= "erase" then
+        fields["tile"], fields["placement"], fields["replace"] = id, raw, flag
+        required[2] = "tile"
+      else fields["all"] = flag end
+    end
+    const schema = variant(op, fields, required)
+    if op == "fill" then required[#required + 1] = "at"
+    else schema["oneOf"] = { { ["required"] = { "at" } as {string} }, { ["required"] = {"rect"} as {string} },
+                             { ["required"] = {"points"} as {string} } } as {Obj} end
+    ops[#ops + 1] = schema
+  end
+  const kinds = {"add", "update", "delete", "reorder", "rename", "duplicate"}
+  for i = 1, #kinds do
+    const op = kinds[i]
+    const collections = {"layers", "placements", "walls", "doors", "lights", "switches", "links", "cellOverrides", "surfaces"}
+    if op ~= "reorder" then
+      collections[#collections + 1] = "tiles"
+      collections[#collections + 1] = "features"
+    end
+    if op == "delete" then collections[#collections + 1] = "assets" end
+    const fields: Obj = { ["collection"] = choice(collections), ["index"] = index, ["id"] = id, ["layer"] = index }
+    const required = {"collection"}
+    if op == "add" then fields["value"] = raw; required[2] = "value" end
+    if op == "rename" or op == "reorder" then required[2] = "to" end
+    if op == "rename" or op == "duplicate" then fields["to"] = id end
+    if op == "reorder" then fields["to"] = index end
+    if op == "update" or op == "duplicate" or op == "rename" then fields["set"], fields["unset"] = raw, unset end
+    const schema = variant(op, fields, required)
+    if op ~= "add" then
+      schema["anyOf"] = { { ["required"] = {"id"} as {string} }, { ["required"] = {"index"} as {string} } } as {Obj}
+    end
+    ops[#ops + 1] = schema
+  end
+  return list({ ["oneOf"] = ops }, 1, 4096)
+end
+
+local function token_ops(): Obj
+  const action = choice({"walk", "swim", "jump", "fly", "blink", "semi-ghost"})
+  const extent = range(1, 200, true)
+  const distance, angle = range(0, 10000), range(0.001, 360)
+  const attributes: Obj = { ["x"] = index, ["y"] = index, ["width"] = extent, ["height"] = extent,
+    ["surface"] = text, ["action"] = action, ["rotation"] = number, ["elevation"] = range(-10000, 10000),
+    ["selected"] = flag, ["dead"] = flag, ["animation"] = id, ["sheet"] = text,
+    ["sight"] = obj({ ["range"] = distance, ["angle"] = angle }),
+    ["light"] = obj({ ["radius"] = distance, ["bright"] = distance, ["intensity"] = distance,
+                      ["angle"] = angle, ["color"] = list(range(0, 16), 3, 3), ["flicker"] = flag }) }
+  const step = range(-1, 1, true)
+  const ops: {Obj} = {
+    variant("add", { ["id"] = id, ["value"] = obj(attributes, {"x", "y"}), ["force"] = flag }, {"id", "value"}),
+    variant("update", { ["id"] = id, ["value"] = obj(attributes), ["force"] = flag }, {"id", "value"}),
+    variant("remove", { ["id"] = id }, {"id"}),
+    variant("move", { ["id"] = id, ["x"] = index, ["y"] = index, ["action"] = action,
+                      ["surface"] = id, ["force"] = flag }, {"id", "x", "y"}),
+    variant("turn", { ["id"] = id, ["rotation"] = number }, {"id", "rotation"}),
+    variant("turn", { ["id"] = id, ["steps"] = range(-10000, 10000, true) }, {"id", "steps"}),
+    variant("step", { ["id"] = id, ["dx"] = step, ["dy"] = step, ["action"] = action }, {"id", "dx", "dy"}),
+    variant("traverse", { ["id"] = id, ["surface"] = id, ["action"] = action }, {"id", "surface"})
+  }
+  return list({ ["oneOf"] = ops }, 1, 4096)
+end
+
+local function view_schema(map: boolean): Obj
+  const side = range(64, 4096, true)
+  const fields: Obj = { ["width"] = side, ["height"] = side }
+  if map then
+    fields["center"], fields["zoom"] = list(range(-10000,10000), 2, 2), range(0.00001, 64)
+    fields["fit"], fields["plane"], fields["cutaway"] = flag, id, flag
+    fields["mode"], fields["viewer"] = choice({"gm", "sight"}), text
+    fields["darkness"], fields["sky"] = range(0, 1), list(range(0, 16), 3, 3)
+    fields["globalLight"], fields["flicker"], fields["time"] = flag, flag, range(0, 1e9)
+    fields["overlays"] = list(choice({"grid", "walls", "doors", "lights", "links", "switches", "terrain", "sight", "selection"}), 0, 9)
+    fields["hiddenLayers"] = list(index, 0, 4096)
+  else
+    fields["tileWidth"], fields["footprint"] = range(8,4096,true), range(1,3,true)
+    fields["zoom"], fields["speed"] = range(0.001,64), range(0.01,64)
+    fields["background"] = choice({"dark","light","black","white"})
+    fields["animation"], fields["frame"] = id, index
+    fields["facing"] = choice({"n","ne","e","se","s","sw","w","nw"})
+    fields["play"], fields["turntable"], fields["contact"] = flag, flag, flag
+    fields["guides"], fields["compare"] = flag, flag
+  end
+  return obj(fields)
+end
+
+local function sheet_patch(): Obj
+  const pair = list(index, 2, 2)
+  const frame = list(range(1,8192,true), 2, 2)
+  const grid = obj({ ["cols"] = range(1,4096,true), ["rows"] = range(1,4096,true),
+                     ["margin"] = pair, ["gap"] = pair }, {"cols", "rows"})
+  const clip = obj({ ["start"] = index, ["count"] = range(1,4096,true), ["fps"] = positive, ["loop"] = flag })
+  const fields: Obj = { ["frame"] = frame, ["frameGrid"] = grid, ["anchor"] = list(number, 2, 2),
+    ["tile_size"] = positive, ["tileSize"] = positive, ["animations"] = dictionary(clip),
+    ["facings"] = list(choice({"n","ne","e","se","s","sw","w","nw"}), 1, 8) }
+  return { ["type"] = "object", ["properties"] = fields, ["additionalProperties"] = true }
+end
+
+local function catalog(): {Obj}
+  const entries: {Obj} = {}
+  const tool = function (name: string, description: string, schema: Obj)
+    const i = #entries + 1
+    if session.COMMANDS[i] ~= name then raise "MCP tool order differs from Studio: " .. name end
+    entries[i] = { ["name"] = name, ["description"] = description, ["inputSchema"] = schema }
+  end
+  const revision = index
+  const edit_list = edits()
+  const dim = range(1,200,true)
+  const grid = obj({ ["cols"] = dim, ["rows"] = dim }, {"cols", "rows"})
+  const side = range(1,4096)
+  const terrain = choice({".","#","x","~","_"})
+  const files = list(id, 1, 256)
+  const page = range(1,1000,true)
+  const compat = choice({"current","0.3.4"})
+  const map, sheet = view_schema(true), view_schema(false)
+  const seconds = range(0,86400)
+  tool("map_open", "Open a ZIP under root. Optional repair applies a single atomic corrective transaction.",
+       obj({ ["path"] = id, ["discardDirty"] = flag, ["repair"] = edit_list }, {"path"}))
+  tool("map_new", "Create a blank v2 map with Ground and Objects layers.",
+       obj({ ["cols"] = dim, ["rows"] = dim, ["name"] = text, ["terrain"] = terrain, ["tileWidth"] = side,
+             ["tileHeight"] = side, ["discardDirty"] = flag }, {"cols","rows"}))
+  const tiles = function (source: string, input: Obj): Obj
+    return obj({ [source] = input, ["metadata"] = id, ["grid"] = grid, ["name"] = text, ["terrain"] = terrain,
+      ["tileWidth"] = side, ["tileHeight"] = side, ["target"] = choice({"new","append"}),
+      ["prefix"] = id, ["discardDirty"] = flag }, {source})
+  end
+  tool("map_tileset", "Import a grid or cropped sheet with embedded or companion JSON into a new or existing map.", tiles("png", id))
+  tool("map_bake", "Pack individual PNGs and optional metadata into shared v2 tilesheets.", tiles("files", files))
+  const sections = choice({"summary","source","cells","tiles","palette","layers","placements","surfaces","walls","doors",
+                            "lights","features","switches","cellOverrides","links","tokens","preview","assets","history"})
+  tool("map_inspect", "Inspect authored map, assets, history or runtime state. Placement pages require layer.",
+       obj({ ["section"] = sections, ["id"] = id, ["index"] = index, ["layer"] = index, ["offset"] = index,
+             ["limit"] = page, ["rect"] = list(index,4,4) }))
+  tool("map_edit", "Apply edits atomically. Layer and item indices are zero-based. Rectangles are [x,y,width,height].",
+       obj({ ["ops"] = edit_list, ["ifRevision"] = revision }, {"ops"}))
+  tool("map_pick", "Pick a cell and inspect effective support, art and geometry.",
+       obj({ ["x"] = index, ["y"] = index, ["surface"] = id, ["layer"] = index }, {"x","y"}))
+  tool("map_validate", "Check map compatibility and optionally flood from a named walkable cell.",
+       obj({ ["compatibility"] = compat, ["from"] = obj({ ["x"] = index, ["y"] = index, ["surface"] = id }, {"x","y"}) }))
+  tool("map_export", "Validate then atomically save a map bundle under root.",
+       obj({ ["out"] = id, ["overwrite"] = flag, ["compatibility"] = compat }, {"out"}))
+  tool("token_import", "Register tagged sheets as reusable test-token art by stem or explicit name.",
+       obj({ ["files"] = files, ["names"] = files, ["replace"] = flag }, {"files"}))
+  tool("token_edit", "Add, update, remove, route, turn, step or traverse test tokens. Coordinates describe top-left cells.",
+       obj({ ["ops"] = token_ops(), ["ifRevision"] = revision }, {"ops"}))
+  tool("map_preview", "Set camera, light, sight and transient overrides. applyInitial writes overrides to the map.",
+       obj({ ["view"] = map, ["reset"] = flag, ["explore"] = flag, ["applyInitial"] = flag, ["switch"] = id,
+             ["doors"] = dictionary(choice({"open","closed","locked","secret"})),
+             ["features"] = dictionary(flag), ["advanceSeconds"] = seconds }))
+  const capture = function (view: Obj, region: boolean): Obj
+    const fields: Obj = { ["view"] = view, ["out"] = id, ["inline"] = flag, ["overwrite"] = flag }
+    if region then fields["region"] = list(index, 4, 4) end
+    const schema = obj(fields)
+    schema["anyOf"] = { { ["required"] = {"out"} as {string} },
+      { ["properties"] = { ["inline"] = { ["enum"] = {true} as {boolean} } as Obj } as Obj } } as {Obj}
+    return schema
+  end
+  tool("map_capture", "Render a temporary map camera, region or sight view to PNG. Above 2 Mi pixels set out and inline:false.", capture(map, true))
+  const open = obj({ ["path"] = id, ["id"] = id, ["discardDirty"] = flag })
+  open["oneOf"] = { { ["required"] = {"id"} as {string} }, { ["required"] = {"path"} as {string} } } as {Obj}
+  tool("sheet_open", "Open a PNG under root or a library id. A raw grid suggestion needs confirmation.", open)
+  tool("sheet_detect", "Rank up to three grid, gutter and baseline candidates without changing the original pixels.",
+       obj({ ["threshold"] = range(1,255,true), ["candidateCount"] = range(1,3,true) }))
+  tool("sheet_inspect", "Inspect sheet metadata, clips or nontransparent frame bounds using zero-based indices.",
+       obj({ ["section"] = choice({"summary","metadata","grid","bounds","animations","history"}), ["row"] = index,
+             ["column"] = index, ["offset"] = index, ["limit"] = page, ["tileWidth"] = range(8,4096),
+             ["footprint"] = range(1,3,true) }))
+  tool("sheet_edit", "Confirm a candidate or patch metadata. Offset moves art in source pixels. Scale and heightTiles are alternatives.",
+       obj({ ["patch"] = sheet_patch(), ["remove"] = list(id,1,4096), ["offset"] = list(number,2,2), ["scale"] = positive,
+             ["heightTiles"] = positive, ["candidate"] = range(0,2,true), ["row"] = index,
+             ["column"] = index, ["ifRevision"] = revision }))
+  tool("sheet_validate", "Check metadata, target packing and optional 0.3.4 compatibility.",
+       obj({ ["compatibility"] = compat, ["tileWidth"] = range(8,4096), ["footprint"] = range(1,3,true) }))
+  tool("sheet_preview", "Set animation, facing, grounding, comparison and playback. Frame is relative to the clip.",
+       obj({ ["view"] = sheet, ["advanceSeconds"] = seconds }))
+  tool("sheet_capture", "Render the current or temporary sprite pose/contact strip as a PNG. Above 2 Mi pixels set out and inline:false.", capture(sheet, false))
+  tool("sheet_export", "Save a pixel-preserving PNG, optionally registering it for the Editor after a successful save.",
+       obj({ ["out"] = id, ["overwrite"] = flag, ["compatibility"] = compat, ["registerAs"] = id }, {"out"}))
+  tool("history", "Undo or redo committed transactions for one document or sandbox.", obj({ ["target"] = choice({"map","sheet","sandbox"}),
+       ["op"] = choice({"undo","redo"}), ["count"] = range(1,100,true) }, {"op","target"}))
+  tool("session", "Inspect the workspace, select an editor or reset an explicitly named document.",
+       obj({ ["mode"] = choice({"editor","tuner"}), ["reset"] = choice({"map","sheet","sandbox","all"}), ["discardDirty"] = flag }))
+  if #entries ~= #session.COMMANDS then raise "Missing Studio tool" end
+  return entries
+end
+
+-- Only the small vocabulary emitted above is needed. Reject malformed envelopes
+-- locally, leaving domain-specific validations to the real document handlers.
+local function matches(rule: Obj, v: value): boolean
+  const kind = rule["type"]
+  if kind == "object" and not (v is Obj) then return false end
+  if kind == "array" then
+    if not (v is {value}) then return false end
+    const list_v = v as {value}
+    if #list_v < t.whole(rule["minItems"], "minItems") or #list_v > t.whole(rule["maxItems"], "maxItems") then return false end
+    const item: Obj = rule["items"]
+    for i = 1, #list_v do if not matches(item, list_v[i]) then return false end end
+  elseif kind == "string" then
+    if not (v is string) or (rule["minLength"] ~= nil and v == "") then return false end
+  elseif kind == "number" or kind == "integer" then
+    if not (v is float) or (kind == "integer" and not (v is integer)) then return false end
+    const n = v as float
+    if (rule["minimum"] ~= nil and n < (rule["minimum"] as float))
+       or (rule["maximum"] ~= nil and n > (rule["maximum"] as float))
+       or (rule["exclusiveMinimum"] ~= nil and n <= (rule["exclusiveMinimum"] as float)) then return false end
+  elseif kind == "boolean" and v ~= true and v ~= false then return false end
+  if rule["enum"] ~= nil then
+    const options = rule["enum"] as {value}
+    for i = 1, #options do if v == options[i] then return true end end
+    return false
+  end
+  if rule["required"] ~= nil or rule["properties"] ~= nil or rule["additionalProperties"] ~= nil then
+    if not (v is Obj) then return false end
+    const fields = v as Obj
+    if rule["required"] ~= nil then
+      const keys = rule["required"] as {string}
+      for i = 1, #keys do if fields[keys[i]] == nil then return false end end
+    end
+    const props: Obj? = rule["properties"]
+    const extra = rule["additionalProperties"]
+    if props ~= nil or extra ~= nil then
+      for k, value_in in iter.pairs(fields) do
+        if props ~= nil and props[k] ~= nil then
+          if not matches(props[k], value_in) then return false end
+        elseif extra == false or (extra is Obj and not matches(extra as Obj, value_in)) then return false end
+      end
+    end
+  end
+  const every = rule["oneOf"] ~= nil
+  if every or rule["anyOf"] ~= nil then
+    const variants: {Obj} = rule["oneOf"] or rule["anyOf"]
+    local count = 0
+    for i = 1, #variants do
+      if matches(variants[i], v) then
+        if not every then return true end
+        count = count + 1
+        if count > 1 then return false end
+      end
+    end
+    return count == 1
+  end
+  return true
+end
+
+local record Capture
+  const gl: headless.HeadlessGL
+  scene: preview.Scene?
+end
+
+local function Capture:close()
+  defer self.gl:close()
+  if self.scene ~= nil then self.scene:close() end
+end
+
+local function Capture:renderer(): preview.Scene
+  if self.scene == nil then self.scene = preview.Scene(self.gl:device()) end
+  return self.scene
+end
+
+local function Capture:render(s: session.Session, op: t.Op): t.Reply
+  const inline = t.flag(op.args["inline"], "inline", true)
+  local w, h, image = 0, 0, ""
+  if op.name == "map_capture" then
+    image = s:with_map_capture(op.args, function (live: t.Live): string
+      w, h = live.view.width, live.view.height
+      headless.check_dimensions(w, h, inline)
+      const scene = self:renderer()
+      return self.gl:capture(w, h, function (target: gpu.Target) scene:render(target, live) end)
+    end)
+  else
+    image = s:with_sheet_capture(op.args, function (p: t.SheetPreview, v: t.SheetView): string
+      w, h = v.width, v.height
+      headless.check_dimensions(w, h, inline)
+      const scene = self:renderer()
+      scene:reference(s:reference())
+      return self.gl:capture(w, h, function (target: gpu.Target) scene:render_sheet(target, p, v) end)
+    end)
+  end
+  return t.success({ ["width"] = w, ["height"] = h, ["bytes"] = #image },
+                   { t.File("capture.png", image) })
+catch
+  if error is gpu.Error then
+    if self.scene ~= nil then self.scene:close(); self.scene = nil end
+    return t.failure("render_error", "view", str.tostring(error))
+  end
+  raise
+end
+
+local function input_files(root: io.Root, q: Obj): {t.File}
+  const files: {t.File} = {}
+  local total = 0
+  const add = function (name: string)
+    t.check_size(#files + 1, total, 0)
+    const bytes = root:read(name, t.MAX_BATCH_BYTES - total)
+    files[#files + 1] = t.File(path.basename(name), bytes)
+    total = total + #bytes
+  end
+  if q["files"] ~= nil then
+    const names = t.array(q["files"], "files")
+    for i = 1, #names do add(t.text(names[i], "files")) end
+    q["files"] = nil
+  end
+  if q["path"] ~= nil then add(q["path"]); q["path"] = nil end
+  if q["png"] ~= nil then add(q["png"]); q["png"] = nil end
+  if q["metadata"] ~= nil then add(q["metadata"]); q["metadata"] = nil end
+  return files
+end
+
+local function execute(s: session.Session, root: io.Root, name: string, q: Obj): Obj
+  const capture = name == "map_capture" or name == "sheet_capture"
+  const inline = capture and t.flag(q["inline"], "inline", true)
+  const out, overwrite = t.text(q["out"], "out", ""), t.flag(q["overwrite"], "overwrite", false)
+  if out ~= "" then
+    const ext = name == "map_export" and ".zip" or ".png"
+    if str.lower(path.extension(out)) ~= ext then t.invalid("out", "Expected a " .. ext .. " destination") end
+  end
+  q["out"], q["overwrite"] = nil, nil
+  const files = input_files(root, q)
+  const reply = s:perform(t.Op(name, q, files))
+  if reply:ok() and out ~= "" then
+    root:write(out, reply.files[1].bytes, overwrite)
+    if not capture then
+      s:mark_saved(name == "map_export" and "map" or "sheet", t.whole(reply.data["revision"], "revision"))
+    end
+    reply.data["out"] = out
+  end
+  return mcp.result(reply, inline)
+end
+
+--- Called only by the native --mcp branch, before window creation. No GL calls
+-- until the first valid capture, even for imports, edits or LOS simulation.
+function run(s: session.Session, directory: string): integer
+  const root = io.Root(directory)
+  defer root:close()
+  const render = Capture(headless.HeadlessGL(), nil)
+  defer render:close()
+  const capture = function (op: t.Op): t.Reply return render:render(s, op) end
+  s:register("map_capture", t.Handler(function (): integer return s:revision("map") end, capture))
+  s:register("sheet_capture", t.Handler(function (): integer return s:revision("sheet") end, capture))
+  s:seal(true)
+  const entries = catalog()
+  const schemas: {string: Obj} = {}
+  for i = 1, #entries do schemas[entries[i]["name"]] = entries[i]["inputSchema"] end
+  return mcp.serve(entries, function (name: string, q: Obj): Obj
+    if not matches(schemas[name], q) then
+      t.invalid("arguments", "Invalid " .. name .. " arguments; see tools/list for the accepted fields and values")
+    end
+    return execute(s, root, name, q)
+  end)
+end

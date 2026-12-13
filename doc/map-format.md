@@ -36,6 +36,12 @@ area templates (`flags.foundry-isomap.templates.<id>`, each storing `levelId`); 
   non-orthogonal geometry, emissive and additive art, secret doors, toggleable features, shared
   tilesheets, richer terrain, and up to 5-level map mipmaps.
 
+Module **0.4.0** adds optional [point-light optics](#point-light-optics-v2) to v2. There is no
+new map version. A 0.3.4 client can open a v2 map using optics, but ignores them: a narrow beam
+becomes a full circle and a light with zero intensity can illuminate the map. Studio's **0.3.4**
+compatibility profile warns about this when validating or exporting. For a mixed-version table,
+leave `optics` out or update every client before relying on a beam to keep an area dark.
+
 ---
 
 ## Archive and image constraints
@@ -303,6 +309,7 @@ a starting point.
 | `switches` | object[] | Optional (`[]`) | In-world GM controls on existing cells (see [§7](#7-secret-doors-independent-blockers-and-toggleable-features)) |
 | `cellOverrides` | object[] | Optional (`[]`) | Feature-gated terrain overrides applied over `cells` or deck supports (see [§7](#7-secret-doors-independent-blockers-and-toggleable-features)) |
 | `links` | object[] | Optional (`[]`) | Explicit bidirectional elevation/surface transitions such as ladders and lifts (see [§3](#3-multi-elevation-and-stacked-surfaces-passunder)) |
+| `studio` | object | Optional | Authoring defaults and palette hints, ignored by the Foundry renderer (see [Studio settings](#studio-settings)) |
 
 **Safe ASCII identifier rule (v2):** All v2 `doors[].id`, `switches[].id`, `features` keys, and `surface` band
 names must match `[A-Za-z0-9_-]{1,64}` and must not be reserved JavaScript object properties
@@ -326,6 +333,40 @@ messages naming the offending entry (`layers[i].tiles[j]`, door, feature, or key
 - Conflicting active supports for the same `(deck, cell)` or non-increasing heights across
   overlapping bands at the same `(x, y)` (mutually exclusive `feature`/`invertFeature`
   alternatives are permitted).
+
+---
+
+#### Studio settings
+
+Studio keeps editing defaults under `studio` rather than changing the gameplay schema.
+This block is optional; a map exported without it still uses the same tiles, geometry and lighting.
+
+```json
+{
+  "studio": {
+    "version": 1,
+    "elevationStep": 0.25,
+    "gridDistance": 5,
+    "gridUnits": "ft",
+    "preview": { "darkness": 0.3, "globalLight": false, "sky": [1, 1, 1] },
+    "palette": {
+      "stone_N": { "kind": "ground", "order": 0, "tags": ["stone"] }
+    }
+  }
+}
+```
+
+- `version` identifies the Studio settings schema, **not** the map version. The current value is `1`.
+- `elevationStep` is a positive snap increment in cells for the height brush. It does not affect
+  `maxStep` or the conversion `liftPx = elevation × tileHeight`.
+- `gridDistance` is a positive distance per cell; `gridUnits` is the label. Both describe the
+  preview only. The Foundry Scene still sets the grid scale and units during play.
+- `preview.darkness` is in `0..1`, `globalLight` a boolean, and `sky` an RGB triple in `0..1`.
+  These preview defaults never override Foundry's environment settings.
+- `palette` is keyed by the corresponding tile names in `tiles`. Each value supplies authoring
+  hints such as zero-based display order, tags and a default piece kind or wall side. Actual
+  placements in `layers` determine what the game renders. Test tokens, camera position, preview
+  toggles and exploration history do not become map geometry or Foundry flags.
 
 ---
 
@@ -567,8 +608,37 @@ remembered-only fog, or `MODE_BLANK`, and never illuminate neighboring tiles.
 | `flicker` | boolean | `true` | `false` disables flame flicker for steady lamps, fluorescents, lasers, and monitors (and avoids idle wakeups when no active light flickers) |
 | `halo` | boolean | `true` | `false` suppresses the floating additive glow billboard while keeping ground/wall lighting |
 | `haloRadius` | number | `1.0` | Positive multiplier (`> 0`) scaling halo billboard size only (does not change `radius`) |
+| `optics` | object | Omitted | Optional bright radius, intensity and cone (module 0.4.0+; see [Point-light optics](#point-light-optics-v2)) |
 | `shape` | `"point"` | `"point"` | Optional; only `"point"` is supported (`"segment"` is **not** included in v0.3.0 and is rejected—author rows of steady `halo: false` point lights plus `"blend": "additive"` strips instead) |
 | `feature`, `invertFeature` | string, boolean | Omitted, `false` | Optional feature gate; disabled lights emit no light, halo, or flicker |
+
+#### Point-light optics (v2)
+
+For example, this lamp casts a 90° beam towards decreasing grid `x`. Its full-bright region
+extends two cells, then fades to the `radius` of six cells. `color` stays in linear RGB;
+`intensity` multiplies all three channels once.
+
+```json
+{
+  "x": 7, "y": 5, "radius": 6, "color": [1, 0.8, 0.5],
+  "optics": { "bright": 2, "intensity": 1.5, "angle": 90, "direction": 90 },
+  "flicker": false, "halo": false
+}
+```
+
+| `optics` field | Default | Meaning |
+|---|---|---|
+| `bright` | `0` | Inner radius in cells, `0..radius`. The outer fade always occupies at least 2% of the radius. |
+| `intensity` | `1` | Linear gain from `0` to `16` inclusive. `0` disables the light, including its halo and contribution to vision and explored fog. |
+| `angle` | `360` | Full opening in degrees, greater than `0` and at most `360`. A full circle ignores direction. |
+| `direction` | `0` | Degrees modulo `360`: `0` towards `+y`, `90` towards `−x`, `180` towards `−y`, `270` towards `+x`, in **grid** coordinates. |
+
+All four fields are optional finite numbers. Without `optics`, lights keep their original radial
+falloff. `angle` limits the light cast onto surfaces and the illuminated area used for token
+visibility and exploration; a light does not grant sight through walls. The decorative halo at
+the source is not a second beam or an extra sight radius.
+
+#### Graphics quality and map lights
 
 **Large-map lighting budget and Graphics quality presets (v2):** Soft-shadow sampling scales with
 the client's **Graphics quality** setting (**Configure Settings → Isometric Maps**) and combines

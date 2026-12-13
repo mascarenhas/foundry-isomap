@@ -1,0 +1,463 @@
+--- Session-local sandbox. Positions in the command API are top-left cell indices;
+-- the route planner, renderer and visibility engine work in footprint centers.
+local t = import "studio.types"
+local edits = import "studio.edits"
+local projection = import "studio.projection"
+local views = import "studio.views"
+local blood = import "isomap.bloodsplat"
+local lighting = import "isomap.lighting"
+local model = import "isomap.model"
+local pawn = import "isomap.pawn"
+local renderer = import "isomap.renderer"
+local sheets = import "isomap.sheet"
+local math = import "math"
+local iter = import "iteration"
+local type Obj = t.Obj
+local type Tokens = {Obj}
+
+local const MODES: {string: integer} = { ["walk"] = model.MOVE_NORMAL, ["fly"] = model.MOVE_FLY,
+  ["swim"] = model.MOVE_SWIM, ["jump"] = model.MOVE_JUMP, ["blink"] = model.MOVE_BLINK,
+  ["semi-ghost"] = model.MOVE_SEMI_GHOST }
+
+record Motion
+  const route: model.Route
+  const x: float
+  const y: float
+  const lift: float
+  const band: integer
+  const start: float
+  const action: string
+end
+
+record Stage
+  const textures: {string: integer}
+  const motions: {string: Motion}
+  const paths: {Obj}
+  const limit: integer
+end
+
+function Stage.new(limit: integer): Stage
+  return { textures = {}, motions = {}, paths = {}, limit = limit }
+end
+
+function copy(box: t.Sandbox): t.Sandbox
+  const next = t.Sandbox()
+  for i = 1, #box.tokens do next.tokens[i] = box.tokens[i] end
+  for k, v in iter.pairs(box.features) do next.features[k] = v end
+  for k, v in iter.pairs(box.doors) do next.doors[k] = v end
+  next.sheets, next.revision = box.sheets, box.revision + 1
+  return next
+end
+
+local function index(tokens: Tokens, id: string): integer
+  if id == "" or #id > 128 then t.invalid("id", "Expected a nonempty id of at most 128 bytes") end
+  for i = 1, #tokens do if tokens[i]["id"] == id then return i end end
+  return 0
+end
+
+function viewer(box: t.Sandbox, v: t.View): boolean
+  return v.viewer ~= "" and index(box.tokens, v.viewer) > 0
+end
+
+local function mode_of(action: string): integer
+  const mode? = MODES[action]
+  if mode == nil then t.invalid("action", "Unknown movement action: " .. action) end
+  return mode
+end
+
+-- The Foundry pose policy also imports its document snapshot; Studio needs only the angle.
+local const FRONT: float = 270.0
+local function toward(dx: float, dy: float): float
+  if dx * dx + dy * dy < 1.0e-12 then return FRONT end
+  const angle = math.atan(-dx, dy) * 180.0 / math.pi
+  if angle < 0.0 then return angle + 360.0 end
+  return angle
+end
+
+local function frame_of(r: float): integer
+  const a = r * math.pi / 180.0
+  return pawn.facing_of(-math.sin(a), math.cos(a))
+end
+
+local function center(tok: Obj): (float, float, float, float)
+  const w, h = t.number(tok["width"], "width", 1.0), t.number(tok["height"], "height", 1.0)
+  return t.number(tok["x"], "x") + (w - 1.0) * 0.5, t.number(tok["y"], "y") + (h - 1.0) * 0.5, w, h
+end
+
+local function support(m: model.Map, tok: Obj): model.Surface?
+  const x, y, w, h = center(tok)
+  const ax, ay = model.anchor_of(w, h, x, y)
+  const b = m:band_of(t.text(tok["surface"], "surface", ""))
+  if b < 0 then return nil end
+  return m:surface_at(ax, ay, b)
+end
+
+local function optics(raw: Obj)
+  views.bounded(t.number(raw["angle"], "angle", 360.0), 0.001, 360.0, "angle")
+  views.bounded(t.number(raw["range"], "range", 0.0), 0.0, 10000.0, "range")
+  const radius = views.bounded(t.number(raw["radius"], "radius", 0.0), 0.0, 10000.0, "radius")
+  views.bounded(t.number(raw["bright"], "bright", 0.0), 0.0, radius, "bright")
+  views.bounded(t.number(raw["intensity"], "intensity", 1.0), 0.0, 10000.0, "intensity")
+  if raw["color"] ~= nil then views.rgb(raw["color"], "color") end
+  t.flag(raw["flicker"], "flicker", false)
+end
+
+local function check_token(m: model.Map, box: t.Sandbox, tok: Obj, force: boolean)
+  local surface = t.text(tok["surface"], "surface", "")
+  if surface == "top" then surface = "" end
+  const b = m:band_of(surface)
+  if b < 0 then t.invalid("surface", "Unknown token support") end
+  const w, h = t.whole(tok["width"], "width", 1), t.whole(tok["height"], "height", 1)
+  const x, y = t.whole(tok["x"], "x"), t.whole(tok["y"], "y")
+  if w < 1 or h < 1 or x < 0 or y < 0 or w > m.cols - x or h > m.rows - y then
+    t.invalid("value", "Token footprint falls outside the map")
+  end
+  tok["width"], tok["height"], tok["x"], tok["y"] = w, h, x, y
+  const gx, gy = center(tok)
+  const name = t.text(tok["sheet"], "sheet", "")
+  if name ~= "" and box.sheets[name] == nil then t.invalid("sheet", "Unknown token sheet: " .. name) end
+  tok["sheet"] = name
+  tok["animation"] = t.text(tok["animation"], "animation", "idle")
+  tok["action"] = t.text(tok["action"], "action", "walk")
+  const mode = mode_of(t.text(tok["action"], "action"))
+  const ax, ay = model.anchor_of(w, h, gx, gy)
+  const actual? = m:surface_at(ax, ay, b)
+  if not force and (actual == nil or not m:can_stand_surface(gx, gy, b, w, h, mode)) then
+    raise t.Issue("error", "blocked", "value", "No passable support for this footprint")
+  end
+  if actual ~= nil then surface = m:band_name(actual.band) elseif b == 0 then surface = "base" end
+  tok["surface"] = surface
+  tok["rotation"] = t.number(tok["rotation"], "rotation", 270.0) % 360.0
+  tok["elevation"] = views.bounded(t.number(tok["elevation"], "elevation", 0.0), -10000.0, 10000.0, "elevation")
+  tok["dead"] = t.flag(tok["dead"], "dead", false)
+  tok["selected"] = t.flag(tok["selected"], "selected", false)
+  tok["forced"] = force
+  if tok["sight"] ~= nil then optics(t.object(tok["sight"], "sight")) end
+  if tok["light"] ~= nil then optics(t.object(tok["light"], "light")) end
+end
+
+local function blocked()
+  raise t.Issue("error", "blocked", "ops", "No traversable route for this footprint and movement action")
+end
+
+local function move(stage: Stage, live: t.Live, tok: Obj, op: Obj, action: string, id: string)
+  const m = live.live_model
+  const gx, gy, w, h = center(tok)
+  const src? = support(m, tok)
+  const forced = t.flag(op["force"], "force", false)
+  const movement = t.text(op["action"], "action", t.text(tok["action"], "action"))
+  const mode, swim = mode_of(movement), movement == "swim"
+  local x, y = t.whole(tok["x"], "x"), t.whole(tok["y"], "y")
+  local dest = 0
+  if src == nil and not forced then blocked() end
+  if action == "step" then
+    const dx, dy = t.whole(op["dx"], "dx"), t.whole(op["dy"], "dy")
+    if dx < -1 or dx > 1 or dy < -1 or dy > 1 or (dx == 0 and dy == 0) then t.invalid("step", "Expected an adjacent step") end
+    if forced then t.invalid("force", "Use move for forced placement") end
+    dest = m:step_surface(gx, gy, src.band, w, h, dx, dy, mode, swim)
+    if dest == 0 then blocked() end
+    x, y = x + dx, y + dy
+  else
+    const band = t.text(op["surface"], "surface", "top")
+    if band ~= "top" then dest = m:band_of(band) end
+    if dest < 0 then t.invalid("surface", "Unknown target surface") end
+    if action == "traverse" then
+      if forced or dest == 0 then t.invalid("surface", "Traverse needs an explicit linked surface") end
+      const links = m:same_cell_link_bands(gx, gy, src.band, w, h, mode)
+      local found = false
+      for i = 1, #links do if links[i] == dest then found = true end end
+      if not found then blocked() end
+    else x, y = t.whole(op["x"], "x"), t.whole(op["y"], "y") end
+  end
+  if x < 0 or y < 0 or x >= m.cols or y >= m.rows then t.invalid("x", "Destination outside the map") end
+  tok["x"], tok["y"], tok["action"] = x, y, movement
+  tok["surface"] = m:band_name(dest)
+  if forced then return end
+  const ex, ey = center(tok)
+  const path? = m:route_surface(gx, gy, src.band, ex, ey, dest, w, h, mode, swim)
+  if path == nil then blocked() end
+  const points: {Obj} = {}
+  local px, py = gx, gy
+  for j = 1, #path.bands do
+    const bx, by = path.xy[2 * j - 1], path.xy[2 * j]
+    const surface = m:band_name(path.bands[j])
+    points[j] = { ["x"] = bx, ["y"] = by, ["surface"] = surface, ["lift"] = path.lifts[j] }
+    tok["surface"] = surface
+    if px ~= bx or py ~= by then tok["rotation"] = toward(bx - px, by - py) end
+    px, py = bx, by
+  end
+  stage.paths[#stage.paths + 1] = { ["id"] = id, ["cost"] = path.cost, ["points"] = points }
+  if #path.bands > 0 and movement ~= "blink" then
+    stage.motions[id] = Motion(path, gx, gy, src.lift, src.band, live.view.time, movement)
+  end
+end
+
+--- Stage all nested edits on new records, preserving the previous history branch on error.
+function edit(live: t.Live, stage: Stage, box: t.Sandbox, ops: {Obj})
+  for i = 1, #ops do
+    const op = ops[i]
+    const kind, id = t.text(op["op"], "op"), t.text(op["id"], "id")
+    const k = index(box.tokens, id)
+    if (k == 0) ~= (kind == "add") then t.invalid("id", "Token already exists or is missing: " .. id) end
+    if kind == "remove" then
+      for j = k, #box.tokens - 1 do box.tokens[j] = box.tokens[j + 1] end
+      box.tokens[#box.tokens] = nil
+      stage.motions[id] = nil
+    else
+      local tok: Obj = {}
+      if k > 0 then tok = edits.copy(box.tokens[k]) end
+      if kind == "add" or kind == "update" then
+        const value_obj = t.object(t.decode(t.encode(t.object(op["value"], "value"))), "value")
+        for key, v in iter.pairs(value_obj) do tok[key] = v end
+        tok["id"] = id
+      elseif kind == "turn" then
+        const r = t.number(tok["rotation"], "rotation")
+        if (op["steps"] == nil) == (op["rotation"] == nil) then t.invalid("turn", "Supply either rotation or steps") end
+        if op["steps"] ~= nil then
+          const delta = t.whole(op["steps"], "steps")
+          if delta < -10000 or delta > 10000 then t.invalid("steps", "Too many steps") end
+          const texture? = stage.textures[t.text(tok["sheet"], "sheet", "")]
+          local f = (frame_of(r) - 1 - delta) % 8 + 1
+          if texture ~= nil then f = live.textures[texture].sheet:turn(frame_of(r), delta) end
+          tok["rotation"] = toward(pawn.direction(f))
+        else tok["rotation"] = op["rotation"] end
+      elseif kind == "move" or kind == "step" or kind == "traverse" then
+        move(stage, live, tok, op, kind, id)
+      else t.invalid("op", "Unknown sandbox action: " .. kind) end
+      check_token(live.live_model, box, tok, t.flag(op["force"], "force", false))
+      if k > 0 then box.tokens[k] = tok
+      elseif #box.tokens >= 256 then t.invalid("tokens", "Maximum 256 test tokens")
+      else box.tokens[#box.tokens + 1] = tok end
+    end
+  end
+end
+
+function override(live: t.Live, box: t.Sandbox, args: Obj)
+  const m = live.live_model
+  for id, v in iter.pairs(edits.field(args, "doors")) do
+    const state = t.text(v, "doors." .. id)
+    local ok = false
+    for i = 1, #m.doors do
+      const d = m.doors[i]
+      if d.id == id then ok = state == "open" or state == "closed" or state == "locked" or (state == "secret" and d.initial == "secret"); break end
+    end
+    if not ok then t.invalid("doors." .. id, "Unknown door or invalid state") end
+    box.doors[id] = state
+  end
+  for id, v in iter.pairs(edits.field(args, "features")) do
+    local ok = false
+    for i = 1, #m.features do if m.features[i].id == id then ok = true; break end end
+    if not ok then t.invalid("features." .. id, "Unknown feature") end
+    box.features[id] = t.flag(v, "features." .. id)
+  end
+  if args["switch"] == nil then return end
+  const id = t.text(args["switch"], "switch")
+  for i = 1, #m.switches do
+    const sw = m.switches[i]
+    if sw.id == id then
+      const f?, d? = sw.feature, sw.secret_door
+      const plane = projection.plane(m, live.view.plane)
+      const s? = m:surface_at(sw.x, sw.y, sw.band)
+      const px, py = m:iso(sw.x * 1.0, sw.y * 1.0)
+      if (plane > 0 and sw.band > plane) or (d ~= nil and not d.active)
+         or s == nil or s.terrain == model.CELL_VOID or s.terrain == model.CELL_PIT
+         or (live.view.mode == "sight" and not live.live_lighting:sees(m, sw.x * 1.0, sw.y * 1.0, live.view.global_light))
+         or renderer.deck_covers_point(m, live.layout, px, py - s.lift, sw.band, plane) then
+        t.invalid("switch", "Switch is inactive or not visible on this plane")
+      end
+      if f ~= nil then
+        local current = f.initial
+        if box.features[f.id] ~= nil then current = box.features[f.id] end
+        box.features[f.id] = not current
+      elseif d ~= nil then
+        const current = box.doors[d.id] or d.initial
+        box.doors[d.id] = current == "secret" and "closed" or "secret"
+      end
+      return
+    end
+  end
+  t.invalid("switch", "Unknown switch")
+end
+
+local function cone(raw: Obj): float
+  const angle = t.number(raw["angle"], "angle", 360.0)
+  if angle >= 360.0 then return -2.0 end
+  return math.cos(angle * math.pi / 360.0)
+end
+
+function restore_sources(live: t.Live)
+  const l, box, v = live.live_lighting, live.sandbox, live.view
+  const eyes: {lighting.Viewer} = {}
+  const lamps: {lighting.TokenLight} = {}
+  for i = 1, #box.tokens do
+    const tok = box.tokens[i]
+    const x, y = center(tok)
+    const a = t.number(tok["rotation"], "rotation") * math.pi / 180.0
+    const dx, dy = -math.sin(a), math.cos(a)
+    if tok["id"] == v.viewer then
+      const eye = edits.field(tok, "sight")
+      eyes[1] = lighting.Viewer(x, y, t.number(eye["range"], "range", 6.0), 0.1, dx, dy, cone(eye),
+                               0.6 ^ 2.2, 0.58 ^ 2.2, 0.54 ^ 2.2)
+    end
+    if tok["light"] ~= nil then
+      const light = t.object(tok["light"], "light")
+      const radius, intensity = t.number(light["radius"], "radius", 0.0), t.number(light["intensity"], "intensity", 1.0)
+      if radius > 0.0 and intensity > 0.0 then
+        local color: {float} = { 1.0, 1.0, 1.0 }
+        if light["color"] ~= nil then color = views.rgb(light["color"], "color") end
+        const atten = 1.0 - t.number(light["bright"], "bright", 0.0) / radius
+        lamps[#lamps + 1] = lighting.TokenLight(x, y, radius, atten, dx, dy, cone(light), color[1] * intensity,
+          color[2] * intensity, color[3] * intensity, light["flicker"] == true, i * 2.399963229728653)
+      end
+    end
+  end
+  l:update(live.live_model, eyes, lamps)
+end
+
+local function at(leg: Motion, time: float): (float, float, float, integer, integer)
+  const path = leg.route
+  local x, y, lift, band = leg.x, leg.y, leg.lift, leg.band
+  local left = math.max(0.0, time - leg.start) * 5.5
+  for j = 1, #path.bands do
+    const px, py = path.xy[2 * j - 1], path.xy[2 * j]
+    const dx, dy = px - x, py - y
+    const length = math.max(1.0, math.sqrt(dx * dx + dy * dy))
+    if left < length then
+      const u = left / length
+      if u >= 0.5 then band = path.bands[j] end
+      return x + dx * u, y + dy * u, lift + (path.lifts[j] - lift) * u, band, pawn.facing_of(dx, dy)
+    end
+    left = left - length
+    x, y, lift, band = px, py, path.lifts[j], path.bands[j]
+  end
+  return x, y, lift, band, 0
+end
+
+local function texture(live: t.Live, stage: Stage, id: string): integer
+  const cached? = stage.textures[id]
+  if cached ~= nil then return cached end
+  const file? = live.sandbox.sheets[id]
+  if file == nil then return 0 end
+  const sheet, layout = sheets.decode_pack(file.bytes, live.live_model.half_w * 2.0, stage.limit)
+  const i = #live.textures + 1
+  live.textures[i] = t.SheetPreview("token:" .. id, sheet, layout)
+  stage.textures[id] = i
+  return i
+end
+
+local function figure(live: t.Live, stage: Stage, tok: Obj, i: integer): boolean
+  const m, v = live.live_model, live.view
+  const id = t.text(tok["id"], "id")
+  const selected = tok["selected"] == true or id == v.viewer
+  local x, y, w, h = center(tok)
+  const foot? = support(m, tok)
+  local lift, b = 0.0, 1
+  if foot ~= nil then lift, b = foot.lift, foot.band
+  elseif tok["forced"] ~= true then return false end
+  local f = frame_of(t.number(tok["rotation"], "rotation"))
+  const motion? = stage.motions[id]
+  local moving = false
+  if motion ~= nil then
+    local travel = 0
+    x, y, lift, b, travel = at(motion, v.time)
+    if travel == 0 then stage.motions[id] = nil else f, moving = travel, true end
+  end
+  const cap = projection.plane(m, v.plane)
+  if cap > 0 and b > cap then return moving end
+  if v.mode == "sight" and id ~= v.viewer and not live.live_lighting:sees_area(m, x, y, w, h, v.global_light) then return moving end
+  lift = lift + t.number(tok["elevation"], "elevation") * m.half_h * 2.0
+  const size = math.max(w, h)
+  const dead = tok["dead"] == true
+  local tx = 0
+  local sprite = live.pawns + (pawn.disposition_index(1) - 1) * pawn.FACINGS + f - 1
+  local scale = size * m.half_w / 64.0
+  local layout = live.layout
+  local animated = moving
+  if dead then
+    const tier = blood.tier_of(w, h)
+    -- Keep procedural slots out of the user-chosen sheet identifier namespace.
+    const key = "/" .. blood.texture_key(tier)
+    tx = stage.textures[key] or 0
+    if tx == 0 then
+      tx = #live.textures + 1
+      const decals = blood.layout(tier, stage.limit)
+      const _, _, fw, fh = decals:slot_at(1)
+      const meta = t.encode({ ["frame"] = { fw, fh } as {integer} } as Obj)
+      const spec = sheets.Sheet.from_meta(fw * blood.FRAMES, fh * blood.VARIANTS, meta)
+      live.textures[tx] = t.SheetPreview(key, spec, decals)
+      stage.textures[key] = tx
+    end
+    layout = live.textures[tx].layout
+    sprite = blood.frame_of(blood.variant_of(id), v.time, false)
+    scale = blood.draw_scale(tier, w, h, m.half_w)
+    animated = v.time < blood.DURATION
+  elseif tok["sheet"] ~= "" then
+    tx = texture(live, stage, t.text(tok["sheet"], "sheet"))
+    if tx > 0 then
+      const source = live.textures[tx]
+      local name = t.text(tok["animation"], "animation")
+      if moving and motion ~= nil then
+        name = motion.action
+        if not source.sheet:has(name) then name = "run" end
+      end
+      animated = animated or (source.sheet:count_of(name) > 1
+                  and (source.sheet:loops(name) or v.time < source.sheet:duration(name)))
+      sprite = source.sheet:frame_of(name, f, v.time)
+      scale = size * source.sheet:draw_scale(m.half_w)
+      layout = source.layout
+    end
+  end
+  const sp = layout.sprites[sprite]
+  const fig = renderer.Figure { x = x, y = y, lift = lift, band = b, texture = tx, sprite = sprite,
+    u0 = sp.u0, v0 = sp.v0, u1 = sp.u1, v1 = sp.v1, w = sp.w * scale, h = sp.h * scale,
+    ox = sp.ox * scale, oy = sp.oy * scale, alpha = 1.0, unlit = false,
+    selected = selected and not dead, ring = selected and size or 0.0, r = 0.263, g = 0.875, b = 0.875, ground = dead }
+  live.figures[i], live.visible[i] = fig, id
+  return animated
+end
+
+function refresh(live: t.Live, stage: Stage, relight: boolean, capture: boolean?): boolean
+  if relight then
+    live.live_model:apply_state(live.sandbox.doors, live.sandbox.features)
+    restore_sources(live)
+    const memory? = live.live_explored
+    if not capture and memory ~= nil and live.view.mode == "sight" then memory:reveal(live.live_model, live.live_lighting, live.view.global_light) end
+  end
+  local animate = live.view.flicker
+  for i = #live.figures, 1, -1 do live.figures[i], live.visible[i] = nil, nil end
+  for i = 1, #live.sandbox.tokens do
+    if figure(live, stage, live.sandbox.tokens[i], #live.figures + 1) then animate = true end
+  end
+  live.generation = live.generation + 1
+  return animate
+end
+
+function report(live: t.Live, stage: Stage): Obj
+  const m, l, v = live.live_model, live.live_lighting, live.view
+  const doors, features, supports = {} as Obj, {} as Obj, {} as {Obj}
+  const visible: {string} = {}
+  for i = 1, #m.doors do doors[m.doors[i].id] = m.doors[i].state end
+  for i = 1, #m.features do features[m.features[i].id] = m.features[i].active end
+  for i = 1, #live.figures do
+    const f = live.figures[i]
+    visible[i] = live.visible[i]
+    supports[i] = { ["id"] = visible[i], ["x"] = f.x, ["y"] = f.y, ["surface"] = m:band_name(f.band),
+                    ["lift"] = f.lift, ["texture"] = f.texture, ["sprite"] = f.sprite }
+  end
+  const points: {{float}} = {}
+  if #l.viewers > 0 then
+    const fan = l.viewer_fans[1]
+    for i = 1, fan.count do points[i] = { fan.points[2*i-1], fan.points[2*i] } end
+  end
+  const camera = projection.camera(live)
+  const data: Obj = { ["doors"] = doors, ["features"] = features, ["supports"] = supports,
+    ["routes"] = stage.paths, ["visible"] = visible, ["polygon"] = points,
+    ["generation"] = live.generation, ["mode"] = v.mode, ["viewer"] = v.viewer, ["time"] = v.time,
+    ["plane"] = v.plane, ["camera"] = { camera.x, camera.y, camera.zoom } as {float},
+    ["revision"] = live.sandbox.revision, ["width"] = v.width, ["height"] = v.height }
+  if #l.viewers > 0 then
+    const eye = l.viewers[1]
+    data["sight"] = { ["range"] = eye.range, ["cone"] = eye.cone, ["dir"] = {eye.dir_x,eye.dir_y} as {float} } as Obj
+  end
+  return data
+end

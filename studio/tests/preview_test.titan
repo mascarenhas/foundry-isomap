@@ -1,0 +1,201 @@
+local test = import "test"
+local strings = import "string"
+local math = import "math"
+local image = import "image"
+local batch = import "gpu.batch"
+local atlas = import "isomap.atlas"
+local model = import "isomap.model"
+local lighting = import "isomap.lighting"
+local explored = import "isomap.explored"
+local sheets = import "isomap.sheet"
+local projection = import "studio.projection"
+local guides = import "studio.guides"
+local types = import "studio.types"
+
+local function room(extra: string, version: integer): model.Map
+  return model.parse('{"format":"foundry-isomap","version":' .. version .. ',"grid":{"cols":9,"rows":9},' ..
+    '"projection":{"tileWidth":128,"tileHeight":64},"tiles":{},' ..
+    '"cells":["#########","#########","#########","#########","#########","#########","#########","#########","#########"],' ..
+    '"features":{"power":{},"shutter":{"active":false}},' ..
+    '"walls":[{"a":[5.5,0],"b":[5.5,8],"feature":"shutter"}],' ..
+    '"lights":[{"x":4,"y":4,"color":[0.5,1,0.25],"radius":4,"feature":"power"' .. extra .. '}]}')
+end
+
+local function viewer(): lighting.Viewer
+  return lighting.Viewer { x = 4.0, y = 4.0, range = 0.0, attenuation = 0.25, dir_x = 0.0, dir_y = 1.0,
+                           cone = -2.0, r = 0.4, g = 0.4, b = 0.4 }
+end
+
+function test_optics_cone_occlusion_and_gain(_: test.Context)
+  const m = room(',"optics":{"bright":3,"intensity":2,"angle":60,"direction":-90}', 2)
+  const l = m.lights[1]
+  test.assert(l.r == 1.0 and l.g == 2.0 and l.b == 0.5 and l.attenuation == 0.25)
+  test.assert(math.abs(l.dir_y) < 1.0e-10 and l.dir_x > 0.9999 and math.abs(l.cone - math.cos(math.pi / 6.0)) < 1.0e-10)
+  const light = lighting.Lighting()
+  light:update(m, { viewer() }, {})
+  test.assert(light:sees(m, 7.0, 4.0, false))
+  test.assert(not light:sees(m, 1.0, 4.0, false), "no light behind the emitter")
+  test.assert(not light:lit(m, 6.0, 6.0), "outside half angle")
+  test.assert(not light:lit(m, 7.75, 4.0), "past LIT_SHARE")
+  const memory = explored.Explored(m)
+  test.assert(memory:reveal(m, light, false))
+  test.assert(memory:at(7.0, 4.0) and not memory:at(4.0, 7.0))
+  m:apply_state({}, { ["shutter"] = true })
+  light:update(m, { viewer() }, {})
+  test.assert(not light:lit(m, 7.0, 4.0) and light:lit(m, 5.0, 4.0), "a gated wall cuts the beam")
+  memory:clear()
+  memory:reveal(m, light, false)
+  test.assert(not memory:at(7.0, 4.0) and memory:at(5.0, 4.0))
+end
+
+function test_map_and_token_cones_match(_: test.Context)
+  const a = room(',"optics":{"angle":230,"direction":25}', 2)
+  const l = a.lights[1]
+  const b = room(',"optics":{"intensity":0}', 2)
+  const ma, mb = explored.Explored(a), explored.Explored(b)
+  const la, lb = lighting.Lighting(), lighting.Lighting()
+  const carried = lighting.TokenLight { x = l.x, y = l.y, radius = l.radius, attenuation = l.attenuation,
+    dir_x = l.dir_x, dir_y = l.dir_y, cone = l.cone, r = l.r, g = l.g, b = l.b, flicker = true, phase = 0.0 }
+  la:update(a, { viewer() }, {})
+  lb:update(b, { viewer() }, { carried })
+  test.assert(ma:reveal(a, la, false) and mb:reveal(b, lb, false))
+  test.assert(ma:pixels() == mb:pixels(), "identical fog for equivalent map and carried lights")
+  for y = 0, 8 do
+    for x = 0, 8 do
+      test.assert(la:lit(a, x * 1.0, y * 1.0) == lb:lit(b, x * 1.0, y * 1.0))
+    end
+  end
+end
+
+function test_zero_intensity_stays_dark_after_feature_changes(_: test.Context)
+  const m = room(',"optics":{"intensity":0}', 2)
+  const light = lighting.Lighting()
+  for i = 1, 3 do
+    m:apply_state({}, { ["power"] = i ~= 2 })
+    light:update(m, { viewer() }, {})
+    test.assert(not m.has_flicker and light.active_lights == 0 and not m.lights[1].active)
+    test.assert(not light:lit(m, 4.0, 4.0) and light.light_fans[1].count == 0)
+    const fog = explored.Explored(m)
+    fog:reveal(m, light, false)
+    test.assert(not fog:at(4.0, 5.0))
+  end
+end
+
+local function invalid(spec: string): boolean
+  room(',"optics":' .. spec, 2)
+  return false
+catch
+  return strings.find(strings.tostring(error), "optics") ~= nil
+end
+
+function test_bounded_optical_gain(_: test.Context)
+  const light = room(',"optics":{"intensity":16.0}', 2).lights[1]
+  test.assert(light.r == 8.0 and light.g == 16.0 and light.b == 4.0)
+  test.assert(invalid('{"intensity":17.0}') and invalid('{"intensity":1e308}'))
+end
+
+function test_legacy_point_lights_and_validation(_: test.Context)
+  const v1 = room(',"optics":{"angle":0,"intensity":0}', 1)
+  const v2 = room("", 2)
+  const maps = { v1, v2 }
+  for i = 1, #maps do
+    const m = maps[i]
+    const light = lighting.Lighting()
+    light:update(m, {}, {})
+    test.assert(light:lit(m, 3.0, 4.0) and light:lit(m, 5.0, 4.0))
+    const l = m.lights[1]
+    test.assert(l.r == 0.5 and l.g == 1.0 and l.b == 0.25 and l.attenuation == 1.0 and l.cone == -2.0)
+  end
+  test.assert(invalid('{"angle":0}') and invalid('{"angle":361}'))
+  test.assert(invalid('{"bright":4.25}') and invalid('{"bright":-1}'))
+  test.assert(invalid('{"intensity":-1}') and invalid('{"direction":"east"}') and invalid('false'))
+end
+
+local function stack(): types.Live
+  const m = model.parse([[{
+    "format":"foundry-isomap","version":2,"grid":{"cols":5,"rows":5},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"art":{"image":"a.png","anchor":[16,200]}},
+    "cells":[".....",".....","..~..",".....","....."],"features":{"lift":{}},
+    "layers":[{"kind":"ground","elevation":-1.5,"tiles":[{"x":2,"y":2,"tile":"art"}]},
+              {"kind":"ground","passUnder":true,"surface":"walk","feature":"lift","elevation":1,
+               "tiles":[{"x":2,"y":2,"tile":"art"}]}],
+    "walls":[{"a":[1.5,1.5],"b":[2.5,1.5],"surface":"walk","sight":false,"move":"walk","feature":"lift"}],
+    "switches":[{"id":"button","x":2,"y":2,"surface":"walk","feature":"lift"}]
+  }]])
+  const im = image.from_rgba(32, 201, strings.rep("\255\200\100\255", 32 * 201))
+  const layout = atlas.pack({ im }, { 0.0, 0.0 }, 1024)
+  return types.Live(m, layout, 1, 1, types.Sandbox(), types.View())
+end
+
+function test_fit_pick_overhang_and_camera_drag(_: test.Context)
+  const live = stack()
+  const m, v = live.live_model, live.view
+  v.width, v.height = 600, 400
+  const cache = projection.Fitter()
+  const fit = projection.camera(live, cache)
+  const x, y = fit:project(m, 2.0, 2.0, 64.0)
+  test.assert(y - 200.0 * fit.zoom > 0.0, "fit includes artwork above deck")
+  const gx, gy, band, lift, hit = fit:pick(m, x, y)
+  test.assert(hit and band == 2 and lift == 64.0 and math.abs(gx - 2.0) + math.abs(gy - 2.0) < 1.0e-8)
+  const crop = projection.region(live, 2, 2, 1, 1)
+  test.assert(crop.zoom > fit.zoom)
+  v.center = { 2.0, 2.0 }
+  const top = projection.camera(live, cache)
+  test.assert(top.y == 64.0)
+  v.plane = "base"
+  const base = projection.camera(live, cache)
+  test.assert(base.y == 224.0)
+  const _, _, b, z, ok = base:pick(m, 300.0, 200.0)
+  test.assert(ok and b == 1 and z == -96.0)
+  projection.set_camera(live, 2.0, 129.0, 2.5)
+  const pan = projection.camera(live, cache)
+  test.assert(pan.y == 129.0 and pan.x == 2.0 and pan.zoom == 2.5, "panning must not double-count elevation")
+  const u, w = pan:project(m, 0.25, 0.125, 0.0)
+  const tx, ty, _, _, present = pan:pick(m, u, w)
+  test.assert(not present and tx == 0.25 and ty == 0.125, "blank grid still accepts the first tile")
+end
+
+function test_plane_and_feature_filter_guides(_: test.Context)
+  const live = stack()
+  const m, v = live.live_model, live.view
+  const b = batch.new()
+  defer b:close()
+  v.overlays = { ["walls"] = true, ["switches"] = true }
+  guides.map(b, projection.camera(live), live)
+  test.assert(b:index_count() > 0, "non-sight movement wall and switch are discoverable")
+  b:clear()
+  v.plane = "base"
+  guides.map(b, projection.camera(live), live)
+  test.assert(b:index_count() == 0, "no upper level controls on base")
+  v.plane = "top"
+  m:apply_state({}, { ["lift"] = false })
+  guides.map(b, projection.camera(live), live)
+  test.assert(b:index_count() == 0, "no switch or barrier after support retracts")
+end
+
+function test_anchor_scale_contacts_and_scrubbing(_: test.Context)
+  const im = image.from_rgba(12, 20, strings.rep("\100\200\255\255", 240), {
+    ["isomap"] = '{"frame":[4,5],"tile_size":64,"anchor":[1.5,4.25],"facings":["sw","se","ne","nw"],' ..
+                 '"animations":{"walk":{"start":1,"count":2,"fps":15}}}' })
+  const s = sheets.Sheet(im)
+  const packed = types.SheetPreview("sampler", s, s:pack(128.0, 1024))
+  const v = types.SheetView()
+  v.animation, v.frame, v.footprint, v.zoom = "walk", 1, 3, 0.5
+  const pos = projection.sheet(packed, v)
+  test.assert(#pos.frames == 1 and pos.frames[1] == 6)
+  const sprite = packed.layout.sprites[pos.frames[1]]
+  test.assert(pos.tile == 192.0 and pos.source_x == 3.0 and pos.source_y == 3.0)
+  test.assert(sprite.ox * pos.scale == -4.5 and sprite.oy * pos.scale == -12.75)
+  v.contact = true
+  const row = projection.sheet(packed, v)
+  test.assert(#row.frames == 4 and row.pitch == v.width * 0.25)
+  const seen: {integer: boolean} = {}
+  for i = 1, #row.frames do seen[row.frames[i]] = true end
+  test.assert(seen[3] and seen[6] and seen[9] and seen[12], "borrowed rows must not duplicate contacts")
+  const before = sheets.Sheet.from_meta(12, 20, '{"frame":[4,5],"facings":["se","sw","nw","ne"],' ..
+    '"animations":{"walk":{"start":0,"count":3,"fps":15}}}')
+  const old? = projection.reference_frames(before, s, v, #row.frames)
+  test.assert(old ~= nil and old[1] == 2 and row.frames[1] == 6, "same pose even when row and clip changed")
+  v.animation = "fly"
+  test.assert(projection.reference_frames(before, s, v, 1) == nil, "do not compare to an unrelated animation")
+end

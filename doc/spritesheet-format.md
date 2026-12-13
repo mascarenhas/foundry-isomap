@@ -2,7 +2,7 @@
 
 A token's **Isometric Spritesheet** (`flags.foundry-isomap.spritesheet`, configured under **Appearance** in Token Configuration or Prototype Token Configuration) is an **8-bit non-interlaced PNG**. It follows the same PNG decoding limits as [map bundle tiles](map-format.md#archive-and-image-constraints) (`8,192 × 8,192` px max per side, `16,777,216` max total pixels), plus a hard limit of **4,096 frames** per spritesheet (`columns × rows <= 4096`).
 
-Frame layout, facing rows, named animations, and optional auto-rescaling are stored as UTF-8 JSON in a PNG `tEXt` chunk with keyword `isomap`:
+Frame layout, facing rows, named animations, and optional auto-rescaling are stored as JSON in a PNG `tEXt` chunk with keyword `isomap`. Studio escapes non-ASCII characters as JSON `\u` sequences for compatibility with PNG text readers; historical UTF-8 JSON remains readable. Map art uses a [separate tileset format](tileset-format.md).
 
 ```json
 {
@@ -27,11 +27,41 @@ Frame layout, facing rows, named animations, and optional auto-rescaling are sto
 
 | Field | Type | Required / Default | Meaning |
 |---|---|---|---|
-| `frame` | `[int, int]` | Required | `[width, height]` of one frame in pixels (`1..image_size`). The grid holds `floor(image_w / width)` columns by `floor(image_h / height)` rows, with at most `4,096` total frames (`columns × rows <= 4096`). |
+| `frame` | `[int, int]` | Required | `[width, height]` of one frame in pixels (`1..image_size`). Without `frameGrid`, the grid holds `floor(image_w / width)` columns by `floor(image_h / height)` rows. Both layouts allow at most `4,096` frames. |
+| `frameGrid` | object | Optional, module **0.4.0+** | Explicit `cols`, `rows`, optional `margin` and `gap` for [spaced frames](#spaced-frames-framegrid). |
 | `anchor` | `[number, number]` | Optional (`[frame_w / 2, frame_h]`) | Pixel within each frame that stands on the token's ground point (typically the character's feet). Non-finite components fall back to the default. |
 | `tile_size` (or `tileSize`) | number | Optional (omitted) | Isometric map `tileWidth` in pixels for which the sheet was authored (`> 0` and `< 1e9`). When valid, frames and `anchor` rescale automatically to match the active map's `tileWidth`. `tile_size` takes precedence if both keys appear. |
 | `facings` | string[] | Optional (row `0` for all) | Screen direction of each row from top to bottom. Valid tokens: `"nw"`, `"w"`, `"sw"`, `"s"` (toward viewer), `"se"`, `"e"`, `"ne"`, `"n"`. Omitted facings borrow the nearest listed facing. |
 | `animations` | object | Optional (`idle` at column `0`, `count: 1`, `fps: 6`) | Map of animation name to frame-range descriptor (see [`animations`](#animations)). |
+
+## Spaced frames (`frameGrid`)
+
+A 136 × 199 px sheet with four 32 × 48 px frames across and four down can retain a left margin of 2 px, a top margin of 1 px and 2 px gaps between cells:
+
+```json
+{
+  "frame": [32, 48],
+  "frameGrid": { "cols": 4, "rows": 4, "margin": [2, 1], "gap": [2, 2] },
+  "anchor": [16, 44],
+  "facings": ["sw", "se", "nw", "ne"],
+  "animations": { "idle": { "start": 0, "count": 4, "fps": 5 } }
+}
+```
+
+- `cols` and `rows` are required positive integers. Their product must not exceed 4,096.
+- `margin: [left, top]` and `gap: [horizontal, vertical]` are pairs of nonnegative pixel counts up to 8,192. Each pair defaults to `[0,0]`.
+- A frame at zero-based `(column,row)` starts at `left + column × (width + horizontal)` and `top + row × (height + vertical)`. Its entire rectangle must fit inside the PNG. Extra pixels at the right or bottom are ignored. The anchor is measured **inside the frame**, not from the PNG's origin.
+- Invalid explicit grids are errors. With **0.3.4** compatibility selected, Studio refuses to export a `frameGrid` because older renderers would sample the wrong pixels. Tight layouts matching the default grid do not need this field.
+
+## Grounding and scale in the Tuner
+
+The ground point is fixed at the world position of the token. Moving the artwork right by `dx` and down by `dy` source pixels subtracts those offsets from `anchor`; for example, lowering a floating character 3 px changes `[16,44]` to `[16,41]`. There is no separate `foot` or `offset` field.
+
+A size multiplier `k` changes `tile_size` to `old_tile_size / k` (use `128` when omitted). For a reference frame with opaque height `H` pixels and a desired height of `h` **tile widths** on a one-cell token, the equivalent `tile_size` is `H / h`. The chosen projection and token footprint affect the preview, not the source pixels. Neither `scale` nor `heightTiles` needs a separate runtime field.
+
+Without usable metadata, the Tuner proposes layouts from transparency and frame spacing. The suggested ground point uses the first nonempty frame in each row. Opaque backgrounds, empty art or irregular gaps may require a manual grid. A suggestion alone is not exportable: confirm a layout or specify the frame size and row mapping. Review facing labels and animation ranges before saving.
+
+The Tuner replaces only the `isomap` text chunk. The image data, palette, transparency, color profile, unrelated text and unknown metadata fields on valid sheets survive metadata edits. Animation column spans apply to every row.
 
 ## `animations`
 
@@ -93,7 +123,7 @@ If the desired resampled size exceeds any preflight limit (or shrinks a side bel
 
 ## Fallback and gutters
 
-- An image without an `isomap` `tEXt` chunk—or with malformed JSON, invalid `frame`, or malformed `idle`/`run`—silently falls back to a **single static frame** anchored at `[image_w / 2, image_h]`.
+- An image without an `isomap` `tEXt` chunk—or with malformed JSON, invalid legacy `frame`, or malformed `idle`/`run`—falls back to a **single static frame** anchored at `[image_w / 2, image_h]`. An explicit `frameGrid` requires a valid `frame` and valid grid dimensions.
 - At load time, the renderer slices each grid cell into its own atlas entry aligned to a 4 px grid with at least 4 px of transparent gutter between adjacent frames, so linear texture filtering and mipmaps never bleed pixels from neighbors. Manual padding between frames in the source PNG is unnecessary.
 
 ## Sample generators

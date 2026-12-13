@@ -1,0 +1,76 @@
+--- One lazily opened, display-independent OpenGL ES device per Studio process.
+foreign import "egl.h"
+local gc = import "gc"
+local gpu = import "gpu"
+local image = import "image"
+local png = import "image.png_writer"
+local types = import "studio.types"
+
+record HeadlessGL
+  local context: foreign *void
+  local const host: gpu.HostContext
+  local dev: gpu.Device?
+  local closed: boolean
+end
+
+function HeadlessGL:close()
+  if self.closed then return end
+  self.closed = true
+  defer ffi.studio_egl_close(self.context)
+  defer self.host:retire()
+  const dev? = self.dev
+  self.dev = nil
+  if dev ~= nil then dev:close() end
+end
+
+local function release(gl: HeadlessGL)
+  gl:close()
+end
+
+function HeadlessGL.new(): HeadlessGL
+  const gl: HeadlessGL = { context = nil, host = gpu.host_context(true), dev = nil, closed = false }
+  gc.finalizable(gl, release)
+  return gl
+end
+
+--- Call on the rendering thread. A CUI OpenGL host must use its own device instead.
+function HeadlessGL:device(): gpu.Device
+  if self.closed then raise "Headless renderer is closed" end
+  const old? = self.dev
+  if old ~= nil then return old end
+  self.context = ffi.studio_egl_open()
+  if self.context == nil then
+    raise types.Issue("error", "egl_unavailable", "", "Headless capture needs Mesa surfaceless EGL with OpenGL ES 3")
+  end
+  local opened = false
+  defer if not opened then
+    ffi.studio_egl_close(self.context)
+    self.context = nil
+  end
+  const dev = gpu.open_gl(ffi.studio_egl_loader(self.context), self.host)
+  self.dev = dev
+  opened = true
+  return dev
+end
+
+function check_dimensions(width: integer, height: integer, inline: boolean)
+  if width < 64 or width > 4096 or height < 64 or height > 4096 or width * height > 8 * 1024 * 1024 then
+    types.invalid("view", "Capture must be 64..4096 pixels per side and at most 8 Mi pixels")
+  end
+  if inline and width * height > 2 * 1024 * 1024 then
+    types.invalid("inline", "Captures above 2 Mi pixels require out and inline:false")
+  end
+end
+
+--- The callback draws the same preview and guides as the interactive app. Readback
+-- is already top-down, and the opaque target's alpha is one throughout.
+function HeadlessGL:capture(width: integer, height: integer, draw: function (gpu.Target)): string
+  check_dimensions(width, height, false)
+  const dev = self:device()
+  const color = dev:create_texture(width, height, nil, gpu.FORMAT_RGBA8)
+  defer color:close()
+  const target = dev:create_target(color, true, true)
+  defer target:close()
+  draw(target)
+  return png.encode(image.from_rgba(width, height, dev:read_pixels(target)))
+end

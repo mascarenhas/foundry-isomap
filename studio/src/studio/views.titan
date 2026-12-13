@@ -1,0 +1,183 @@
+--- Staged view updates for UI, query and temporary capture. No GPU resources.
+local t = import "studio.types"
+local edits = import "studio.edits"
+local projection = import "studio.projection"
+local model = import "isomap.model"
+local math = import "math"
+local iter = import "iteration"
+local type Obj = t.Obj
+
+function bounded(v: float, lo: float, hi: float, path: string): float
+  if v < lo or v > hi then t.invalid(path, "Expected " .. lo .. " to " .. hi) end
+  return v
+end
+
+function rgb(value_in: value, path: string): {float}
+  const list = t.array(value_in, path)
+  if #list ~= 3 then t.invalid(path, "Expected three linear RGB components") end
+  const result: {float} = {}
+  for i = 1, 3 do result[i] = bounded(t.number(list[i], path), 0.0, 16.0, path) end
+  return result
+end
+
+local function size(v: Obj, w: integer, h: integer): (integer, integer)
+  const a, b = t.whole(v["width"], "view.width", w), t.whole(v["height"], "view.height", h)
+  if a < 64 or b < 64 or a > 4096 or b > 4096 or a * b > 8388608 then
+    t.invalid("view", "Expected 64..4096 per side and at most 8388608 pixels")
+  end
+  return a, b
+end
+
+local const OVERLAYS: {string: boolean} = { ["grid"] = true, ["walls"] = true, ["doors"] = true,
+  ["lights"] = true, ["links"] = true, ["switches"] = true, ["terrain"] = true, ["sight"] = true,
+  ["selection"] = true }
+
+function map_view(prev: t.View, v: Obj, map: model.Map, layers: integer): t.View
+  const w, h = size(v, prev.width, prev.height)
+  const mode = t.text(v["mode"], "view.mode", prev.mode)
+  if mode ~= "gm" and mode ~= "sight" then t.invalid("view.mode", "Expected gm or sight") end
+  const plane = t.text(v["plane"], "view.plane", prev.plane)
+  if plane ~= "top" and map:band_of(plane) < 1 then t.invalid("view.plane", "Unknown surface") end
+  local fit = t.flag(v["fit"], "view.fit", prev.fit)
+  local center? = prev.center
+  if v["fit"] == true then center = nil end
+  if v["zoom"] ~= nil and v["fit"] == nil then fit = false end
+  if v["center"] ~= nil then
+    const pair = t.array(v["center"], "view.center")
+    if #pair ~= 2 then t.invalid("view.center", "Expected [x,y]") end
+    center = { bounded(t.number(pair[1], "view.center.x"), -10000.0, 10000.0, "view.center.x"),
+               bounded(t.number(pair[2], "view.center.y"), -10000.0, 10000.0, "view.center.y") }
+    fit = false
+  end
+  local sky = prev.sky
+  if v["sky"] ~= nil then sky = rgb(v["sky"], "view.sky") end
+  local overlays = prev.overlays
+  if v["overlays"] ~= nil then
+    overlays = {}
+    const list = t.array(v["overlays"], "view.overlays")
+    for i = 1, #list do
+      const key = t.text(list[i], "view.overlays")
+      if OVERLAYS[key] ~= true then t.invalid("view.overlays", "Unknown overlay: " .. key) end
+      overlays[key] = true
+    end
+  end
+  local hidden = prev.hidden_layers
+  if v["hiddenLayers"] ~= nil then
+    hidden = {}
+    const list = t.array(v["hiddenLayers"], "view.hiddenLayers")
+    for i = 1, #list do
+      const k = t.whole(list[i], "view.hiddenLayers")
+      if k < 0 or k >= layers then t.invalid("view.hiddenLayers", "Unknown layer") end
+      hidden[k] = true
+    end
+  end
+  const result = t.View()
+  result.width, result.height, result.fit, result.center = w, h, fit, center
+  result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.00001, 64.0, "view.zoom")
+  result.plane, result.mode = plane, mode
+  result.cutaway = t.flag(v["cutaway"], "view.cutaway", prev.cutaway)
+  result.viewer = t.text(v["viewer"], "view.viewer", prev.viewer)
+  result.global_light = t.flag(v["globalLight"], "view.globalLight", prev.global_light)
+  result.darkness = bounded(t.number(v["darkness"], "view.darkness", prev.darkness), 0.0, 1.0, "view.darkness")
+  result.sky, result.flicker = sky, t.flag(v["flicker"], "view.flicker", prev.flicker)
+  result.time = bounded(t.number(v["time"], "view.time", prev.time), 0.0, 1.0e9, "view.time")
+  result.overlays, result.hidden_layers = overlays, hidden
+  return result
+end
+
+--- v2 keeps all collision, elevation and band definitions; hiding a layer hides art only.
+-- v1 does not parse alpha, so omit its hidden placements in this preview projection.
+function derived(source: Obj, base: model.Map, hidden: {integer: boolean}): model.Map
+  local changed = false
+  const original = edits.list(source, "layers")
+  for k, enabled in iter.pairs(hidden) do
+    if enabled and k >= 0 and k < #original then changed = true; break end
+  end
+  if not changed then return base end
+  const doc = edits.copy(source)
+  const layers: {value} = {}
+  for i = 1, #original do
+    if hidden[i - 1] ~= true then layers[i] = original[i]
+    else
+      const layer = edits.copy(t.object(original[i], "layers"))
+      const items, tiles = edits.list(layer, "tiles"), {} as {value}
+      if base.version >= 2 then
+        for j = 1, #items do
+          const tile = edits.copy(t.object(items[j], "tiles"))
+          tile["alpha"] = 0.0
+          tiles[j] = tile
+        end
+      end
+      layer["tiles"], layers[i] = tiles, layer
+    end
+  end
+  doc["layers"] = layers
+  const m = model.parse(t.encode(doc))
+  for i = 1, #m.tiles do m.tiles[i].slot = base.tiles[i].slot end
+  return m
+end
+
+function sheet_view(prev: t.SheetView, v: Obj): t.SheetView
+  const w, h = size(v, prev.width, prev.height)
+  const tile = t.whole(v["tileWidth"], "view.tileWidth", prev.tile_width)
+  const footprint = t.whole(v["footprint"], "view.footprint", prev.footprint)
+  if tile < 8 or tile > 4096 then t.invalid("view.tileWidth", "Expected 8..4096") end
+  if footprint < 1 or footprint > 3 then t.invalid("view.footprint", "Expected 1, 2 or 3") end
+  const bg = t.text(v["background"], "view.background", prev.background)
+  if bg ~= "dark" and bg ~= "light" and bg ~= "black" and bg ~= "white" then
+    t.invalid("view.background", "Expected dark, light, black or white")
+  end
+  const anim = t.text(v["animation"], "view.animation", prev.animation)
+  const face = t.text(v["facing"], "view.facing", prev.facing)
+  projection.facing(face)
+  const result = t.SheetView()
+  result.width, result.height, result.tile_width, result.footprint = w, h, tile, footprint
+  result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.001, 64.0, "view.zoom")
+  result.background, result.animation, result.facing = bg, anim, face
+  result.frame = t.whole(v["frame"], "view.frame", anim == prev.animation and prev.frame or 0)
+  result.speed = bounded(t.number(v["speed"], "view.speed", prev.speed), 0.01, 64.0, "view.speed")
+  result.play = t.flag(v["play"], "view.play", prev.play)
+  result.turntable = t.flag(v["turntable"], "view.turntable", prev.turntable)
+  result.contact = t.flag(v["contact"], "view.contact", prev.contact)
+  result.guides = t.flag(v["guides"], "view.guides", prev.guides)
+  result.compare = t.flag(v["compare"], "view.compare", prev.compare)
+  return result
+end
+
+const FACINGS: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+
+--- Fractional frames and turns carry between paints instead of rounding elapsed time per tick.
+record Clock
+  frame: float
+  turn: float
+end
+
+function Clock:advance(view: t.SheetView, packed: t.SheetPreview, dt: float): boolean
+  local changed = false
+  const s = packed.sheet
+  if view.play then
+    const count = s:count_of(view.animation)
+    self.frame = self.frame + dt * view.speed * s:fps_of(view.animation)
+    const steps = math.tointeger(math.floor(self.frame)) or 0
+    self.frame = self.frame - steps
+    if count > 0 and steps > 0 then
+      const idx = view.frame + steps
+      if not s:loops(view.animation) and idx >= count then
+        view.frame, view.play = count - 1, false
+      else
+        view.frame = idx % count
+      end
+      changed = true
+    end
+  end
+  if view.turntable then
+    self.turn = self.turn + dt * view.speed * 2.0
+    const n = math.tointeger(math.floor(self.turn)) or 0
+    if n > 0 then
+      self.turn = self.turn - n
+      view.facing = FACINGS[s:turn(projection.facing(view.facing), n)]
+      changed = true
+    end
+  end
+  return changed
+end

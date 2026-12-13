@@ -27,6 +27,7 @@ import { runFrameTests } from "./lib/frame-tests.mjs";
 import { runPullTests } from "./lib/pull-tests.mjs";
 import { runReloadTests } from "./lib/reload-tests.mjs";
 import { runScifiTests } from "./lib/scifi-tests.mjs";
+import { runStudioTests } from "./lib/studio-tests.mjs";
 import { runV2Tests } from "./lib/v2-tests.mjs";
 import { stackedDungeonFixture } from "./lib/v2-fixtures.mjs";
 import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/world.mjs";
@@ -3594,6 +3595,7 @@ try {
   await runSwitchTests(liveSuite);
   await runTrackerTests(liveSuite);
   await runPoseTests(liveSuite);
+  await runStudioTests(liveSuite);
   await reset();
   await gm.context.close();
 

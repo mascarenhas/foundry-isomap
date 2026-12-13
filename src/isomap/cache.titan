@@ -22,7 +22,7 @@ const KIND_MAP: integer = atlascodec.KIND_MAP
 const KIND_BLOOD: integer = atlascodec.KIND_BLOOD
 
 --- Per-kind algorithm revisions (bump whenever preprocessing, packing, or procedural art changes).
-const SHEET_ALGO_REV: integer = 1
+const SHEET_ALGO_REV: integer = 2
 const MAP_ALGO_REV: integer = 1
 const BLOOD_ALGO_REV: integer = 1
 

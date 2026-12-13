@@ -1,31 +1,10 @@
 --- Contributor of `main`: the bundle, fetched and decoded into the map and one atlas of its tiles,
 -- the pawns and the selection ring.
 
-local const RING_COLOR_R: integer = 255
-local const RING_COLOR_G: integer = 214
-local const RING_COLOR_B: integer = 120
+local selection = import "isomap.ring"
 local const RING_GUTTER: integer = 4
 -- Fixed header bytes in `atlascodec.encode_map_meta` (`6 x u32`).
 local const MAP_META_HEADER_BYTES: integer = 24
-
--- The selection ring: the outline of a cell's diamond (`w` x `h` pixels), soft-edged,
--- premultiplied.
-local function ring_image(w: integer, h: integer): image.Image
-  const out = strings.writer()
-  const cx, cy = w * 0.5, h * 0.5
-  -- Distance to the diamond's edge in units of its half height.
-  for y = 0, h - 1 do
-    for x = 0, w - 1 do
-      const u = math.abs((x + 0.5 - cx) / cx) + math.abs((y + 0.5 - cy) / cy)
-      const d = math.abs(u - 0.86) * cy
-      local a = 0
-      if d < 2.6 then a = math.tointeger(math.floor(255.0 * math.min(1.0, 2.6 - d) + 0.5)) or 0 end
-      if u < 0.86 then a = math.max(a, 46) end
-      out:write(strings.char(RING_COLOR_R * a // 255, RING_COLOR_G * a // 255, RING_COLOR_B * a // 255, a))
-    end
-  end
-  return image.Image { width = w, height = h, pixels = out:drain(), text = {} }
-end
 
 -- Strictly validates a cached map atlas entry against freshly parsed `map.json`, ring size, and
 -- GPU `limit` BEFORE mutating any `map.tiles[i].slot`. Returns decoded `MapMeta` on full match.
@@ -159,7 +138,7 @@ local function load(url: string, limit: integer, store: cache.Store): (model.Map
   if packed == nil then
     const pawn_images = pawn.images()
     const cold_layout, cpawns, cring, cuimg, curect =
-      tilesheet.pack(archive, map, pawn_images, ring_image(rw, rh), limit)
+      tilesheet.pack(archive, map, pawn_images, selection.image(rw, rh), limit)
     packed = cold_layout
     pawns, ring, unique_images, unique_rects = cpawns, cring, cuimg, curect
     const k? = map_key

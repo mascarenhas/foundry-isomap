@@ -1,0 +1,564 @@
+--- Authoring source is the lossless manifest and immutable file bytes. A commit
+-- publishes one freshly parsed projection to the session, never an independent
+-- second simulation; the preview can mutate its overrides without changing ZIPs.
+local t = import "studio.types"
+local edits = import "studio.edits"
+local history = import "studio.history"
+local checks = import "studio.diagnostics"
+local tilesets = import "studio.tilesets"
+local atlas = import "isomap.atlas"
+local model = import "isomap.model"
+local tilesheet = import "isomap.tilesheet"
+local pawn = import "isomap.pawn"
+local ring = import "isomap.ring"
+local zip = import "archive.zip"
+local writer = import "archive.zip_writer"
+local iter = import "iteration"
+local strings = import "string"
+local math = import "math"
+local type Obj = t.Obj
+local type List = {value}
+local type Assets = {string: string}
+local const EXPANDED = 256 * 1024 * 1024
+local const MANIFEST = "map.json"
+
+record Draft
+  const source: Obj
+  const assets: Assets
+end
+
+record Document
+  source: Obj
+  assets: Assets
+  layout: atlas.Layout
+  pawns: integer
+  ring: integer
+  revision: integer
+  art_revision: integer
+  dirty: boolean
+  issues: {t.Issue}
+  local const limit: integer
+  local const journal: history.Journal
+  local state: history.State
+  local map: model.Map
+  local saved: integer
+end
+
+function Document:projection(): model.Map return self.map end
+
+local function sort(items: {string})
+  local gap = #items // 2
+  while gap > 0 do
+    for i = gap + 1, #items do
+      const v = items[i]
+      local j = i
+      while j > gap and items[j - gap] > v do
+        items[j] = items[j - gap]
+        j = j - gap
+      end
+      items[j] = v
+    end
+    gap = gap // 2
+  end
+end
+
+local function names_of(entries: Obj): {string}
+  const names: {string} = {}
+  for key, _ in iter.pairs(entries) do names[#names + 1] = key end
+  sort(names)
+  return names
+end
+
+local function checked_size(size: integer, total: integer): integer
+  if size > zip.MAX_ENTRY or size > EXPANDED - total then
+    raise t.Issue("error", "archive_limit", "assets", "A file exceeds 64 MiB or the expanded bundle exceeds 256 MiB")
+  end
+  return total + size
+end
+
+--- Keep a failed import separate from the open document. Only an explicit repair
+-- request stages edits on this tree before validating the corrected document.
+function draft(bytes: string): Draft
+  if #bytes > t.MAX_FILE_BYTES then t.invalid("files", "Bundle exceeds 64 MiB") end
+  const archive = zip.open(bytes)
+  if archive:entry(MANIFEST) == nil then t.invalid(MANIFEST, "No map.json at the archive root") end
+  local total = 0
+  for i = 1, #archive.names do
+    const name = archive.names[i]
+    checks.path(name)
+    const entry = archive:entry(name)
+    total = checked_size(entry.size, total)
+    if name == MANIFEST and entry.size > 16 * 1024 * 1024 then t.invalid(MANIFEST, "Manifest exceeds 16 MiB") end
+  end
+  const source = t.object(t.decode(archive:read(MANIFEST)), MANIFEST)
+  const assets: Assets = {}
+  for i = 1, #archive.names do
+    const name = archive.names[i]
+    if name ~= MANIFEST then assets[name] = archive:read(name) end
+  end
+  return Draft(source, assets)
+end
+
+-- Reuse art only when logical tile order, source bytes, packing mode and
+-- projection are identical. Otherwise preflight exactly like the module loader.
+local function pack(map: model.Map, assets: Assets, limit: integer): (atlas.Layout, integer, integer)
+  const side = limit // 4 * 4
+  const w = math.tointeger(math.floor(map.half_w * 2.0 + 0.5)) or 0
+  const h = math.tointeger(math.floor(map.half_h * 2.0 + 0.5)) or 0
+  if side < 8 or map.half_w * 2.0 > side - 4 or map.half_h * 2.0 > side - 4
+     or w < 1 or h < 1 or w > model.MAX_TILE_AREA // h
+     or (w + 7) // 4 * 4 * ((h + 7) // 4 * 4) > (side + 4) * side then
+    t.invalid("projection", "Selection diamond exceeds atlas capacity")
+  end
+  const layout, pawns, slot = tilesheet.pack_assets(map, assets, pawn.images(), ring.image(w, h), limit)
+  return layout, pawns, slot
+end
+
+local record Projection
+  const map: model.Map
+  const layout: atlas.Layout
+  const pawns: integer
+  const ring: integer
+  const issues: {t.Issue}
+  const size: integer
+end
+
+local function require_valid(issues: {t.Issue})
+  for i = 1, #issues do if issues[i].severity == "error" then raise issues[i] end end
+end
+
+local function project(src: Obj, assets: Assets, limit: integer, last: Document?): Projection
+  const json = t.encode(src)
+  const m = model.parse(json)
+  const issues: {t.Issue} = {}
+  checks.source(src, assets, m, issues)
+  checks.inspect(src, m, issues, {})
+  require_valid(issues)
+  if last ~= nil and last.source["tiles"] == src["tiles"] and last.map.version == m.version
+     and last.map.half_w == m.half_w and last.map.half_h == m.half_h then
+    local reuse = true
+    for i = 1, #m.tiles do
+      const tile = m.tiles[i]
+      if last.assets ~= assets and assets[tile.image] ~= last.assets[tile.image] then reuse = false; break end
+      tile.slot = last.map.tiles[i].slot
+    end
+    if reuse then return Projection(m, last.layout, last.pawns, last.ring, issues, #json) end
+  end
+  local total = #json
+  for name, bytes in iter.pairs(assets) do
+    if name == MANIFEST then t.invalid(name, "Reserved archive name") end
+    checks.path(name)
+    total = checked_size(#bytes, total)
+  end
+  const layout, pawns, slot = pack(m, assets, limit)
+  return Projection(m, layout, pawns, slot, issues, #json)
+end
+
+local function create(src: Obj, assets: Assets, limit: integer?, dirty: boolean): Document
+  const cap = math.imin(limit or atlas.MAX_MAP_SIDE, atlas.MAX_MAP_SIDE)
+  const p = project(src, assets, cap, nil)
+  return { source = src, assets = assets, layout = p.layout, pawns = p.pawns, ring = p.ring,
+           revision = 1, art_revision = 1, dirty = dirty, issues = p.issues, limit = cap,
+           journal = history.Journal(), state = history.State(src, assets, 1, p.size),
+           map = p.map, saved = dirty and 0 or 1 }
+end
+
+-- Attachment deletion is part of the same atomic batch. Resolve the final
+-- references after all JSON edits, so deleting art and its last alias together
+-- works in either order. Keep binary strings shared, including with history.
+local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Assets)
+  local remaining = assets
+  local edits_only: {Obj}? = nil
+  for i = 1, #ops do
+    const op = ops[i]
+    if op["collection"] == "assets" then
+      if op["op"] ~= "delete" then t.invalid("op", "Only attachment deletion is supported") end
+      const key = t.text(op["id"], "id")
+      if remaining[key] == nil then t.invalid("id", "No such attachment: " .. key) end
+      if edits_only == nil then
+        edits_only = {}
+        for j = 1, i - 1 do edits_only[j] = ops[j] end
+        remaining = {}
+        for path, data in iter.pairs(assets) do remaining[path] = data end
+      end
+      remaining[key] = nil
+    elseif edits_only ~= nil then edits_only[#edits_only + 1] = op end
+  end
+  if edits_only == nil then return edits.apply(source, ops), assets end
+  if #edits_only == 0 then return source, remaining end
+  return edits.apply(source, edits_only), remaining
+end
+
+function Draft:build(ops: const? {Obj}, limit: integer?): Document
+  const source, assets = stage(self.source, self.assets, ops)
+  return create(source, assets, limit, true)
+end
+
+function open(bytes: string, limit: integer?): Document
+  const input = draft(bytes)
+  return create(input.source, input.assets, limit, false)
+end
+
+local function initial(options: Obj, catalog: t.Catalog?, limit: integer?): Document
+  const options_grid = edits.field(options, "grid")
+  const cols = t.whole(options["cols"], "cols", t.whole(options_grid["cols"], "grid.cols", 24))
+  const rows = t.whole(options["rows"], "rows", t.whole(options_grid["rows"], "grid.rows", 24))
+  const grid: Obj = { ["cols"] = cols, ["rows"] = rows }
+  const out: Obj = { ["format"] = "foundry-isomap", ["version"] = 2, ["grid"] = grid,
+                     ["name"] = t.text(options["name"], "name", "Untitled map") }
+  edits.dimensions(out)
+  const code = t.text(options["terrain"], "terrain", "#")
+  if #code ~= 1 then t.invalid("terrain", "Expected one terrain character") end
+  const line = strings.rep(code, cols)
+  const cells: List = {}
+  for i = 1, rows do cells[i] = line end
+  out["cells"] = cells
+  const layers: List = {}
+  layers[1] = { ["kind"] = "ground", ["name"] = "Ground", ["tiles"] = {} as List } as Obj
+  layers[2] = { ["kind"] = "upright", ["name"] = "Objects", ["tiles"] = {} as List } as Obj
+  out["layers"], out["walls"], out["doors"], out["lights"] = layers, {} as List, {} as List, {} as List
+  const settings: Obj = { ["darkness"] = 0.3, ["globalLight"] = false, ["sky"] = { 1.0, 1.0, 1.0 } as {float} }
+  const studio: Obj = { ["version"] = 1, ["gridDistance"] = 5, ["gridUnits"] = "ft", ["elevationStep"] = 0.25,
+                        ["preview"] = settings, ["palette"] = {} as Obj }
+  out["studio"] = studio
+  local assets: Assets = {}
+  if catalog ~= nil then
+    out["tiles"], out["projection"] = catalog.tiles, catalog.projection
+    studio["palette"], assets = catalog.palette, catalog.assets
+  else
+    out["projection"] = { ["tileWidth"] = t.number(options["tileWidth"], "tileWidth", 128.0),
+                           ["tileHeight"] = t.number(options["tileHeight"], "tileHeight", 64.0) } as Obj
+    out["tiles"] = {} as Obj
+  end
+  const doc = create(out, assets, limit, true)
+  if catalog ~= nil then
+    for i = 1, #catalog.issues do doc.issues[#doc.issues + 1] = catalog.issues[i] end
+  end
+  return doc
+end
+
+function new_blank(spec: Obj, limit: integer?): Document
+  return initial(spec, nil, limit)
+end
+
+function from_tileset(files: const? {t.File}, spec: Obj, limit: integer?): Document
+  const options = edits.copy(spec)
+  options["bake"] = false
+  return initial(options, tilesets.compile(files, options), limit)
+end
+
+function bake(files: const? {t.File}, spec: Obj, limit: integer?): Document
+  const options = edits.copy(spec)
+  options["bake"] = true
+  return initial(options, tilesets.compile(files, options), limit)
+end
+
+local function Document:publish(state: history.State, p: Projection)
+  if self.layout ~= p.layout then self.art_revision = self.art_revision + 1 end
+  self.state, self.source, self.assets = state, state.source, state.assets
+  self.map, self.layout, self.pawns, self.ring = p.map, p.layout, p.pawns, p.ring
+  self.issues, self.revision, self.dirty = p.issues, self.revision + 1, state.serial ~= self.saved
+end
+
+local function Document:commit(src: Obj, assets: Assets)
+  const p = project(src, assets, self.limit, self)
+  const state = history.State(src, assets, self.revision + 1, p.size)
+  self.journal:push(self.state, state)
+  self:publish(state, p)
+end
+
+function Document:apply(ops: const? {Obj})
+  const src, assets = stage(self.source, self.assets, ops)
+  self:commit(src, assets)
+end
+
+function Document:append(catalog: t.Catalog)
+  if self.map.version ~= 2 then t.invalid("version", "Upgrade to v2 before adding a shared tileset") end
+  const source = edits.copy(self.source)
+  const defs = edits.copy(edits.field(source, "tiles"))
+  const studio = edits.copy(edits.field(source, "studio"))
+  const palette = edits.copy(edits.field(studio, "palette"))
+  const assets: Assets = {}
+  for key, data in iter.pairs(self.assets) do assets[key] = data end
+  const aliases: {string: string} = {}
+  local next_slot = 1
+  for _, key in iter.ipairs(names_of(catalog.assets)) do
+    local path = key
+    const data = catalog.assets[key]
+    while assets[path] ~= nil and assets[path] ~= data do
+      path = "sheets/import-" .. next_slot .. ".png"
+      next_slot = next_slot + 1
+    end
+    assets[path], aliases[key] = data, path
+  end
+  local offset = 0
+  for _, v in iter.pairs(palette) do
+    const order = t.whole(t.object(v, "palette")["order"], "order", 0)
+    if order >= 0 and order < 1000000 then offset = math.imax(offset, order + 1) end
+  end
+  for name, raw in iter.pairs(catalog.tiles) do
+    if defs[name] ~= nil then t.invalid("tiles." .. name, "This tile name is already in use") end
+    const tile = edits.copy(t.object(raw, "tiles"))
+    const path = t.text(tile["image"], "image")
+    tile["image"] = aliases[path]
+    defs[name] = tile
+    const hint = edits.copy(edits.field(catalog.palette, name))
+    hint["order"] = offset + t.whole(hint["order"], "order", 0)
+    palette[name] = hint
+  end
+  studio["palette"], source["studio"], source["tiles"] = palette, studio, defs
+  self:commit(source, assets)
+  for i = 1, #catalog.issues do self.issues[#self.issues + 1] = catalog.issues[i] end
+end
+
+local function Document:travel(count: integer?, direction: integer)
+  const n = count or 1
+  if n < 1 then t.invalid("count", "Expected a positive history count") end
+  const delta = direction * n
+  const next_state = self.journal:target(delta)
+  const p = project(next_state.source, next_state.assets, self.limit, self)
+  self.journal:move(delta)
+  self:publish(next_state, p)
+end
+
+function Document:undo(count: integer?) self:travel(count, -1) end
+function Document:redo(count: integer?) self:travel(count, 1) end
+
+function Document:mark_saved(revision: integer)
+  if self.revision == revision then self.saved, self.dirty = self.state.serial, false end
+end
+
+function Document:validate(query: Obj?): {t.Issue}
+  const issues: {t.Issue} = {}
+  checks.source(self.source, self.assets, self.map, issues)
+  checks.inspect(self.source, self.map, issues, query or {})
+  return issues
+end
+
+--- Reports no save acknowledgement: only the caller knows if the destination accepted the bytes.
+function Document:export(compatibility: string?): string
+  const profile = checks.compatibility(compatibility)
+  require_valid(self:validate({ ["compatibility"] = profile }))
+  const out = writer.Writer()
+  const json = t.encode(self.source)
+  out:add(MANIFEST, json, 8)
+  const keys = names_of(self.assets)
+  for _, name in iter.ipairs(keys) do
+    const stored = strings.lower(strings.sub(name, -4)) == ".png"
+    out:add(name, self.assets[name], stored and 0 or 8)
+  end
+  const archive = out:finish()
+  if #archive > t.MAX_FILE_BYTES then t.invalid("files", "Exported ZIP exceeds the 64 MiB import limit") end
+  const reopened = zip.open(archive)
+  const readback = reopened:read(MANIFEST)
+  if readback ~= json then t.invalid(MANIFEST, "Archive verification failed") end
+  model.parse(readback)
+  for _, name in iter.ipairs(keys) do
+    if reopened:read(name) ~= self.assets[name] then t.invalid(name, "Archive verification failed") end
+  end
+  return archive
+end
+
+local const CELLS: const {string} = { ".", "#", "x", "~", "_" }
+
+local function picked_terrain(support: model.Surface?): string
+  if support == nil then return "." end
+  return CELLS[support.terrain + 1]
+end
+
+-- Inspect logical tile height without modifying, cropping or resampling the source.
+local function Document:height(name: string): float
+  const tiles = self.map.tiles
+  local low, high = 1, #tiles
+  while low <= high do
+    const mid = (low + high) // 2
+    const tile = tiles[mid]
+    if name < tile.name then high = mid - 1
+    elseif name > tile.name then low = mid + 1
+    else
+      const _, _, w, h, _, _, pixels = self.layout:slot_at(tile.slot)
+      for i = 4, w * h * 4, 4 do
+        if strings.byte(pixels, i) ~= 0 then return math.max(0.0, tile.anchor_y - ((i - 1) // (4 * w))) end
+      end
+      break
+    end
+  end
+  return 0.0
+end
+
+local function intersects(item: Obj, x: integer, y: integer): boolean
+  if item["a"] == nil or item["b"] == nil then return false end
+  const a, b = edits.list(item, "a"), edits.list(item, "b")
+  const ax, ay = t.number(a[1], "a"), t.number(a[2], "a")
+  const bx, by = t.number(b[1], "b"), t.number(b[2], "b")
+  -- Clip to the closed cell rather than a circle that misses corner touches.
+  local lo, hi = 0.0, 1.0
+  for i = 1, 2 do
+    local offset, step = ax - x, bx - ax
+    if i == 2 then offset, step = ay - y, by - ay end
+    if step == 0.0 then
+      if math.abs(offset) > 0.5 then return false end
+    else
+      const u, v = (-0.5 - offset) / step, (0.5 - offset) / step
+      lo, hi = math.max(lo, math.min(u, v)), math.min(hi, math.max(u, v))
+      if hi < lo then return false end
+    end
+  end
+  return true
+end
+
+function Document:pick(query: Obj, live_map: model.Map?): Obj
+  const m = live_map or self.map
+  const x, y = t.whole(query["x"], "x"), t.whole(query["y"], "y")
+  if not m:in_bounds(x, y) then t.invalid("cell", "Cell outside the map") end
+  const requested = t.text(query["surface"], "surface", "top")
+  local band = m:band_of(requested)
+  if requested == "top" then band = 0 end
+  if band < 0 then t.invalid("surface", "Unknown surface") end
+  const support? = m:surface_at(x, y, band)
+  local lift = 0.0
+  if support ~= nil then
+    lift, band = support.lift, support.band
+    if m.version == 1 then lift = m:floor_lift(x, y) end
+  elseif band == 0 then band = 1 end
+  const surface = m:band_name(band)
+  const placements: List = {}
+  const answer: Obj = { ["x"] = x, ["y"] = y, ["surface"] = surface, ["terrain"] = picked_terrain(support),
+                        ["lift"] = lift, ["elevation"] = lift / (2.0 * m.half_h), ["placements"] = placements }
+  const layers = edits.list(self.source, "layers")
+  const filter = t.whole(query["layer"], "layer", -1)
+  if filter < -1 or filter >= #layers then t.invalid("layer", "Layer index outside the map") end
+  for i = 1, #layers do
+    if filter == -1 or filter == i - 1 then
+      const layer = t.object(layers[i], "layer")
+      const items = edits.list(layer, "tiles")
+      const band_name = edits.surface(layer)
+      for j = 1, #items do
+        const p = t.object(items[j], "tiles")
+        if p["x"] == x and p["y"] == y and t.text(p["surface"], "surface", band_name) == surface then
+          const row: Obj = { ["layer"] = i - 1, ["index"] = j - 1, ["value"] = p }
+          if layer["kind"] == "upright" then
+            const px = self:height(t.text(p["tile"], "tile"))
+            row["heightPx"], row["heightTiles"] = px, px / (2.0 * m.half_h)
+          end
+          placements[#placements + 1] = row
+        end
+      end
+    end
+  end
+  for _, key in iter.ipairs({ "doors", "lights", "walls", "switches", "cellOverrides", "links" } as {string}) do
+    const rows = edits.list(self.source, key)
+    const hit: List = {}
+    for i = 1, #rows do
+      const item = t.object(rows[i], key)
+      local matches = false
+      if key == "links" then
+        const link = m.links[i]
+        matches = (link.fx == x and link.fy == y and link.fband == band)
+               or (link.tx == x and link.ty == y and link.tband == band)
+      elseif (key == "walls" and item["surface"] == nil) or edits.surface(item) == surface then
+        if item["x"] ~= nil then
+          const cx, cy = model.cell_of(t.number(item["x"], "x"), t.number(item["y"], "y"))
+          matches = cx == x and cy == y
+        end
+        if key == "walls" or key == "doors" then matches = matches or intersects(item, x, y) end
+      end
+      if matches then
+        const entry: Obj = { ["index"] = i - 1, ["value"] = item }
+        if key == "doors" then
+          entry["state"], entry["active"] = m.doors[i].state, m.doors[i].active
+        elseif key == "lights" then entry["active"] = m.lights[i].active
+        elseif key == "links" then entry["active"] = m.links[i].active
+        elseif key == "walls" then
+          const _, _, _, _, _, enabled = m:wall_at(i)
+          entry["active"] = enabled
+        end
+        hit[#hit + 1] = entry
+      end
+    end
+    answer[key] = hit
+  end
+  return answer
+end
+
+local function keyed(doc: Document, section: string): List
+  local entries = edits.field(doc.source, section)
+  if section == "palette" then entries = edits.field(edits.field(doc.source, "studio"), section) end
+  const referenced: {string: boolean} = {}
+  if section == "assets" then
+    entries = doc.assets
+    const tiles = doc:projection().tiles
+    for i = 1, #tiles do referenced[tiles[i].image] = true end
+  end
+  const names = names_of(entries)
+  const out: List = {}
+  for i = 1, #names do
+    const key = names[i]
+    if section == "assets" then
+      out[i] = { ["id"] = key, ["bytes"] = #doc.assets[key], ["referenced"] = referenced[key] == true } as Obj
+    else
+      const row = edits.copy(t.object(entries[key], key))
+      row["id"] = key
+      out[i] = row
+    end
+  end
+  return out
+end
+
+function Document:inspect(query: Obj?): Obj
+  const q = query or {}
+  const section = t.text(q["section"], "section", "summary")
+  const m = self.map
+  const bands = m.band_names
+  if section == "summary" then
+    return { ["name"] = m.name, ["version"] = m.version, ["grid"] = self.source["grid"],
+             ["cols"] = m.cols, ["rows"] = m.rows, ["projection"] = self.source["projection"],
+             ["tiles"] = #m.tiles, ["layers"] = #edits.list(self.source, "layers"),
+             ["walls"] = m:wall_count(), ["doors"] = #m.doors, ["features"] = #m.features,
+             ["lights"] = #m.lights, ["links"] = #m.links, ["switches"] = #m.switches,
+             ["surfaces"] = bands, ["revision"] = self.revision, ["artRevision"] = self.art_revision,
+             ["dirty"] = self.dirty, ["atlasWidth"] = self.layout.width, ["atlasHeight"] = self.layout.height }
+  elseif section == "source" then return { ["source"] = self.source }
+  elseif section == "history" then
+    return { ["undo"] = self.journal:undo_count(), ["redo"] = self.journal:redo_count() }
+  end
+  local rows: List = {}
+  if section == "tiles" or section == "palette" or section == "features" or section == "assets" then
+    rows = keyed(self, section)
+  elseif section == "placements" then
+    const layers = edits.list(self.source, "layers")
+    const idx = t.whole(q["layer"], "layer")
+    if idx < 0 or idx >= #layers then t.invalid("layer", "No such layer") end
+    rows = edits.list(t.object(layers[idx + 1], "layer"), "tiles")
+  elseif section == "cells" then
+    rows = edits.list(self.source, "cells")
+    if q["rect"] ~= nil then
+      const x, y, w, h = edits.rect(q["rect"], m.cols, m.rows)
+      const crop: List = {}
+      for row = 1, h do crop[row] = strings.sub(t.text(rows[y + row], "cells"), x + 1, x + w) end
+      rows = crop
+    end
+  elseif section == "surfaces" then
+    for i = 1, #bands do rows[i] = { ["id"] = bands[i], ["active"] = m:band_active(i) } as Obj end
+  elseif section == "layers" or section == "walls" or section == "doors" or section == "lights"
+      or section == "links" or section == "cellOverrides" or section == "switches" then
+    rows = edits.list(self.source, section)
+  else t.invalid("section", "Unknown map section: " .. section) end
+  const offset = t.whole(q["offset"], "offset", 0)
+  const limit = t.whole(q["limit"], "limit", 100)
+  if offset < 0 or limit < 1 or limit > 1000 then t.invalid("limit", "Use offset >= 0 and limit 1..1000") end
+  const id = t.text(q["id"], "id", "")
+  const index = t.whole(q["index"], "index", -1)
+  const items: List = {}
+  local total = 0
+  for i = 1, #rows do
+    if index == -1 or i - 1 == index then
+      const row = rows[i]
+      if id == "" or (row is Obj and (row as Obj)["id"] == id) then
+        if total >= offset and #items < limit then items[#items + 1] = row end
+        total = total + 1
+      end
+    end
+  end
+  return { ["section"] = section, ["total"] = total, ["offset"] = offset, ["items"] = items }
+end

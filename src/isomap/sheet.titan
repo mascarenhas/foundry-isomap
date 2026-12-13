@@ -22,6 +22,7 @@
 -- @module isomap.sheet
 local async = import "async"
 local iteration = import "iteration"
+local json = import "json"
 local math = import "math"
 local timer = import "timer"
 local atlas = import "isomap.atlas"
@@ -32,6 +33,8 @@ local resample = import "image.resample"
 local sheetfit = import "isomap.sheetfit"
 
 local const NAMES: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+local record Null end
+local const NULL: value = Null()
 
 --- One animation range within each facing row.
 record Anim
@@ -54,6 +57,11 @@ record Sheet
   --- Frames per row of the grid.
   const columns: integer
   const lines: integer
+  --- Origin of the first frame and spacing between frames in source pixels.
+  const margin_x: integer
+  const margin_y: integer
+  const gap_x: integer
+  const gap_y: integer
   --- Expected map tile width in pixels from `tile_size` / `tileSize`, or `0.0` when omitted.
   const tile_size: float
   --- Residual draw scale factor set by `pack` (`1.0` when un-clamped or legacy).
@@ -78,7 +86,8 @@ end
 
 -- The layout chunk as a JSON object, or nil when it is not one.
 local function decode_meta(meta: string): {string: value}?
-  const doc = jsonutil.decode(meta, "isomap.sheet", "the isomap chunk")
+  -- Explicit null is invalid in frameGrid; retain the old absent-null defaults elsewhere.
+  const doc = json.decode(meta, nil, json.DecodeOption.null_value(NULL))
   if doc ~= nil and doc is {string: value} then return doc as {string: value} end
   return nil
 catch
@@ -92,7 +101,8 @@ local function single(width: integer, height: integer, meta_text: string, image:
     orig_w = width, orig_h = height, meta_text = meta_text,
     frame_w = width, frame_h = height,
     anchor_x = width * 0.5, anchor_y = height * 1.0,
-    columns = 1, lines = 1, tile_size = 0.0, effective_scale = 1.0, rescaled = false, clamped = false,
+    columns = 1, lines = 1, margin_x = 0, margin_y = 0, gap_x = 0, gap_y = 0,
+    tile_size = 0.0, effective_scale = 1.0, rescaled = false, clamped = false,
     image = image, rows = { 0, 0, 0, 0, 0, 0, 0, 0 },
     poses = {}, anims = anims,
   }
@@ -150,19 +160,19 @@ local function parse_anim(raw: value, columns: integer, default_fps: float, defa
   if raw == nil or not (raw is {string: value}) then return nil end
   const obj = raw as {string: value}
   local start = 0
-  if obj["start"] ~= nil then
+  if obj["start"] ~= nil and obj["start"] ~= NULL then
     start = jsonutil.whole_or(obj["start"], -1)
   elseif not core then
     start = -1
   end
   local count = 1
-  if obj["count"] ~= nil then
+  if obj["count"] ~= nil and obj["count"] ~= NULL then
     count = jsonutil.whole_or(obj["count"], 0)
   elseif not core then
     count = 0
   end
   local fps = default_fps
-  if obj["fps"] ~= nil then
+  if obj["fps"] ~= nil and obj["fps"] ~= NULL then
     fps = jsonutil.number_or(obj["fps"], -1.0)
   end
   const loop = jsonutil.flag_or(obj["loop"], default_loop)
@@ -174,11 +184,39 @@ end
 
 local function parse_tile_size(doc: {string: value}): float
   local raw: value = doc["tile_size"]
-  if raw == nil then raw = doc["tileSize"] end
+  if raw == nil or raw == NULL then raw = doc["tileSize"] end
   if raw == nil then return 0.0 end
   const ts = jsonutil.number_or(raw, 0.0)
   if not is_finite(ts) or ts <= 0.0 or ts >= 1.0e9 then return 0.0 end
   return ts
+end
+
+local function grid_pair(v: value, name: string): (integer, integer)
+  if v == nil then return 0, 0 end
+  const a = jsonutil.list_or_empty(v)
+  const x, y = jsonutil.whole_or(a[1], -1), jsonutil.whole_or(a[2], -1)
+  if #a ~= 2 or x < 0 or y < 0 or x > img.MAX_SIDE or y > img.MAX_SIDE then
+    raise "isomap.sheet: frameGrid." .. name .. " must be two nonnegative pixel counts up to " .. img.MAX_SIDE
+  end
+  return x, y
+end
+
+-- Last-frame bounds expressed as divisions: untrusted dimensions never participate in a product.
+local function grid_params(raw: value, width: integer, height: integer, fw: integer, fh: integer):
+    (integer, integer, integer, integer, integer, integer)
+  if raw == nil then return width // fw, height // fh, 0, 0, 0, 0 end
+  const grid = jsonutil.object(raw, "isomap.sheet", "frameGrid")
+  const cols, rows = jsonutil.whole_or(grid["cols"], 0), jsonutil.whole_or(grid["rows"], 0)
+  if cols < 1 or rows < 1 or cols > sheetfit.MAX_FRAMES // rows then
+    raise "isomap.sheet: frameGrid needs positive cols and rows with at most " .. sheetfit.MAX_FRAMES .. " frames"
+  end
+  const mx, my = grid_pair(grid["margin"], "margin")
+  const gx, gy = grid_pair(grid["gap"], "gap")
+  if fw > img.MAX_SIDE or fh > img.MAX_SIDE or mx > width - fw or my > height - fh
+     or cols - 1 > (width - fw - mx) // (fw + gx) or rows - 1 > (height - fh - my) // (fh + gy) then
+    raise "isomap.sheet: frameGrid extends beyond the source image"
+  end
+  return cols, rows, mx, my, gx, gy
 end
 
 local function build_sheet(width: integer, height: integer, text: string?, image: img.Image?): Sheet
@@ -191,8 +229,11 @@ local function build_sheet(width: integer, height: integer, text: string?, image
   if doc == nil then return single(width, height, raw_meta, image) end
   const frame = jsonutil.list_or_empty(doc["frame"])
   const fw, fh = jsonutil.whole_or(frame[1], 0), jsonutil.whole_or(frame[2], 0)
-  if #frame ~= 2 or fw < 1 or fh < 1 or fw > width or fh > height then return single(width, height, raw_meta, image) end
-  const columns, lines = width // fw, height // fh
+  if #frame ~= 2 or fw < 1 or fh < 1 or fw > width or fh > height then
+    if doc["frameGrid"] ~= nil then raise "isomap.sheet: frameGrid requires a valid frame size" end
+    return single(width, height, raw_meta, image)
+  end
+  const columns, lines, mx, my, gx, gy = grid_params(doc["frameGrid"], width, height, fw, fh)
   const anchor = jsonutil.list_or_empty(doc["anchor"])
   local ax, ay = jsonutil.number_or(anchor[1], fw * 0.5), jsonutil.number_or(anchor[2], fh * 1.0)
   if not is_finite(ax) then ax = fw * 0.5 end
@@ -203,13 +244,13 @@ local function build_sheet(width: integer, height: integer, text: string?, image
   -- Core `idle` and `run` animations (malformed explicit core definitions fall back to single;
   -- omitted `start`/`count` preserve v0.1.0 defaults of 0/1).
   local idle = Anim { start = 0, count = 1, fps = 6.0, loop = true }
-  if animations["idle"] ~= nil then
+  if animations["idle"] ~= nil and animations["idle"] ~= NULL then
     const parsed? = parse_anim(animations["idle"], columns, 6.0, true, true)
     if parsed == nil then return single(width, height, raw_meta, image) end
     idle = parsed
   end
   local run = idle
-  if animations["run"] ~= nil then
+  if animations["run"] ~= nil and animations["run"] ~= NULL then
     const parsed? = parse_anim(animations["run"], columns, 12.0, true, true)
     if parsed == nil then return single(width, height, raw_meta, image) end
     run = parsed
@@ -229,7 +270,7 @@ local function build_sheet(width: integer, height: integer, text: string?, image
   return {
     orig_w = width, orig_h = height, meta_text = raw_meta,
     frame_w = fw, frame_h = fh, anchor_x = ax, anchor_y = ay,
-    columns = columns, lines = lines, tile_size = tile_size,
+    columns = columns, lines = lines, margin_x = mx, margin_y = my, gap_x = gx, gap_y = gy, tile_size = tile_size,
     effective_scale = 1.0, rescaled = false, clamped = false,
     image = image, rows = rows, poses = poses, anims = anims,
   }
@@ -259,6 +300,15 @@ function Sheet.new(image: img.Image): Sheet
   return build_sheet(image.width, image.height, image.text["isomap"], image)
 end
 
+--- The half-open source rectangle for a zero-based grid cell (column, row).
+function Sheet:frame_rect(col: integer, row: integer): (integer, integer, integer, integer)
+  if col < 0 or row < 0 or col >= self.columns or row >= self.lines then
+    raise "isomap.sheet: cell outside frame grid"
+  end
+  return self.margin_x + col * (self.frame_w + self.gap_x),
+         self.margin_y + row * (self.frame_h + self.gap_y), self.frame_w, self.frame_h
+end
+
 local function Sheet:frames_of(im: img.Image, anchors: {float}, budget: integer): {img.Image}
   if im.width ~= self.orig_w or im.height ~= self.orig_h then
     raise "isomap.sheet: source image size mismatch"
@@ -272,7 +322,7 @@ local function Sheet:frames_of(im: img.Image, anchors: {float}, budget: integer)
   for row = 0, self.lines - 1 do
     for col = 0, self.columns - 1 do
       const n = #out + 1
-      out[n] = img.crop(im, col * self.frame_w, row * self.frame_h, self.frame_w, self.frame_h)
+      out[n] = img.crop(im, self:frame_rect(col, row))
       anchors[2 * n - 1], anchors[2 * n] = self.anchor_x, self.anchor_y
       if budget > 0 and n < total then
         const now = timer.monotonic_ns()
@@ -326,7 +376,7 @@ function Sheet:pack_image(image: img.Image, target_tile_w: float, limit: integer
         for row = 0, self.lines - 1 do
           for col = 0, self.columns - 1 do
             const n = #frames + 1
-            const frame = img.crop(image, col * self.frame_w, row * self.frame_h, self.frame_w, self.frame_h)
+            const frame = img.crop(image, self:frame_rect(col, row))
             frames[n] = plan:resize(frame, budget)
             anchors[2 * n - 1], anchors[2 * n] = ax, ay
             if budget > 0 and n < total then
@@ -371,6 +421,14 @@ function decode_pack(raw_png: string, target_tile_w: float, limit: integer, yiel
   return s, layout
 end
 
+-- An invalid cached grid is a cache miss; a bad source PNG still gets the original diagnostic.
+local function cached_sheet(w: integer, h: integer, text: string?): Sheet?
+  return Sheet.from_meta(w, h, text)
+catch
+  if error is string then return nil end
+  raise
+end
+
 --- Warm-cache validator/constructor: builds a source-free `Sheet` from cached metadata and verifies
 -- exact consistency of `columns * lines`, frame dimensions, anchors, `tile_size` rescaling/clamping
 -- flags, and GPU `limit` against `layout`. Returns `nil` on any discrepancy.
@@ -384,12 +442,12 @@ function restore_cached(orig_w: integer, orig_h: integer, text: string?, effecti
     return nil
   end
   if layout.level_count ~= atlas.MIN_LEVELS or layout.width > limit or layout.height > limit then return nil end
-  const s = Sheet.from_meta(orig_w, orig_h, text)
+  const s? = cached_sheet(orig_w, orig_h, text)
+  if s == nil then return nil end
   const total = s.columns * s.lines
   if total < 1 or total > sheetfit.MAX_FRAMES or layout:slot_count() ~= total then return nil end
 
-  local exp_fw = s.frame_w
-  local exp_fh = s.frame_h
+  local _, _, exp_fw, exp_fh = s:frame_rect(s.columns - 1, s.lines - 1)
   local exp_ax = s.anchor_x
   local exp_ay = s.anchor_y
   local exp_eff = 1.0

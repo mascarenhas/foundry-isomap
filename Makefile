@@ -155,7 +155,8 @@ package: build
 	cp -r module/. $(RELEASE)/foundry-isomap/
 	@test -f $(RELEASE)/foundry-isomap/wasm/isomap.worker.mjs || { echo "missing wasm/isomap.worker.mjs in package"; exit 1; }
 	@bad=$$(find $(RELEASE)/foundry-isomap \( -name '*.wasm.map' -o -name '.titan-build.lock' -o -name '*.sqlite3.wasm' \
-	  -o -name '*capture.bindings.mjs' -o -name 'examples' -o -name 'tests' -o -name 'packages' -o -name 'tools' \)); \
+	  -o -name '*capture.bindings.mjs' -o -name 'examples' -o -name 'tests' -o -name 'packages' -o -name 'tools' \
+	  -o -name 'studio' -o -name 'isostudio*' -o -name 'site' -o -name 'mcp' \)); \
 	  test -z "$$bad" || { echo "unexpected non-runtime files in package: $$bad"; exit 1; }
 	cd $(RELEASE)/foundry-isomap && zip -q -r -9 ../foundry-isomap.zip .
 	cp module/module.json $(RELEASE)/module.json
@@ -163,3 +164,111 @@ package: build
 
 clean:
 	rm -rf build/obj build/package-tests $(NATIVE) $(OUT) $(WASM)
+
+# Studio shares the portable engines, never the module entry point or its browser grants.
+STUDIO_TREES   := -t studio/src $(APP_TREES)
+STUDIO_DIR     := build/studio
+STUDIO_NATIVE  := $(STUDIO_DIR)/native
+STUDIO_BROWSER := $(STUDIO_DIR)/browser
+STUDIO_BIN     ?= $(CURDIR)/$(STUDIO_NATIVE)/isomap-editor
+STUDIO_C       := --c-source studio/native/egl.c --c-source studio/native/safeio.c
+STUDIO_BRIDGE  := studio/webio.d.ts
+STUDIO_SRC     := $(wildcard studio/src/*.titan studio/src/studio/*.titan)
+STUDIO_MODS    = $(sort $(subst /,.,$(patsubst studio/src/%,%,$(patsubst %.browser,%,$(patsubst %.native,%,$(basename $(1)))))))
+STUDIO_TESTS   := $(basename $(notdir $(wildcard studio/tests/*_test.titan)))
+STUDIO_PORTABLE := $(filter-out native_%,$(STUDIO_TESTS))
+PREFIX         ?= $(TITAN_ROOT_DIR)
+
+.PHONY: studio-gen studio-gen-check studio-isolation studio-lint studio-native studio-browser \
+        studio-install test-studio-unit test-studio-unit-browser test-studio-mcp test-studio-desktop \
+        test-studio-browser test-studio-interop site test-site site-dry clean-studio
+
+studio-gen studio-gen-check:
+	cd studio/src && titan-dts-gen -q -o . $(if $(filter studio-gen-check,$@),--check) $(STUDIO_BRIDGE)
+
+# Also inspect linked artifacts: direct import checks alone miss transitive dependencies.
+STUDIO_FORBIDDEN := isomap.state isomap.flags isomap.bridge isomap.authority isomap.cache isomap.presence isomap.keys
+STUDIO_CHECK_IMAGE := const [file,...blocked] = process.argv.slice(1); \
+  const data = require("node:fs").readFileSync(file); \
+  for (const name of blocked) if (data.includes(name)) throw Error(file + ": forbidden linked symbol: " + name);
+
+STUDIO_CHECK := import fs from "node:fs"; \
+  for (const file of fs.globSync("studio/src/**/*.titan")) { \
+    const source = fs.readFileSync(file, "utf8"); \
+    for (const [,name] of source.matchAll(/\bimport\s*["\x27]([^"\x27]+)["\x27]/g)) \
+      if (/^(?:main|isomap\.(?:state|bridge|authority|authority_host|cache|presence|keys|flags))(?:\.|$$)/.test(name)) \
+        throw Error(file + ": forbidden Studio dependency: " + name); \
+  }
+
+studio-isolation:
+	@node --input-type=module -e '$(STUDIO_CHECK)'
+
+studio-lint: studio-isolation | check-sdk
+	titanc $(LINT) -I studio/native $(STUDIO_TREES) $(call STUDIO_MODS,$(filter-out %.browser.titan,$(STUDIO_SRC)))
+	$(TITAN_ENV) titanc $(LINT) -T browser $(STUDIO_TREES) $(call STUDIO_MODS,$(filter-out %.native.titan,$(STUDIO_SRC)))
+	$(if $(STUDIO_TESTS),titanc $(LINT) --test -I studio/native $(STUDIO_TREES) -t studio/tests $(STUDIO_TESTS))
+	$(if $(STUDIO_PORTABLE),$(TITAN_ENV) titanc $(LINT) -T browser --test $(STUDIO_TREES) -t studio/tests $(STUDIO_PORTABLE))
+	@for f in $$(find studio site -type f -name '*.mjs' -not -path '*/.cloudflare/*' -not -path '*/node_modules/*' 2>/dev/null); do node --check "$$f" || exit 1; done
+
+# Compiler-owned incremental state is isolated by target. No Studio artifacts go into module/.
+studio-native: studio-isolation
+	titanc -q --incremental --static $(STUDIO_TREES) -I studio/native $(STUDIO_C) \
+	  -o $(STUDIO_NATIVE)/obj --exe $(STUDIO_NATIVE)/isomap-editor isostudio
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_NATIVE)/isomap-editor $(STUDIO_FORBIDDEN)
+
+studio-browser: studio-isolation studio-gen-check | check-sdk
+	$(TITAN_ENV) titanc -q --incremental -T browser $(STUDIO_TREES) \
+	  -o $(STUDIO_BROWSER)/obj --exe $(STUDIO_BROWSER)/isostudio.mjs isostudio
+	@test ! -e $(STUDIO_BROWSER)/isostudio.worker.mjs || { echo "Studio unexpectedly linked a Worker"; exit 1; }
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_BROWSER)/isostudio.wasm $(STUDIO_FORBIDDEN) tools/list jsonrpc
+
+studio-install: studio-native
+	@test -n "$(PREFIX)" || { echo "Set PREFIX to an install directory"; exit 1; }
+	@set -e; dest="$(PREFIX)/share/licenses/isomap-editor"; \
+	  cui=$$("$(TITAN_ROOT_DIR)/bin/luarocks" show --tree "$(TITAN_ROOT_DIR)" --rock-dir titan-cui); \
+	  gpu=$$("$(TITAN_ROOT_DIR)/bin/luarocks" show --tree "$(TITAN_ROOT_DIR)" --rock-dir titan-gpu); \
+	  install -Dm644 "$$cui/LICENSE" "$$dest/LICENSE-titan-cui"; \
+	  install -Dm644 "$$gpu/LICENSE" "$$dest/LICENSE-titan-gpu"; \
+	  install -m644 "$$cui/THIRD_PARTY_NOTICES.md" "$$dest/"; \
+	  install -Dm644 -t "$$dest/licenses" "$$cui"/licenses/*.txt
+	install -Dm755 $(STUDIO_NATIVE)/isomap-editor "$(PREFIX)/bin/isomap-editor"
+
+test-studio-unit: STUDIO_ROOTS = $(STUDIO_TESTS)
+test-studio-unit-browser: STUDIO_ROOTS = $(STUDIO_PORTABLE)
+test-studio-unit test-studio-unit-browser: | check-sdk
+	@test -n "$(STUDIO_ROOTS)" || { echo "No Studio test roots for this target"; exit 1; }
+	@set -e; dest=$(STUDIO_DIR)/tests/$(if $(filter test-studio-unit-browser,$@),browser,native); \
+	  exe=$$dest/suite$(if $(filter test-studio-unit-browser,$@),.mjs); \
+	  $(if $(filter test-studio-unit-browser,$@),$(TITAN_ENV)) titanc -q --incremental --test \
+	    $(if $(filter test-studio-unit-browser,$@),-T browser,$(if $(filter native_%,$(STUDIO_ROOTS)),-I studio/native $(STUDIO_C))) \
+	    $(STUDIO_TREES) -t studio/tests -o $$dest/obj --exe $$exe $(STUDIO_ROOTS); \
+	  test ! -e $$dest/suite.worker.mjs || { echo "Unexpected worker in CPU-only Studio tests"; exit 1; }; \
+	  $(call run-suite,$(if $(filter test-studio-unit-browser,$@),"$(SDK_BROWSER)/titan-browser-run" --engine node) $$exe); \
+	  for root in $(STUDIO_ROOTS); do \
+	    printf '%s\n' "$$out" | grep -Fq "[ RUN      ] $$root." || { echo "No tests ran from $$root"; exit 1; }; \
+	  done
+
+test-studio-mcp: studio-native
+	STUDIO_BIN="$(STUDIO_BIN)" node studio/tests/mcp.mjs
+
+test-studio-desktop: studio-native
+	STUDIO_BIN="$(STUDIO_BIN)" node studio/tests/native-desktop.mjs
+
+site: studio-browser $(STRIPPER)
+	node site/scripts/build.mjs
+
+test-site: site
+	node --test site/scripts/build.test.mjs
+	node site/tests/run.mjs
+
+test-studio-browser: studio-native site
+	STUDIO_BIN="$(STUDIO_BIN)" node studio/tests/browser/run.mjs
+
+test-studio-interop: studio-native site build
+	STUDIO_BIN="$(STUDIO_BIN)" node studio/tests/integration/interop.mjs
+
+site-dry: site
+	cd site && cf deploy ../build/site --dry-run && cf deploy --prebuilt --dry-run
+
+clean-studio:
+	rm -rf $(STUDIO_DIR) build/site site/.cloudflare/output
