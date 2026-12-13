@@ -192,6 +192,117 @@ local function quality_name(index: integer): string
   return "medium"
 end
 
+-- Render frames only, not a timer-driven redraw loop. Each ring entry has one work sample
+-- and the gap from the previous frame. Keep the latter unclamped, including sleep time.
+local const PERF_FRAMES: integer = 32
+local const PERF_INTERVAL_NS: integer = 250000000
+local record PerfWindow
+  count: integer
+  slot: integer
+  last_ns: integer
+  publish_ns: integer
+  input_ms: float
+  compose_ms: float
+  paint_ms: float
+  const gaps: {float}
+  const work: {float}
+  const inputs: {float}
+  const compose: {float}
+  const emit: {float}
+  const gpu: {float}
+  const paint: {float}
+  const sorted: {float}
+end
+
+local function samples(): {float}
+  const a: {float} = {}
+  for i = 1, PERF_FRAMES do a[i] = 0.0 end
+  return a
+end
+
+local function new_perf_window(): PerfWindow
+  return PerfWindow { count = 0, slot = 1, last_ns = 0, publish_ns = 0,
+                      input_ms = 0.0, compose_ms = 0.0, paint_ms = 0.0,
+                      gaps = samples(), work = samples(), inputs = samples(), compose = samples(),
+                      emit = samples(), gpu = samples(), paint = samples(), sorted = samples() }
+end
+
+local function tenth(x: float): float
+  return math.floor(x * 10.0 + 0.5) / 10.0
+end
+
+local function average_ms(values: {float}, n: integer): float
+  local sum = 0.0
+  for i = 1, n do sum = sum + values[i] end
+  return tenth(sum / n)
+end
+
+-- Nearest-rank percentiles and active FPS use only real gaps of at most 500 ms. Raw
+-- FPS includes sleeps; work samples never exclude a stall, even on the frame after one.
+local function distribution(values: {float}, n: integer, sorted: {float}, gaps: boolean):
+                            (float, float, float, float, float)
+  local count, active, total = 0, 0.0, 0.0
+  local intervals = 0
+  for i = 1, n do
+    const v = values[i]
+    if gaps and v > 0.0 then
+      intervals = intervals + 1
+      total = total + v
+    end
+    if not gaps or (v > 0.0 and v <= 500.0) then
+      active = active + v
+      count = count + 1
+      local j = count
+      while j > 1 and sorted[j - 1] > v do
+        sorted[j] = sorted[j - 1]
+        j = j - 1
+      end
+      sorted[j] = v
+    end
+  end
+  local fps = 0.0
+  if total > 0.0 then fps = tenth(1000.0 * intervals / total) end
+  if count == 0 then return 0.0, 0.0, 0.0, fps, 0.0 end
+  local active_fps = 0.0
+  if gaps then active_fps = tenth(1000.0 * count / active) end
+  return tenth(sorted[(count + 1) // 2]), tenth(sorted[(count * 95 + 99) // 100]), tenth(sorted[count]), fps, active_fps
+end
+
+local function View:record_perf(p: PerfWindow, frame_ns: integer)
+  const sc? = self.scene
+  if sc == nil then return end
+  const st = sc.stats
+  const now = timer.monotonic_ns()
+  const i = p.slot
+  if p.last_ns > 0 then p.gaps[i] = (frame_ns - p.last_ns) / 1.0e6 end
+  p.last_ns = frame_ns
+  p.work[i] = (now - frame_ns) / 1.0e6 + p.paint_ms
+  p.inputs[i], p.compose[i], p.paint[i] = p.input_ms, p.compose_ms, p.paint_ms
+  p.emit[i], p.gpu[i] = st.emit_ms, st.upload_ms + st.gpu_ms
+  p.count = math.imin(PERF_FRAMES, p.count + 1)
+  p.slot = i % PERF_FRAMES + 1
+  if now < p.publish_ns then return end
+  p.publish_ns = now + PERF_INTERVAL_NS
+  const n = p.count
+  const dt50, dt95, dt_max, fps, active = distribution(p.gaps, n, p.sorted, true)
+  const work50, _, work_max = distribution(p.work, n, p.sorted, false)
+  const fields: {string: value} = {
+    ["fps"] = fps, ["activeFps"] = active, ["dtP50"] = dt50, ["dtP95"] = dt95, ["dtMax"] = dt_max,
+    ["workP50"] = work50, ["workMax"] = work_max, ["inMs"] = average_ms(p.inputs, n),
+    ["compMs"] = average_ms(p.compose, n), ["emitMs"] = average_ms(p.emit, n),
+    ["gpuMs"] = average_ms(p.gpu, n), ["ovlMs"] = average_ms(p.paint, n),
+    ["targetW"] = st.target_width, ["targetH"] = st.target_height,
+    ["quads"] = st.quads, ["pieces"] = st.pieces,
+    ["quality"] = quality_name(self.quality.index), ["mode"] = mode_name(self.mode) }
+  if self.snap.is_gm then
+    fields["lightRebuilds"] = self.light.light_rebuilds
+    fields["activeLights"] = self.light.active_lights
+    fields["tokenLights"] = #self.light.token_lights
+    fields["mapTexels"] = st.map_texels
+  end
+  bridge.publish("perf", json.encode(fields))
+end
+
 -- Tells the page what changed.
 local function View:report_state()
   const sc? = self.scene
@@ -239,7 +350,20 @@ local function View:report_state()
     self.memory_count = self.memory:count()
   end
   const st = sc.stats
+  local cursor = ""
+  if self.gesture == PANNING or self.gesture == DRAGGING_TOKEN then
+    cursor = "grabbing"
+  elseif self.gesture == MEASURING or self.gesture == GESTURE_TEMPLATE or self.snap.tool == "ruler"
+         or is_template_tool(self.snap.tool) then
+    cursor = "crosshair"
+  elseif self.hover_token ~= "" or self.hover_door ~= "" or self.hover_tally ~= "" or self.hover_template ~= "" then
+    cursor = "pointer"
+  end
+  const can_cancel = #self.path > 0 or #self.cut_tokens > 0 or self.gesture == DRAGGING_TOKEN
+      or self.gesture == MEASURING or self.gesture == GESTURE_TEMPLATE or self.gesture == SELECTING
+      or (self.gesture == PRESSED and self.button == 1)
   const fields: {string: value} = {
+    ["cursor"] = cursor, ["canCancel"] = can_cancel,
     ["explored"] = self.memory_count, ["exploredSaved"] = self.memory_saved == self.memory.revision,
     ["mode"] = mode_name(self.mode), ["plane"] = m:band_name(plane), ["viewers"] = self.viewers,
     ["owned"] = self.owned_count, ["controlled"] = self.controlled_count, ["shown"] = shown,

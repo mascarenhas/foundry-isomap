@@ -7,45 +7,32 @@
 -- share one physical atlas slot, and the full source PNG is released as soon as its group finishes
 -- unless packed whole. V1 maps preserve exact 3-level 1:1 packing via `atlas.pack`.
 -- @module isomap.tilesheet
-foreign import "string.h"
 local strings = import "string"
-local inflate = import "isomap.inflate"
-local png = import "isomap.png"
-local zip = import "isomap.zip"
+local math = import "math"
+local img = import "image"
+local png = import "image.png"
+local zip = import "archive.zip"
 local atlas = import "isomap.atlas"
 local pawn = import "isomap.pawn"
 local model = import "isomap.model"
 
 local const MIN_GAP: integer = 4
 
-local function imin(a: integer, b: integer): integer
-  if a < b then return a end
-  return b
-end
-
 local function align4(v: integer): integer
   return (v + 3) // 4 * 4
 end
 
-local function strip_prefix(msg: string): string
-  if strings.sub(msg, 1, 6) == "isomap" then
-    const at? = strings.find(msg, ": ", 1, true)
-    if at ~= nil then return strings.sub(msg, at + 2) end
-  end
-  return msg
-end
-
 -- Decodes archive entry `path` once; errors name the path and tile.
-local function decode_source(archive: zip.Archive, path: string, tile_name: string): png.Image
+local function decode_source(archive: zip.Archive, path: string, tile_name: string): img.Image
   if archive:entry(path) == nil then
     raise "isomap.tilesheet: the bundle has no " .. path .. " (tile " .. tile_name .. ")"
   end
   const data, offset, length = archive:read_bytes(path)
   return png.decode_bytes(data, offset, length)
 catch
-  const msg = (error ~= nil and error is string) and (error as string) or "decode error"
+  const msg = strings.tostring(error)
   if strings.sub(msg, 1, 18) == "isomap.tilesheet: " then raise msg end
-  raise "isomap.tilesheet: " .. path .. ": " .. strip_prefix(msg)
+  raise "isomap.tilesheet: " .. path .. " (tile " .. tile_name .. "): " .. msg
 end
 
 --- Validates an optional `[x, y, w, h]` sub-rectangle against a decoded source PNG (`src_w` x
@@ -69,39 +56,10 @@ function validate_rect(tile_name: string, path: string, rect: (const? {integer})
   return rx, ry, rw, rh
 end
 
---- Extracts sub-rectangle `(rx, ry, rw, rh)` from decoded premultiplied RGBA image `src` using
--- `src`'s exact row stride. Reuses `src` without copying only when the rectangle covers the entire
--- image (`rx == 0 and ry == 0 and rw == src.width and rh == src.height`).
-function crop(src: png.Image, rx: integer, ry: integer, rw: integer, rh: integer): png.Image
-  if rx < 0 or ry < 0 or rw < 1 or rh < 1
-     or rx > src.width or rw > src.width - rx
-     or ry > src.height or rh > src.height - ry then
-    raise "isomap.tilesheet: crop rect [" .. rx .. ", " .. ry .. ", " .. rw .. ", " .. rh
-          .. "] is outside " .. src.width .. " x " .. src.height
-  end
-  if #src.pixels < src.width * src.height * 4 then
-    raise "isomap.tilesheet: source image pixel buffer is too short"
-  end
-  if rx == 0 and ry == 0 and rw == src.width and rh == src.height then
-    return src
-  end
-  const src_stride = src.width * 4
-  const dst_stride = rw * 4
-  const total_bytes = dst_stride * rh
-  const out = inflate.bytes(total_bytes)
-  const src_ptr: foreign const *char = src.pixels
-  const dst_ptr: foreign *unsigned char = out
-  const x_off = rx * 4
-  for y = 0, rh - 1 do
-    ffi.memcpy(dst_ptr + y * dst_stride, src_ptr + (ry + y) * src_stride + x_off, dst_stride as foreign size_t)
-  end
-  return png.Image { width = rw, height = rh, pixels = inflate.text_of(out, 0, total_bytes), text = {} }
-end
-
 -- Appends supplied `pawn_images` and `ring_image` after unique tile images and returns their
 -- starting physical indices `(pawns, ring)`.
-local function append_overlays(images: {png.Image}, anchors: {float},
-                               pawn_images: const? {png.Image}, ring_image: png.Image): (integer, integer)
+local function append_overlays(images: {img.Image}, anchors: {float},
+                               pawn_images: const? {img.Image}, ring_image: img.Image): (integer, integer)
   const pawns = #images + 1
   for k = 1, #pawn_images do
     const n = #images + 1
@@ -116,12 +74,12 @@ end
 
 -- V1 exact 3-level packing path: preserves 1:1 logical slots, per-tile anchors, and `atlas.pack`,
 -- while decoding each unique archive image path at most once.
-local function pack_v1(archive: zip.Archive, map: model.Map, pawn_images: const? {png.Image},
-                       ring_image: png.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+local function pack_v1(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
+                       ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
   const tiles = map.tiles
-  const images: {png.Image} = {}
+  const images: {img.Image} = {}
   const anchors: {float} = {}
-  const decoded: {string: png.Image} = {}
+  const decoded: {string: img.Image} = {}
   local unique_images = 0
   for i = 1, #tiles do
     const tile = tiles[i]
@@ -142,7 +100,7 @@ local function pack_v1(archive: zip.Archive, map: model.Map, pawn_images: const?
 end
 
 -- Accounts for one fixed overlay image (`pawn` or `ring`) in cumulative v2 atlas preflight.
-local function preflight_fixed(im: png.Image, label: string, max_q3: integer, area_cap: integer,
+local function preflight_fixed(im: img.Image, label: string, max_q3: integer, area_cap: integer,
                                pixel_cap: integer, cum_aligned: integer, cum_pixels: integer,
                                limit: integer): (integer, integer)
   if im.width < 1 or im.height < 1 or im.width + MIN_GAP > max_q3 or im.height + MIN_GAP > max_q3 then
@@ -161,9 +119,9 @@ end
 -- preflights all unique normalized rects in a path group before slicing, deduplicates physical
 -- slots across aliases (`flipX`/anchor/whole-image rect), drops unreferenced full sources after
 -- each group, appends pawns/ring, and packs via `atlas.pack_map(..., atlas.MAX_LEVELS)`.
-local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const? {png.Image},
-                       ring_image: png.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
-  const max_side = imin(limit, atlas.MAX_MAP_SIDE)
+local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
+                       ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+  const max_side = math.imin(limit, atlas.MAX_MAP_SIDE)
   const max_q3 = (max_side // 4) * 4
   if max_q3 < 8 then
     raise "isomap.tilesheet: GPU texture limit " .. limit .. " is too small"
@@ -195,7 +153,7 @@ local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const?
     group[#group + 1] = i
   end
 
-  const images: {png.Image} = {}
+  const images: {img.Image} = {}
   const anchors: {float} = {}
   local unique_rects = 0
 
@@ -243,7 +201,7 @@ local function pack_v2(archive: zip.Archive, map: model.Map, pawn_images: const?
       -- Pass 2: crop each unique rect once (whole-image rects reuse `src` without copying).
       for k = 1, #pending_x do
         const n = #images + 1
-        images[n] = crop(src, pending_x[k], pending_y[k], pending_w[k], pending_h[k])
+        images[n] = img.crop(src, pending_x[k], pending_y[k], pending_w[k], pending_h[k])
         anchors[2 * n - 1], anchors[2 * n] = 0.0, 0.0
       end
     end
@@ -262,8 +220,8 @@ end
 -- deduplicate physical slots by `(image, normalized_rect)`, use neutral map sprite anchors
 -- (logical tile anchors live on `map.tiles[i]`), and pack via `atlas.pack_map(..., 5)` with
 -- automatic `5 -> 4 -> 3` safe fallback.
-function pack(archive: zip.Archive, map: model.Map, pawn_images: const? {png.Image},
-              ring_image: png.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
+function pack(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
+              ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
   if map.version < 2 then
     return pack_v1(archive, map, pawn_images, ring_image, limit)
   end

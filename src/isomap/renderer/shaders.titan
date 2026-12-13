@@ -165,7 +165,7 @@ void main() {
 }
 ]]
 
--- Premultiplied additive sprite pass (paired with gpu.blend(ONE, ONE, ZERO, ONE)): gates
+-- Premultiplied additive sprite pass (paired with gpu.BLEND_PREMULTIPLIED_ADDITIVE): gates
 -- emission to zero when neither probe is live in SIGHT so additive art never glows in memory
 -- or behind closed sight walls.
 local const SPRITE_FS_V2_ADD: string =

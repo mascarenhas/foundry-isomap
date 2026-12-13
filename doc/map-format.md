@@ -261,7 +261,7 @@ that blocks both movement and sight whenever the door is not `"open"`:
 | `depth` | number | Optional (`x + y`) | Upright sorting depth |
 | `cutaway` | boolean | Optional (`true`) | Whether the door leaf participates in wall cutaway |
 
-An informational `"edge"` field (as written by `tools/make_sample_map.py`) is ignored by the
+An informational `"edge"` field (as written by [`tools/make_sample_map.titan`](../tools/make_sample_map.titan)) is ignored by the
 parser. Runtime door states in v1 are stored verbatim on `flags.foundry-isomap.doors` (for
 example, `{ "library": "open" }`); non-flat legacy v1 door IDs (containing `.`, starting with
 `-=` or `==`, or matching reserved JavaScript keys) are stored under sibling

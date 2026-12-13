@@ -10,7 +10,7 @@ local const MAP_META_HEADER_BYTES: integer = 24
 
 -- The selection ring: the outline of a cell's diamond (`w` x `h` pixels), soft-edged,
 -- premultiplied.
-local function ring_image(w: integer, h: integer): png.Image
+local function ring_image(w: integer, h: integer): image.Image
   const out = strings.writer()
   const cx, cy = w * 0.5, h * 0.5
   -- Distance to the diamond's edge in units of its half height.
@@ -24,7 +24,7 @@ local function ring_image(w: integer, h: integer): png.Image
       out:write(strings.char(RING_COLOR_R * a // 255, RING_COLOR_G * a // 255, RING_COLOR_B * a // 255, a))
     end
   end
-  return png.Image { width = w, height = h, pixels = out:drain(), text = {} }
+  return image.Image { width = w, height = h, pixels = out:drain(), text = {} }
 end
 
 -- Strictly validates a cached map atlas entry against freshly parsed `map.json`, ring size, and

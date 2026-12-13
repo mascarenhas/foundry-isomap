@@ -7,9 +7,8 @@
 -- sees in darkness (its range) is applied separately.
 -- @module isomap.lighting
 local math = import "math"
-local geom = import "isomap.geometry"
+local sight = import "visibility"
 local model = import "isomap.model"
-local sight = import "isomap.sight"
 
 --- A visibility polygon: `count` boundary points (x, y pairs) around (x, y).
 record Fan
@@ -155,7 +154,7 @@ end
 
 local function desired_light_samples(map: model.Map, profile: Quality): integer
   const budget = (map.version >= 2) and profile.light_budget_v2 or LIGHT_POLYGONS
-  return geom.imax(MIN_LIGHT_SAMPLES, geom.imin(MAX_LIGHT_SAMPLES, budget // geom.imax(1, #map.lights)))
+  return math.imax(MIN_LIGHT_SAMPLES, math.imin(MAX_LIGHT_SAMPLES, budget // math.imax(1, #map.lights)))
 end
 
 local function desired_viewer_samples(map: model.Map, profile: Quality): integer
@@ -241,7 +240,7 @@ end
 
 local function desired_token_light_samples(count: integer, viewer_cap: integer): integer
   if count <= 0 then return viewer_cap end
-  return geom.imin(viewer_cap, geom.imax(MIN_LIGHT_SAMPLES, 64 // count))
+  return math.imin(viewer_cap, math.imax(MIN_LIGHT_SAMPLES, 64 // count))
 end
 
 -- The lights' polygons: incremental per-emitter rebuilds keyed by `l.dirty_revision`, `l.active`,

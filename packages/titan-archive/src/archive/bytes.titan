@@ -1,0 +1,119 @@
+--- Owned, zero-based buffers and lossless string conversion.
+-- @module archive.bytes
+foreign import "string.h"
+local async = import "async"
+local timer = import "timer"
+
+--- A fixed-size byte buffer (zero-based indices).
+type Bytes = owned unsigned char[]
+
+--- A new zeroed buffer of `size` bytes.
+function bytes(size: integer): Bytes
+  if size < 0 then raise "archive.bytes: negative buffer size" end
+  const b: Bytes = foreign unsigned char.new_array(size)
+  if size > 0 then ffi.memset(b, 0, size as foreign size_t) end
+  return b
+end
+
+--- The bytes `first .. last` (1-based, inclusive) of `text` as a buffer.
+function bytes_of(text: string, first: integer?, last: integer?): Bytes
+  const a = first or 1
+  const z = last or #text
+  if a < 1 or z > #text or z < a - 1 then raise "archive.bytes: byte range outside the string" end
+  const n = z - a + 1
+  const b: Bytes = foreign unsigned char.new_array(n)
+  if n > 0 then
+    const p: foreign const *char = text
+    ffi.memcpy(b, p + (a - 1), n as foreign size_t)
+  end
+  return b
+end
+
+--- `count` bytes of `b` from `offset` as a string.
+function text_of(b: Bytes, offset: integer, count: integer): string
+  if offset < 0 or count < 0 or offset > #b - count then raise "archive.bytes: byte range outside the buffer" end
+  if count == 0 then return "" end
+  const p: foreign *unsigned char = b
+  const q = (p + offset) as foreign *char
+  return q as string(count)
+end
+
+local const CRC: owned unsigned int[] = foreign unsigned int.new_array(256)
+
+-- Borrowed pointers never survive the optional yield between chunks.
+local function crc_slice(d: foreign const *unsigned char, start: integer, stop: integer, crc: integer): integer
+  const table: foreign *unsigned int = CRC
+  for i = start, stop - 1 do
+    crc = (crc >> 8) ~ (table[(crc ~ (d[i] as integer)) & 255] as integer)
+  end
+  return crc
+end
+
+local function adler_slice(d: foreign const *unsigned char, start: integer, stop: integer, sum: integer): integer
+  local a, b = sum & 65535, sum >> 16
+  for i = start, stop - 1 do
+    a = a + (d[i] as integer)
+    b = b + a
+  end
+  return ((b % 65521) << 16) | (a % 65521)
+end
+
+local function checksum(d: Bytes, start: integer, count: integer, adler: boolean, yield_ns: integer?): integer
+  if start < 0 or count < 0 or start > #d - count then raise "archive.bytes: checksum outside buffer" end
+  local result = adler and 1 or 0xffffffff
+  const stop = start + count
+  const budget = yield_ns or 0
+  local last = budget > 0 and timer.monotonic_ns() or 0
+  while start < stop do
+    local next_pos = start + 65536
+    if next_pos > stop then next_pos = stop end
+    if adler then result = adler_slice(d, start, next_pos, result)
+    else result = crc_slice(d, start, next_pos, result) end
+    start = next_pos
+    if budget > 0 and start < stop and timer.monotonic_ns() - last >= budget then
+      async.yield()
+      last = timer.monotonic_ns()
+    end
+  end
+  if adler then return result end
+  return result ~ 0xffffffff
+end
+
+--- IEEE CRC-32 of a zero-based byte span.
+function crc32(d: Bytes, offset: integer, count: integer, yield_ns: integer?): integer
+  return checksum(d, offset, count, false, yield_ns)
+end
+
+--- Adler-32 of a zero-based byte span.
+function adler32(d: Bytes, offset: integer, count: integer, yield_ns: integer?): integer
+  return checksum(d, offset, count, true, yield_ns)
+end
+
+--- CRC-32 of a string, without copying to a buffer.
+function crc32_string(data: string): integer
+  const p: foreign const *char = data
+  return crc_slice(p as foreign const *unsigned char, 0, #data, 0xffffffff) ~ 0xffffffff
+end
+
+--- Adler-32 of a string, without copying to a buffer.
+function adler32_string(data: string): integer
+  const p: foreign const *char = data
+  local result = 1
+  for start = 0, #data - 1, 65536 do
+    local stop = start + 65536
+    if stop > #data then stop = #data end
+    result = adler_slice(p as foreign const *unsigned char, start, stop, result)
+  end
+  return result
+end
+
+do
+  for i = 0, 255 do
+    local r = i
+    for _ = 1, 8 do
+      if r & 1 == 1 then r = (r >> 1) ~ 0xedb88320 else r = r >> 1 end
+    end
+    CRC[i] = r as foreign unsigned int
+  end
+end
+

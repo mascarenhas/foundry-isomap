@@ -2,7 +2,7 @@
 // 1. Simplified Token HUD (right-click on a token): Token Config, Actor Sheet, Status Effects
 //    palette, Foundry V14 native Movement Mode picker (including Default / inferred), and GM visibility toggle.
 // 2. Floating Spell Template options pill (Cone angle / Line width) when placing cones or lines.
-// 3. Top floating view bar: stacked v2 Surface selector + GM client-only Global Light toggle.
+// 3. Top floating bar: local performance metrics, Surface selector and GM Global Light toggle.
 import { MODULE_ID } from "./scene.mjs";
 
 const CONE_ANGLES = [
@@ -192,9 +192,8 @@ export class IsomapHud {
     this.openPanel = null; // null | "effects" | "movement"
     this.tool = "select";
     this.templateConfig = { coneAngle: 53.13, lineWidth: 1 };
-    /** Optional v2 anchor supplied by Titan `setHudAnchor(id, gx, gy, lift, visible)`. */
+    /** Canvas-space anchor supplied by Titan after visibility and deck occlusion checks. */
     this.anchor = null;
-    this.anchorVisible = true;
     /** Latest stacked-surface selector state from Titan `setSurfaceChoices`. */
     this.surfaceData = null;
     this.listeners = new AbortController();
@@ -218,11 +217,36 @@ export class IsomapHud {
     isolatePointerEvents(this.optionsEl, signal);
     stage.element.append(this.optionsEl);
 
-    // 3. Top floating view bar: stacked v2 Surface selector + GM client-only Global Light toggle.
+    // 3. Individual pills use the same safe placement as the rest of the top bar.
     this.topBarEl = document.createElement("div");
     this.topBarEl.className = "isomap-top-bar";
     this.topBarEl.hidden = true;
     stage.element.append(this.topBarEl);
+
+    this.perfEl = document.createElement("div");
+    this.perfEl.className = "isomap-perf-bar";
+    this.perfEl.hidden = true;
+    this.perfEl.setAttribute("role", "region");
+    this.perfEl.setAttribute("aria-label", loc("ISOMAP.Settings.PerfMetrics.Name"));
+    isolatePointerEvents(this.perfEl, signal);
+    this.perfToggleBtn = document.createElement("button");
+    this.perfToggleBtn.type = "button";
+    this.perfToggleBtn.className = "isomap-perf-toggle";
+    this.perfToggleBtn.append(makeActionIcon({ icon: "fa-solid fa-gauge-high" }));
+    this.perfToggleBtn.addEventListener("click", () => {
+      game.settings.set(MODULE_ID, "perfMetrics", !game.settings.get(MODULE_ID, "perfMetrics"));
+    }, { signal });
+    this.perfReadout = document.createElement("span");
+    this.perfReadout.className = "isomap-perf-readout";
+    this.perfReadout.title = loc("ISOMAP.Perf.Readout");
+    this.perfCopyBtn = document.createElement("button");
+    this.perfCopyBtn.type = "button";
+    this.perfCopyBtn.className = "isomap-perf-copy";
+    this.perfCopyBtn.setAttribute("aria-label", loc("ISOMAP.Perf.CopyTooltip"));
+    this.perfCopyBtn.append(makeActionIcon({ icon: "fa-solid fa-copy" }));
+    this.perfCopyBtn.addEventListener("click", () => this.copyPerf(), { signal });
+    this.perfEl.append(this.perfToggleBtn, this.perfReadout, this.perfCopyBtn);
+    this.topBarEl.append(this.perfEl);
 
     this.surfaceEl = document.createElement("div");
     this.surfaceEl.className = "isomap-surface-bar";
@@ -263,7 +287,7 @@ export class IsomapHud {
     sidebarEl?.addEventListener("transitionend", onLayout, { signal });
     if (typeof ResizeObserver === "function") {
       this.resizeObserver = new ResizeObserver(onLayout);
-      for (const id of ["sidebar", "scene-controls", "hotbar"]) {
+      for (const id of ["sidebar", "scene-controls", "scene-navigation", "hotbar"]) {
         const el = document.getElementById(id);
         if (el) this.resizeObserver.observe(el);
       }
@@ -272,6 +296,7 @@ export class IsomapHud {
 
   dispose() {
     this.listeners.abort();
+    clearTimeout(this.perfCopyTimer);
     if (this.collapseHook !== null) {
       Hooks.off("collapseSidebar", this.collapseHook);
       this.collapseHook = null;
@@ -281,7 +306,6 @@ export class IsomapHud {
     this.tokenId = null;
     this.openPanel = null;
     this.anchor = null;
-    this.anchorVisible = true;
     this.surfaceData = null;
     this.root?.remove();
     this.optionsEl?.remove();
@@ -339,8 +363,7 @@ export class IsomapHud {
     const changed = this.tokenId !== id;
     this.tokenId = id;
     this.openPanel = null;
-    this.anchor = null;
-    this.anchorVisible = true;
+    if (changed) this.anchor = null;
     this.render();
     this.position();
     if (changed) this.onHudVisibilityChange?.();
@@ -352,7 +375,6 @@ export class IsomapHud {
     this.tokenId = null;
     this.openPanel = null;
     this.anchor = null;
-    this.anchorVisible = true;
     this.root.hidden = true;
     this.root.replaceChildren();
     delete this.root.dataset.tokenId;
@@ -363,17 +385,12 @@ export class IsomapHud {
    * Applies Titan's surface-aware HUD anchor (`setHudAnchor`) for the currently open authorized
    * Token HUD. Suppresses visual rendering and clicks when `visible` is false (behind a deck).
    */
-  setAnchor(id, gx, gy, lift, visible) {
-    if (!this.tokenId || id !== this.tokenId) return;
-    if (!this.activeDocument()) {
-      this.close();
-      return;
-    }
-    if (!Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(lift)) return;
-    this.anchor = { id, gx, gy, lift, visible: Boolean(visible) };
-    this.anchorVisible = Boolean(visible);
-    this.root.hidden = !this.anchorVisible;
-    if (this.anchorVisible) this.position();
+  setAnchor(id, x, y, visible) {
+    if (id !== this.tokenId) return;
+    if (!this.activeDocument()) return this.close();
+    this.anchor = visible && Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+    this.root.hidden = !this.anchor;
+    if (this.anchor) this.position();
   }
 
   /** Refreshes the open HUD when Foundry documents change (ActiveEffects, Token, Actor). */
@@ -403,7 +420,7 @@ export class IsomapHud {
       this.close();
       return;
     }
-    this.root.hidden = !this.anchorVisible;
+    this.root.hidden = !this.anchor;
     this.root.dataset.tokenId = doc.id;
     this.root.replaceChildren();
 
@@ -583,26 +600,7 @@ export class IsomapHud {
 
   /** Anchors the open Token HUD beside the token in `#isomap-stage`, clear of Foundry chrome. */
   position() {
-    if (!this.tokenId || !this.anchorVisible || this.root.hidden) return;
-    const doc = this.activeDocument();
-    const view = this.stage.state?.view;
-    if (!doc || !view || !this.stage.element) return;
-    let gx;
-    let gy;
-    let lift;
-    if (this.anchor && this.anchor.id === doc.id) {
-      gx = this.anchor.gx;
-      gy = this.anchor.gy;
-      lift = this.anchor.lift;
-    } else {
-      const d = this.stage.scene.dimensions;
-      gx = (doc.x - d.sceneX) / d.size + doc.width * 0.5 - 0.5;
-      gy = (doc.y - d.sceneY) / d.size + doc.height * 0.5 - 0.5;
-      const distance = this.stage.scene.grid.distance || 1;
-      lift = ((doc.elevation ?? 0) / distance) * view.halfH * 2.0 + 36.0;
-    }
-    const client = this.stage.cellToClient(gx, gy, lift);
-    if (!client) return;
+    if (!this.anchor || this.root.hidden || !this.stage.element || !this.activeDocument()) return;
     const stageRect = this.stage.element.getBoundingClientRect();
     // Measure natural size without right-edge shrink-wrapping from a prior position.
     this.root.style.left = "0px";
@@ -612,8 +610,7 @@ export class IsomapHud {
     const h = hudRect.height || 44;
     const margin = HUD_MARGIN;
     const safe = safeStageBounds(stageRect, margin);
-    const localX = client.x - stageRect.left;
-    const localY = client.y - stageRect.top;
+    const { x: localX, y: localY } = this.anchor;
     // Place just right of token; flip left if that would cross safe.right (e.g. #sidebar).
     let left = localX + 28;
     if (left + w > safe.right) left = localX - w - 28;
@@ -761,6 +758,55 @@ export class IsomapHud {
     this.positionTopBar();
   }
 
+  syncPerf(ready, enabled) {
+    this.perfEl.hidden = !ready || (!enabled && !game.user.isGM);
+    this.perfToggleBtn.classList.toggle("active", enabled);
+    this.perfToggleBtn.setAttribute("aria-pressed", String(enabled));
+    this.perfToggleBtn.title = loc(enabled ? "ISOMAP.Perf.HideTooltip" : "ISOMAP.Perf.Tooltip");
+    this.perfToggleBtn.setAttribute("aria-label", this.perfToggleBtn.title);
+    this.perfReadout.hidden = this.perfCopyBtn.hidden = !enabled;
+    if (!enabled) {
+      this.perfHost = null;
+      this.perfReadout.textContent = "";
+      clearTimeout(this.perfCopyTimer);
+      this.showCopied(false);
+    }
+    this.perfCopyBtn.disabled = !this.perfHost;
+    this.positionTopBar();
+  }
+
+  updatePerf(perf, host) {
+    this.perfHost = host;
+    if (this.perfCopyBtn.disabled) this.perfCopyBtn.disabled = false;
+    const { activeFps, dtP50, dtMax, workP50, inMs, emitMs, gpuMs, ovlMs, targetW, targetH, quads } = perf;
+    const q = quads >= 1000 ? `${(quads / 1000).toFixed(1)}k` : quads;
+    const text = `${Math.round(activeFps)} fps · ${Math.round(dtP50)}ms max ${Math.round(dtMax)}`
+      + ` · cpu ${workP50} [i${inMs} e${emitMs} g${gpuMs} o${ovlMs}] · ${targetW}×${targetH} · ${q} q`
+      + ` · rAF ${Math.round(host.rafFps)}/${Math.round(host.rafMax)}ms`;
+    if (this.perfReadout.textContent !== text) this.perfReadout.textContent = text;
+  }
+
+  showCopied(copied) {
+    this.perfCopyBtn.firstElementChild.className = copied ? "fa-solid fa-check" : "fa-solid fa-copy";
+    this.perfCopyBtn.title = loc(copied ? "ISOMAP.Perf.Copied" : "ISOMAP.Perf.CopyTooltip");
+  }
+
+  async copyPerf() {
+    if (!this.perfHost) return;
+    const text = JSON.stringify({ ...this.stage.state.perf, ...this.perfHost }, null, 2);
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else await game.clipboard.copyPlainText(text);
+    } catch {
+      ui.notifications.warn(loc("ISOMAP.Perf.CopyFailed"));
+      return;
+    }
+    if (this.listeners.signal.aborted || !this.perfHost) return;
+    this.showCopied(true);
+    clearTimeout(this.perfCopyTimer);
+    this.perfCopyTimer = setTimeout(() => this.showCopied(false), 1200);
+  }
+
   /** Syncs the GM Global Light button state with the client setting and repositions the top bar. */
   syncGmLight() {
     const show = this.stage.state.phase.state === "ready" && game.user.isGM;
@@ -773,21 +819,24 @@ export class IsomapHud {
     this.positionTopBar();
   }
 
-  /** Keeps the floating top view bar (Surface selector + GM Global Light toggle) clear of Foundry chrome. */
+  /** Keep all visible pills centered in the gap between controls and sidebar. */
   positionTopBar() {
-    const hasAny = !this.surfaceEl.hidden || !this.gmLightEl.hidden;
+    const hasAny = !this.perfEl.hidden || !this.surfaceEl.hidden || !this.gmLightEl.hidden;
     this.topBarEl.hidden = !hasAny;
     if (!hasAny || !this.stage.element) return;
     const stageRect = this.stage.element.getBoundingClientRect();
     if (stageRect.width <= 0) return;
     const safe = safeStageBounds(stageRect);
-    this.topBarEl.style.maxWidth = `${safe.right - safe.left}px`;
-    const w = this.topBarEl.getBoundingClientRect().width;
-    const centered = (stageRect.width - w) * 0.5;
-    const maxLeft = Math.max(safe.left, safe.right - w);
-    const left = Math.max(safe.left, Math.min(maxLeft, centered));
-    this.topBarEl.style.left = `${Math.round(left)}px`;
     const top = this.optionsEl.hidden ? 14 : this.optionsEl.getBoundingClientRect().bottom - stageRect.top + 6;
+    // V14 navigation occupies a second column to the right of #scene-controls. Its scene
+    // rows and expand button intercept clicks through the top bar, even when the UI fades.
+    const nav = visibleRect("scene-navigation");
+    const leftEdge = nav && nav.bottom > stageRect.top + top
+      ? Math.max(safe.left, nav.right - stageRect.left + HUD_MARGIN) : safe.left;
+    this.topBarEl.style.maxWidth = `${Math.max(0, safe.right - leftEdge)}px`;
+    const w = this.topBarEl.getBoundingClientRect().width;
+    const left = Math.max(leftEdge, (safe.left + safe.right - w) * 0.5);
+    this.topBarEl.style.left = `${Math.round(left)}px`;
     this.topBarEl.style.top = `${top}px`;
   }
 }

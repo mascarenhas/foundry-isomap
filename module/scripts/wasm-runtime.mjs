@@ -10,10 +10,25 @@ const CACHE_OPFS_DIRECTORY = "foundry-isomap.cache";
 const MAX_HYDRATED_BYTES = 160 * 1024 * 1024;
 const STORAGE_START_TIMEOUT_MS = 2000;
 
+const load = name => import(new URL(name, WASM).href);
+const locateFile = name => new URL(name, WASM).href;
+let compiled;
+
+/** Per page, share only immutable code and trace data, never VM state, mounts or bindings. */
+function compiledImage() {
+  return compiled ??= load("isomap.mjs").then(async image => ({
+    create: image.default,
+    bundle: await image.compile({ locateFile }),
+  })).catch(error => {
+    compiled = undefined;
+    throw error;
+  });
+}
+
 /**
  * Error names (checked via `error?.name`, never realm-specific `instanceof`) that represent
  * storage, worker, CSP, lock, quota, wrong-kind path, hydration-cap, or unsupported-OPFS failures
- * before Wasm load.
+ * before storage startup completes.
  */
 const STORAGE_FALLBACK_ERROR_NAMES = new Set([
   "OPFSStoreBusyError",
@@ -51,66 +66,64 @@ function canUseOpfsCache() {
     && typeof globalThis.navigator?.storage?.getDirectory === "function";
 }
 
-/** Whether `error` is a retryable storage-start failure that occurred before Wasm load began. */
-function isStorageStartupFailure(error, wasmRequested, timedOut) {
-  if (wasmRequested) return false;
+/** Never retry faults from the engine or from a module's initializers. */
+function isStorageStartupFailure(error, storageReady, timedOut) {
+  if (storageReady) return false;
   if (timedOut) return true;
   if (typeof error?.code === "string" && error.code.startsWith("TITAN_BROWSER_")) return false;
   return typeof error?.name === "string" && STORAGE_FALLBACK_ERROR_NAMES.has(error.name);
 }
 
 /**
- * Loads the generated browser bindings and instantiates the `isomap` Wasm runtime with `roots`
- * (`{ canvas, textarea }`) and `customBindings` (either an object or `(bridgeModule) => object`).
+ * A Stage supplies panel roots and gameplay + authority bindings. The `policy` profile
+ * accepts only the private authority binding and needs no DOM, graphics grants or VFS.
  * When `atlasCache` is true in an eligible secure context, mounts an OPFS cache at `/cache` with
  * a single ephemeral (no-VFS) fallback on storage-only startup failure or a 2 s startup stall.
  */
 export async function createWasmInstance(roots, customBindings, {
+  profile = "stage",
   onStdout,
   onStderr,
   atlasCache = false,
   maxHydratedBytes = MAX_HYDRATED_BYTES,
   storageTimeoutMs = STORAGE_START_TIMEOUT_MS,
 } = {}) {
-  const load = name => import(new URL(name, WASM).href);
-  const [cui, panel, webgl, gpu, bridge, image] = await Promise.all([
-    load("cui/cui.bindings.mjs"),
-    load("cui/cui-panel.bindings.mjs"),
-    load("cui/cui-webgl.bindings.mjs"),
-    load("gpu/webgl.bindings.mjs"),
-    load("isomap/bridge.bindings.mjs"),
-    load("isomap.mjs"),
+  if (profile !== "stage" && profile !== "policy") throw new TypeError(`Unknown Wasm profile: ${profile}`);
+  const [{ create, bundle }, authority, ...ui] = await Promise.all([
+    compiledImage(),
+    load("isomap/authority_host.bindings.mjs"),
+    ...profile === "policy" ? [] : [
+      load("cui/cui.bindings.mjs"),
+      load("cui/cui-panel.bindings.mjs"),
+      load("cui/cui-webgl.bindings.mjs"),
+      load("gpu/webgl.bindings.mjs"),
+      load("isomap/bridge.bindings.mjs"),
+    ],
   ]);
-  const generated = [cui, panel, webgl, gpu, bridge]
-    .map(m => m.createGenerated(roots, { allowAmbient: m.requestedGlobalAnchors }));
-  const custom = typeof customBindings === "function" ? customBindings(bridge) : customBindings;
-  const composed = cui.composeBindings(generated, custom);
+  const generated = [authority.createGenerated()];
+  for (const m of ui) generated.push(m.createGenerated(roots, { allowAmbient: m.requestedGlobalAnchors }));
+  const composed = authority.composeBindings(generated, customBindings);
   const log = fn => chunk => {
     const text = (typeof chunk === "string" ? chunk : decoder.decode(chunk)).replace(/\n$/, "");
     if (text) fn?.(text);
   };
   const stdout = log(onStdout);
   const stderr = log(onStderr);
-  const resolveAsset = name => new URL(name, WASM).href;
+  const options = { ...bundle, ...composed, stdout, stderr, locateFile };
 
-  if (atlasCache === true && canUseOpfsCache()) {
-    let wasmRequested = false;
+  if (profile === "stage" && atlasCache && canUseOpfsCache()) {
+    let storageReady = false;
     let timedOut = false;
-    let storageTimer = null;
-    const locateFile = name => {
-      if (typeof name === "string" && (name.endsWith(".wasm") || name.endsWith(".wasm.trace"))) {
-        wasmRequested = true;
+    let storageTimer;
+    // Titan 0.6.6 awaits storage.start() before invoking the imports factory. A precompiled
+    // image skips locateFile for both Wasm and trace, so neither URL can mark this boundary.
+    const vfsInstance = create({
+      ...options,
+      imports() {
+        storageReady = true;
         clearTimeout(storageTimer);
-        storageTimer = null;
-      }
-      return resolveAsset(name);
-    };
-    // Synchronous `create` validation errors (invalid options/vfs/bindings) propagate without retry.
-    const vfsInstance = image.default({
-      ...composed,
-      stdout,
-      stderr,
-      locateFile,
+        return {};
+      },
       vfs: {
         mounts: {
           [CACHE_MOUNT_PATH]: {
@@ -127,10 +140,10 @@ export async function createWasmInstance(roots, customBindings, {
       ? storageTimeoutMs
       : STORAGE_START_TIMEOUT_MS;
     const watchdogPromise = new Promise((_, reject) => {
-      if (wasmRequested) return;
+      if (storageReady) return;
       storageTimer = setTimeout(() => {
         storageTimer = null;
-        if (wasmRequested) return;
+        if (storageReady) return;
         timedOut = true;
         const err = new Error("OPFS storage startup timed out");
         err.name = "TimeoutError";
@@ -147,7 +160,7 @@ export async function createWasmInstance(roots, customBindings, {
     } catch (error) {
       clearTimeout(storageTimer);
       storageTimer = null;
-      if (!isStorageStartupFailure(error, wasmRequested, timedOut)) {
+      if (!isStorageStartupFailure(error, storageReady, timedOut)) {
         try { await vfsInstance.dispose?.(); } catch { /* best-effort cleanup */ }
         throw error;
       }
@@ -166,12 +179,12 @@ export async function createWasmInstance(roots, customBindings, {
     }
   }
 
-  const instance = image.default({
-    ...composed,
-    stdout,
-    stderr,
-    locateFile: resolveAsset,
-  });
-  await instance.initialize();
-  return instance;
+  const instance = create(options);
+  try {
+    await instance.initialize();
+    return instance;
+  } catch (error) {
+    try { await instance.dispose(); } catch { /* keep original initialization error */ }
+    throw error;
+  }
 }

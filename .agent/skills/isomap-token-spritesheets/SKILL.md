@@ -19,7 +19,7 @@ Read reference files on demand; run every script with `--help` to inspect option
 
 | Resource | Purpose |
 |---|---|
-| [Spritesheet Contract & Sizing](./references/spritesheet-contract-and-sizing.md) | `tEXt` `isomap` JSON schema, `facings` orders & `flipX` mirrors, `v0.3.1` frame-0 picking & angular pose cycling, `tile_size` scaling, `resample.MAX_OUTPUT_PIXELS <= 8,388,608` guardrail, and Foundry Actor snapshot safety. |
+| [Spritesheet Contract & Sizing](./references/spritesheet-contract-and-sizing.md) | `tEXt` `isomap` JSON schema, `facings` orders & `flipX` mirrors, `v0.3.1` frame-0 picking & angular pose cycling, `tile_size` scaling, `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` guardrail, and Foundry Actor snapshot safety. |
 | [Gait & Animation Playbook](./references/gait-and-animation-playbook.md) | Character brief extraction, single-facing hero-pose locks, 8-frame lore-driven idles, Preston Blair color-coded stick-figure gait guides, prompt anti-patterns, detached VFX thresholds, and visual QC criteria. |
 | [Engine Format Spec](../../../doc/spritesheet-format.md) | Authoritative `foundry-isomap` PNG/JSON specification and Foundry V14 status/movement playback priority. |
 | [make_sprite_guides.py](./scripts/make_sprite_guides.py) | Generates canonical transparent RGBA turnaround guides, `4×2` idle guides (humanoid & quadruped), `3×2` jump/status guides, and the **5 directional color-coded Preston Blair `4×2` gait guides** (`SW`, `NW`, `W`, `S`, `N`). |
@@ -97,7 +97,7 @@ python3 .agent/skills/isomap-token-spritesheets/scripts/compile_spritesheets.py 
   --out-dir <project>/build
 ```
 Confirm:
-- `0` errors across PNG IHDR (`8-bit RGBA non-interlaced`), uncompressed `tEXt` `isomap` read-back, hard gait-alternation checks, and `resample.MAX_OUTPUT_PIXELS <= 8,388,608` at the target map's `tileWidth` (for `22×8` PCs on `256×128` maps, keep `tile_size >= 246`).
+- `0` errors across PNG IHDR (`8-bit RGBA non-interlaced`), uncompressed `tEXt` `isomap` read-back, hard gait-alternation checks, and `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at the target map's `tileWidth` (for `22×8` PCs on `256×128` maps, keep `tile_size >= 246`).
 - Detached VFX islands (thrown blades, sparks, magical embers, water drops) survived cleanly (`keep_thresh=0.003`).
 - Visually inspect the generated QC strips and proportional scale lineup (`all_spritesheets_qc.png` / `scale_lineup.png`).
 
@@ -114,5 +114,5 @@ Confirm:
 - [ ] Every facing row plays with **zero** mid-cycle facing flips and **zero** weapon flicker across all frames.
 - [ ] Every bipedal `run` strip passes `check_gait.py` true L/R leg alternation (no one-legged hops).
 - [ ] Every `idle` strip starts on a clean, centered, upright `F1` rest pose on `anchor` (`v0.3.1` picking stability), keeps feet planted (`dy1 <= 6px`), shows unmistakable character motion at game zoom, and closes `F8→F1` smoothly.
-- [ ] All PNGs are native straight-alpha 8-bit non-interlaced RGBA (`alpha == 0` pixels RGB-zeroed), pass `resample.MAX_OUTPUT_PIXELS <= 8,388,608` at target map scale, and pack within `4096×4096`.
+- [ ] All PNGs are native straight-alpha 8-bit non-interlaced RGBA (`alpha == 0` pixels RGB-zeroed), pass `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at target map scale, and pack within `4096×4096`.
 - [ ] Multi-cell (`2×2`+) creatures use `1`-cell `tile_size` so they render at true tabletop scale alongside `1×1` humanoids.

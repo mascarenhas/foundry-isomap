@@ -142,7 +142,7 @@ end
 local function Renderer:update_viewer_fans(light: lighting.Lighting)
   if self.viewer_fans_revision == light.revision then return end
   self.viewer_fans_revision = light.revision
-  const samples = geom.imax(1, light.viewer_samples)
+  const samples = math.imax(1, light.viewer_samples)
   const nv, ni = fans_size(light.viewer_soft, 0, #light.viewers * samples)
   const vs, ix = self.viewer_vertices, self.viewer_indices
   self:grow(vs, math.max(1, nv) * FAN_FLOATS)
@@ -304,7 +304,7 @@ local function Renderer:upload_sprites()
       self.sprite_buffers[c] = made
       b = made
     end
-    const n = geom.imin(MAX_QUADS, quads - (c - 1) * MAX_QUADS)
+    const n = math.imin(MAX_QUADS, quads - (c - 1) * MAX_QUADS)
     b:write_floats(0, self.sprite_chunks[c], 0, n * qf)
     c = c + 1
   end
@@ -358,10 +358,17 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   VIEW:set_vec4(self.view_data, "u_world", 1.0 / map.cols, 1.0 / map.rows, f.time, f.flicker and 1.0 or 0.0)
   VIEW:set_vec4(self.view_data, "u_tile", map.half_w, map.half_h, (sighted and f.cutaway) and 1.0 or 0.0, CUTAWAY_ALPHA)
   VIEW:set_vec4(self.view_data, "u_memory", f.ghost, EXPLORED_LEVEL, sighted and 1.0 or 0.0,
-                1.0 / geom.imax(1, light.viewer_samples))
+                1.0 / math.imax(1, light.viewer_samples))
   -- Visible iso rectangle (plus a margin), and the atlas level for the target's pixels.
   const hw, hh = f.width / (2.0 * f.zoom), f.height / (2.0 * f.zoom)
+  local start = 0
+  if f.perf then start = timer.monotonic_ns() end
   self:emit(f, figures, f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0, target.depth)
+  if f.perf then
+    st.emit_ms = (timer.monotonic_ns() - start) / 1.0e6
+  else
+    st.emit_ms, st.upload_ms, st.gpu_ms = 0.0, 0.0, 0.0
+  end
   const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
   if not blank then
     self:update_light_fans(light)
@@ -372,15 +379,22 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   local explored_tex, memory_revision = self.blank, -1
   if sighted then explored_tex, memory_revision = self:explored_texture(memory) end
   self.view:write_floats(0, self.view_data)
+  if f.perf then start = timer.monotonic_ns() end
   self:upload_sprites()
+  if f.perf then
+    const now = timer.monotonic_ns()
+    st.upload_ms = (now - start) / 1.0e6
+    start = now
+  end
   st.quads = self.batch.quads
   if not blank then
     self:draw_lightmap(f, light, sighted)
     if sighted then self:draw_seen(f, light, explored_tex, memory_revision) end
   end
   const gmaps = self.ground.maps
-  const light_map = sighted and gmaps[3] or gmaps[1]
-  const sight_tex = sighted and gmaps[2] or self.blank
+  const light_map = gmaps[sighted and 3 or 1]
+  local sight_tex = self.blank
+  if sighted then sight_tex = gmaps[2] end
   const v2 = self.v2
   const add_pipe? = self.sprite_pipe_add
   for b = 1, max_band do
@@ -422,7 +436,7 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
             if ref ~= 0 then pass:set_texture(1, gmaps[3], self.linear) end
             pass:set_stencil_reference(ref)
           end)
-          self:draw_runs(pass, s_first, s_last, level, function (_ref: integer, _blend: integer)
+          self:draw_runs(pass, s_first, s_last, level, function (_: integer, _: integer)
             pass:set_pipeline(self.silhouette)
             pass:set_uniforms(0, self.view)
             pass:set_indices(self.quad_indices)
@@ -445,4 +459,5 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
       end
     end
   end
+  if f.perf then st.gpu_ms = (timer.monotonic_ns() - start) / 1.0e6 end
 end

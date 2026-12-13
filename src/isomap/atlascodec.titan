@@ -5,8 +5,9 @@
 -- @module isomap.atlascodec
 foreign import "string.h"
 local strings = import "string"
-local inflate = import "isomap.inflate"
-local png = import "isomap.png"
+local math = import "math"
+local buffers = import "archive.bytes"
+local img = import "image"
 local atlas = import "isomap.atlas"
 
 --- Wire format identifiers and fixed record sizes.
@@ -75,11 +76,6 @@ local function is_finite(x: float): boolean
   return x == x and (x - x) == 0.0
 end
 
-local function imin(a: integer, b: integer): integer
-  if a < b then return a end
-  return b
-end
-
 local function avalanche64(h: integer): integer
   local x = (h ~ (h >> 30)) * MIX_A
   x = (x ~ (x >> 27)) * MIX_B
@@ -120,37 +116,37 @@ local function read_f64_str(data: string, off: integer): float
   return v as float
 end
 
--- Low-level zero-allocation little-endian writers into `inflate.Bytes` (0-based byte offsets).
+-- Low-level zero-allocation little-endian writers into `buffers.Bytes` (0-based byte offsets).
 
-local function write_u8(buf: inflate.Bytes, off: integer, v: integer)
+local function write_u8(buf: buffers.Bytes, off: integer, v: integer)
   buf[off] = (v & 0xFF) as foreign unsigned char
 end
 
-local function write_u16(buf: inflate.Bytes, off: integer, v: integer)
+local function write_u16(buf: buffers.Bytes, off: integer, v: integer)
   buf[off] = (v & 0xFF) as foreign unsigned char
   buf[off + 1] = ((v >> 8) & 0xFF) as foreign unsigned char
 end
 
-local function write_u32(buf: inflate.Bytes, off: integer, v: integer)
+local function write_u32(buf: buffers.Bytes, off: integer, v: integer)
   buf[off] = (v & 0xFF) as foreign unsigned char
   buf[off + 1] = ((v >> 8) & 0xFF) as foreign unsigned char
   buf[off + 2] = ((v >> 16) & 0xFF) as foreign unsigned char
   buf[off + 3] = ((v >> 24) & 0xFF) as foreign unsigned char
 end
 
-local function write_i64(buf: inflate.Bytes, off: integer, v: integer)
+local function write_i64(buf: buffers.Bytes, off: integer, v: integer)
   write_u32(buf, off, v & 0xFFFFFFFF)
   write_u32(buf, off + 4, (v >> 32) & 0xFFFFFFFF)
 end
 
-local function write_f64(buf: inflate.Bytes, off: integer, v: float)
+local function write_f64(buf: buffers.Bytes, off: integer, v: float)
   const packed = strings.pack("<d", v)
   const dst: foreign *unsigned char = buf
   const src: foreign const *char = packed
   ffi.memcpy(dst + off, src, 8 as foreign size_t)
 end
 
-local function copy_str_into(buf: inflate.Bytes, off: integer, s: string, src_off: integer, len: integer)
+local function copy_str_into(buf: buffers.Bytes, off: integer, s: string, src_off: integer, len: integer)
   if len <= 0 then return end
   const dst: foreign *unsigned char = buf
   const src: foreign const *char = s
@@ -169,7 +165,7 @@ local function fold_str(acc_in: integer, prime: integer, s: string, offset: inte
   return h
 end
 
-local function fold_buf(acc_in: integer, prime: integer, buf: inflate.Bytes, offset: integer, len: integer): integer
+local function fold_buf(acc_in: integer, prime: integer, buf: buffers.Bytes, offset: integer, len: integer): integer
   if len <= 0 then return acc_in end
   const p: foreign *unsigned char = buf
   local h = acc_in
@@ -195,7 +191,7 @@ function hash_key(kind: integer, algo_rev: integer, raw: string, target_tile_w: 
   return h_key, h_fp
 end
 
-local function checksum_buf(buf: inflate.Bytes, total_len: integer): integer
+local function checksum_buf(buf: buffers.Bytes, total_len: integer): integer
   local h = fold_buf(CSUM_BASIS, FNV_PRIME, buf, 0, 56)
   h = fold_buf(h, FNV_PRIME, buf, HEADER_SIZE, total_len - HEADER_SIZE)
   return avalanche64(h)
@@ -211,7 +207,7 @@ end
 
 -- Encodes `pixel_count` premultiplied RGBA8 pixels from `pixels` into `out_buf[out_start ..]`
 -- using zero-RLE, aborting early and returning `-1` if the encoded stream would exceed `max_bytes`.
-local function encode_zero_rle_into(pixels: string, pixel_count: integer, out_buf: inflate.Bytes,
+local function encode_zero_rle_into(pixels: string, pixel_count: integer, out_buf: buffers.Bytes,
                                     out_start: integer, max_bytes: integer): integer
   if max_bytes < 2 then return -1 end
   const src: foreign const *char = pixels
@@ -293,7 +289,7 @@ end
 
 -- Decodes an already-validated zero-RLE stream into `scratch[0 .. expected_pixels * 4 - 1]`.
 local function decode_zero_rle_into(data: string, start_off: integer, enc_len: integer,
-                                    scratch: inflate.Bytes)
+                                    scratch: buffers.Bytes)
   const src: foreign const *char = data
   const dst: foreign *unsigned char = scratch
   const stream_end = start_off + enc_len
@@ -354,8 +350,8 @@ function encode(kind: integer, key_bits: integer, fingerprint: integer, source_l
   end
   if total_decoded < 4 then return nil end
 
-  const cap = imin(max_file_bytes, fixed_bytes + total_decoded)
-  const out_buf = inflate.bytes(cap)
+  const cap = math.imin(max_file_bytes, fixed_bytes + total_decoded)
+  const out_buf = buffers.bytes(cap)
   if #meta > 0 then copy_str_into(out_buf, HEADER_SIZE, meta, 0, #meta) end
 
   const desc_base = HEADER_SIZE + #meta
@@ -367,7 +363,7 @@ function encode(kind: integer, key_bits: integer, fingerprint: integer, source_l
     const rem = cap - cursor
     local mode = MODE_RAW
     local enc_len = raw_len
-    const rle_cap = imin(raw_len - 1, rem)
+    const rle_cap = math.imin(raw_len - 1, rem)
     const rle_len = encode_zero_rle_into(pixels, pixel_count, out_buf, cursor, rle_cap)
     if rle_len > 0 then
       mode = MODE_ZERO_RLE
@@ -385,7 +381,7 @@ function encode(kind: integer, key_bits: integer, fingerprint: integer, source_l
     write_f64(out_buf, doff + 16, ay)
     write_u32(out_buf, doff + 24, enc_len)
     write_u8(out_buf, doff + 28, mode)
-    -- Bytes 29..31 are already zeroed by `inflate.bytes`.
+    -- Bytes 29..31 are already zeroed by `buffers.bytes`.
     cursor = cursor + enc_len
   end
 
@@ -406,11 +402,11 @@ function encode(kind: integer, key_bits: integer, fingerprint: integer, source_l
   write_u32(out_buf, 52, total_decoded)
   write_i64(out_buf, 56, checksum_buf(out_buf, cursor))
 
-  return inflate.text_of(out_buf, 0, cursor)
+  return buffers.text_of(out_buf, 0, cursor)
 end
 
 -- Small leaf helper so `catch` stays out of the large `decode` function (Wasm SjLj hygiene).
-local function restore_layout_safe(images: {png.Image}, anchors: {float}, xs: {integer}, ys: {integer},
+local function restore_layout_safe(images: {img.Image}, anchors: {float}, xs: {integer}, ys: {integer},
                                    width: integer, height: integer, level_count: integer,
                                    limit: integer): atlas.Layout?
   return atlas.restore(images, anchors, xs, ys, width, height, level_count, limit)
@@ -419,7 +415,7 @@ catch
 end
 
 --- Fully validates an `ISOC` v1 binary record against expected identity, checksum, bounds,
--- O(N log N) shelf/gutter non-overlap, and every pixel stream BEFORE materializing any `png.Image`.
+-- O(N log N) shelf/gutter non-overlap, and every pixel stream BEFORE materializing any `img.Image`.
 -- Returns `nil` on any corruption, truncation, mismatch, or cap violation (never raises).
 function decode(data: string, expected_kind: integer, expected_key: integer, expected_fp: integer,
                 expected_source_len: integer, limit: integer): Decoded?
@@ -523,10 +519,10 @@ function decode(data: string, expected_kind: integer, expected_key: integer, exp
     end
   end
 
-  -- Materialize validated pixel buffers into `png.Image` slots.
-  const images: {png.Image} = {}
-  local rle_scratch: inflate.Bytes? = nil
-  if max_rle_raw > 0 then rle_scratch = inflate.bytes(max_rle_raw) end
+  -- Materialize validated pixel buffers into `img.Image` slots.
+  const images: {img.Image} = {}
+  local rle_scratch: buffers.Bytes? = nil
+  if max_rle_raw > 0 then rle_scratch = buffers.bytes(max_rle_raw) end
   for i = 1, slot_count do
     const w, h = ws[i], hs[i]
     const raw_len = w * h * 4
@@ -534,11 +530,11 @@ function decode(data: string, expected_kind: integer, expected_key: integer, exp
     if modes[i] == MODE_RAW then
       pix = strings.sub(data, enc_offs[i] + 1, enc_offs[i] + raw_len)
     else
-      const sc = rle_scratch as inflate.Bytes
+      const sc = rle_scratch as buffers.Bytes
       decode_zero_rle_into(data, enc_offs[i], enc_lens[i], sc)
-      pix = inflate.text_of(sc, 0, raw_len)
+      pix = buffers.text_of(sc, 0, raw_len)
     end
-    images[i] = png.Image { width = w, height = h, pixels = pix, text = {} }
+    images[i] = img.Image { width = w, height = h, pixels = pix, text = {} }
   end
 
   const meta = (meta_bytes > 0) and strings.sub(data, HEADER_SIZE + 1, HEADER_SIZE + meta_bytes) or ""
@@ -564,8 +560,8 @@ function decode_sheet_meta(meta: string): SheetMeta?
   const eff_scale = read_f64_str(meta, 4)
   const flags = read_u8_str(meta, 12)
   const text_len = read_u32_str(meta, 13)
-  if orig_w < 1 or orig_h < 1 or orig_w > png.MAX_SIDE or orig_h > png.MAX_SIDE then return nil end
-  if orig_w * orig_h > png.MAX_PIXELS then return nil end
+  if orig_w < 1 or orig_h < 1 or orig_w > img.MAX_SIDE or orig_h > img.MAX_SIDE then return nil end
+  if orig_w * orig_h > img.MAX_PIXELS then return nil end
   if not is_finite(eff_scale) or eff_scale <= 0.0 or eff_scale > MAX_SHEET_SCALE then return nil end
   if (flags & ~3) ~= 0 then return nil end
   if text_len ~= #meta - SHEET_META_FIXED then return nil end
@@ -581,7 +577,7 @@ function encode_map_meta(schema_version: integer, pawns: integer, ring: integer,
                          unique_images: integer, unique_rects: integer,
                          slots: const? {integer}): string
   const n = #slots
-  const buf = inflate.bytes(MAP_META_FIXED + n * 4)
+  const buf = buffers.bytes(MAP_META_FIXED + n * 4)
   write_u32(buf, 0, schema_version)
   write_u32(buf, 4, pawns)
   write_u32(buf, 8, ring)
@@ -591,7 +587,7 @@ function encode_map_meta(schema_version: integer, pawns: integer, ring: integer,
   for i = 1, n do
     write_u32(buf, MAP_META_FIXED + (i - 1) * 4, slots[i])
   end
-  return inflate.text_of(buf, 0, MAP_META_FIXED + n * 4)
+  return buffers.text_of(buf, 0, MAP_META_FIXED + n * 4)
 end
 
 --- Decodes and validates Map metadata framing; returns `nil` if malformed.

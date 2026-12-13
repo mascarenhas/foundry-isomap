@@ -25,7 +25,7 @@ export async function enableModule(page) {
 
 /**
  * Replaces the world's Scenes, Actors and players. Tokens stand on cells of the sample map
- * (see tools/make_sample_map.py for the floorplan). Returns the ids by name.
+ * (see tools/make_sample_map.titan for the floorplan). Returns the ids by name.
  */
 export async function buildWorld(page) {
   return page.evaluate(async ({ MODULE_ID, BUNDLE, SPRITESHEET }) => {

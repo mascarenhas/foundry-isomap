@@ -1,0 +1,113 @@
+--- Deterministic 8-bit, non-interlaced RGBA PNG encoding with uncompressed tEXt.
+-- @module image.png_writer
+foreign import "string.h"
+local iteration = import "iteration"
+local strings = import "string"
+local image = import "image"
+local buf = import "archive.bytes"
+local deflate = import "archive.deflate_writer"
+
+local function chunk(out: strings.StringWriter, kind: string, body: string)
+  const payload = kind .. body
+  out:write(strings.pack(">I4", #body))
+  out:write(payload)
+  out:write(strings.pack(">I4", buf.crc32_string(payload)))
+end
+
+local function keywords(text: {string: string}): {string}
+  const keys: {string} = {}
+  for key, contents in iteration.pairs(text) do
+    if #key < 1 or #key > 79 then raise "image.png_writer: keyword must contain 1..79 bytes" end
+    local space = true
+    for i = 1, #key do
+      const b = strings.byte(key, i) or 0
+      if b < 32 or (b >= 127 and b < 161) or (b == 32 and (space or i == #key)) then
+        raise "image.png_writer: invalid keyword"
+      end
+      space = b == 32
+    end
+    if strings.find(contents, "\0") ~= nil then raise "image.png_writer: NUL in tEXt" end
+    local pos = #keys + 1
+    while pos > 1 and keys[pos - 1] > key do
+      keys[pos] = keys[pos - 1]
+      pos = pos - 1
+    end
+    keys[pos] = key
+  end
+  return keys
+end
+
+local function paeth(left: integer, up: integer, diagonal: integer): integer
+  local a, b = up - diagonal, left - diagonal
+  local c = a + b
+  if a < 0 then a = -a end
+  if b < 0 then b = -b end
+  if c < 0 then c = -c end
+  if a <= b and a <= c then return left end
+  if b <= c then return up end
+  return diagonal
+end
+
+-- Score signed-byte residuals for each of the five standard row filters.
+-- The scratch row only replaces the incumbent when strictly better, so ties
+-- always prefer the lower filter number and abandoned trials need no copy.
+local function filtered(im: image.Image): string
+  const rgba = image.to_rgba(im)
+  const chars: foreign const *char = rgba
+  const p = chars as foreign const *unsigned char
+  const stride = 4 * im.width
+  const rows: buf.Bytes = foreign unsigned char.new_array(#rgba + im.height)
+  const out: foreign *unsigned char = rows
+  const scratch: buf.Bytes = foreign unsigned char.new_array(stride)
+  const trial: foreign *unsigned char = scratch
+  for y = 0, im.height - 1 do
+    const start = y * stride
+    const at = start + y
+    local best = stride * 128 + 1
+    for kind = 0, 4 do
+      local score = 0
+      for x = 0, stride - 1 do
+        const k = start + x
+        local predictor = 0
+        if kind > 0 then
+          const left = x >= 4 and (p[k - 4] as integer) or 0
+          const up = y > 0 and (p[k - stride] as integer) or 0
+          if kind == 1 then predictor = left
+          elseif kind == 2 then predictor = up
+          elseif kind == 3 then predictor = (left + up) >> 1
+          else
+            const diagonal = x >= 4 and y > 0 and (p[k - stride - 4] as integer) or 0
+            predictor = paeth(left, up, diagonal)
+          end
+        end
+        const residual = ((p[k] as integer) - predictor) & 255
+        trial[x] = residual as foreign unsigned char
+        score = score + (residual < 128 and residual or 256 - residual)
+        if score >= best then break end
+      end
+      if score < best then
+        best = score
+        out[at] = kind as foreign unsigned char
+        ffi.memcpy(out + (at + 1), trial, stride as foreign size_t)
+        if best == 0 then break end
+      end
+    end
+  end
+  return rows as string
+end
+
+--- Encode straight RGBA on disk. Text keywords are sorted bytewise.
+function encode(im: image.Image): string
+  const keys = keywords(im.text)
+  const out = strings.writer()
+  defer out:close()
+  out:write("\x89PNG\r\n\x1a\n")
+  chunk(out, "IHDR", strings.pack(">I4I4BBBBB", im.width, im.height, 8, 6, 0, 0, 0))
+  for k = 1, #keys do
+    const key = keys[k]
+    chunk(out, "tEXt", key .. "\0" .. im.text[key])
+  end
+  chunk(out, "IDAT", deflate.zlib(filtered(im)))
+  chunk(out, "IEND", "")
+  return out:drain()
+end

@@ -79,7 +79,7 @@ examples/scifi-dungeon/
 
 ## Token Roster (`tokens/build/*.png`)
 
-All 7 tokens embed uncompressed PNG **`tEXt` `isomap`** metadata, pass strict `resample.MAX_OUTPUT_PIXELS <= 8,388,608` at `256 × 128`, preserve detached VFX islands (`keep_thresh = 0.003`), and pass automated half-cycle leg-alternation verification (`check_gait.py`):
+All 7 tokens embed uncompressed PNG **`tEXt` `isomap`** metadata, pass strict `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at `256 × 128`, preserve detached VFX islands (`keep_thresh = 0.003`), and pass automated half-cycle leg-alternation verification (`check_gait.py`):
 
 | Slug | Role & Tier | Layout | Frame & Anchor | `tile_size` | Animations |
 |---|---|---|---|---|---|

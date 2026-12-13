@@ -2,36 +2,24 @@
 -- (with `tRNS` transparency for grayscale, RGB and palette images), no interlacing, decoded to
 -- RGBA premultiplied in byte space (`(c * a + 127) // 255`); and the `tEXt` chunks, where token
 -- spritesheets keep their frame layout.
--- @module isomap.png
+-- @module image.png
 foreign import "string.h"
 local async = import "async"
 local timer = import "timer"
-local inflate = import "isomap.inflate"
-
---- The largest image: a side of 8192 pixels, and 16,777,216 pixels in all (64 MiB of RGBA).
-const MAX_SIDE: integer = 8192
-const MAX_PIXELS: integer = 16777216
-
---- A decoded image.
-record Image
-  const width: integer
-  const height: integer
-  --- Premultiplied RGBA, 4 bytes per pixel, rows from the top.
-  const pixels: string
-  --- `tEXt` chunks by keyword.
-  const text: {string: string}
-end
+local buf = import "archive.bytes"
+local deflate = import "archive.deflate"
+local image = import "image"
 
 local function fail(message: string)
-  raise "isomap.png: " .. message
+  raise "image.png: " .. message
 end
 
-local function u32be(d: inflate.Bytes, at: integer): integer
+local function u32be(d: buf.Bytes, at: integer): integer
   return ((d[at] as integer) << 24) | ((d[at + 1] as integer) << 16) | ((d[at + 2] as integer) << 8)
          | (d[at + 3] as integer)
 end
 
-local function u16be(d: inflate.Bytes, at: integer): integer
+local function u16be(d: buf.Bytes, at: integer): integer
   return ((d[at] as integer) << 8) | (d[at + 1] as integer)
 end
 
@@ -48,7 +36,7 @@ end
 
 -- Undoes scanline filters for rows `y0 .. y1` in place. Kept separate from `unfilter` so zero raw
 -- `foreign *` pointers are live across any cooperative `async.yield()`.
-local function unfilter_rows(raw: inflate.Bytes, y0: integer, y1: integer, stride: integer, bpp: integer)
+local function unfilter_rows(raw: buf.Bytes, y0: integer, y1: integer, stride: integer, bpp: integer)
   const r: foreign *unsigned char = raw
   for y = y0, y1 do
     const row = y * (stride + 1) + 1
@@ -96,7 +84,7 @@ local function row_step_for(row_bytes: integer): integer
 end
 
 -- Undoes the scanline filters in place: `raw` holds `height` rows of 1 filter byte + `stride`.
-local function unfilter(raw: inflate.Bytes, height: integer, stride: integer, bpp: integer,
+local function unfilter(raw: buf.Bytes, height: integer, stride: integer, bpp: integer,
                         budget: integer, last_yield_ns: integer): integer
   if #raw < height * (stride + 1) then fail("the image data is too short") end
   if budget <= 0 then
@@ -123,7 +111,7 @@ local function unfilter(raw: inflate.Bytes, height: integer, stride: integer, bp
 end
 
 -- Writes premultiplied (r, g, b, a) at byte `o` of `out`.
-local function put(out: inflate.Bytes, o: integer, r: integer, g: integer, b: integer, a: integer)
+local function put(out: buf.Bytes, o: integer, r: integer, g: integer, b: integer, a: integer)
   if a < 255 then
     out[o] = ((r * a + 127) // 255) as foreign unsigned char
     out[o + 1] = ((g * a + 127) // 255) as foreign unsigned char
@@ -137,13 +125,13 @@ local function put(out: inflate.Bytes, o: integer, r: integer, g: integer, b: in
 end
 
 -- The unfiltered scanlines to premultiplied RGBA. `pal` and `alpha` are the offsets in `d` of
--- the palette and of the `tRNS` body (-1: none). Uses only managed `inflate.Bytes` (zero raw
+-- the palette and of the `tRNS` body (-1: none). Uses only managed `buf.Bytes` (zero raw
 -- pointers) so optional scanline-stripe yields are safe.
-local function convert(d: inflate.Bytes, width: integer, height: integer, color: integer, pal: integer,
-                       pal_size: integer, alpha: integer, alpha_size: integer, raw: inflate.Bytes,
-                       channels: integer, budget: integer, last_yield_ns: integer): inflate.Bytes
+local function convert(d: buf.Bytes, width: integer, height: integer, color: integer, pal: integer,
+                       pal_size: integer, alpha: integer, alpha_size: integer, raw: buf.Bytes,
+                       channels: integer, budget: integer, last_yield_ns: integer): buf.Bytes
   const stride = width * channels
-  const out = inflate.bytes(width * height * 4)
+  const out = buf.bytes(width * height * 4)
   const step = row_step_for(width * 4)
   local ly = last_yield_ns
   local o = 0
@@ -249,8 +237,8 @@ local function convert(d: inflate.Bytes, width: integer, height: integer, color:
   return out
 end
 
-local function join_idat(d: inflate.Bytes, idat: {integer}, packed_size: integer): inflate.Bytes
-  const z = inflate.bytes(packed_size)
+local function join_idat(d: buf.Bytes, idat: {integer}, packed_size: integer): buf.Bytes
+  const z = buf.bytes(packed_size)
   const dst: foreign *unsigned char = z
   const src: foreign *unsigned char = d
   local w = 0
@@ -276,11 +264,11 @@ end
 --- Decodes the PNG file in `data[offset .. offset + length - 1]`, reading the image data in place
 -- when it is one `IDAT` chunk (as most encoders write it). When `yield_ns` is positive,
 -- cooperatively yields during inflate, scanline unfiltering, and premultiplication (default `0` =
--- never yield). Raises `isomap.png: ...` on files it cannot read.
-function decode_bytes(d: inflate.Bytes, offset: integer, length: integer, yield_ns: integer?): Image
-  if offset < 0 or length < 0 or offset + length > #d then fail("byte range outside the buffer") end
+-- never yield). Raises `image.png: ...` on files it cannot read.
+function decode_bytes(d: buf.Bytes, offset: integer, length: integer, yield_ns: integer?): image.Image
+  if offset < 0 or length < 0 or offset > #d - length then fail("byte range outside the buffer") end
   const n = offset + length
-  if length < 33 or inflate.text_of(d, offset, 8) ~= "\x89PNG\r\n\x1a\n" then fail("not a PNG file") end
+  if length < 33 or buf.text_of(d, offset, 8) ~= "\x89PNG\r\n\x1a\n" then fail("not a PNG file") end
   local width, height, depth, color, interlace = 0, 0, 0, 0, 0
   -- Offsets in `d` of the palette and of the `tRNS` body (-1: none), and their sizes.
   local palette, palette_size, alpha, alpha_size = -1, 0, -1, 0
@@ -290,28 +278,35 @@ function decode_bytes(d: inflate.Bytes, offset: integer, length: integer, yield_
   const text: {string: string} = {}
   local at = offset + 8
   local ended = false
-  local first = true
+  local after_idat = false
   while not ended do
     if at + 12 > n then fail("the file ends inside a chunk") end
     const len = u32be(d, at)
-    const kind = inflate.text_of(d, at + 4, 4)
+    const kind = buf.text_of(d, at + 4, 4)
     const body = at + 8
     if body + len + 4 > n then fail("the file ends inside a chunk") end
-    if first and kind ~= "IHDR" then fail("the file does not start with an IHDR chunk") end
-    first = false
+    if buf.crc32(d, at + 4, len + 4, yield_ns) ~= u32be(d, body + len) then fail("CRC mismatch in " .. kind) end
+    if at == offset + 8 and kind ~= "IHDR" then fail("the file does not start with an IHDR chunk") end
+    if #idat > 0 and kind ~= "IDAT" then after_idat = true end
     if kind == "IHDR" then
+      if at ~= offset + 8 then fail("duplicate IHDR") end
       if len ~= 13 then fail("the IHDR chunk has " .. len .. " bytes (13 expected)") end
       width, height = u32be(d, body), u32be(d, body + 4)
       depth, color, interlace = d[body + 8] as integer, d[body + 9] as integer, d[body + 12] as integer
+      if d[body + 10] ~= 0 or d[body + 11] ~= 0 then fail("unsupported compression or filter method") end
     elseif kind == "PLTE" then
-      if len % 3 ~= 0 or len > 768 then fail("the palette has " .. len .. " bytes") end
+      if #idat > 0 or palette >= 0 or color == 0 or color == 4 then fail("unexpected palette") end
+      if len == 0 or len % 3 ~= 0 or len > 768 then fail("the palette has " .. len .. " bytes") end
       palette, palette_size = body, len // 3
     elseif kind == "tRNS" then
-      local need = 0
-      if color == 0 then need = 2 elseif color == 2 then need = 6 end
-      if need > 0 and len < need then fail("the tRNS chunk is too short") end
+      if alpha >= 0 or #idat > 0 then fail("unexpected tRNS chunk") end
+      if not ((color == 0 and len == 2) or (color == 2 and len == 6)
+              or (color == 3 and palette >= 0 and len <= palette_size)) then
+        fail("invalid tRNS chunk")
+      end
       alpha, alpha_size = body, len
     elseif kind == "IDAT" then
+      if after_idat then fail("nonconsecutive IDAT chunks") end
       idat[#idat + 1] = body
       idat[#idat + 1] = len
       packed_size = packed_size + len
@@ -323,15 +318,18 @@ function decode_bytes(d: inflate.Bytes, offset: integer, length: integer, yield_
           break
         end
       end
-      if zero >= 0 then text[inflate.text_of(d, body, zero - body)] = inflate.text_of(d, zero + 1, body + len - zero - 1) end
+      if zero >= 0 then text[buf.text_of(d, body, zero - body)] = buf.text_of(d, zero + 1, body + len - zero - 1) end
     elseif kind == "IEND" then
+      if len ~= 0 then fail("invalid IEND") end
       ended = true
+    elseif (d[at + 4] as integer) & 32 == 0 then
+      fail("unsupported critical chunk " .. kind)
     end
     at = body + len + 4
   end
-  if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE or width * height > MAX_PIXELS then
-    fail("unsupported image size " .. width .. " x " .. height .. " (at most " .. MAX_SIDE .. " pixels a side, "
-         .. MAX_PIXELS .. " in all)")
+  if width < 1 or height < 1 or width > image.MAX_SIDE or height > image.MAX_SIDE or width * height > image.MAX_PIXELS then
+    fail("unsupported image size " .. width .. " x " .. height .. " (at most " .. image.MAX_SIDE .. " pixels a side, "
+         .. image.MAX_PIXELS .. " in all)")
   end
   if depth ~= 8 then fail("only 8-bit PNG images are supported (this one has " .. depth .. " bits)") end
   if interlace ~= 0 then fail("interlaced PNG images are not supported") end
@@ -345,20 +343,16 @@ function decode_bytes(d: inflate.Bytes, offset: integer, length: integer, yield_
     z = join_idat(d, idat, packed_size)
     zat = 0
   end
-  -- 2 header bytes, DEFLATE data, 4 checksum bytes.
-  const cmf, flg = z[zat] as integer, z[zat + 1] as integer
-  if cmf & 0x0F ~= 8 or cmf >> 4 > 7 or (cmf * 256 + flg) % 31 ~= 0 then fail("the image data is not a zlib stream") end
-  if flg & 0x20 ~= 0 then fail("the image data uses a preset dictionary") end
-  const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
-  const raw = inflate.inflate(z, zat + 2, packed_size - 6, height * (stride + 1), budget)
+  const budget = yield_ns or 0
+  const raw = deflate.inflate_zlib(z, zat, packed_size, height * (stride + 1), budget)
   local ly = (budget > 0) and timer.monotonic_ns() or 0
   ly = unfilter(raw, height, stride, channels, budget, ly)
   const out = convert(d, width, height, color, palette, palette_size, alpha, alpha_size, raw, channels, budget, ly)
-  return Image { width = width, height = height, pixels = inflate.text_of(out, 0, width * height * 4), text = text }
+  return image.Image { width = width, height = height, pixels = buf.text_of(out, 0, width * height * 4), text = text }
 end
 
 --- Decodes the PNG file in `data`. Optional `yield_ns` enables cooperative yielding when `> 0`.
--- Raises `isomap.png: ...` on files it cannot read.
-function decode(data: string, yield_ns: integer?): Image
-  return decode_bytes(inflate.bytes_of(data), 0, #data, yield_ns)
+-- Raises `image.png: ...` on files it cannot read.
+function decode(data: string, yield_ns: integer?): image.Image
+  return decode_bytes(buf.bytes_of(data), 0, #data, yield_ns)
 end

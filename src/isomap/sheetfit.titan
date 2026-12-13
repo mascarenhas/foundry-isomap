@@ -1,0 +1,125 @@
+--- Sheet-specific atlas shelf and resampling budgets.
+-- @module isomap.sheetfit
+local math = import "math"
+local image = import "image"
+local resample = import "image.resample"
+
+--- Atlas packing constants matching `isomap.atlas` (`GRID` and `GAP`).
+const ATLAS_GRID: integer = 4
+const ATLAS_GAP: integer = 4
+
+--- Hard preflight limits protecting Wasm memory and GPU texture budgets.
+const MAX_FRAMES: integer = 4096
+const MAX_FRAME_SIDE: integer = 2048
+const MAX_OUTPUT_PIXELS: integer = 8388608
+const MAX_EFFECTIVE_SCALE: float = 10000.0
+
+local function is_finite(x: float): boolean
+  return x == x and (x - x) == 0.0
+end
+
+local function align4(v: integer): integer
+  return (v + ATLAS_GRID - 1) // ATLAS_GRID * ATLAS_GRID
+end
+
+--- Zero-allocation uniform-frame geometry preflight mirroring `atlas.pack` (`GRID = 4`, `GAP = 4`)
+-- plus the `MAX_FRAMES` frame-record cap. Does not impose `MAX_FRAME_SIDE` so unscaled sheets up
+-- to `limit - ATLAS_GAP` continue to pack.
+function fits_pack(fw: integer, fh: integer, total_frames: integer, limit: integer): boolean
+  if limit < ATLAS_GRID + ATLAS_GAP or total_frames < 1 or total_frames > MAX_FRAMES then return false end
+  const cap = math.imin(limit, image.MAX_SIDE)
+  if fw < 1 or fh < 1 or fw > cap - ATLAS_GAP or fh > cap - ATLAS_GAP then return false end
+  const stride_x = align4(fw + ATLAS_GAP)
+  const stride_y = align4(fh + ATLAS_GAP)
+  const slot_w = align4(fw) + ATLAS_GAP
+  const slot_h = align4(fh) + ATLAS_GAP
+  const area = slot_w * slot_h * total_frames
+  local width = 512
+  while (width * width < area * 5 // 4 or width < fw + ATLAS_GAP) and width < limit do width = width * 2 end
+  if width > limit then width = limit end
+  if fw + ATLAS_GAP > width then return false end
+  const per_row = (width - fw) // stride_x + 1
+  if per_row < 1 then return false end
+  const rows = (total_frames + per_row - 1) // per_row
+  const height = align4(rows * stride_y)
+  return height >= ATLAS_GRID and height <= limit
+end
+
+--- Exact uniform-frame preflight for resampled sheets: enforces `fits_pack` shelf/width rules,
+-- `MAX_FRAME_SIDE`, total output pixel cap (`MAX_OUTPUT_PIXELS`), and intermediate float buffer
+-- cap (`MAX_INTERMEDIATE_BYTES`). Pass `src_fh` when resampling so the horizontal-first
+-- intermediate buffer (`new_fw * src_fh * 16` bytes) is bounded accurately.
+function fits_atlas(new_fw: integer, new_fh: integer, total_frames: integer, limit: integer,
+                    src_fh: integer?): boolean
+  if limit < ATLAS_GRID + ATLAS_GAP or total_frames < 1 or total_frames > MAX_FRAMES then return false end
+  if new_fw < 1 or new_fh < 1 then return false end
+  const max_side = math.imin(MAX_FRAME_SIDE, limit - ATLAS_GAP)
+  if new_fw > max_side or new_fh > max_side then return false end
+  if new_fw * new_fh > MAX_OUTPUT_PIXELS // total_frames then return false end
+  const inter_h = src_fh or new_fh
+  if inter_h < 1 or new_fw > (resample.MAX_INTERMEDIATE_BYTES // 16) // inter_h then return false end
+  return fits_pack(new_fw, new_fh, total_frames, limit)
+end
+
+local function scaled_dim(dim: integer, ratio: float): integer
+  const raw = dim * ratio + 0.5
+  if not is_finite(raw) or raw < 1.0 or raw > 1.0e9 then return 0 end
+  return math.tointeger(math.floor(raw)) or 0
+end
+
+--- Computes target frame dimensions and residual draw scale `(new_fw, new_fh, effective_scale, ok)`
+-- for a spritesheet of `total_frames` frames (`fw` x `fh`) assuming `tile_size` pixels per tile
+-- rendered on a map of `target_tile_w` pixels per tile within `limit` atlas side.
+-- Uses one uniform ratio before rounding to pixel dimensions; returns `(fw, fh, 1.0, false)`
+-- on invalid, non-finite, or un-packable inputs.
+function plan_scale(fw: integer, fh: integer, total_frames: integer, tile_size: float,
+                    target_tile_w: float, limit: integer): (integer, integer, float, boolean)
+  if fw < 1 or fh < 1 or total_frames < 1 or total_frames > MAX_FRAMES or limit < ATLAS_GRID + ATLAS_GAP then
+    return fw, fh, 1.0, false
+  end
+  if not is_finite(tile_size) or tile_size <= 0.0 or tile_size >= 1.0e9 then return fw, fh, 1.0, false end
+  if not is_finite(target_tile_w) or target_tile_w <= 0.0 or target_tile_w >= 1.0e9 then return fw, fh, 1.0, false end
+  const ratio = target_tile_w / tile_size
+  if not is_finite(ratio) or ratio <= 0.0 or ratio >= 1.0e6 then return fw, fh, 1.0, false end
+
+  const min_ratio = math.max(1.0 / fw, 1.0 / fh)
+  if ratio < min_ratio then
+    const nw = math.imax(1, scaled_dim(fw, min_ratio))
+    const nh = math.imax(1, scaled_dim(fh, min_ratio))
+    if not fits_atlas(nw, nh, total_frames, limit, fh) then return fw, fh, 1.0, false end
+    const eff = ratio / min_ratio
+    if not is_finite(eff) or eff <= 0.0 or eff > MAX_EFFECTIVE_SCALE then return fw, fh, 1.0, false end
+    return nw, nh, eff, true
+  end
+
+  const cand_w, cand_h = scaled_dim(fw, ratio), scaled_dim(fh, ratio)
+  if cand_w >= 1 and cand_h >= 1 and fits_atlas(cand_w, cand_h, total_frames, limit, fh) then
+    return cand_w, cand_h, 1.0, true
+  end
+
+  -- Clamp uniformly before rounding to integer pixels.
+  const min_w = math.imax(1, scaled_dim(fw, min_ratio))
+  const min_h = math.imax(1, scaled_dim(fh, min_ratio))
+  if not fits_atlas(min_w, min_h, total_frames, limit, fh) then return fw, fh, 1.0, false end
+
+  const max_side = math.imin(MAX_FRAME_SIDE, limit - ATLAS_GAP)
+  const cap_hi = (max_side + 0.49) / math.imax(fw, fh)
+  local lo = min_ratio
+  local hi = math.min(ratio, cap_hi)
+  local best_r, best_w, best_h = min_ratio, min_w, min_h
+  if hi > lo then
+    for _ = 1, 24 do
+      const mid = (lo + hi) * 0.5
+      const mw, mh = scaled_dim(fw, mid), scaled_dim(fh, mid)
+      if mw >= 1 and mh >= 1 and fits_atlas(mw, mh, total_frames, limit, fh) then
+        best_r, best_w, best_h = mid, mw, mh
+        lo = mid
+      else
+        hi = mid
+      end
+    end
+  end
+  const eff = ratio / best_r
+  if not is_finite(eff) or eff <= 0.0 or eff > MAX_EFFECTIVE_SCALE then return fw, fh, 1.0, false end
+  return best_w, best_h, eff, true
+end

@@ -26,7 +26,7 @@ A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2,
 
 ### Hard image & chunk limits
 - **PNG dimensions:** `<= 8,192 × 8,192` px per side and **`<= 16,777,216` total pixels** (`width * height`).
-- **Frame grid:** `columns = floor(img_w / frame_w)`, `rows = floor(img_h / frame_h)`, **`columns * rows <= 4,096`** (`resample.MAX_FRAMES`). No manual padding between cells is needed — the renderer slices each frame and packs it into a mipmapped GPU atlas with 4 px alignment and 4 px transparent gutters.
+- **Frame grid:** `columns = floor(img_w / frame_w)`, `rows = floor(img_h / frame_h)`, **`columns * rows <= 4,096`** (`sheetfit.MAX_FRAMES`). No manual padding between cells is needed — the renderer slices each frame and packs it into a mipmapped GPU atlas with 4 px alignment and 4 px transparent gutters.
 - **`anchor`:** `[ax, ay]` pixel inside each cell that sits on the token's ground center (between the character's planted feet). Defaults to `[frame_w / 2, frame_h]` if omitted/invalid.
 - **Core vs. optional `animations`:**
   - `start` (`0 <= start < columns`), `count` (`1 <= count <= columns - start`), `fps` (any finite float `> 0`; defaults: `6.0` for `idle`, `12.0` for `run`/`fly`/`jump`/`teleport`/`swim`/`burrow`/`crawl`/`climb`, `6.0` for other keys), `loop` (bool; defaults: `false` for `jump` and `teleport`, `true` for others).
@@ -73,7 +73,7 @@ Setting `"tile_size"` tells `foundry-isomap` the map `tileWidth` (in pixels) for
   - Taller / bulkier character (`~1.90 m`): slightly smaller `tile_size` (e.g. `246–249`, scales up `+3–4%`)
   - Shorter / hunched character (`~1.60 m`): slightly larger `tile_size` (e.g. `267–278`, scales down `-4–8%`)
 
-### CRITICAL Resampling Preflight Limits (`src/isomap/resample.titan`)
+### CRITICAL Resampling Preflight Limits (`src/isomap/sheetfit.titan`)
 
 When `tile_size` is present, `Sheet:pack` checks all limits below **before** allocating resampled frames. Exceeding **any** limit clamps the resampled size down, compensates with a blurry GPU draw scale, and displays a **`SheetRescaleClamped`** warning banner in Foundry!
 

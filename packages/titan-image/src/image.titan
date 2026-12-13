@@ -1,0 +1,146 @@
+--- Immutable, top-down RGBA8 images. RGB is premultiplied by alpha in
+-- sRGB byte space. Coordinates are zero-based, with half-open rectangles.
+-- @module image
+foreign import "string.h"
+local buf = import "archive.bytes"
+local math = import "math"
+
+const MAX_SIDE: integer = 8192
+const MAX_PIXELS: integer = 16777216
+
+record Rect
+  const x: integer
+  const y: integer
+  const w: integer
+  const h: integer
+end
+
+record Image
+  const width: integer
+  const height: integer
+  const pixels: string
+  const text: {string: string}
+end
+
+--- Validate dimensions before any multiplication or allocation.
+function pixel_count(width: integer, height: integer): integer
+  if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE or width * height > MAX_PIXELS then
+    raise "image: unsupported dimensions " .. width .. " x " .. height
+  end
+  return width * height
+end
+
+function Image.new(width: integer, height: integer, pixels: string, text: {string: string}?): Image
+  if #pixels ~= pixel_count(width, height) * 4 then raise "image: invalid RGBA length" end
+  return { width = width, height = height, pixels = pixels, text = text or {} }
+end
+
+--- Premultiply straight RGBA8, clearing RGB in transparent pixels.
+function to_premul(straight: string): string
+  if #straight % 4 ~= 0 or #straight > MAX_PIXELS * 4 then raise "image: invalid RGBA length" end
+  const out = buf.bytes_of(straight)
+  for i = 0, #straight - 1, 4 do
+    const a = out[i + 3] as integer
+    if a ~= 255 then
+      for k = i, i + 2 do out[k] = (((out[k] as integer) * a + 127) // 255) as foreign unsigned char end
+    end
+  end
+  return out as string
+end
+
+function from_rgba(width: integer, height: integer, straight: string, text: {string: string}?): Image
+  if #straight ~= pixel_count(width, height) * 4 then raise "image: invalid RGBA length" end
+  return Image(width, height, to_premul(straight), text)
+end
+
+--- Straight RGBA8 suitable for a PNG. Rounding preserves valid premultiplied
+-- bytes after decoding, even at very low alpha.
+function to_rgba(im: Image): string
+  const out = buf.bytes_of(im.pixels)
+  for i = 0, #out - 1, 4 do
+    const a = out[i + 3] as integer
+    if a ~= 255 then
+      for k = i, i + 2 do
+        local c = 0
+        if a > 0 then c = math.imin(255, ((out[k] as integer) * 255 + a // 2) // a) end
+        out[k] = c as foreign unsigned char
+      end
+    end
+  end
+  return out as string
+end
+
+--- Clear invisible color without touching any pixel of nonzero alpha.
+function alpha_clean(im: Image): Image
+  const p: foreign const *char = im.pixels
+  local copy: buf.Bytes? = nil
+  for k = 0, #im.pixels - 1, 4 do
+    if p[k + 3] == 0 and (p[k] ~= 0 or p[k + 1] ~= 0 or p[k + 2] ~= 0) then
+      if copy == nil then copy = buf.bytes_of(im.pixels) end
+      const d = copy as buf.Bytes
+      d[k], d[k + 1], d[k + 2] = 0, 0, 0
+    end
+  end
+  if copy == nil then return im end
+  return Image(im.width, im.height, (copy as buf.Bytes) as string, im.text)
+end
+
+--- Smallest rectangle containing every visible pixel, or nil for an empty image.
+function bbox(im: Image): Rect?
+  const p: foreign const *char = im.pixels
+  local left, top, right, bottom = im.width, im.height, -1, -1
+  for y = 0, im.height - 1 do
+    for x = 0, im.width - 1 do
+      if p[(y * im.width + x) * 4 + 3] ~= 0 then
+        left, right = math.imin(x, left), math.imax(x, right)
+        top, bottom = math.imin(y, top), y
+      end
+    end
+  end
+  if right < 0 then return nil end
+  return Rect { x = left, y = top, w = right - left + 1, h = bottom - top + 1 }
+end
+
+local function copy_rect(dst: buf.Bytes, start: integer, stride: integer, src: string, from: integer,
+                         pitch: integer, width: integer, height: integer)
+  const d: foreign *unsigned char = dst
+  const s: foreign const *char = src
+  for y = 0, height - 1 do
+    ffi.memcpy(d + (start + y * stride), s + (from + y * pitch), width as foreign size_t)
+  end
+end
+
+--- Crop with the source image's original row stride. Only an exact full-image
+-- crop preserves metadata and shares the original pixels.
+function crop(im: Image, x: integer, y: integer, w: integer, h: integer): Image
+  if x < 0 or y < 0 or w < 1 or h < 1 or x > im.width - w or y > im.height - h then
+    raise "image: crop outside image"
+  end
+  if w == im.width and h == im.height then return im end
+  const pixels: buf.Bytes = foreign unsigned char.new_array(w * h * 4)
+  copy_rect(pixels, 0, w * 4, im.pixels, (y * im.width + x) * 4, im.width * 4, w * 4, h)
+  return Image(w, h, pixels as string)
+end
+
+--- Mutable RGBA8 surface for assembling images. Blits overwrite, not composite.
+record Canvas
+  const width: integer
+  const height: integer
+  local const data: buf.Bytes
+end
+
+function Canvas.new(width: integer, height: integer): Canvas
+  return { width = width, height = height, data = buf.bytes(pixel_count(width, height) * 4) }
+end
+
+function Canvas:blit(im: Image, x: integer, y: integer)
+  if x < 0 or y < 0 or x > self.width - im.width or y > self.height - im.height then
+    raise "image: blit outside canvas"
+  end
+  copy_rect(self.data, (y * self.width + x) * 4, self.width * 4, im.pixels, 0, im.width * 4, im.width * 4, im.height)
+end
+
+--- Snapshot the canvas. Later blits cannot change an already finished image.
+function Canvas:finish(text: {string: string}?): Image
+  return Image(self.width, self.height, self.data as string, text)
+end

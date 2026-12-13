@@ -33,7 +33,7 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     memory = explored.Explored(map), memory_saved = 0, memory_sent = 0,
     memory_time = -100.0, memory_count = 0, memory_counted = -1, fog_loaded = false, still = still,
     start_view = start_view, scene = nil, snap = state.empty(), tokens_by_id = {}, stale = true, needs_redraw = false,
-    nudge_x = 0, nudge_y = 0, rotate_steps = 0, page_mods = 0, release_mods = -1, cancel_pending = false,
+    movement = keys.Movement(), rotate_steps = 0, cancel_pending = false,
     ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
     last_surface_json = "", last_hud_key = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0,
     actors = {}, sheet_cache = {}, sheet_by_key = {}, sheet_flights = {}, sheet_tasks = {},
@@ -52,11 +52,11 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     tpl_known_x = {}, tpl_known_y = {}, tpl_known_b = {}, tpl_known_l = {}, tpl_stroke_segs = {},
     tpl_cone_angle = 53.13, tpl_line_width = 1.0, tpl_active = false, tpl_kind = "", tpl_surface = "",
     tpl_x = 0.0, tpl_y = 0.0, tpl_distance = 0.0, tpl_angle = 53.13, tpl_width = 1.0, tpl_rotation = 0.0,
-    tpl_label = "", hover_x = -1, hover_y = -1, hover_lift = 0.0, hover_token = "", hover_door = "",
+    tpl_label = "", hover_x = -1, hover_y = -1, hover_band = 0, hover_lift = 0.0, hover_token = "", hover_door = "",
     hover_tally = "", hover_template = "", tally_pills = {}, template_pills = {},
     sat_cx = {}, sat_cy = {}, sat_lx = {}, sat_rx = {}, mode = renderer.MODE_FULL,
     viewers = 0, viewer_bands = {}, owned_count = 0, controlled_count = 0, figures = {}, figure_ids = {}, time = 0.0,
-    ambient_time = 0.0, animating = false, ambient_wakeup = 0.0, pointer_inside = true, report = new_report() }
+    ambient_time = 0.0, animating = false, ambient_wakeup = 0.0, pointer_inside = true, report = new_report(), perf = nil }
 end
 
 local function decode_template_config(payload: string): {string: value}?
@@ -75,7 +75,7 @@ local function decode_drop_request(payload: string): DropRequest?
     const x = jsonutil.number_or(obj["x"], -1.0)
     const y = jsonutil.number_or(obj["y"], -1.0)
     if req > 0 and geometry.is_finite(x) and geometry.is_finite(y) then
-      return DropRequest { request = req, x = x, y = y }
+      return DropRequest { request = req, x = x, y = y, shift = obj["shift"] == true }
     end
   end
   return nil
@@ -121,22 +121,16 @@ local function View:on_event(name: string, payload: string)
     -- Back to the whole map.
     self.fitted = false
     self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
-  elseif name == "nudge" then
-    const comma? = strings.find(payload, ",", 1, true)
-    if comma ~= nil then
-      self.nudge_x = math.tointeger(math.tonumber(strings.sub(payload, 1, comma - 1))) or 0
-      self.nudge_y = math.tointeger(math.tonumber(strings.sub(payload, comma + 1))) or 0
-    end
+  elseif name == "moveKey" then
+    self.movement:event(payload, timer.monotonic_ns() // 1000000)
+  elseif name == "hud" then
+    self.last_hud_key = ""
+    self.stale = true
   elseif name == "rotate" then
+    self.movement:reset()
     const delta = math.tointeger(math.tonumber(payload)) or 0
     self.rotate_steps = self.rotate_steps + delta
     self.needs_redraw = true
-  elseif name == "mods" then
-    if strings.sub(payload, 1, 3) == "up:" then
-      self.release_mods = (math.tointeger(math.tonumber(strings.sub(payload, 4))) or 0) & 3
-    else
-      self.page_mods = (math.tointeger(math.tonumber(payload)) or 0) & 3
-    end
   elseif name == "cancel" then
     self.cancel_pending = true
   elseif name == "clipboard" then
@@ -299,6 +293,9 @@ local function View:refresh()
   const old_global = self.snap.global_light
   const old_gm_global = self.snap.gm_global_light
   const snap = state.parse(bridge.snapshot())
+  if snap.perf_metrics ~= self.snap.perf_metrics then
+    if snap.perf_metrics then self.perf = new_perf_window() else self.perf = nil end
+  end
   self.snap = snap
   self.token_lights = self:token_lights_of()
   const next_q = lighting.quality(snap.quality)
@@ -312,7 +309,7 @@ local function View:refresh()
       bridge.resolve_drop(self.pending_drops[i].request, 0.0, 0.0, "", false)
       self.pending_drops[i] = nil
     end
-    self.release_mods = -1
+    if old_scene ~= "" then self.movement:reset() end
     self.view_plane = 0
     self.traverse_cmd = ""
     self.last_surface_json = ""
@@ -1107,15 +1104,17 @@ local function View:process_drops()
     if m.version < 2 or self.mode == renderer.MODE_BLANK then
       bridge.resolve_drop(req.request, 0.0, 0.0, "", false)
     else
-      const gx, gy, band, _, hit = self:pick_at(req.x, req.y)
-      if hit and band >= 1 then
-        bridge.resolve_drop(req.request, gx, gy, m:band_name(band), true)
-      elseif self.snap.unconstrained and self.snap.is_gm then
-        const ep = self:effective_plane()
-        const b = (ep >= 1) and ep or 1
-        bridge.resolve_drop(req.request, gx, gy, m:band_name(b), true)
-      else
+      local gx, gy, band, _, hit = self:pick_at(req.x, req.y)
+      if not hit or band < 1 then
+        band = 0
+        if self.snap.unconstrained and self.snap.is_gm then band = math.imax(1, self:effective_plane()) end
+      end
+      if band < 1 then
         bridge.resolve_drop(req.request, 0.0, 0.0, "", false)
+      else
+        if not req.shift then gx, gy = math.floor(gx + 0.5), math.floor(gy + 0.5) end
+        const sx, sy = self:scene_point(gx, gy)
+        bridge.resolve_drop(req.request, sx, sy, m:band_name(band), true)
       end
     end
   end
@@ -1149,8 +1148,8 @@ local function View:traverse_selection(band_name: string)
           const ax, ay, _, _ = model.anchor_of(t.width, t.height, a.tx, a.ty)
           const ds? = m:surface_at(ax, ay, dest_band)
           const dlift = (ds ~= nil) and ds.lift or a.tlift
-          const dist = self:measure_route_points({ a.tx, a.ty, a.tx, a.ty }, { a.tlift, dlift })
-          bridge.move_token(t.id, t.x, t.y, -1.0, dist, false, band_name)
+          const dist = bridge.measure_path(self:waypoints({ a.tx, a.ty, a.tx, a.ty }, { a.tlift, dlift }))
+          bridge.move_token(t.id, t.x, t.y, -1.0, dist, false, band_name, "")
         end
       end
     end
@@ -1214,35 +1213,36 @@ local function View:sync_hud_anchor()
     return
   end
   local visible = false
-  local gx, gy, lift = 0.0, 0.0, 0.0
+  local cx, cy = 0.0, 0.0
   const sc? = self.scene
   if sc ~= nil and self.mode ~= renderer.MODE_BLANK then
     for k = 1, #self.figure_ids do
       if self.figure_ids[k] == hud_id then
         const fg = self.figures[k]
-        gx, gy = fg.x, fg.y
-        lift = fg.lift + 36.0
         visible = fg.alpha > 0.0 and not self:figure_covered(sc, fg)
+        if visible then
+          const px, py = self.map:iso(fg.x, fg.y)
+          cx, cy = self:canvas_point(px, py - fg.lift - 36.0)
+        end
         break
       end
     end
   end
-  const key = strings.format("%s|%.3f|%.3f|%.2f|%d", hud_id, gx, gy, lift, visible and 1 or 0)
+  const key = strings.format("%s|%.2f|%.2f|%d", hud_id, cx, cy, visible and 1 or 0)
   if key ~= self.last_hud_key then
     self.last_hud_key = key
-    bridge.set_hud_anchor(hud_id, gx, gy, lift, visible)
+    bridge.set_hud_anchor(hud_id, cx, cy, visible)
   end
 end
 
 -- One frame. `dt` is clamped simulation time; `elapsed` is unclamped monotonic seconds since start.
-local function View:frame(ui: cui.Context, dt: float, elapsed: float)
+local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: integer)
   self.time = self.time + dt
   self.ambient_time = elapsed
   if self.stale then self:refresh() end
-  if self.nudge_x ~= 0 or self.nudge_y ~= 0 then
-    self:nudge(self.nudge_x, self.nudge_y)
-    self.nudge_x, self.nudge_y = 0, 0
-  end
+  const perf? = self.perf
+  const dx, dy, key_wake_ms = self.movement:step(timer.monotonic_ns() // 1000000)
+  if dx ~= 0 or dy ~= 0 then self:nudge(dx, dy) end
   if self.rotate_steps ~= 0 then
     self:rotate_step(self.rotate_steps)
     self.rotate_steps = 0
@@ -1254,8 +1254,12 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
     component_input = true,
     paint = function (d: draw.DrawList, w: float, h: float)
       d:wheel_region(wheel_id, 0.0, 0.0, w, h)
+      local start = 0
+      if perf ~= nil then start = timer.monotonic_ns() end
       self.view:paint(d, 0.0, 0.0, w, h)
       self:overlay(ui, d, w, h)
+      -- Paint runs after View:frame returns. Attribute the callback to the next body.
+      if perf ~= nil then perf.paint_ms = (timer.monotonic_ns() - start) / 1.0e6 end
     end }
   if r.clicked then draw.request_component_focus(ui, ui:make_id(CANVAS_ID)) end
   local wheel = 0.0
@@ -1274,7 +1278,10 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
   if not self.fitted then self:fit(r.w, r.h) end
   self:ensure_seen_cache()
   self:process_drops()
+  local input_ns = 0
+  if perf ~= nil then input_ns = timer.monotonic_ns() end
   self:input(ui, r, wheel, dt)
+  if perf ~= nil then perf.input_ms = (timer.monotonic_ns() - input_ns) / 1.0e6 end
   if self.traverse_cmd ~= "" then
     const target_band = self.traverse_cmd
     self.traverse_cmd = ""
@@ -1320,16 +1327,18 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float)
   self.needs_redraw = false
   if again then
     ui:request_redraw()
-  elseif not self.still and self.mode ~= renderer.MODE_BLANK then
-    local wakeup = 0.0
-    const has_flicker = self.map.has_flicker or self.light.has_token_flicker
-    if self.snap.flicker and has_flicker and not self.flame_frozen then wakeup = 1.0 / 20.0 end
-
-    if self.ambient_wakeup > 0.0 and (wakeup <= 0.0 or self.ambient_wakeup < wakeup) then
-      wakeup = self.ambient_wakeup
+  else
+    local wakeup = key_wake_ms / 1000.0
+    if not self.still and self.mode ~= renderer.MODE_BLANK then
+      const flicker = self.snap.flicker and (self.map.has_flicker or self.light.has_token_flicker) and not self.flame_frozen
+      if flicker and (wakeup <= 0.0 or wakeup > 0.05) then wakeup = 0.05 end
+      if self.ambient_wakeup > 0.0 and (wakeup <= 0.0 or self.ambient_wakeup < wakeup) then
+        wakeup = self.ambient_wakeup
+      end
     end
     if wakeup > 0.0 then ui:request_wakeup(wakeup) end
   end
+  if perf ~= nil then self:record_perf(perf, frame_ns) end
 end
 
 local function run_loop(window: app.App, view: View)
@@ -1343,7 +1352,7 @@ local function run_loop(window: app.App, view: View)
     last = now
     if dt > 0.1 then dt = 1.0 / 60.0 end
     layout.box { ui = window:ui(), id = "stage", dir = cui.STACK, width = cui.FILL, height = cui.FILL, body = function ()
-      view:frame(window:ui(), dt, elapsed)
+      view:frame(window:ui(), dt, elapsed, now)
     end }
   end
 end

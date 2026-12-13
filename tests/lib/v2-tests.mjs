@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { base, join } from "./browser.mjs";
 import {
   cellPoint, click, controlled, drag, gmCounters, mapReport, moveTo, notifications, sceneFlags,
-  settle, shot, stageState, tokenData, viewScene, waitStage, waitStats, waitTokenCell,
+  settle, stageState, tokenData, viewScene, waitStage, waitStats, waitTokenCell,
 } from "./harness.mjs";
 import { count, decode as decodeShot, difference, luma, mean } from "./png.mjs";
 import { publish } from "./bundle.mjs";
@@ -327,9 +327,6 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       await click(page, await cellPoint(page, 7, 5, 120));
       await waitStats(page, "s => s.controlled === 1");
       assert.deepEqual(await controlled(page), ["Hero"], "Hero on upper catwalk wins click at shared XY (7,5)");
-
-      // Showcase shot of stacked dungeon (catwalk over sunken blue lake + Hero above Goblin + dais/cistern).
-      await shot(page, "37-stacked-dungeon");
 
       // Selecting base swimmer Goblin at (7,5) MUST NOT fade catwalk walls (same-band cutaway invariant!).
       await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), tokens.Goblin);
@@ -667,7 +664,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       await page.evaluate(id => canvas.scene.tokens.get(id).object.control({ releaseOthers: true }), tokens.West);
       await waitStats(page, "s => s.mode === 'sight' && s.viewers === 1");
       await zoomPageAt(page, 4.2, 5.6, 3, 16);
-      const darkShot = await shot(page, "39-bevel-emissive");
+      const darkShot = decodeShot(await page.screenshot());
       const sampleAt = async (x, y, lift = 28, r = 6) => {
         const pt = await cellPoint(page, x, y, lift);
         return mean(darkShot, pt.x, pt.y, r);
@@ -904,7 +901,6 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
         await click(page, await cellPoint(page, 11, 6), { button: "right" });
         await waitTokenCell(page, tokens.Hero, 11, 6);
         await settle(page);
-        await shot(page, "40-secret-features");
 
         // Re-conceal `secretDoor` via dialog -> removes override (`ForcedDeletion`) and blocks sight again!
         await page.click('.isomap-secret-toggle[data-secret-door-id="secretDoor"]');
@@ -1031,6 +1027,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
           };
           return {
             never: await makeOff("NeverMountedOffSceneV2", neverRel),
+            navigation: await makeOff("MountDuringReadV2", neverRel),
             stale: await makeOff("StaleRaceOffSceneV2", staleRel),
             broken: await makeOff("BrokenBundleOffScene", "isomap-tests/does-not-exist-404.zip"),
           };
@@ -1044,6 +1041,76 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
             { op: "door", scene: sid, levelId: lid, id: "ironDoor", state: "open", expected: "closed" }), offScenes.never);
           assert.equal(neverRes.ok, true, `never-mounted off-scene --policy lookup succeeds (got ${JSON.stringify(neverRes)})`);
           await waitStats(p, "s => s.doors?.ironDoor === 'open'");
+
+          // A navigation handoff, unlike an actual source change, must not reject the caller.
+          // Hold the first ZIP request only: the replacement reader must proceed independently.
+          const nav = offScenes.navigation;
+          await viewScene(p, nav.sid);
+          await waitStage(p, nav.sid);
+          for (const entering of [true, false]) {
+            const held = Promise.withResolvers();
+            const release = Promise.withResolvers();
+            const glob = `**/${neverRel}*`;
+            let reads = 0;
+            const holdFirst = async route => {
+              if (++reads === 1) {
+                held.resolve();
+                await release.promise;
+              }
+              // Unmount/reader replacement can abort the intercepted request.
+              await route.continue().catch(() => {});
+            };
+            await page.route(glob, holdFirst);
+            try {
+              const query = () => p.evaluate(({ sid, lid, entering }) => game.users.activeGM.query("foundry-isomap.mapAction",
+                { op: "door", scene: sid, levelId: lid, id: "ironDoor", state: entering ? "open" : "closed",
+                  expected: entering ? "closed" : "open" }, { timeout: 9000 }), { ...nav, entering });
+
+              // First transition: GM is on Plain when the player starts a headless policy read.
+              // Second: GM's live map fetch starts first, and the query waits on that mount.
+              if (!entering) {
+                await viewScene(page, nav.sid);
+                await withTimeout(held.promise, 5000, "incomplete live map fetch");
+                await page.evaluate(() => {
+                  const name = "foundry-isomap.mapAction";
+                  const original = CONFIG.queries[name];
+                  // Signal only after the real authenticated handler has admitted the request
+                  // and reached its first await. Do not substitute or change its result.
+                  globalThis.navQuery = { original, received: false };
+                  CONFIG.queries[name] = (...args) => {
+                    const result = original(...args);
+                    globalThis.navQuery.received = true;
+                    return result;
+                  };
+                });
+              }
+              const started = performance.now();
+              const pending = query();
+              if (entering) {
+                await withTimeout(held.promise, 5000, "player's pending off-scene policy read");
+                await viewScene(page, nav.sid);
+              } else {
+                await page.waitForFunction(() => globalThis.navQuery.received, null, { timeout: 3000 });
+                await viewScene(page, ids.plain);
+              }
+              const result = await pending;
+              const state = entering ? "open" : "closed";
+              assert.deepEqual(result, { ok: true, state }, `player door action survives GM ${entering ? "arrival" : "departure"}`);
+              assert.ok(performance.now() - started < 6000, "navigation did not restart the policy read budget");
+              assert.equal(reads, 2, "one held read and one replacement read");
+              await waitStats(p, `s => s.doors.ironDoor === '${state}'`);
+              assert.equal((await sceneFlags(page, nav.sid)).doorStates[nav.lid]?.ironDoor, entering ? "open" : undefined,
+                "Level override is persisted on open and removed on return to authored state");
+            } finally {
+              release.resolve();
+              await page.unroute(glob, holdFirst);
+              if (!entering) await page.evaluate(() => {
+                if (globalThis.navQuery) CONFIG.queries["foundry-isomap.mapAction"] = globalThis.navQuery.original;
+                delete globalThis.navQuery;
+              });
+              if (await page.evaluate(() => canvas.scene.id) !== ids.plain) await viewScene(page, ids.plain);
+            }
+          }
 
           // 6b. Real stale-source race: hold GM's fetch of `v2-stale-race.zip`, mutate Level background.src mid-read,
           //     then release HTTP 200 bytes -> door + all 4 template ops fail closed with ZERO late writes!
@@ -1295,7 +1362,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
           assert.equal(brokenRes.ok, false, "missing/failed off-scene bundle fails closed");
         } finally {
           await page.evaluate(sids => Scene.deleteDocuments(sids.filter(id => game.scenes.has(id))),
-            [offScenes.never.sid, offScenes.stale.sid, offScenes.broken.sid]);
+            Object.values(offScenes).map(s => s.sid));
         }
       } finally {
         await player.context.close();
@@ -1814,7 +1881,6 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       assert.equal(cMed.activeLights, 40, `40 active lights (got ${cMed.activeLights})`);
       assert.equal(cMed.lightSamples, 12, `Medium preset 40 lights -> 12 samples (got ${cMed.lightSamples})`);
       assert.equal(cMed.mapTexels, 16, `Medium 76x54 -> 16 tpc (1216x864, got ${cMed.mapTexels})`);
-      await shot(page, "43-stress-76x54");
 
       // Capture steady far-east room pixels BEFORE toggling localized west door!
       await page.evaluate(MODULE_ID => game.settings.set(MODULE_ID, "flicker", false), MODULE_ID);

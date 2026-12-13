@@ -8,6 +8,7 @@
 local async = import "async"
 local fs = import "fs"
 local iteration = import "iteration"
+local math = import "math"
 local strings = import "string"
 local atlas = import "isomap.atlas"
 local atlascodec = import "isomap.atlascodec"
@@ -159,11 +160,6 @@ record Store
   local drain_token: async.ResumeToken?
   local writer_task: async.Task<|boolean, value|>?
   local on_change: (function())?
-end
-
-local function imin(a: integer, b: integer): integer
-  if a < b then return a end
-  return b
 end
 
 --- Returns the PO-approved default per-kind cache budgets.
@@ -612,7 +608,7 @@ local function Store:run_put(op: WriteOp)
   const single_max = self:single_max_for(kind)
   const max_count = self:max_count_for(kind)
   if max_count < 1 or max_bytes < atlascodec.HEADER_SIZE or single_max < atlascodec.HEADER_SIZE then return end
-  const enc_cap = imin(single_max, max_bytes)
+  const enc_cap = math.imin(single_max, max_bytes)
   const blob? = atlascodec.encode(kind, k.hash, k.fingerprint, k.source_len, entry.layout, entry.meta, enc_cap)
   if blob == nil then return end
   const need = #blob

@@ -1,13 +1,13 @@
---- Visibility polygons for lights and token sightlines: the region a point sees, bounded by wall
+--- Visibility polygons for point sources: the region a point sees, bounded by wall
 -- segments and by a clip rectangle, as a fan of points in angle order (rays cast at every
 -- segment endpoint and just beside it, the classic "2D visibility" construction).
 --
--- Segments must not cross: `model.Map:sight_segments` splits crossings and T junctions into
+-- Segments must not cross: `visibility.segments.split` splits crossings and T junctions into
 -- common endpoints, so that every vertex of a polygon is an endpoint or the hit of a ray cast
 -- just beside one. A ray only tests the segments whose angular extent (seen from the eye) holds
 -- it: the segments are binned by angle once per polygon, which keeps large maps fast.
--- Coordinates are world tile units.
--- @module isomap.sight
+-- Coordinates are in the same Cartesian space as the clipping rectangle.
+-- @module visibility
 local math = import "math"
 
 local const EPSILON_ANGLE: float = 0.00012
@@ -78,7 +78,7 @@ local function bin_span(a1: float, width: float, bins: integer): (integer, integ
   const b0 = bin_of(from, bins)
   local b1 = math.tointeger(math.floor((from + width + 2.0 * BIN_PAD + math.pi) / TWO_PI * bins)) or b0
   if b1 < b0 then b1 = b0 end
-  return b0, math.min(b1 - b0, bins - 1)
+  return b0, math.imin(b1 - b0, bins - 1)
 end
 
 -- Clips `segments` to the rectangle (Liang-Barsky) into `s.near`, adds the rectangle's sides,
@@ -175,9 +175,12 @@ end
 --- Computes the visibility polygon of an eye or light at (`lx`, `ly`) within the rectangle
 -- (`x0`, `y0`) - (`x1`, `y1`), against `segments` (x1, y1, x2, y2 quadruples that do not
 -- cross). Writes the boundary points as x, y pairs into `out` from index 1, in increasing
--- angle, and returns how many points it wrote.
+-- angle, and returns how many points it wrote. The eye should lie inside the rectangle.
+-- Only the returned prefix is valid when reusing a larger output buffer.
 function polygon(s: Scratch, segments: const? {float}, lx: float, ly: float, x0: float, y0: float, x1: float,
                  y1: float, out: {float}): integer
+  if #segments % 4 ~= 0 then raise "visibility: expected segment quadruples" end
+  if x1 <= x0 or y1 <= y0 then return 0 end
   const nn = clip(s, segments, x0, y0, x1, y1)
   const near = s.near
   const bins = bin(s, nn, lx, ly)
@@ -233,7 +236,9 @@ function polygon(s: Scratch, segments: const? {float}, lx: float, ly: float, x0:
 end
 
 --- Whether (`x`, `y`) lies inside the polygon of `count` points in `points` (x, y pairs).
+-- Uses the odd-even rule with half-open edges (left/bottom inclusive for an axis-aligned box).
 function contains(points: const? {float}, count: integer, x: float, y: float): boolean
+  if count < 3 then return false end
   local inside = false
   local j = count
   for i = 1, count do

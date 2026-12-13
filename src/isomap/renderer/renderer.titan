@@ -27,6 +27,7 @@
 -- @module isomap.renderer
 local gpu = import "gpu"
 local gbatch = import "gpu.batch"
+local timer = import "timer"
 local math = import "math"
 local atlas = import "isomap.atlas"
 local explored = import "isomap.explored"
@@ -115,6 +116,15 @@ record Frame
   const ghost: float
   const cutaway: boolean
   const flicker: boolean
+  --- Instrument CPU work and command submission without forcing a GPU sync.
+  const perf: boolean
+  --- Ground-space hover footprint. Band 0 means no outline.
+  const hover_band: integer
+  const hover_x: float
+  const hover_y: float
+  const hover_w: float
+  const hover_h: float
+  const hover_lift: float
   --- Seconds since start, and since the last frame.
   const time: float
   const dt: float
@@ -137,6 +147,10 @@ record Stats
   --- Backing pixel dimensions of the last rendered viewport target.
   target_width: integer
   target_height: integer
+  --- Last frame's measured elapsed times; zero when frame timing is disabled.
+  emit_ms: float
+  upload_ms: float
+  gpu_ms: float
 end
 
 -- The three ground-space maps (light, sight, seen) and their render targets as one owned set,
@@ -258,6 +272,7 @@ record Renderer
   local seen_ghost: float
   -- The explored grid as a texture (`blank` when there is none), and the revision it shows.
   local const blank: gpu.Texture
+  local const white: gpu.Texture
   local explored_tex: gpu.Texture?
   local explored_revision: integer
   -- Per piece (the map's order): the base lines its columns are lit along, and its transformed
@@ -350,8 +365,8 @@ end
 -- whose textures are at most `limit` wide, capped to `side` (default 2048) on the longest side.
 function map_texels(cols: integer, rows: integer, limit: integer, side: integer?): integer
   const cap = side or 2048
-  const longest = geom.imax(1, geom.imax(cols, rows))
-  local texels = geom.imin(cap, limit) // longest
+  const longest = math.imax(1, cols, rows)
+  local texels = math.imin(cap, limit) // longest
   if texels > 48 then texels = 48 end
   if texels < 4 then texels = 4 end
   return texels
@@ -402,12 +417,10 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
                                       blend = gpu.BLEND_PREMULTIPLIED })
   local sprite_pipe_add: gpu.Pipeline? = nil
   if v2 then
-    -- Premultiplied additive: RGB ONE + ONE without squaring alpha, destination alpha preserved.
-    const premul_add = gpu.blend(gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ZERO, gpu.FACTOR_ONE)
     sprite_pipe_add = pipeline(dev:create_pipeline { shader = shader(SPRITE_VS_V2, SPRITE_FS_V2_ADD),
                                                      vertices = sprite, uniform_blocks = view_block,
                                                      samplers = { "u_atlas", "u_light", "u_seen", "u_sight" },
-                                                     blend = premul_add })
+                                                     blend = gpu.BLEND_PREMULTIPLIED_ADDITIVE })
   end
   const mask_figure = pipeline(dev:create_pipeline { shader = shader(sprite_vs, MASK_FIGURE_FS), vertices = sprite,
                                                      uniform_blocks = view_block, samplers = { "u_atlas" },
@@ -447,6 +460,8 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
   const linear, nearest = sampler(gpu.FILTER_LINEAR), sampler(gpu.FILTER_NEAREST)
   const blank = dev:create_texture(1, 1, "\0", gpu.FORMAT_R8)
   closers[#closers + 1] = function () blank:close() end
+  const white = dev:create_texture(1, 1, "\255\255\255\255", gpu.FORMAT_RGBA8)
+  closers[#closers + 1] = function () white:close() end
   const texels = map_texels(map.cols, map.rows, dev:limits().max_texture_size, profile.side)
   -- Allocated last among GPU resources: `build_ground_maps` cleans up partially created resources on
   -- failure, and `Renderer:close` owns closing whichever active `self.ground` is installed.
@@ -473,7 +488,8 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     lightmap_light = -1, lightmap_token_lights = -1, lightmap_viewers = -1,
     lightmap_sighted = false, lightmap_flickered = false, lightmap_time = -1.0, lightmap_r = -1.0, lightmap_g = -1.0,
     lightmap_b = -1.0, lightmap_version = 0, sight_revision = -1, sight_version = 0, seen_lightmap = -1,
-    seen_sight = -1, seen_explored = -2, seen_ghost = -1.0, blank = blank, explored_tex = nil, explored_revision = -1,
+    seen_sight = -1, seen_explored = -2, seen_ghost = -1.0, blank = blank, white = white,
+    explored_tex = nil, explored_revision = -1,
     left_spans = {}, right_spans = {}, splits = {}, piece_box = {}, piece_slot = {}, piece_flip = {}, piece_uv = {},
     piece_revision = -1, deck_x0 = {}, deck_y0 = {}, deck_x1 = {}, deck_y1 = {}, deck_band = {}, deck_slot = {},
     deck_flip = {}, deck_piece = {}, deck_alpha = {}, deck_count = 0, deck_min_x = 0.0, deck_min_y = 0.0,
@@ -484,7 +500,7 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     place = {}, low = {}, high = {}, fig_item = {}, candidate = {}, band_figs = {}, band_order = {}, item_kind = {},
     item_ref = {}, item_first = {}, item_count = {}, closed = false,
     stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, animating = false, map_texels = texels,
-                    target_width = 0, target_height = 0 }, drawn = {} }
+                    target_width = 0, target_height = 0, emit_ms = 0.0, upload_ms = 0.0, gpu_ms = 0.0 }, drawn = {} }
   for b = 1, map.band_count do
     r.band_main_first[b], r.band_main_last[b] = 1, 0
     r.band_mask_first[b], r.band_mask_last[b] = 1, 0
@@ -571,6 +587,7 @@ local function Renderer:layout_of(number: integer): atlas.Layout
 end
 
 local function Renderer:texture(number: integer, level: integer): gpu.Texture
+  if number == -1 then return self.white end
   if number == 0 then return self.tex:at(level) end
   return self.sheets[number]:at(level)
 end

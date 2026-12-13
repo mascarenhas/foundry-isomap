@@ -77,7 +77,8 @@ Set `"tile_size"` (or `"tileSize"`) to the isometric map `tileWidth` in pixels f
 
 ### Rescaling preflight limits and clamping
 
-Before allocating resampled frames, the loader verifies the target layout against memory and GPU limits:
+Before allocating resampled frames, [`isomap.sheetfit`](../src/isomap/sheetfit.titan) checks
+the target layout against memory and GPU limits:
 
 | Limit | Value | Purpose |
 |---|---|---|
@@ -95,7 +96,11 @@ If the desired resampled size exceeds any preflight limit (or shrinks a side bel
 - An image without an `isomap` `tEXt` chunk—or with malformed JSON, invalid `frame`, or malformed `idle`/`run`—silently falls back to a **single static frame** anchored at `[image_w / 2, image_h]`.
 - At load time, the renderer slices each grid cell into its own atlas entry aligned to a 4 px grid with at least 4 px of transparent gutter between adjacent frames, so linear texture filtering and mipmaps never bleed pixels from neighbors. Manual padding between frames in the source PNG is unnecessary.
 
-## Reference scripts
+## Sample generators
 
-- `tools/make_sample_token.py` builds `module/tokens/kenney-adventurer.png` and embeds its `isomap` `tEXt` chunk with Pillow.
-- `tools/make_sample_map.py` builds `module/maps/arcane-library.zip` from a plain-text floorplan and Kenney's CC0 tiles (see [Map Bundle Format Reference](map-format.md)).
+`make assets` runs two native Titan tools. Both use [`sample_art.titan`](../tools/sample_art.titan)
+to crop the Kenney sources and halve their dimensions with Lanczos-3 in premultiplied sRGB
+byte space. Runtime `tile_size` resampling uses linear light instead.
+
+- [`make_sample_token.titan`](../tools/make_sample_token.titan) builds `module/tokens/kenney-adventurer.png` and embeds its `isomap` `tEXt` chunk with `image.png_writer`.
+- [`make_sample_map.titan`](../tools/make_sample_map.titan) builds `module/maps/arcane-library.zip` from a plain-text floorplan and Kenney's CC0 tiles (see [Map Bundle Format Reference](map-format.md)).

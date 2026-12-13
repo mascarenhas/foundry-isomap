@@ -1,0 +1,249 @@
+--- Pure GM decision logic. The host supplies authenticated facts and current Level-scoped
+-- flags inside its write queue; only it can turn a successful plan into a document update.
+local flags = import "isomap.flags"
+local geom = import "isomap.geometry"
+local ju = import "isomap.jsonutil"
+local model = import "isomap.model"
+local iter = import "iteration"
+local json = import "json"
+local math = import "math"
+local str = import "string"
+
+local type Obj = {string: value}
+local record Null end
+local const NULL = Null()
+local const DENIED = '{"ok":false,"code":"denied"}'
+local const MAX_PER_LEVEL = 32
+local const MAX_PER_PLAYER = 8
+
+--- The immutable authored subset used by both live and off-scene GMs, never public stage state.
+function policy(map: model.Map): string
+  const features: {value} = {}
+  for i = 1, #map.features do
+    const f = map.features[i]
+    features[i] = { ["id"] = f.id, ["label"] = f.label, ["active"] = f.initial, ["gmOnly"] = f.gm_only } as Obj
+  end
+  const doors: {value} = {}
+  for i = 1, #map.doors do
+    const d = map.doors[i]
+    const gate = d.gate >= 1 and map.features[d.gate].id or ""
+    doors[i] = { ["id"] = d.id, ["initial"] = d.initial, ["feature"] = gate,
+                 ["invertFeature"] = d.gate_invert } as Obj
+  end
+  const body: Obj = { ["version"] = map.version, ["bands"] = map.band_names,
+                      ["features"] = features, ["doors"] = doors }
+  return json.encode({ ["ok"] = true, ["policy"] = body } as Obj)
+end
+
+local function change(bucket: string, keys: {string}, v: value): Obj
+  const patch: Obj = { ["bucket"] = bucket, ["keys"] = keys }
+  if v == nil then patch["delete"] = true else patch["value"] = v end
+  return patch
+end
+
+local function success(changes: {Obj}, field: string?, v: value): string
+  const result: Obj = { ["ok"] = true, ["changes"] = changes }
+  if field ~= nil then result[field] = v end
+  return json.encode(result, json.EncodeOption.null_value(NULL))
+end
+
+local function enabled(door: Obj, states: {string: boolean}): boolean
+  const gate = ju.text_or(door["feature"], "")
+  if gate == "" then return true end
+  const active? = states[gate]
+  return active ~= nil and (active ~= (door["invertFeature"] == true))
+end
+
+-- Policy comes exclusively from policy(map) in the active GM's VM. Apply the live overrides
+-- once, so the dialog and a concurrent mutation agree on disabled gates and hidden doors.
+local function map_action(job: Obj, facts: Obj, intent: Obj, raw: Obj, level: string): string
+  const p = ju.object_or_empty(job["policy"])
+  const v2 = p["version"] == 2
+  if not v2 and p["version"] ~= 1 then return DENIED end
+  const gm = facts["gm"] == true
+  const dialog = job["op"] == "dialog"
+  const op = intent["op"]
+  const id = ju.text_or(intent["id"], "")
+  const lkey = level == "" and "_" or level
+  if v2 and not geom.is_safe_id(lkey) then return DENIED end
+  if dialog then
+    if not gm or not v2 then return DENIED end
+  elseif op == "resetFeature" and gm and v2 and (intent["id"] == "" or intent["id"] == nil) then
+    return success({ change("features", { lkey }, nil) })
+  elseif id == "" or (v2 and not geom.is_safe_id(id)) then return DENIED end
+
+  const features = ju.list_or_empty(p["features"])
+  const states = flags.features(raw)
+  const rows: {Obj} = {}
+  local can_reset = false
+  for i = 1, #features do
+    const f: Obj = features[i]
+    const key: string = f["id"]
+    const initial: boolean = f["active"]
+    if not dialog and op ~= "door" and key == id then
+      if not gm or not v2 then return DENIED end
+      const target = intent["active"]
+      if op == "resetFeature" or (op == "feature" and target == initial) then
+        return success({ change("features", { lkey, id }, nil) })
+      end
+      if op ~= "feature" or (target ~= true and target ~= false) then return DENIED end
+      return success({ change("features", { lkey, id }, target) })
+    end
+    const overridden = states[key] ~= nil
+    if not overridden then states[key] = initial end
+    if dialog then
+      can_reset = can_reset or overridden
+      rows[i] = { ["id"] = key, ["label"] = f["label"], ["active"] = states[key], ["overridden"] = overridden }
+    end
+  end
+  if not dialog and op ~= "door" then return DENIED end
+  const doors = ju.list_or_empty(p["doors"])
+  const overrides = flags.doors(raw, v2)
+  const secrets: {Obj} = {}
+  for i = 1, #doors do
+    const d: Obj = doors[i]
+    const key: string = d["id"]
+    const initial: string = d["initial"]
+    const current = overrides[key] or initial
+    if dialog then
+      if initial == "secret" then
+        secrets[#secrets + 1] = { ["id"] = key, ["state"] = current, ["enabled"] = enabled(d, states) }
+      end
+    elseif key == id then
+      if not enabled(d, states) or (not gm and current == "secret") then return DENIED end
+      const expected = ju.text_or(intent["expected"], "")
+      if expected ~= "" and expected ~= current then
+        if gm then return '{"ok":false,"code":"stale"}' end
+        return DENIED
+      end
+      const target = ju.text_or(intent["state"], "")
+      if gm then
+        if not flags.door_state(target, v2) or (current == "secret" and target ~= "closed")
+           or (target == "secret" and initial ~= "secret") then return DENIED end
+      elseif facts["hasSight"] ~= true or not ((current == "open" and target == "closed")
+           or (current == "closed" and target == "open")) then return DENIED end
+      if target == current then return success({}, "state", current) end
+      if v2 then
+        local override: value = target
+        if target == initial then override = nil end
+        return success({ change("doorStates", { lkey, id }, override) }, "state", target)
+      end
+      const bucket, stored_key = flags.legacy_key(id)
+      return success({ change(bucket, { stored_key }, target) }, "state", target)
+    end
+  end
+  if not dialog then return DENIED end
+  return json.encode({ ["ok"] = true, ["features"] = rows, ["secrets"] = secrets,
+                       ["canReset"] = can_reset } as Obj)
+end
+
+local function round(v: float, scale: integer): float
+  return math.floor(v * scale + 0.5) / scale
+end
+
+local function valid_band(p: Obj, band: string): boolean
+  if p["version"] ~= 2 or not geom.is_safe_id(band) then return false end
+  const bands = ju.list_or_empty(p["bands"])
+  for i = 1, #bands do if bands[i] == band then return true end end
+  return false
+end
+
+local function add_template(job: Obj, facts: Obj, intent: Obj, stored: Obj, level: string, caller: string): string
+  const id = ju.text_or(facts["issuedId"], "")
+  if not geom.is_safe_id(id) or stored[id] ~= nil then return DENIED end
+  const t = ju.object_or_empty(intent["template"])
+  const surface = ju.text_or(t["surface"], "")
+  if t["surface"] ~= nil and t["surface"] ~= "" and not valid_band(ju.object_or_empty(job["policy"]), surface) then
+    return DENIED
+  end
+  const grid = ju.number_or(facts["gridSize"], 0.0)
+  if grid <= 0.0 then return DENIED end
+  const cols = math.max(1, math.ceil(ju.number_or(facts["width"], grid) / grid))
+  const rows = math.max(1, math.ceil(ju.number_or(facts["height"], grid) / grid))
+  const x, y = ju.number_or(t["x"], -2.0), ju.number_or(t["y"], -2.0)
+  const distance = ju.number_or(t["distance"], 0.0)
+  if x < -1.0 or x > cols or y < -1.0 or y > rows or distance < 0.5 or distance > 100.0 then return DENIED end
+  local angle, width = 0.0, 0.0
+  const kind = t["kind"]
+  if kind == "cone" then
+    angle = ju.number_or(t["angle"], 0.0)
+    if angle < 5.0 or angle > 360.0 then return DENIED end
+  elseif kind == "line" then
+    width = ju.number_or(t["width"], 0.0)
+    if width < 0.5 or width > 20.0 then return DENIED end
+  elseif kind ~= "circle" then return DENIED end
+  local rotation = 0.0
+  if t["rotation"] ~= nil then
+    if not (t["rotation"] is integer or t["rotation"] is float) then return DENIED end
+    rotation = ju.number_or(t["rotation"], 0.0) % 360.0
+  end
+  const color = flags.rgb(t["color"], flags.rgb(facts["color"], 0xff6b35))
+  const data: Obj = { ["author"] = caller, ["kind"] = kind, ["color"] = str.format("#%06x", color),
+    ["x"] = round(x, 1000), ["y"] = round(y, 1000), ["distance"] = round(distance, 1000),
+    ["angle"] = round(angle, 1000), ["width"] = round(width, 1000), ["rotation"] = round(rotation, 100) }
+  if level == "" then data["levelId"] = NULL else data["levelId"] = level end
+  if surface ~= "" then data["surface"] = surface end
+  return success({ change("templates", { id }, data) }, "id", id)
+end
+
+local function template_action(job: Obj, facts: Obj, intent: Obj, raw: Obj, level: string): string
+  const caller = ju.text_or(facts["callerId"], "")
+  if caller == "" then return DENIED end
+  const gm = facts["gm"] == true
+  const op = intent["op"]
+  const stored = ju.object_or_empty(raw["templates"])
+  if op == "delete" then
+    const id = ju.text_or(intent["id"], "")
+    if not geom.is_safe_id(id) then return DENIED end
+    const item = stored[id]
+    if item == nil or not (item is Obj) then return '{"ok":false,"code":"missing"}' end
+    const t = item as Obj
+    if ju.text_or(t["levelId"], "") ~= level or (not gm and t["author"] ~= caller) then return DENIED end
+    return success({ change("templates", { id }, nil) })
+  end
+  if op ~= "clear" and op ~= "add" then return DENIED end
+  const changes: {Obj} = {}
+  local total, own = 0, 0
+  for id, item in iter.pairs(stored) do
+    if item ~= nil and item is Obj then
+      const t = item as Obj
+      if ju.text_or(t["levelId"], "") == level then
+        total = total + 1
+        if t["author"] == caller then own = own + 1 end
+        if op == "clear" and (gm or t["author"] == caller) then
+          if not geom.is_safe_id(id) then return DENIED end
+          changes[#changes + 1] = change("templates", { id }, nil)
+        end
+      end
+    end
+  end
+  if op == "clear" then return success(changes, "removed", #changes) end
+  if total >= MAX_PER_LEVEL or (not gm and own >= MAX_PER_PLAYER) then return '{"ok":false,"code":"limit"}' end
+  return add_template(job, facts, intent, stored, level, caller)
+end
+
+--- Dispatch one private envelope. Only the headless owner provides a loader; the live Stage
+-- always uses pure, non-suspending jobs. Host routing and access checks precede this call.
+function dispatch(source: string, load: (function(string): model.Map)?): string
+  const job = ju.object_or_empty(json.decode(source, nil, json.DecodeOption.null_value(NULL)))
+  if job["op"] == "load" then
+    const url = ju.text_or(job["url"], "")
+    if load == nil or url == "" then return DENIED end
+    return policy(load(url))
+  end
+  const facts = ju.object_or_empty(job["facts"])
+  if facts["gm"] ~= true and facts["gm"] ~= false then return DENIED end
+  const level = ju.text_or(facts["levelId"], "")
+  const raw = ju.object_or_empty(job["flags"])
+  const intent = ju.object_or_empty(job["intent"])
+  if job["op"] == "dialog" or (job["op"] == "plan" and job["channel"] == "map") then
+    return map_action(job, facts, intent, raw, level)
+  end
+  if job["op"] == "plan" and job["channel"] == "template" then
+    return template_action(job, facts, intent, raw, level)
+  end
+  return DENIED
+catch
+  if error is json.Error then return DENIED end
+  raise
+end

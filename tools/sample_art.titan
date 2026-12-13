@@ -1,0 +1,99 @@
+--- Shared input, scaling and atomic output for the Kenney sample generators.
+local fs = import "fs"
+local io = import "io"
+local math = import "math"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local image = import "image"
+local png = import "image.png"
+local resample = import "image.resample"
+
+record Options
+  const kenney: string
+  const out: string
+end
+
+--- `kenney` is the parent directory of the unpacked CC0 asset packs.
+function options(args: {string}, tool: string, default_out: string): Options?
+  local kenney: string? = nil
+  local out = default_out
+  local i = 1
+  while i <= #args do
+    const arg = args[i]
+    if arg == "--help" or arg == "-h" then
+      io.print("usage: " .. tool .. " [--kenney DIR] [--out FILE]\nDefault output: " .. default_out)
+      return nil
+    end
+    const eq? = strings.find(arg, "=")
+    const key = eq ~= nil and strings.sub(arg, 1, eq - 1) or arg
+    if key ~= "--out" and key ~= "--kenney" then raise tool .. ": unknown option " .. arg end
+    local val: string
+    if eq ~= nil then
+      val = strings.sub(arg, eq + 1)
+    else
+      i = i + 1
+      if i > #args then raise tool .. ": missing argument to " .. key end
+      val = args[i]
+    end
+    if val == "" or strings.sub(val, 1, 2) == "--" then raise tool .. ": missing argument to " .. key end
+    if key == "--out" then out = val else kenney = val end
+    i = i + 1
+  end
+  return Options(kenney or path.join(os.homedir(), "Downloads"), out)
+end
+
+local function ensure_dir(dir: string)
+  const st? = fs.stat(dir)
+  if st ~= nil then
+    if st.kind ~= "directory" then raise "not a directory: " .. dir end
+    return
+  end
+  const parent = path.dirname(dir)
+  if parent == dir then raise "missing root directory: " .. dir end
+  ensure_dir(parent)
+  fs.mkdir(dir)
+end
+
+--- Rename within the destination directory so an interrupted build keeps the old sample.
+function write(target: string, data: string)
+  ensure_dir(path.dirname(target))
+  const tmp = target .. ".tmp-" .. os.pid()
+  do
+    fs.write_file(tmp, data)
+    fs.rename(tmp, target)
+  catch
+    if fs.stat(tmp) ~= nil then fs.unlink(tmp) end
+    raise
+  end
+end
+
+function load(file: string): image.Image
+  const source = png.decode(fs.read_file(file))
+  if source.width ~= 256 or source.height ~= 512 then raise file .. ": expected a 256 x 512 Kenney canvas" end
+  return source
+end
+
+--- Expand a shared crop to encompass all visible pixels. Even coordinates keep
+-- the ground anchor on an integer pixel when the result is scaled by 1/2.
+function bounds(source: image.Image, previous: image.Rect?): image.Rect
+  const box? = image.bbox(source)
+  if box == nil then raise "cannot crop a transparent Kenney image" end
+  local x0, y0 = box.x, box.y
+  local x1, y1 = x0 + box.w, y0 + box.h
+  if previous ~= nil then
+    x0, y0 = math.imin(x0, previous.x), math.imin(y0, previous.y)
+    x1, y1 = math.imax(x1, previous.x + previous.w), math.imax(y1, previous.y + previous.h)
+  end
+  x0, y0 = x0 & ~1, y0 & ~1
+  return image.Rect(x0, y0, ((x1 + 1) & ~1) - x0, ((y1 + 1) & ~1) - y0)
+end
+
+function half_plan(box: image.Rect): resample.Plan
+  return resample.Plan(box.w, box.h, box.w // 2, box.h // 2, resample.SRGB)
+end
+
+function half(source: image.Image, box: image.Rect, plan: resample.Plan): image.Image
+  -- The SRGB resampler clamps colors to coverage, including zero RGB at zero alpha.
+  return plan:resize(image.crop(source, box.x, box.y, box.w, box.h))
+end

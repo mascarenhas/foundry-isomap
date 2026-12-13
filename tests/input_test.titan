@@ -1,0 +1,108 @@
+local test = import "test"
+local keys = import "isomap.keys"
+local jsonutil = import "isomap.jsonutil"
+local state = import "isomap.state"
+
+function test_boolean_defaults(_: test.Context)
+  const flag = jsonutil.flag_or
+  test.assert(not flag(false, true) and flag(true, false))
+  test.assert(not flag(0, false) and not flag(1, false) and not flag("false", false))
+  test.assert(not flag({ ["ok"] = true } as {string: boolean}, false))
+  test.assert(flag(nil, true) and flag("", true) and flag(0, true))
+end
+
+local function check(k: keys.Movement, now: integer, dx: integer, dy: integer, delay: integer)
+  const x, y, wake = k:step(now)
+  test.assert(x == dx and y == dy and wake == delay,
+              "at " .. now .. " ms got (" .. x .. "," .. y .. ") next wake in " .. wake)
+end
+
+function test_chord_taps_and_floor(_: test.Context)
+  const k = keys.Movement()
+  k:event("down:left", 0)
+  check(k, 60, 0, 0, 40)
+  k:event("up:left", 61)
+  k:event("down:up", 70)
+  k:event("up:up", 71)
+  check(k, 72, -1, -1, 0)
+  k:event("down:down-right", 85)
+  k:event("up:down-right", 86)
+  check(k, 90, 0, 0, 42)
+  check(k, 132, 1, 1, 0)
+  k:event("down:right", 135)
+  k:event("up:right", 136)
+  check(k, 235, 0, 0, 22)
+  check(k, 257, 1, 0, 0)
+  check(k, 400, 0, 0, 0)
+end
+
+function test_held_repeat_and_reset(_: test.Context)
+  const k = keys.Movement()
+  k:event("down:up", 1000)
+  k:event("down:up", 1075)
+  check(k, 1100, 0, -1, 190)
+  k:event("down:up", 1150)
+  check(k, 1289, 0, 0, 1)
+  check(k, 1290, 0, -1, 190)
+  check(k, 3000, 0, -1, 190)
+  check(k, 3000, 0, 0, 190)
+  k:event("up:up", 3010)
+  check(k, 3010, 0, 0, 0)
+  k:event("down:down-left", 3100)
+  k:event("reset", 3100)
+  check(k, 3400, 0, 0, 0)
+  k:event("down:down-left", 3401) -- Same direction, still physically held after reset.
+  check(k, 3401, -1, 1, 190)
+  k:event("down:up-right", 3410)
+  check(k, 3591, 0, 0, 190)
+  k:event("up:down-left", 3592)
+  check(k, 3781, 1, -1, 190)
+end
+
+function test_raw_illumination(_: test.Context)
+  const s = state.parse([[{
+    "grid":{"size":100,"distance":2,"diagonalRule":6},"quality":"high","gmGlobalLight":true,
+    "darkness":0.8,"globalLight":{"enabled":true,"min":0.4,"max":0.8},
+    "tokens":[
+      {"width":3,"height":2,"sight":{"sees":true,"range":4},
+       "light":{"bright":4,"dim":6,"color":255,"animation":"pulse","min":0.8}},
+      {"sight":{"range":0},"light":{"bright":2,"max":0.79}},
+      {"sight":{"range":null},"hidden":true,"light":{"dim":3}}]
+    }]])
+  test.assert(not s.diagonals and s.quality == 2 and s.global_light and not s.gm_global_light)
+  const first = s.tokens[1]
+  test.assert(first.sees and first.sight_radius == 3.0 and first.light_radius == 4.0 and first.light_bright == 3.0)
+  test.assert(first.light_tinted and first.light_color == 0xffff and first.light_flicker)
+  test.assert(s.tokens[2].sight_radius == 0.0 and s.tokens[2].light_radius == 0.0)
+  test.assert(s.tokens[3].sight_radius == -1.0 and s.tokens[3].light_radius == 0.0)
+end
+
+function test_scoped_overlays(_: test.Context)
+  const s = state.parse([[{
+    "mapVersion":2,"userId":"player","grid":{"size":100},"originX":100,"originY":200,
+    "flags":{"doorStates":{"gate":"closed"},"features":{"bridge":false},
+      "templateOrder":["mark","mark",false,"stale","base","front"],"templates":{
+        "base":{"kind":"circle","distance":2,"author":"other"},
+        "front":{"kind":"circle","distance":2,"author":"player"},
+        "mark":{"kind":"circle","distance":2,"author":"player","color":"#00ff00","surface":"deck"}}},
+    "regions":[
+      {"id":"void","shapes":[{"type":"circle","radius":100},{"hole":true}]},
+      {"id":"r","shapes":[{"type":"circle","gridBased":true,"radius":200},
+        {"type":"cone","angle":90,"curvature":"flat","radius":100},
+        {"type":"line","index":7,"length":250,"width":150,"x":350,"y":550,"rotation":0}]}]
+    }]])
+  test.assert(s.doors["gate"] == "closed" and s.features["bridge"] == false)
+  test.assert(#s.templates == 4 and s.templates[1].owner and s.templates[1].color == 0x00ff00ff
+              and s.templates[1].surface == "deck")
+  test.assert(s.templates[1].id == "mark" and s.templates[2].id == "base" and s.templates[3].id == "front"
+              and not s.templates[2].owner and s.templates[3].owner, "topmost spell follows Foundry order, not ID order")
+  const region = s.templates[4]
+  test.assert(region.id == "region:r:7" and not region.owner and region.x == 2.0 and region.y == 3.0)
+  test.assert(region.rotation == 270.0 and region.distance == 2.5 and region.width == 1.5)
+  const entries = '{"z":{"kind":"circle","distance":2},"a":{"kind":"circle","distance":2},'
+               .. '"m":{"kind":"circle","distance":2}}'
+  const fallback = state.parse('{"flags":{"templates":' .. entries .. '}}').templates
+  test.assert(#fallback == 3 and fallback[1].id == "a" and fallback[2].id == "m" and fallback[3].id == "z")
+  const partial = state.parse('{"flags":{"templateOrder":["z","z"],"templates":' .. entries .. '}}').templates
+  test.assert(#partial == 3 and partial[1].id == "z" and partial[2].id == "a" and partial[3].id == "m")
+end

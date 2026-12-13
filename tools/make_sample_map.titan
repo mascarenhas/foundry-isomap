@@ -1,0 +1,552 @@
+--- Build the Arcane Library v1 ZIP from Kenney's CC0 Dungeon and Library art.
+-- S/E denote back edges (y−½, x−½); N/W are front edges (y+½, x+½).
+local fs = import "fs"
+local io = import "io"
+local iteration = import "iteration"
+local json = import "json"
+local math = import "math"
+local path = import "path"
+local strings = import "string"
+local archive = import "archive.zip_writer"
+local png = import "image.png_writer"
+local art = import "sample_art"
+
+-- Rooms fill inclusive rectangles in declaration order. Region fields are
+-- weighted floor tiles followed by the back and front wall families.
+local const LEVEL = [[
+size 24 24
+
+region shrine   stoneTile_N*2,stone_N*3,stoneInset_N             stoneWall      stoneWall
+region corridor stoneUneven_N*3,stoneMissingTiles_N,dirtTiles_N  stoneWallAged  stoneWallAged
+region library  stone_N*3,stone_E*3,stoneUneven_E*2,stoneTile_N  wallBooks      stoneWall
+region hall     stone_N*4,stone_E*4,stoneTile_N,stoneInset_N     stoneWall      stoneWall
+region passage  planks_E*3,planksBroken_N                        stoneWallAged  stoneWallAged
+region vault    dirtTiles_N*3,dirt_N*2,stoneMissingTiles_N       stoneWall      stoneWallAged
+
+room shrine   2 2 7 7
+room corridor 6 8 7 14
+room corridor 8 9 10 10
+room library  11 2 21 12
+room hall     3 15 9 21
+room passage  19 13 20 14
+room passage  10 18 14 19
+room vault    15 15 21 21
+
+open arch 6 8 S
+door hall     door 6 15 S open
+door library  door 11 10 E closed
+open arch 19 13 S
+door vault    gate 19 15 S locked
+open arch 10 18 E
+door passage  door 15 18 E closed
+
+# Shrine: a lectern between wooden columns, lit by a double candle stand.
+pillar stoneColumnWood_N 3 4
+pillar stoneColumnWood_N 6 4
+prop bookStand_N 4 5 solid
+prop chestClosed_S 5 2 solid
+prop candleStandDouble_N 2 2 solid
+light 2 2 40 1.00 0.66 0.32 4.5
+
+# Hall: four pillars, a round table, two candle stands by the back wall.
+pillar stoneColumn_N 5 17
+pillar stoneColumn_N 7 17
+pillar stoneColumn_N 5 19
+pillar stoneColumn_N 7 19
+prop tableRoundChairs_N 8 20 solid
+prop barrel_N 3 21 solid
+prop woodenCrates_N 9 15 solid
+prop candleStandDouble_N 3 15 solid
+prop candleStand_N 9 21 solid
+light 3 15 40 1.00 0.68 0.34 5.0
+light 9 21 38 1.00 0.62 0.30 4.0
+
+# Library: shelving walls, two free-standing book stacks, a carpet runner, reading tables.
+prop bookcaseWideBooks_S 13 5 solid tall
+prop bookcaseBooksLadder_S 14 5 solid tall
+prop bookcaseBooks_S 18 5 solid tall
+prop bookcaseWideBooks_S 19 5 solid tall
+prop bookcaseBooks_S 13 8 solid tall
+prop bookcaseWideBooks_S 14 8 solid tall
+prop bookcaseBooksLadder_S 18 8 solid tall
+prop bookcaseBooks_S 19 8 solid tall
+rug floorCarpetEnd_E 16 3
+rug floorCarpet_E 16 4
+rug floorCarpet_E 16 5
+rug floorCarpet_E 16 6
+rug floorCarpet_E 16 7
+rug floorCarpet_E 16 8
+rug floorCarpet_E 16 9
+rug floorCarpet_E 16 10
+rug floorCarpetEnd_W 16 11
+prop displayCaseSword_E 16 2 solid
+prop displayCaseBooks_N 16 7 solid
+prop longTableDecoratedChairsBooks_N 13 11 solid
+prop longTableChairs_N 19 11 solid
+prop libraryChair_N 21 7 solid
+prop bookStand_E 12 7 solid
+prop candleStand_N 12 3 solid
+prop candleStand_N 20 3 solid
+prop candleStandDouble_N 21 10 solid
+light 12 3 38 1.00 0.70 0.36 5.0
+light 20 3 38 1.00 0.70 0.36 5.0
+light 21 10 40 1.00 0.64 0.30 5.5
+light 16 7 30 0.45 0.62 1.00 3.0
+
+# Vault: chests, barrels and crates; one candle.
+prop chestOpen_S 17 15 solid
+prop chestClosed_E 15 16 solid
+prop chestClosed_S 18 15 solid
+prop barrelsStacked_N 21 15 solid
+prop barrels_N 21 17 solid
+prop barrel_N 21 18 solid
+prop woodenCrates_E 16 21 solid
+prop woodenCrate_N 17 21 solid
+prop woodenPile_N 21 21 solid
+prop barrels_E 15 21 solid
+prop candleStand_N 20 15 solid
+light 20 15 38 1.00 0.60 0.28 4.0
+
+# Passages.
+prop barrel_N 14 19 solid
+]]
+
+local const POST = 0.22
+local const LICENSE = "Tile images by Kenney (www.kenney.nl): Isometric Dungeon and Isometric Library packs.\n"
+   .. "License: Creative Commons Zero (CC0 1.0), http://creativecommons.org/publicdomain/zero/1.0/\n"
+
+local record Region
+  const floors: {string}
+  const back: string
+  const front: string
+end
+
+local record Opening
+  const id: string
+  const family: string
+  const state: string
+end
+
+local record Prop
+  const kind: string
+  const tile: string
+  const x: integer
+  const y: integer
+  const solid: boolean
+  const tall: boolean
+end
+
+local record Light
+  const x: float
+  const y: float
+  const height: float
+  const color: {float}
+  const radius: float
+end
+
+local record Plan
+  cols: integer
+  rows: integer
+  const regions: {string: Region}
+  const cells: {Region}
+  const south: {Opening}
+  const east: {Opening}
+  const props: {Prop}
+  const lights: {Light}
+end
+
+local function Plan:index(x: integer, y: integer): integer
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then raise "cell outside map: " .. x .. "," .. y end
+  return y * self.cols + x + 1
+end
+
+local function Plan:at(x: integer, y: integer): Region?
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return nil end
+  return self.cells[y * self.cols + x + 1]
+end
+
+local function integer_of(text: string): integer
+  const n? = math.tointeger(text)
+  if n == nil then raise "expected an integer, got " .. text end
+  return n
+end
+
+local function number(text: string): float
+  const n = math.tonumber(text)
+  if n is integer then return (n as integer) * 1.0 end
+  if n is float then return n as float end
+  raise "expected a number, got " .. text
+end
+
+local function floors(spec: string): {string}
+  const tiles: {string} = {}
+  for item in strings.split(spec, ",") do
+    const star? = strings.find(item, "*")
+    local tile, weight = item, 1
+    if star ~= nil then
+      tile, weight = strings.sub(item, 1, star - 1), integer_of(strings.sub(item, star + 1))
+    end
+    if tile == "" or weight < 1 then raise "empty tile or invalid weight in " .. item end
+    for _ = 1, weight do tiles[#tiles + 1] = tile end
+  end
+  return tiles
+end
+
+local function Plan:line(t: {string})
+  const kind = t[1]
+  if kind == "size" and #t == 3 then
+    if self.cols ~= 0 then raise "duplicate size" end
+    self.cols, self.rows = integer_of(t[2]), integer_of(t[3])
+    if self.cols < 1 or self.rows < 1 or self.cols > 200 or self.rows > 200 then raise "invalid map size" end
+  elseif kind == "region" and #t == 5 then
+    self.regions[t[2]] = Region(floors(t[3]), t[4], t[5])
+  elseif kind == "room" and #t == 6 then
+    const region? = self.regions[t[2]]
+    if region == nil then raise "undeclared region " .. t[2] end
+    const x0, y0, x1, y1 = integer_of(t[3]), integer_of(t[4]), integer_of(t[5]), integer_of(t[6])
+    if x0 > x1 or y0 > y1 then raise "reversed room bounds" end
+    self:index(x0, y0)
+    self:index(x1, y1)
+    for y = y0, y1 do
+      for x = x0, x1 do self.cells[y * self.cols + x + 1] = region end
+    end
+  elseif (kind == "open" and #t == 5 and t[2] == "arch") or (kind == "door" and #t == 7) then
+    const i = kind == "open" and 3 or 4
+    const key = self:index(integer_of(t[i]), integer_of(t[i + 1]))
+    const side = t[i + 2]
+    if side ~= "S" and side ~= "E" then raise "openings require a back edge (S or E)" end
+    const edges = side == "S" and self.south or self.east
+    if edges[key] ~= nil then raise "duplicate opening on edge " .. side end
+    if kind == "open" then
+      edges[key] = Opening("", "stoneWallArchway", "")
+    else
+      if t[3] ~= "door" and t[3] ~= "gate" then raise "unknown door family " .. t[3] end
+      if t[7] ~= "open" and t[7] ~= "closed" and t[7] ~= "locked" then raise "unknown door state " .. t[7] end
+      edges[key] = Opening(t[2], t[3] == "gate" and "stoneWallGate" or "stoneWallDoor", t[7])
+    end
+  elseif (kind == "prop" and #t >= 4) or ((kind == "pillar" or kind == "rug") and #t == 4) then
+    const x, y = integer_of(t[3]), integer_of(t[4])
+    self:index(x, y)
+    local solid, tall = kind == "pillar", kind == "pillar"
+    for j = 5, #t do
+      if t[j] == "solid" then solid = true elseif t[j] == "tall" then tall = true
+      else raise "unknown prop flag " .. t[j] end
+    end
+    self.props[#self.props + 1] = Prop(kind, t[2], x, y, solid, tall)
+  elseif kind == "light" and #t == 8 then
+    self.lights[#self.lights + 1] = Light(number(t[2]), number(t[3]), number(t[4]),
+        { number(t[5]), number(t[6]), number(t[7]) }, number(t[8]))
+  else
+    raise "unknown directive or wrong field count: " .. kind
+  end
+end
+
+local function parse(text: string): Plan
+  const plan = Plan { cols = 0, rows = 0, regions = {}, cells = {}, south = {}, east = {}, props = {}, lights = {} }
+  local line_no = 0
+  for line in strings.split(text, "\n") do
+    line_no = line_no + 1
+    const t: {string} = {}
+    for word in strings.gmatch(line, [[\S+]]) do t[#t + 1] = word:whole() end
+    if #t > 0 and strings.sub(t[1], 1, 1) ~= "#" then
+      plan:line(t)
+    catch
+      raise "floorplan line " .. line_no .. ": " .. strings.tostring(error)
+    end
+  end
+  if plan.cols == 0 then raise "floorplan requires a size" end
+  return plan
+end
+
+local function cell_hash(x: integer, y: integer): integer
+  local h = (x * 73856093) ~ (y * 19349663)
+  h = ((h ~ (h >> 13)) * 0x5bd1e995) & 0xffffffff
+  return h ~ (h >> 15)
+end
+
+local record Flat
+  const tile: string
+  const x: integer
+  const y: integer
+end
+
+local record Piece
+  const tile: string
+  const x: integer
+  const y: integer
+  const kind: string
+  const depth: float
+  const cutaway: boolean
+end
+
+local record Wall
+  const a: {float}
+  const b: {float}
+  const move: boolean
+  const sight: boolean
+end
+
+local record Door
+  const id: string
+  const x: integer
+  const y: integer
+  const edge: string
+  const state: string
+  const a: {float}
+  const b: {float}
+  const tiles: {string: string}
+  const kind: string
+  const depth: float
+  const cutaway: boolean
+end
+
+-- Depth is always a whole or half cell. Append in source order within
+-- buckets instead of sorting and losing the order of equal-depth pieces.
+local record Layer
+  const name: string
+  const kind: string
+  const elevation: integer
+  const tiles: {value}
+  local const buckets: {{value}}
+end
+
+local function layer(name: string, kind: string): Layer
+  return Layer { name = name, kind = kind, elevation = 0, tiles = {}, buckets = {} }
+end
+
+local function Layer:add(twice_depth: integer, tile: value)
+  const index = twice_depth + 3  -- the top column can be at depth -1
+  const bucket = self.buckets[index] or {}
+  bucket[#bucket + 1] = tile
+  self.buckets[index] = bucket
+end
+
+local function Layer:finish()
+  for i = 1, #self.buckets do
+    const bucket? = self.buckets[i]
+    if bucket ~= nil then
+      for j = 1, #bucket do self.tiles[#self.tiles + 1] = bucket[j] end
+    end
+  end
+end
+
+local record Layout
+  const floor: Layer
+  const rugs: Layer
+  const structure: Layer
+  const walls: {Wall}
+  const doors: {Door}
+  const cells: {string}
+  const names: {string: boolean}
+end
+
+local function Layout:flat(target: Layer, tile: string, x: integer, y: integer)
+  target:add(2 * (x + y), Flat(tile, x, y))
+  self.names[tile] = true
+end
+
+local function Layout:piece(tile: string, kind: string, x: integer, y: integer, delta: integer, cutaway: boolean)
+  const depth = 2 * (x + y) + delta
+  self.structure:add(depth, Piece(tile, x, y, kind, depth / 2, cutaway))
+  self.names[tile] = true
+end
+
+local function point(x: float, y: float): {float}
+  return { math.floor(x * 1000 + 0.5) / 1000, math.floor(y * 1000 + 0.5) / 1000 }
+end
+
+local function Layout:box(x: integer, y: integer, hx: float, hy: float)
+  -- Solid props already block their cell. Their four inset edges affect sight only.
+  const a, b = point(x - hx, y - hy), point(x + hx, y - hy)
+  const c, d = point(x + hx, y + hy), point(x - hx, y + hy)
+  self.walls[#self.walls + 1] = Wall(a, b, false, true)
+  self.walls[#self.walls + 1] = Wall(b, c, false, true)
+  self.walls[#self.walls + 1] = Wall(c, d, false, true)
+  self.walls[#self.walls + 1] = Wall(d, a, false, true)
+end
+
+local function Layout:opening(x: integer, y: integer, side: string, op: Opening)
+  const dx, dy = side == "S" and 1 or 0, side == "E" and 1 or 0
+  const x0, y0 = x - 0.5, y - 0.5
+  const a = point(x0 + dx * POST, y0 + dy * POST)
+  const b = point(x0 + dx * (1 - POST), y0 + dy * (1 - POST))
+  self.walls[#self.walls + 1] = Wall(point(x0, y0), a, true, true)
+  self.walls[#self.walls + 1] = Wall(b, point(x0 + dx, y0 + dy), true, true)
+  if op.id == "" then return end
+  const opened, closed = op.family .. "Open_" .. side, op.family .. "Closed_" .. side
+  self.names[opened], self.names[closed] = true, true
+  self.doors[#self.doors + 1] = Door { id = op.id, x = x, y = y, edge = side, state = op.state, a = a, b = b,
+      tiles = { ["open"] = opened, ["closed"] = closed }, kind = "wall-" .. strings.lower(side),
+      depth = x + y - 0.5, cutaway = true }
+end
+
+local function stone(family: string): boolean
+  return family == "stoneWall" or family == "stoneWallAged"
+end
+
+local function Layout:side(x: integer, y: integer, suffix: string, family: string, offset: integer,
+                           hash: integer, op: Opening?)
+  if op ~= nil then
+    if op.id ~= "" then return end  -- interactive door art belongs to doors[], not structure
+    family = op.family
+  elseif stone(family) and hash % 3 == 0 then
+    family = "stoneWallAged"
+  end
+  self:piece(family .. "_" .. suffix, "wall-" .. strings.lower(suffix), x, y, offset, true)
+end
+
+local function Layout:cell(p: Plan, x: integer, y: integer, r: Region, horizontal: {boolean}, vertical: {boolean})
+  const h = cell_hash(x, y)
+  self:flat(self.floor, r.floors[1 + h % #r.floors], x, y)
+
+  -- At a region boundary draw only the back face of the next cell.
+  const s, e = p:at(x, y - 1) ~= r, p:at(x - 1, y) ~= r
+  const n, w = p:at(x, y + 1) == nil, p:at(x + 1, y) == nil
+  const row, col = y * p.cols + x + 1, x * p.rows + y + 1
+  const south?, east? = p.south[row], p.east[row]
+  if s then
+    if south ~= nil then self:opening(x, y, "S", south) else horizontal[row] = true end
+  end
+  if e then
+    if east ~= nil then self:opening(x, y, "E", east) else vertical[col] = true end
+  end
+  if n then horizontal[row + p.cols] = true end
+  if w then vertical[col + p.rows] = true end
+
+  -- Every closed back corner needs the stone corner, even where two book
+  -- walls meet: the straight tiles overhang their centerlines and overlap.
+  const back_corner = s and e and south == nil and east == nil
+  const front_corner = n and w and stone(r.front)
+  if back_corner then self:piece("stoneWallCorner_S", "corner-s", x, y, -1, true) end
+  if front_corner then self:piece("stoneWallCorner_N", "corner-n", x, y, 1, true) end
+  if s and not back_corner then self:side(x, y, "S", r.back, -1, h, south) end
+  if e and not back_corner then self:side(x, y, "E", r.back, -1, h, east) end
+  if n and not front_corner then self:side(x, y, "N", r.front, 1, h) end
+  if w and not front_corner then self:side(x, y, "W", r.front, 1, h) end
+  if e and n then self:piece("stoneWallColumn_E", "column-left", x, y, 0, true) end
+  if s and w then self:piece("stoneWallColumn_W", "column-right", x, y, 0, true) end
+  if s and e and not back_corner then self:piece("stoneWallColumn_S", "column-top", x, y, -2, true) end
+end
+
+-- Merge adjacent unit edges into one maximal wall. The vertical edge mask
+-- is column-major so both orientations use the same scan.
+local function Layout:runs(mask: {boolean}, length: integer, lines: integer, vertical: boolean)
+  for line = 0, lines do
+    local start = -1
+    for k = 0, length do
+      if k < length and mask[line * length + k + 1] == true then
+        if start < 0 then start = k end
+      elseif start >= 0 then
+        const lo, hi, c = start - 0.5, k - 0.5, line - 0.5
+        if vertical then self.walls[#self.walls + 1] = Wall(point(c, lo), point(c, hi), true, true)
+        else self.walls[#self.walls + 1] = Wall(point(lo, c), point(hi, c), true, true) end
+        start = -1
+      end
+    end
+  end
+end
+
+local function build(p: Plan): Layout
+  const result = Layout { floor = layer("floor", "ground"), rugs = layer("rugs", "ground"),
+      structure = layer("structure", "upright"), walls = {}, doors = {}, cells = {}, names = {} }
+  const horizontal: {boolean} = {}
+  const vertical: {boolean} = {}
+  for y = 0, p.rows - 1 do
+    for x = 0, p.cols - 1 do
+      const r? = p:at(x, y)
+      if r ~= nil then result:cell(p, x, y, r, horizontal, vertical) end
+    end
+  end
+  result:runs(horizontal, p.cols, p.rows, false)
+  result:runs(vertical, p.rows, p.cols, true)
+
+  const blocked: {boolean} = {}
+  for i = 1, #p.props do
+    const prop = p.props[i]
+    const x, y = prop.x, prop.y
+    if prop.kind == "rug" then
+      result:flat(result.rugs, prop.tile, x, y)
+    else
+      result:piece(prop.tile, prop.kind, x, y, 0, prop.tall)
+      if prop.kind == "pillar" then result:box(x, y, 0.17, 0.17)
+      elseif prop.tall then result:box(x, y, 0.42, 0.22) end
+      if prop.solid then blocked[p:index(x, y)] = true end
+    end
+  end
+  result.floor:finish()
+  result.rugs:finish()
+  result.structure:finish()
+  const row = strings.writer()
+  defer row:close()
+  for y = 0, p.rows - 1 do
+    for x = 0, p.cols - 1 do
+      if p:at(x, y) == nil then row:write(".")
+      elseif blocked[p:index(x, y)] == true then row:write("x")
+      else row:write("#") end
+    end
+    result.cells[y + 1] = row:drain()
+  end
+  return result
+end
+
+local record Tile
+  const image: string
+  const anchor: {float}
+end
+
+local function document(p: Plan, layout: Layout, tiles: {string: Tile}): string
+  const doc: {string: value} = {
+    ["format"] = "foundry-isomap", ["version"] = 1, ["name"] = "The Arcane Library",
+    ["description"] = "A stone entrance hall, a corridor, a candlelit library, a locked vault and a reading shrine.",
+    ["credits"] = "Tiles: Kenney (www.kenney.nl), Isometric Dungeon and Isometric Library packs, CC0 1.0",
+    ["license"] = "CC0-1.0",
+    ["projection"] = { ["tileWidth"] = 128, ["tileHeight"] = 64 } as {string: integer},
+    ["grid"] = { ["cols"] = p.cols, ["rows"] = p.rows } as {string: integer},
+    ["cells"] = layout.cells, ["layers"] = { layout.floor, layout.rugs, layout.structure } as {Layer},
+    ["walls"] = layout.walls, ["doors"] = layout.doors, ["lights"] = p.lights, ["tiles"] = tiles }
+  return json.encode(doc)
+end
+
+local function sorted_names(layout: Layout): {string}
+  const names: {string} = {}
+  for name in iteration.pairs(layout.names) do
+    local i = #names + 1
+    while i > 1 and names[i - 1] > name do
+      names[i] = names[i - 1]
+      i = i - 1
+    end
+    names[i] = name
+  end
+  return names
+end
+
+local function tile(kenney: string, name: string): (Tile, string)
+  const file = name .. ".png"
+  local src = path.join(kenney, "kenney_isometricDungeon", "Isometric", file)
+  if fs.stat(src) == nil then src = path.join(kenney, "kenney_isometricLibrary", "Isometric", file) end
+  const source = art.load(src)
+  const box = art.bounds(source)
+  const pixels = art.half(source, box, art.half_plan(box))
+  -- Ground center in the untrimmed 256 x 512 Kenney canvas.
+  return Tile("tiles/" .. file, { (128 - box.x) / 2, (428 - box.y) / 2 }), png.encode(pixels)
+end
+
+function main(args: {string}): integer
+  const opts? = art.options(args, "make_sample_map", "module/maps/arcane-library.zip")
+  if opts == nil then return 0 end
+  const p = parse(LEVEL)
+  const layout = build(p)
+  const names = sorted_names(layout)
+  const tiles: {string: Tile} = {}
+  const images: {string} = {}
+  for i = 1, #names do tiles[names[i]], images[i] = tile(opts.kenney, names[i]) end
+  const zip = archive.Writer()
+  zip:add("map.json", document(p, layout, tiles), 8)
+  for i = 1, #names do zip:add(tiles[names[i]].image, images[i], 0) end
+  zip:add("LICENSE.txt", LICENSE, 8)
+  const data = zip:finish()
+  art.write(opts.out, data)
+  io.print(opts.out .. ": " .. #data .. " bytes, " .. #names .. " tiles, " .. #layout.walls .. " walls, "
+           .. #layout.doors .. " doors, " .. #p.lights .. " lights")
+  return 0
+end

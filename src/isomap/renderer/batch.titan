@@ -10,7 +10,7 @@ local const QUAD_FLOATS_V1: integer = 36
 local const QUAD_FLOATS_V2: integer = 64
 local const BLEND_NORMAL: integer = 0
 local const BLEND_ADD: integer = 1
--- Trusted unlit sentinel (selection rings and blank-mode figures); JSON emissive is [0, 1].
+-- Trusted unlit sentinel (hover outlines, selection rings and blank-mode figures); JSON emissive is [0, 1].
 local const TRUSTED_UNLIT: float = -1.0
 
 -- Ground mapping of an upright sprite's columns: iso x -> ground point along segment A -> B
@@ -352,6 +352,28 @@ local function Batch:slot(): (gpu.Floats, integer)
   const made = gpu.floats(MAX_QUADS * self.quad_floats)
   self.chunks[c] = made
   return made, i
+end
+
+-- Solid unlit overlay: all vertices sample the same texel, with no cutaway modulation.
+local function Batch:poly_quad(texture: integer, ax: float, ay: float, bx: float, by: float,
+                               cx: float, cy: float, dx: float, dy: float, lift: float, alpha: float)
+  self:use(texture, 0, BLEND_NORMAL)
+  const d, i = self:slot()
+  const stride = self.quad_floats // 4
+  d:set4(i, ax, ay, 0.5, 0.5)
+  d:set4(i + stride, bx, by, 0.5, 0.5)
+  d:set4(i + 2 * stride, cx, cy, 0.5, 0.5)
+  d:set4(i + 3 * stride, dx, dy, 0.5, 0.5)
+  for j = i, i + 3 * stride, stride do
+    d:set4(j + 4, 0.0, 0.0, alpha, self.v2 and TRUSTED_UNLIT or 1.0)
+    if self.v2 then
+      d:set4(j + 8, 0.0, lift, 0.0, 0.0)
+      d:set4(j + 12, 1.0, 1.0, 1.0, 1.0)
+    else
+      d:set(j + 8, 0.0)
+    end
+  end
+  self.quads = self.quads + 1
 end
 
 -- One v1 axis-aligned quad of texture `texture` (9 floats/vertex).

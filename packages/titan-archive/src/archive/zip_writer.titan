@@ -1,0 +1,81 @@
+--- Classic single-disk ZIP archives, preserving caller order and a fixed DOS timestamp.
+-- @module archive.zip_writer
+local strings = import "string"
+local buf = import "archive.bytes"
+local deflate = import "archive.deflate_writer"
+local zip = import "archive.zip"
+
+local const UTF8: integer = 0x800
+local const DATE: integer = 0x5c21  -- 2026-01-01
+
+local record File
+  const name: string
+  const method: integer
+  const payload: string
+  const size: integer
+  const crc: integer
+  const offset: integer
+end
+
+record Writer
+  local const files: {File}
+  local const names: {string: boolean}
+  local offset: integer
+  local directory_size: integer
+end
+
+function Writer.new(): Writer
+  return { files = {}, names = {}, offset = 0, directory_size = 0 }
+end
+
+local function check_name(name: string)
+  if #name == 0 or #name > 65535 or strings.find(name, "\0") ~= nil or strings.find(name, "\\") ~= nil
+     or strings.sub(name, 2, 2) == ":" then raise "archive.zip_writer: invalid filename" end
+  local start = 1
+  for k = 1, #name + 1 do
+    if k > #name or strings.byte(name, k) == 47 then
+      const part = strings.sub(name, start, k - 1)
+      if part == "" or part == "." or part == ".." then raise "archive.zip_writer: invalid path component" end
+      start = k + 1
+    end
+  end
+end
+
+--- Append one relative file with method 0 (stored) or 8 (DEFLATE).
+function Writer:add(name: string, data: string, method: integer)
+  check_name(name)
+  if self.names[name] == true then raise "archive.zip_writer: duplicate filename " .. name end
+  if method ~= 0 and method ~= 8 then raise "archive.zip_writer: unsupported method " .. method end
+  if #data > zip.MAX_ENTRY then raise "archive.zip_writer: entry exceeds 64 MiB" end
+  if #self.files >= 65534 then raise "archive.zip_writer: too many entries for classic ZIP" end
+  const payload = (method == 8) and deflate.raw(data) or data
+  const next_offset = self.offset + 30 + #name + #payload
+  const next_size = self.directory_size + 46 + #name
+  if next_offset + next_size + 22 >= 0xffffffff then raise "archive.zip_writer: archive exceeds classic ZIP limits" end
+  self.files[#self.files + 1] = File { name = name, method = method, payload = payload, size = #data,
+                                       crc = buf.crc32_string(data), offset = self.offset }
+  self.names[name] = true
+  self.offset, self.directory_size = next_offset, next_size
+end
+
+--- Return the archive as a binary string. This does not mutate the writer.
+function Writer:finish(): string
+  const out = strings.writer()
+  defer out:close()
+  const count = #self.files
+  for i = 1, count do
+    const f = self.files[i]
+    out:write(strings.pack("<I4I2I2I2I2I2I4I4I4I2I2", 0x04034b50, 20, UTF8, f.method, 0, DATE,
+                           f.crc, #f.payload, f.size, #f.name, 0))
+    out:write(f.name)
+    out:write(f.payload)
+  end
+  for i = 1, count do
+    const f = self.files[i]
+    out:write(strings.pack("<I4I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4", 0x02014b50, 20, 20, UTF8, f.method,
+                           0, DATE, f.crc, #f.payload, f.size, #f.name, 0, 0, 0, 0, 0, f.offset))
+    out:write(f.name)
+  end
+  out:write(strings.pack("<I4I2I2I2I2I4I4I2", 0x06054b50, 0, 0, count, count, self.directory_size, self.offset, 0))
+  return out:drain()
+end

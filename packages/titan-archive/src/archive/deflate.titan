@@ -1,55 +1,24 @@
---- Byte buffers and a raw DEFLATE (RFC 1951) decoder in Titan, for the ZIP map bundle and the
--- PNG images inside it. The decoder follows zlib's `puff.c` (canonical Huffman codes, the output
+--- Raw DEFLATE (RFC 1951) and zlib (RFC 1950) decoder. The decoder follows zlib's `puff.c` (canonical Huffman codes, the output
 -- buffer as its own sliding window), with a 9-bit lookup table for the short codes that make up
 -- nearly all symbols; longer codes fall back to puff's bit-at-a-time walk.
--- @module isomap.inflate
+-- @module archive.deflate
 foreign import "string.h"
 local async = import "async"
 local timer = import "timer"
 
---- A fixed-size byte buffer (zero-based indices).
-type Bytes = owned unsigned char[]
-
---- A new zeroed buffer of `size` bytes.
-function bytes(size: integer): Bytes
-  const b: Bytes = foreign unsigned char.new_array(size)
-  if size > 0 then ffi.memset(b, 0, size as foreign size_t) end
-  return b
-end
-
---- The bytes `first .. last` (1-based, inclusive) of `text` as a buffer.
-function bytes_of(text: string, first: integer?, last: integer?): Bytes
-  const a = first or 1
-  const z = last or #text
-  if a < 1 or z > #text or z < a - 1 then raise "isomap.inflate: byte range outside the string" end
-  const n = z - a + 1
-  const b: Bytes = foreign unsigned char.new_array(n)
-  if n > 0 then
-    const p: foreign const *char = text
-    ffi.memcpy(b, p + (a - 1), n as foreign size_t)
-  end
-  return b
-end
-
---- `count` bytes of `b` from `offset` as a string.
-function text_of(b: Bytes, offset: integer, count: integer): string
-  if offset < 0 or count < 0 or offset + count > #b then raise "isomap.inflate: byte range outside the buffer" end
-  if count == 0 then return "" end
-  const p: foreign *unsigned char = b
-  const q = (p + offset) as foreign *char
-  return q as string(count)
-end
+local buf = import "archive.bytes"
 
 local const YIELD_STRIDE: integer = 65536
 
 local record Inflater
-  local const data: Bytes
+  local const data: buf.Bytes
   local const size: integer
   local pos: integer
   local bitbuf: integer
   local bitcnt: integer
-  local const out: Bytes
+  local const out: buf.Bytes
   local const limit: integer
+  local const window: integer
   local written: integer
   local const yield_ns: integer
   local next_yield_at: integer
@@ -81,7 +50,7 @@ local const ORDER: const {integer} = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 
 
 local function Inflater:bits(n: integer): integer
   while self.bitcnt < n do
-    if self.pos >= self.size then raise "isomap.inflate: input ends early" end
+    if self.pos >= self.size then raise "archive.deflate: input ends early" end
     const b = self.data[self.pos] as integer
     self.pos = self.pos + 1
     self.bitbuf = self.bitbuf | (b << self.bitcnt)
@@ -100,6 +69,18 @@ local function build(lengths: const? {integer}, first: integer, n: integer): Huf
   for s = 1, n do
     const len = lengths[first + s]
     counts[len + 1] = counts[len + 1] + 1
+  end
+  -- Only a distance alphabet may be empty. A one-symbol literal/distance
+  -- alphabet has a single one-bit code. The code-length tree must be complete.
+  local free = 1
+  for i = 2, 16 do
+    free = 2 * free - counts[i]
+    if free < 0 then raise "archive.deflate: oversubscribed Huffman table" end
+  end
+  const used = n - counts[1]
+  if free ~= 0 and n == 19 and first == 0 then raise "archive.deflate: incomplete code-length tree" end
+  if free ~= 0 and not (used == 1 and counts[2] == 1 or first > 0 and used == 0) then
+    raise "archive.deflate: incomplete Huffman table"
   end
   counts[1] = 0
   const offsets: {integer} = { 0 }
@@ -146,7 +127,7 @@ local function fixed_lengths(): {integer}
     if s >= 144 and s < 256 then len = 9 elseif s >= 256 and s < 280 then len = 7 end
     lengths[s + 1] = len
   end
-  for s = 0, 29 do lengths[288 + s + 1] = 5 end
+  for s = 0, 31 do lengths[288 + s + 1] = 5 end
   return lengths
 end
 
@@ -157,7 +138,7 @@ local function fixed_codes(): (Huffman, Huffman)
   if #FIXED == 0 then
     const lengths = fixed_lengths()
     FIXED[1] = build(lengths, 0, 288)
-    FIXED[2] = build(lengths, 288, 30)
+    FIXED[2] = build(lengths, 288, 32)
   end
   return FIXED[1], FIXED[2]
 end
@@ -188,16 +169,16 @@ local function Inflater:decode(h: Huffman): integer
     first = (first + count) << 1
     code = code << 1
   end
-  raise "isomap.inflate: invalid Huffman code"
+  raise "archive.deflate: invalid Huffman code"
 end
 
 -- Isolated raw-pointer helpers so zero `foreign *` pointers exist across `async.yield()`.
-local function copy_window(out: Bytes, at: integer, dist: integer, len: integer)
+local function copy_window(out: buf.Bytes, at: integer, dist: integer, len: integer)
   const p: foreign *unsigned char = out
   ffi.memcpy(p + at, p + (at - dist), len as foreign size_t)
 end
 
-local function copy_stored(out: Bytes, written: integer, d: Bytes, pos: integer, len: integer)
+local function copy_stored(out: buf.Bytes, written: integer, d: buf.Bytes, pos: integer, len: integer)
   const dst: foreign *unsigned char = out
   const src: foreign *unsigned char = d
   ffi.memcpy(dst + written, src + pos, len as foreign size_t)
@@ -218,21 +199,22 @@ local function Inflater:codes(lengths: Huffman, distances: Huffman)
   while true do
     const sym = self:decode(lengths)
     if sym < 256 then
-      if self.written >= self.limit then raise "isomap.inflate: output larger than expected" end
+      if self.written >= self.limit then raise "archive.deflate: output larger than expected" end
       out[self.written] = sym as foreign unsigned char
       self.written = self.written + 1
     elseif sym == 256 then
       return
     else
       const li = sym - 257 + 1
-      if li > 29 then raise "isomap.inflate: invalid length symbol" end
+      if li > 29 then raise "archive.deflate: invalid length symbol" end
       const len = LENGTH_BASE[li] + self:bits(LENGTH_EXTRA[li])
       const di = self:decode(distances) + 1
-      if di > 30 then raise "isomap.inflate: invalid distance symbol" end
+      if di > 30 then raise "archive.deflate: invalid distance symbol" end
       const dist = DIST_BASE[di] + self:bits(DIST_EXTRA[di])
       local at = self.written
-      if dist > at then raise "isomap.inflate: distance before the start" end
-      if at + len > self.limit then raise "isomap.inflate: output larger than expected" end
+      if dist > at then raise "archive.deflate: distance before the start" end
+      if dist > self.window then raise "archive.deflate: distance exceeds zlib window" end
+      if at + len > self.limit then raise "archive.deflate: output larger than expected" end
       if dist >= len then
         -- No overlap: one copy (raw pointer scoped inside leaf helper).
         copy_window(out, at, dist, len)
@@ -255,14 +237,14 @@ local function Inflater:stored()
   self.pos = self.pos - self.bitcnt // 8
   self.bitbuf = 0
   self.bitcnt = 0
-  if self.pos + 4 > self.size then raise "isomap.inflate: input ends early" end
+  if self.pos + 4 > self.size then raise "archive.deflate: input ends early" end
   const d = self.data
   const len = (d[self.pos] as integer) | ((d[self.pos + 1] as integer) << 8)
   const inv = (d[self.pos + 2] as integer) | ((d[self.pos + 3] as integer) << 8)
   self.pos = self.pos + 4
-  if len ~= ((~inv) & 0xFFFF) then raise "isomap.inflate: stored block length mismatch" end
-  if self.pos + len > self.size then raise "isomap.inflate: input ends early" end
-  if self.written + len > self.limit then raise "isomap.inflate: output larger than expected" end
+  if len ~= ((~inv) & 0xFFFF) then raise "archive.deflate: stored block length mismatch" end
+  if self.pos + len > self.size then raise "archive.deflate: input ends early" end
+  if self.written + len > self.limit then raise "archive.deflate: output larger than expected" end
   if len > 0 then copy_stored(self.out, self.written, d, self.pos, len) end
   self.pos = self.pos + len
   self.written = self.written + len
@@ -273,7 +255,7 @@ local function Inflater:dynamic()
   const nlen = self:bits(5) + 257
   const ndist = self:bits(5) + 1
   const ncode = self:bits(4) + 4
-  if nlen > 286 or ndist > 30 then raise "isomap.inflate: bad code counts" end
+  if nlen > 286 or ndist > 30 then raise "archive.deflate: bad code counts" end
   const lengths: {integer} = {}
   for i = 1, 320 do lengths[i] = 0 end
   for i = 1, ncode do lengths[ORDER[i] + 1] = self:bits(3) end
@@ -288,7 +270,7 @@ local function Inflater:dynamic()
       local len = 0
       local rep = 0
       if sym == 16 then
-        if index == 0 then raise "isomap.inflate: repeat with no previous length" end
+        if index == 0 then raise "archive.deflate: repeat with no previous length" end
         len = lengths[index]
         rep = 3 + self:bits(2)
       elseif sym == 17 then
@@ -296,28 +278,26 @@ local function Inflater:dynamic()
       else
         rep = 11 + self:bits(7)
       end
-      if index + rep > nlen + ndist then raise "isomap.inflate: too many code lengths" end
+      if index + rep > nlen + ndist then raise "archive.deflate: too many code lengths" end
       for _ = 1, rep do
         index = index + 1
         lengths[index] = len
       end
     end
   end
-  if lengths[257] == 0 then raise "isomap.inflate: no end-of-block code" end
+  if lengths[257] == 0 then raise "archive.deflate: no end-of-block code" end
   self:codes(build(lengths, 0, nlen), build(lengths, nlen, ndist))
 end
 
---- Inflates the raw DEFLATE stream in `data[offset .. offset + length - 1]` (no zlib or gzip
--- header) into a new buffer of exactly `size` bytes. When `yield_ns` is positive, cooperatively
--- yields at bounded output strides once `yield_ns` nanoseconds elapse (default `0` = never yield).
-function inflate(data: Bytes, offset: integer, length: integer, size: integer, yield_ns: integer?): Bytes
-  if offset < 0 or length < 0 or offset + length > #data or size < 0 then
-    raise "isomap.inflate: byte range outside the buffer"
+local function decode(data: buf.Bytes, offset: integer, length: integer, size: integer,
+                      window: integer, yield_ns: integer?): buf.Bytes
+  if offset < 0 or length < 0 or offset > #data - length or size < 0 then
+    raise "archive.deflate: byte range outside the buffer"
   end
   const budget = (yield_ns ~= nil and yield_ns > 0) and yield_ns or 0
   const start_ns = (budget > 0) and timer.monotonic_ns() or 0
-  const z = Inflater { data = data, size = offset + length, pos = offset, bitbuf = 0, bitcnt = 0, out = bytes(size),
-                       limit = size, written = 0, yield_ns = budget, next_yield_at = YIELD_STRIDE,
+  const z = Inflater { data = data, size = offset + length, pos = offset, bitbuf = 0, bitcnt = 0, out = buf.bytes(size),
+                       limit = size, window = window, written = 0, yield_ns = budget, next_yield_at = YIELD_STRIDE,
                        last_yield_ns = start_ns }
   local last = 0
   repeat
@@ -331,9 +311,31 @@ function inflate(data: Bytes, offset: integer, length: integer, size: integer, y
     elseif kind == 2 then
       z:dynamic()
     else
-      raise "isomap.inflate: invalid block type"
+      raise "archive.deflate: invalid block type"
     end
   until last == 1
-  if z.written ~= size then raise "isomap.inflate: output has " .. z.written .. " bytes, expected " .. size end
+  if z.written ~= size then raise "archive.deflate: output has " .. z.written .. " bytes, expected " .. size end
+  if z.pos - z.bitcnt // 8 ~= z.size then raise "archive.deflate: trailing compressed bytes" end
   return z.out
+end
+
+--- Decode a complete raw RFC 1951 stream in a zero-based span. `size` is the
+-- exact authorized output size. Positive `yield_ns` opts into cooperative decoding.
+function inflate(data: buf.Bytes, offset: integer, length: integer, size: integer, yield_ns: integer?): buf.Bytes
+  return decode(data, offset, length, size, 32768, yield_ns)
+end
+
+--- Decode a complete RFC 1950 stream without a preset dictionary.
+function inflate_zlib(data: buf.Bytes, offset: integer, length: integer, size: integer, yield_ns: integer?): buf.Bytes
+  if offset < 0 or length < 6 or offset > #data - length then raise "archive.deflate: invalid zlib span" end
+  const cmf, flg = data[offset] as integer, data[offset + 1] as integer
+  if cmf & 15 ~= 8 or cmf >> 4 > 7 or (cmf * 256 + flg) % 31 ~= 0 then
+    raise "archive.deflate: invalid zlib header"
+  end
+  if flg & 32 ~= 0 then raise "archive.deflate: preset dictionary not supported" end
+  const out = decode(data, offset + 2, length - 6, size, 256 << (cmf >> 4), yield_ns)
+  local sum = 0
+  for k = offset + length - 4, offset + length - 1 do sum = (sum << 8) | (data[k] as integer) end
+  if buf.adler32(out, 0, size, yield_ns) ~= sum then raise "archive.deflate: Adler-32 mismatch" end
+  return out
 end

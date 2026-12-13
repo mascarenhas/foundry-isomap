@@ -2,7 +2,7 @@
 -- `isomap.sheet` cached restore/rescale/padding, v2 `isomap.tilesheet` alias packing, `isomap.bloodsplat`,
 -- and opt-in cooperative `yield_ns` concurrency.
 --
--- Built and executed by `tests/lib/cache-tests.mjs` via `titanc --test --tree 'src;tests'`.
+-- Built and executed by `tests/lib/cache-tests.mjs` with the reusable packages on the source path.
 local async = import "async"
 local fs = import "fs"
 local math = import "math"
@@ -15,108 +15,18 @@ local bloodsplat = import "isomap.bloodsplat"
 local cache = import "isomap.cache"
 local model = import "isomap.model"
 local pawn = import "isomap.pawn"
-local png = import "isomap.png"
-local resample = import "isomap.resample"
+local img = import "image"
+local png_writer = import "image.png_writer"
+local resample = import "image.resample"
 local sheets = import "isomap.sheet"
 local tilesheet = import "isomap.tilesheet"
-local zip = import "isomap.zip"
-
--- IEEE CRC-32 + stored zlib/PNG/ZIP helpers for deterministic self-contained fixtures ----------
-
-local const CRC_TABLE: {integer} = {}
-
-local function crc32(s: string): integer
-  local c = 0xFFFFFFFF
-  for i = 1, #s do
-    const b = strings.byte(s, i) or 0
-    c = CRC_TABLE[((c ~ b) & 0xFF) + 1] ~ ((c >> 8) & 0x00FFFFFF)
-  end
-  return (c ~ 0xFFFFFFFF) & 0xFFFFFFFF
-end
-
-local function adler32(s: string): integer
-  local s1, s2 = 1, 0
-  for i = 1, #s do
-    s1 = (s1 + (strings.byte(s, i) or 0)) % 65521
-    s2 = (s2 + s1) % 65521
-  end
-  return ((s2 << 16) | s1) & 0xFFFFFFFF
-end
-
-local function zlib_stored(raw: string): string
-  const out = strings.writer()
-  defer out:close()
-  out:write(strings.char(0x78, 0x01))
-  local pos = 1
-  const n = #raw
-  if n == 0 then
-    out:write(strings.pack("<BI2I2", 1, 0, 0xFFFF))
-  else
-    while pos <= n do
-      local chunk_len = n - pos + 1
-      if chunk_len > 65535 then chunk_len = 65535 end
-      const bfinal = (pos + chunk_len > n) and 1 or 0
-      out:write(strings.pack("<BI2I2", bfinal, chunk_len, (~chunk_len) & 0xFFFF))
-      out:write(strings.sub(raw, pos, pos + chunk_len - 1))
-      pos = pos + chunk_len
-    end
-  end
-  out:write(strings.pack(">I4", adler32(raw)))
-  return out:drain()
-end
-
-local function png_chunk(kind: string, body: string): string
-  const payload = kind .. body
-  return strings.pack(">I4", #body) .. payload .. strings.pack(">I4", crc32(payload))
-end
+local zip = import "archive.zip"
+local zip_writer = import "archive.zip_writer"
 
 local function make_png_rgba(width: integer, height: integer, rgba: string, isomap_meta: string?): string
-  const raw = strings.writer()
-  defer raw:close()
-  const row_bytes = width * 4
-  for y = 0, height - 1 do
-    raw:write(strings.char(0))
-    raw:write(strings.sub(rgba, y * row_bytes + 1, (y + 1) * row_bytes))
-  end
-  const out = strings.writer()
-  defer out:close()
-  out:write("\137PNG\13\10\26\10")
-  out:write(png_chunk("IHDR", strings.pack(">I4I4BBBBB", width, height, 8, 6, 0, 0, 0)))
-  if isomap_meta ~= nil then
-    out:write(png_chunk("tEXt", "isomap\0" .. isomap_meta))
-  end
-  out:write(png_chunk("IDAT", zlib_stored(raw:drain())))
-  out:write(png_chunk("IEND", ""))
-  return out:drain()
-end
-
-local function make_zip(names: {string}, datas: {string}): string
-  const locals = strings.writer()
-  defer locals:close()
-  const central = strings.writer()
-  defer central:close()
-  local offset = 0
-  for i = 1, #names do
-    const name, data = names[i], datas[i]
-    const c = crc32(data)
-    const dlen = #data
-    const nlen = #name
-    locals:write(strings.pack("<I4I2I2I2I2I2I4I4I4I2I2",
-                              0x04034B50, 20, 0, 0, 0, 0, c, dlen, dlen, nlen, 0))
-    locals:write(name)
-    locals:write(data)
-    central:write(strings.pack("<I4I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4",
-                               0x02014B50, 20, 20, 0, 0, 0, 0, c, dlen, dlen, nlen, 0, 0, 0, 0, 0, offset))
-    central:write(name)
-    offset = offset + 30 + nlen + dlen
-  end
-  const cdir = central:drain()
-  const out = strings.writer()
-  defer out:close()
-  out:write(locals:drain())
-  out:write(cdir)
-  out:write(strings.pack("<I4I2I2I2I2I4I4I2", 0x06054B50, 0, 0, #names, #names, #cdir, offset, 0))
-  return out:drain()
+  const text: {string: string} = {}
+  if isomap_meta ~= nil then text["isomap"] = isomap_meta end
+  return png_writer.encode(img.from_rgba(width, height, rgba, text))
 end
 
 -- Exact `ISOC` checksum helper so adversarial mutation tests bypass checksum and hit validators.
@@ -143,9 +53,9 @@ local function patch_bytes(data: string, off0: integer, replacement: string): st
   return strings.sub(data, 1, off0) .. replacement .. strings.sub(data, off0 + #replacement + 1)
 end
 
-local function make_solid_image(w: integer, h: integer, r: integer, g: integer, b: integer, a: integer): png.Image
+local function make_solid_image(w: integer, h: integer, r: integer, g: integer, b: integer, a: integer): img.Image
   const px = strings.rep(strings.char(r, g, b, a), w * h)
-  return png.Image { width = w, height = h, pixels = px, text = {} }
+  return img.Image { width = w, height = h, pixels = px, text = {} }
 end
 
 local function assert_layouts_equal(a: atlas.Layout, b: atlas.Layout, label: string)
@@ -233,7 +143,7 @@ function test_zero_rle_and_raw_patterns(_: test.Context)
   for i = 0, 51199 do
     lit_w:write(strings.char((i * 7 + 13) & 0xFF, (i * 11 + 5) & 0xFF, (i * 3 + 19) & 0xFF, 255))
   end
-  const big_lit = png.Image { width = 256, height = 200, pixels = lit_w:drain(), text = {} }
+  const big_lit = img.Image { width = 256, height = 200, pixels = lit_w:drain(), text = {} }
   const big_lit_lay = atlas.pack({ big_lit }, { 128.0, 100.0 }, lim)
   const h3, fp3 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "biglit", 128.0, lim, 0)
   const enc_bl? = atlascodec.encode(atlascodec.KIND_SHEET, h3, fp3, 6, big_lit_lay, "", 1024 * 1024)
@@ -255,7 +165,7 @@ function test_zero_rle_and_raw_patterns(_: test.Context)
       alt_w:write(strings.char(90, 45, 15, 180))
     end
   end
-  const alt_im = png.Image { width = 32, height = 32, pixels = alt_w:drain(), text = {} }
+  const alt_im = img.Image { width = 32, height = 32, pixels = alt_w:drain(), text = {} }
   const alt_lay = atlas.pack({ alt_im }, { 16.0, 30.0 }, lim)
   const h4, fp4 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "alt", 128.0, lim, 0)
   const enc_alt? = atlascodec.encode(atlascodec.KIND_SHEET, h4, fp4, 3, alt_lay, "", 1024 * 1024)
@@ -279,7 +189,7 @@ function test_zero_rle_and_raw_patterns(_: test.Context)
       end
     end
   end
-  const chk_im = png.Image { width = 32, height = 32, pixels = chk_w:drain(), text = {} }
+  const chk_im = img.Image { width = 32, height = 32, pixels = chk_w:drain(), text = {} }
   const chk_lay = atlas.pack({ chk_im }, { 16.0, 30.0 }, lim)
   const h4b, fp4b = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "chk", 128.0, lim, 0)
   const enc_chk? = atlascodec.encode(atlascodec.KIND_SHEET, h4b, fp4b, 3, chk_lay, "", 1024 * 1024)
@@ -303,7 +213,7 @@ function test_zero_rle_and_raw_patterns(_: test.Context)
       end
     end
   end
-  const mix_im = png.Image { width = 64, height = 64, pixels = mix_w:drain(), text = {} }
+  const mix_im = img.Image { width = 64, height = 64, pixels = mix_w:drain(), text = {} }
   const mix_lay = atlas.pack({ mix_im }, { 32.0, 60.0 }, lim)
   const h5, fp5 = atlascodec.hash_key(atlascodec.KIND_SHEET, 1, "mix", 128.0, lim, 0)
   const enc_mix? = atlascodec.encode(atlascodec.KIND_SHEET, h5, fp5, 3, mix_lay, "", 1024 * 1024)
@@ -468,7 +378,10 @@ function test_v2_map_aliases_pawns_ring_and_blood(_: test.Context)
     .. '"layers":[{"name":"floor","kind":"ground","elevation":0,"tiles":[{"x":1,"y":1,"tile":"a_red"},'
     .. '{"x":2,"y":1,"tile":"b_red_alias"},{"x":1,"y":2,"tile":"c_green"},{"x":2,"y":2,"tile":"d_green_alias"}]}],'
     .. '"walls":[],"doors":[],"lights":[]}'
-  const raw_zip = make_zip({ "map.json", "sheets/s.png" }, { map_json, sheet_png })
+  const bundle = zip_writer.Writer()
+  bundle:add("map.json", map_json, 8)
+  bundle:add("sheets/s.png", sheet_png, 0)
+  const raw_zip = bundle:finish()
   const archive = zip.open(raw_zip)
   const map = model.parse(archive:read("map.json"))
   const pawn_images = pawn.images()
@@ -787,10 +700,10 @@ function test_store_lru_partitions_corruption_and_diagnostics(context: test.Cont
   -- 5d. Normal source errors still fail with diagnostics (cache never swallows real input errors).
   local png_err = ""
   do sheets.decode_pack("not-a-png", 128.0, lim, 0) catch png_err = strings.tostring(error) end
-  test.assert(strings.find(png_err, "isomap.png:") ~= nil, "corrupt PNG still raises isomap.png diagnostic")
+  test.assert(strings.find(png_err, "image.png: not a PNG file") ~= nil, "invalid PNG reported by image decoder")
   local zip_err = ""
   do zip.open("not-a-zip") catch zip_err = strings.tostring(error) end
-  test.assert(strings.find(zip_err, "isomap.zip:") ~= nil, "corrupt ZIP still raises isomap.zip diagnostic")
+  test.assert(strings.find(zip_err, "archive.zip: not a ZIP archive") ~= nil, "invalid ZIP reported by archive reader")
   local mod_err = ""
   do model.parse('{"format":"wrong"}') catch mod_err = strings.tostring(error) end
   test.assert(strings.find(mod_err, "isomap.model:") ~= nil, "invalid map.json still raises isomap.model diagnostic")
@@ -1048,16 +961,3 @@ function test_namespace_failure_accounting_and_tight_caps(context: test.Context)
   se:close()
 end
 
-do
-  for i = 0, 255 do
-    local c = i
-    for _ = 1, 8 do
-      if (c & 1) ~= 0 then
-        c = ((c >> 1) & 0x7FFFFFFF) ~ 0xEDB88320
-      else
-        c = (c >> 1) & 0x7FFFFFFF
-      end
-    end
-    CRC_TABLE[i + 1] = c
-  end
-end

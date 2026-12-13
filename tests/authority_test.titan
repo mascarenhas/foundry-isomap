@@ -1,0 +1,147 @@
+--- Exercise the same JSON envelopes as the GM adapter without a DOM or browser.
+local authority = import "isomap.authority"
+local flags = import "isomap.flags"
+local json = import "json"
+local ju = import "isomap.jsonutil"
+local test = import "test"
+
+local type Obj = {string: value}
+local const POLICY = '{"version":2,"bands":["base","walk"],"features":[{"id":"power","label":"Power","gmOnly":false,"active":true}],' ..
+  '"doors":[{"id":"vent","initial":"secret","feature":"power","invertFeature":false},' ..
+  '{"id":"reverse","initial":"open","feature":"power","invertFeature":true},{"id":"gate","initial":"closed"}]}'
+
+local function run(job: Obj): Obj
+  return ju.object_or_empty(json.decode(authority.dispatch(json.encode(job))))
+end
+
+local function only_change(result: Obj): Obj
+  const changes = ju.list_or_empty(result["changes"])
+  test.assert(result["ok"] == true and #changes == 1, json.encode(result))
+  return ju.object_or_empty(changes[1])
+end
+
+local function map_job(gm: boolean, intent: Obj): Obj
+  const facts: Obj = { ["gm"] = gm, ["levelId"] = "L", ["hasSight"] = true }
+  return { ["op"] = "plan", ["channel"] = "map", ["facts"] = facts,
+           ["intent"] = intent, ["policy"] = json.decode(POLICY) }
+end
+
+function test_legacy_keys(_: test.Context)
+  const id = "a.b +%!? é"
+  const intent: Obj = { ["op"] = "door", ["id"] = id, ["state"] = "open" }
+  const job = map_job(false, intent)
+  job["policy"] = json.decode('{"version":1,"doors":[{"id":"a.b +%!? é","initial":"closed"}]}')
+  const patch = only_change(run(job))
+  test.assert(patch["bucket"] == "doorsEncoded" and json.encode(patch["keys"]) == '["k_a%2Eb%20%2B%25!%3F%20%C3%A9"]')
+  const raw: Obj = json.decode('{"doors":{"k_vault":"open","vault":"closed"},"doorsEncoded":' ..
+      '{"k_vault":"open","k_a%2Eb%20%2B%25!%3F%20%C3%A9":"open","k_bad%2E%FF":"open","k_bad%2E%":"open"}}')
+  const doors = flags.doors(raw, false)
+  test.assert(doors[id] == "open" and doors["k_vault"] == "open" and doors["vault"] == "closed")
+  test.assert(json.encode(doors) == '{"a.b +%!? é":"open","k_vault":"open","vault":"closed"}')
+  job["flags"] = raw
+  test.assert(run(job)["code"] == "denied", "cannot open an already-open door")
+  const b1, k1 = flags.legacy_key("constructor")
+  const b2, k2 = flags.legacy_key("isomap:enc:vault")
+  test.assert(b1 == "doorsEncoded" and k1 == "k_constructor" and b2 == "doors" and k2 == "isomap:enc:vault")
+end
+
+function test_authored_doors_and_gates(_: test.Context)
+  const intent: Obj = { ["op"] = "door", ["id"] = "vent", ["state"] = "closed", ["expected"] = "secret" }
+  const player = map_job(false, intent)
+  const gm = map_job(true, intent)
+  const denied = run(player)
+  intent["id"] = "absent"
+  test.assert(denied["code"] == "denied" and json.encode(denied) == json.encode(run(player)))
+  intent["id"] = "vent"
+  const patch = only_change(run(gm))
+  test.assert(patch["bucket"] == "doorStates" and patch["value"] == "closed" and json.encode(patch["keys"]) == '["L","vent"]')
+  const raw: Obj = json.decode('{"doorStates":{"vent":"closed"}}')
+  gm["flags"], player["flags"] = raw, raw
+  test.assert(run(gm)["code"] == "stale" and run(player)["code"] == "denied")
+  intent["expected"], intent["state"] = "closed", "secret"
+  test.assert(only_change(run(gm))["delete"] == true and run(player)["code"] == "denied")
+  intent["state"] = "open"
+  test.assert(only_change(run(player))["value"] == "open")
+  const facts: Obj = player["facts"]
+  facts["hasSight"] = false
+  test.assert(run(player)["code"] == "denied")
+  raw["features"] = json.decode('{"power":false}')
+  test.assert(run(gm)["code"] == "denied")
+  intent["id"], intent["expected"], intent["state"] = "reverse", "open", "closed"
+  test.assert(only_change(run(gm))["value"] == "closed")
+  intent["id"], intent["expected"], intent["state"] = "gate", "closed", "secret"
+  test.assert(run(gm)["code"] == "denied", "cannot make an ordinary door secret")
+end
+
+function test_features_and_dialog(_: test.Context)
+  const intent: Obj = { ["op"] = "feature", ["id"] = "power", ["active"] = false }
+  const job = map_job(true, intent)
+  test.assert(run(map_job(false, intent))["code"] == "denied", "gmOnly:false is not an authorization grant")
+  const patch = only_change(run(job))
+  test.assert(patch["value"] == false and patch["delete"] == nil)
+  intent["active"] = "false"
+  test.assert(run(job)["code"] == "denied")
+  intent["active"] = true
+  test.assert(only_change(run(job))["delete"] == true)
+  intent["op"], intent["id"] = "resetFeature", ""
+  test.assert(json.encode(only_change(run(job))["keys"]) == '["L"]')
+  job["op"], job["flags"] = "dialog", json.decode('{"features":{"power":false}}')
+  const dialog = run(job)
+  test.assert(dialog["canReset"] == true and json.encode(dialog["secrets"]) == '[{"enabled":false,"id":"vent","state":"secret"}]')
+  test.assert(json.encode(dialog["features"]) == '[{"active":false,"id":"power","label":"Power","overridden":true}]')
+end
+
+local function templates(t: Obj, stored: Obj): Obj
+  const facts: Obj = { ["gm"] = false, ["callerId"] = "A", ["levelId"] = "L", ["issuedId"] = "new",
+                       ["gridSize"] = 100, ["width"] = 400, ["height"] = 500, ["color"] = "#AbC" }
+  const intent: Obj = { ["op"] = "add", ["template"] = t }
+  const raw: Obj = { ["templates"] = stored }
+  return { ["op"] = "plan", ["channel"] = "template", ["intent"] = intent, ["facts"] = facts, ["flags"] = raw }
+end
+
+function test_template_shape_and_band(_: test.Context)
+  const t: Obj = json.decode('{"kind":"line","x":-0.1256,"y":5,"width":0.5,"distance":2,"rotation":-15.123,"author":"B"}')
+  const job = templates(t, {})
+  const data: Obj = only_change(run(job))["value"]
+  test.assert(data["x"] == -0.126 and data["rotation"] == 344.88 and data["color"] == "#aabbcc" and data["author"] == "A")
+  t["surface"] = "walk"
+  test.assert(run(job)["code"] == "denied")
+  job["policy"] = json.decode(POLICY)
+  const banded: Obj = only_change(run(job))["value"]
+  test.assert(banded["surface"] == "walk")
+  t["surface"] = "unknown"
+  test.assert(run(job)["code"] == "denied")
+  t["surface"], t["width"] = nil, 20.1
+  test.assert(run(job)["code"] == "denied")
+  t["kind"], t["angle"] = "cone", 4.9
+  test.assert(run(job)["code"] == "denied")
+  t["angle"], t["x"] = 5, 4.01
+  test.assert(run(job)["code"] == "denied")
+  t["x"], t["distance"] = 4, 100.1
+  test.assert(run(job)["code"] == "denied")
+  test.assert(flags.rgba("#0012fe", 0) == 0x0012feff and flags.rgba(nil, 0xff6b35) == 0xff6b35ff)
+end
+
+function test_template_quota_and_ownership(_: test.Context)
+  const stored: Obj = json.decode('{"b":{"author":"B","levelId":"L"},"elsewhere":{"author":"A","levelId":"Q"}}')
+  const job = templates({ ["kind"] = "circle", ["x"] = 1, ["y"] = 1, ["distance"] = 2 }, stored)
+  for i = 1, 7 do stored["t" .. i] = { ["levelId"] = "L", ["author"] = "A" } as Obj end
+  test.assert(run(job)["id"] == "new")
+  stored["t8"] = stored["t1"]
+  test.assert(run(job)["code"] == "limit")
+  const intent: Obj = job["intent"]
+  intent["op"], intent["id"] = "delete", "b"
+  test.assert(run(job)["code"] == "denied")
+  intent["id"] = "elsewhere"
+  test.assert(run(job)["code"] == "denied")
+  intent["id"] = "t1"
+  test.assert(only_change(run(job))["delete"] == true)
+  intent["op"] = "clear"
+  test.assert(run(job)["removed"] == 8)
+  const facts: Obj = job["facts"]
+  facts["gm"] = true
+  test.assert(run(job)["removed"] == 9)
+  intent["op"] = "add"
+  for i = 9, 31 do stored["t" .. i] = stored["t1"] end
+  test.assert(run(job)["code"] == "limit")
+end
