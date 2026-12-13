@@ -141,6 +141,54 @@ local function View:fit(w: float, h: float)
   self.anchor_x, self.anchor_y, self.anchor_px, self.anchor_py = self.cam_x, self.cam_y, w * 0.5, h * 0.5
 end
 
+-- The host authenticates the GM and pins Scene, Level and source. Never import a GM's
+-- plane, selection or sight. A pull is a single camera change, not a follow mode.
+local record CameraPull
+  const x: float
+  const y: float
+  const zoom: float
+end
+
+local function decode_pull(payload: string): CameraPull?
+  const doc = json.decode(payload)
+  if doc == nil or not (doc is {string: value}) then return nil end
+  const obj = doc as {string: value}
+  const x = jsonutil.number(obj["camX"], "pullView", "camX")
+  const y = jsonutil.number(obj["camY"], "pullView", "camY")
+  const z = jsonutil.number(obj["zoom"], "pullView", "zoom")
+  if z <= 0.0 or not geometry.is_finite(x) or not geometry.is_finite(y) or not geometry.is_finite(z) then return nil end
+  return CameraPull { x = x, y = y, zoom = z }
+catch
+  return nil
+end
+
+local function View:can_pull(): boolean
+  return self.fitted and not self.closed and not self.snap.is_gm and self.gesture == IDLE
+     and self.mode ~= renderer.MODE_BLANK and (not self.snap.token_vision or #self.eye_sources > 0)
+end
+
+local function View:clamp_camera()
+  const m = self.map
+  const lo, hi = self:lift_bounds()
+  const half_x = (m.cols + m.rows) * 0.5 * m.half_w
+  const half_y = (m.cols + m.rows) * 0.5 * m.half_h
+  const mid_x, mid_y = m:iso((m.cols - 1) * 0.5, (m.rows - 1) * 0.5)
+  self.cam_x = clamp(self.cam_x, mid_x - half_x, mid_x + half_x)
+  self.cam_y = clamp(self.cam_y, mid_y - half_y - hi, mid_y + half_y - lo)
+end
+
+local function View:apply_pull(pull: CameraPull)
+  self.cam_x, self.cam_y = pull.x, pull.y
+  self:clamp_camera()
+  self.zoom = clamp(pull.zoom, self:min_zoom(), MAX_ZOOM)
+  self.zoom_target = self.zoom
+  self.anchor_x, self.anchor_y = self.cam_x, self.cam_y
+  self.anchor_px, self.anchor_py = self.width * 0.5, self.height * 0.5
+  self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
+  self:invalidate_pills()
+  self.needs_redraw = true
+end
+
 -- Moves the camera: zoom easing about its anchor, pan inertia, bounds. Returns whether it is
 -- still moving.
 local function View:camera(dt: float): boolean
@@ -165,13 +213,6 @@ local function View:camera(dt: float): boolean
   elseif self.gesture ~= PANNING then
     self.pan_vx, self.pan_vy = 0.0, 0.0
   end
-  -- The map's center stays within the map's own extent (including signed v2 elevation extents).
-  const m = self.map
-  const lo, hi = self:lift_bounds()
-  const half_x = (m.cols + m.rows) * 0.5 * m.half_w
-  const half_y = (m.cols + m.rows) * 0.5 * m.half_h
-  const mid_x, mid_y = m:iso((m.cols - 1) * 0.5, (m.rows - 1) * 0.5)
-  self.cam_x = clamp(self.cam_x, mid_x - half_x, mid_x + half_x)
-  self.cam_y = clamp(self.cam_y, mid_y - half_y - hi, mid_y + half_y - lo)
+  self:clamp_camera()
   return moving
 end

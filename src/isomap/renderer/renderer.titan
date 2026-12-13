@@ -151,6 +151,24 @@ record Stats
   emit_ms: float
   upload_ms: float
   gpu_ms: float
+  --- Lifetime counters of this renderer (one upload per nonempty batch, not per chunk).
+  sprite_emits: integer
+  sprite_uploads: integer
+  sprite_hits: integer
+end
+
+-- The batch and its VBOs stay in place. A non-nil frame certifies that emission, upload and
+-- drawing all succeeded for these world-space bounds and immutable snapshots.
+local record SpriteCache
+  frame: Frame?
+  const figures: {Figure}
+  revision: integer
+  level: integer
+  stencil: boolean
+  x0: float
+  y0: float
+  x1: float
+  y1: float
 end
 
 -- The three ground-space maps (light, sight, seen) and their render targets as one owned set,
@@ -229,6 +247,9 @@ record Renderer
   local const glow: gpu.Pipeline
   local const view: gpu.Buffer
   local const view_data: gpu.Floats
+  local uniform_frame: Frame?
+  local uniform_samples: integer
+  local const sprites: SpriteCache
   local const quad_indices: gpu.Buffer
   local const sprite_chunks: {gpu.Floats}
   local const sprite_buffers: {gpu.Buffer}
@@ -472,6 +493,9 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     sheet_layouts = {}, sheets = {}, closers = closers, linear = linear, nearest = nearest, sprite_pipe = sprite_pipe,
     sprite_pipe_add = sprite_pipe_add, mask_figure = mask_figure, mask_piece = mask_piece, silhouette = silhouette,
     seen = seen, light_fan = light_fan, sight_fan = sight_fan, glow = glow, view = view, view_data = VIEW:floats(),
+    uniform_frame = nil, uniform_samples = 0,
+    sprites = SpriteCache { frame = nil, figures = {}, revision = -1, level = -1, stencil = false,
+                            x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0 },
     quad_indices = quad_indices, sprite_chunks = chunks, sprite_buffers = {},
     batch = Batch { chunks = chunks, half_w = map.half_w, v2 = v2,
                     quad_floats = v2 and QUAD_FLOATS_V2 or QUAD_FLOATS_V1, eyes = {}, quads = 0, run_texture = {},
@@ -500,7 +524,8 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     place = {}, low = {}, high = {}, fig_item = {}, candidate = {}, band_figs = {}, band_order = {}, item_kind = {},
     item_ref = {}, item_first = {}, item_count = {}, closed = false,
     stats = Stats { quads = 0, pieces = 0, faded = 0, occluded = 0, animating = false, map_texels = texels,
-                    target_width = 0, target_height = 0, emit_ms = 0.0, upload_ms = 0.0, gpu_ms = 0.0 }, drawn = {} }
+                    target_width = 0, target_height = 0, emit_ms = 0.0, upload_ms = 0.0, gpu_ms = 0.0,
+                    sprite_emits = 0, sprite_uploads = 0, sprite_hits = 0 }, drawn = {} }
   for b = 1, map.band_count do
     r.band_main_first[b], r.band_main_last[b] = 1, 0
     r.band_mask_first[b], r.band_mask_last[b] = 1, 0
@@ -530,6 +555,7 @@ function Renderer:configure(profile: lighting.Quality)
   const next_ground = build_ground_maps(self.dev, self.map.cols, self.map.rows, want)
   const old = self.ground
   self.ground = next_ground
+  self.sprites.frame = nil
   old:close()
   self.lightmap_light = -1
   self.lightmap_token_lights = -1
@@ -548,6 +574,7 @@ function Renderer:sheet(key: string, sheet_layout: atlas.Layout): integer
   self.sheets[#self.sheets + 1] = t
   self.sheet_layouts[#self.sheets] = sheet_layout
   self.sheet_index[key] = #self.sheets
+  self.sprites.frame = nil
   return #self.sheets
 end
 

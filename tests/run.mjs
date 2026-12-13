@@ -16,6 +16,10 @@ import { diamond, mapBundle, png, publish, spritesheet } from "./lib/bundle.mjs"
 import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
 import { runCacheTests } from "./lib/cache-tests.mjs";
+import { runCombatTests } from "./lib/combat-tests.mjs";
+import { runFrameTests } from "./lib/frame-tests.mjs";
+import { runPullTests } from "./lib/pull-tests.mjs";
+import { runReloadTests } from "./lib/reload-tests.mjs";
 import { runScifiTests } from "./lib/scifi-tests.mjs";
 import { runV2Tests } from "./lib/v2-tests.mjs";
 import { stackedDungeonFixture } from "./lib/v2-fixtures.mjs";
@@ -48,6 +52,9 @@ try {
         if (app.hasFrame && app.options.window?.frame !== false && app.id !== "sidebar") await app.close({ animate: false });
       }
       game.modules.get(MODULE_ID)?.api?.stage?.hud?.close();
+      // Combat deletion can clear token tallies. Start each case outside any encounter,
+      // even if the previous case failed before it recorded the new encounter's ID.
+      if (game.combats.size) await foundry.documents.Combat.implementation.deleteDocuments(game.combats.map(c => c.id));
       if (ui.menu?.rendered) await ui.menu.toggle();
       if (game.paused) await game.togglePause(false, { broadcast: true });
       if (ui.controls?.controls?.tokens?.tools?.unconstrainedMovement?.active) {
@@ -1585,7 +1592,7 @@ try {
     await click(page, await cellPoint(page, 5, 5, 36), { button: "right" });
     await page.waitForSelector(`.isomap-token-hud[data-token-id="${T.Hero}"]:not([hidden])`);
     const actions = await page.evaluate(() => [...document.querySelectorAll(".isomap-token-hud .isomap-hud-btn")].map(b => b.dataset.action));
-    assert.deepEqual(actions, ["config", "sheet", "effects", "movement", "visibility"]);
+    assert.deepEqual(actions, ["config", "sheet", "effects", "movement", "combat", "visibility"]);
     const visibility = '.isomap-token-hud button[data-action="visibility"]';
     for (const hidden of [true, false]) {
       await page.click(visibility);
@@ -1664,7 +1671,10 @@ try {
       const cx = rightmost.rect.left + rightmost.rect.width / 2;
       const cy = rightmost.rect.top + rightmost.rect.height / 2;
       const topEl = document.elementFromPoint(cx, cy);
+      const combat = document.querySelector('.isomap-token-hud [data-action="combat"]');
+      const box = combat.getBoundingClientRect();
       return {
+        combatClickable: combat.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
         sbLeft: sb.left, sbWidth: sb.width, hudLeft: hud.left, hudRight: hud.right,
         rightmostId: rightmost.id, hitButton: topEl === rightmost.el || rightmost.el.contains(topEl),
       };
@@ -1672,6 +1682,7 @@ try {
     assert.ok(sidebarCheck.sbWidth > 200, `sidebar is expanded (width=${sidebarCheck.sbWidth})`);
     assert.ok(sidebarCheck.hudRight <= sidebarCheck.sbLeft + 1,
       `east-side HUD clears expanded #sidebar (hudRight=${sidebarCheck.hudRight} <= sbLeft=${sidebarCheck.sbLeft})`);
+    assert.equal(sidebarCheck.combatClickable, true, "Toggle Combat is reachable alongside the open Conditions palette");
     assert.equal(sidebarCheck.hitButton, true,
       `rightmost status button (${sidebarCheck.rightmostId}) is unobstructed and clickable`);
     await page.click(`.isomap-hud-effects button[data-status-id="${sidebarCheck.rightmostId}"]`);
@@ -1701,7 +1712,7 @@ try {
       await click(player.page, await cellPoint(player.page, 5, 5, 36), { button: "right" });
       await player.page.waitForSelector(`.isomap-token-hud[data-token-id="${T.Hero}"]:not([hidden])`);
       assert.deepEqual(await player.page.locator(".isomap-token-hud .isomap-hud-btn")
-        .evaluateAll(buttons => buttons.map(b => b.dataset.action)), ["config", "sheet", "effects", "movement"]);
+        .evaluateAll(buttons => buttons.map(b => b.dataset.action)), ["config", "sheet", "effects", "movement", "combat"]);
     } finally {
       await player.context.close();
     }
@@ -3012,7 +3023,8 @@ try {
       assert.equal(perf.quality, "medium");
       assert.equal(perf.mode, stats.mode);
       assert.ok(!("workP50" in stats) && !("fps" in stats), "opt-in samples stay off the stats topic");
-      for (const k of ["lightRebuilds", "activeLights", "tokenLights", "mapTexels"]) {
+      for (const k of ["lightRebuilds", "activeLights", "tokenLights", "mapTexels",
+        "spriteEmits", "spriteUploads", "spriteHits"]) {
         if (gm) assert.ok(Number.isFinite(perf[k]), `missing GM diagnostic: ${k}`);
         else assert.ok(!(k in perf), `leaked GM diagnostic: ${k}`);
       }
@@ -3021,15 +3033,49 @@ try {
         assert.equal(perf.targetH, stats.targetHeight);
         assert.equal(perf.activeLights, stats.activeLights);
       }
-      for (const button of [toggle, copy]) {
-        const blocked = await button.evaluate(el => {
-          const { x, y, width, height } = el.getBoundingClientRect();
-          const top = document.elementFromPoint(x + width / 2, y + height / 2);
-          return el.contains(top) ? null : top?.outerHTML.slice(0, 150) ?? "outside viewport";
+      // Even if a stale stylesheet makes the wrapper's children transparent to input,
+      // controls must intercept the pointer while the gaps let it through to the map.
+      const staleCss = await client.addStyleTag({ content: ".isomap-top-bar > * { pointer-events: none; }" });
+      try {
+        const hits = await client.locator(".isomap-top-bar").evaluate(root => {
+          const pills = [...root.children].filter(el => !el.hidden);
+          const blocked = [];
+          for (const el of root.querySelectorAll("button")) {
+            if (!el.getClientRects().length) continue;
+            // A long Surface list scrolls horizontally when the gauge is expanded.
+            // Test every control after revealing it, not the clipped part outside the pill.
+            const pill = el.parentElement;
+            if (pill.classList.contains("isomap-surface-bar")) {
+              el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+            }
+            const r = el.getBoundingClientRect();
+            const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+            if (!el.contains(top)) blocked.push({
+              cls: el.className, text: el.textContent, x: r.x, w: r.width, pillWidth: pill.clientWidth,
+              scrollWidth: pill.scrollWidth, scrollLeft: pill.scrollLeft, pointer: getComputedStyle(pill).pointerEvents,
+              hit: top?.outerHTML.slice(0, 100) ?? "outside viewport",
+            });
+          }
+          const gaps = [];
+          for (let i = 1; i < pills.length; i++) {
+            const a = pills[i - 1].getBoundingClientRect(), b = pills[i].getBoundingClientRect();
+            const el = document.elementFromPoint((a.right + b.left) / 2, (a.top + a.bottom) / 2);
+            gaps.push(el === document.querySelector("#isomap-stage > canvas"));
+          }
+          return { blocked, gaps };
         });
-        assert.equal(blocked, null, `expanded ${gm ? "GM" : "player"} gauge blocked by ${blocked}`);
+        assert.equal(hits.blocked.length, 0, `blocked ${gm ? "GM" : "player"} controls: ${JSON.stringify(hits.blocked)}`);
+        if (gm) {
+          assert.deepEqual(hits.gaps, [true, true], "both gaps pass through to the canvas");
+          await client.click('.isomap-surface-btn[data-surface="base"]');
+          await waitStats(client, "s => s.plane === 'base'");
+          await client.click('.isomap-surface-btn[data-surface=""]');
+          await waitStats(client, "s => s.plane === ''");
+        }
+        await toggle.click();
+      } finally {
+        await staleCss.evaluate(el => el.remove());
       }
-      await toggle.click();
       await client.waitForFunction(id => !game.settings.get(id, "perfMetrics")
         && !game.modules.get(id).api.stage.state.perf, MODULE_ID);
       assert.equal(await bar.isVisible(), gm);
@@ -3458,6 +3504,10 @@ try {
     await pose(180, 6, 13);
   });
 
+  const liveSuite = { run, browser, page, ids, reset };
+  await runFrameTests(liveSuite);
+  await runCombatTests(liveSuite);
+  await runPullTests(liveSuite);
   await reset();
   await gm.context.close();
 
@@ -3518,6 +3568,7 @@ try {
     }
   });
 
+  await runReloadTests({ run, browser, ids });
   await runScifiTests({ run, browser, ids });
   await runCacheTests({ run, browser, ids });
 

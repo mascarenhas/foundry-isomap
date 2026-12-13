@@ -234,6 +234,8 @@ local record View
   closed: boolean
   const light: lighting.Lighting
   token_lights: {lighting.TokenLight}
+  -- Vision originates at committed positions, not the interpolated figures.
+  eye_sources: {lighting.Viewer}
   -- Active client Graphics Quality profile (`0 = Low`, `1 = Medium` [default], `2 = High`).
   quality: lighting.Quality
   -- Independent flame animation clock (frozen during Low/Medium pan/drag/inertia motion).
@@ -286,6 +288,9 @@ local record View
   const pending_drops: {DropRequest}
   -- Last published surface-selector JSON and HUD anchor key (deduplicates bridge calls).
   last_surface_json: string
+  surface_dirty: boolean
+  surface_mode: integer
+  surface_revision: integer
   last_hud_key: string
 
   const cut_tokens: {CutItem}
@@ -310,6 +315,7 @@ local record View
   -- Localized texts already asked for.
   const texts: {string: string}
   -- Camera: iso-plane point at the canvas center, and points per iso pixel.
+  pending_pull: CameraPull?
   cam_x: float
   cam_y: float
   zoom: float
@@ -564,9 +570,10 @@ local function run(args: {string}): integer
   store:set_on_change(function ()
     if not ui:is_closed() then ui:request_redraw() end
   end)
-  bridge.watch(function (name: string, payload: string)
-    view:on_event(name, payload)
-    if not ui:is_closed() then ui:request_redraw() end
+  bridge.watch(function (name: string, payload: string): boolean
+    const accepted = view:on_event(name, payload)
+    if accepted and not ui:is_closed() then ui:request_redraw() end
+    return accepted
   end)
   -- Hydrate already-cached bloodsplats (plus any initially dead tokens' tiers) outside CUI/GPU.
   view:preload_blood(initial_snap)

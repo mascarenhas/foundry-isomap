@@ -1024,7 +1024,9 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
   const left = r.pressed
   const right = ui:mouse_down(cui.MOUSE_RIGHT)
   const middle = ui:mouse_down(cui.MOUSE_MIDDLE)
-  self:hover(mx, my, r.hovered)
+  -- A held pan shows no hints and has no click target. Clear old hovers but skip
+  -- picking until release, when the final pointer position matters again.
+  self:hover(mx, my, r.hovered and not (self.gesture == PANNING and (right or middle)))
 
   -- Cancel (from JS priority Escape or focused Escape) runs BEFORE any pointer release or commit,
   -- and ignores an already-held left button through its release so it cannot restart a gesture.

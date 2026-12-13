@@ -27,10 +27,12 @@ declare function snapshot(): string;
  * - `event("drop", json)` (`{request, x, y, shift}` canvas points) to invert a v2 Actor drop point
  * - `event("pointer", "enter" | "leave")` as the pointer enters and leaves the map
  * - `event("view", "fit")` to show the whole map again
+ * - `event("pullView", json)` with `{camX,camY,zoom}` in iso pixels and local scale.
+ *   Returns true when queued, false if unavailable, busy, blank or invalid. Never changes planes.
  * - `event("fog", ...)` about the stored exploration ("load", "reset", "saved N", "failed N", "flush").
- * There is one subscriber; it lives until the page disposes the program.
+ * Other events return true. One subscriber lives until the page disposes the program.
  */
-declare function watch(/** @titan-async-callback */ event: (name: string, payload: string) => void): void;
+declare function watch(/** @titan-async-callback */ event: (name: string, payload: string) => boolean): void;
 
 /**
  * Controls Token `id` (`Token#control`). `additive` (Shift) keeps the other controlled Tokens,

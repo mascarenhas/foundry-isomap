@@ -340,6 +340,25 @@ local function Renderer:draw_runs(pass: gpu.Pass, from: integer, to: integer, le
   end
 end
 
+-- Map dimensions and tile size are immutable for this buffer's lifetime. Compare the other
+-- inputs of the four vec4s, independently of sprite reuse (pans change the projection).
+local function Renderer:update_view(f: Frame, samples: integer)
+  const prev? = self.uniform_frame
+  if prev ~= nil and prev.cam_x == f.cam_x and prev.cam_y == f.cam_y
+     and prev.zoom == f.zoom and prev.width == f.width and prev.height == f.height
+     and prev.time == f.time and prev.flicker == f.flicker and prev.ghost == f.ghost
+     and prev.mode == f.mode and prev.cutaway == f.cutaway and self.uniform_samples == samples then return end
+  const map = self.map
+  const sighted = f.mode == MODE_SIGHT
+  VIEW:set_vec4(self.view_data, "u_view", f.cam_x, f.cam_y, 2.0 * f.zoom / f.width, -2.0 * f.zoom / f.height)
+  VIEW:set_vec4(self.view_data, "u_world", 1.0 / map.cols, 1.0 / map.rows, f.time, f.flicker and 1.0 or 0.0)
+  VIEW:set_vec4(self.view_data, "u_tile", map.half_w, map.half_h, (sighted and f.cutaway) and 1.0 or 0.0, CUTAWAY_ALPHA)
+  VIEW:set_vec4(self.view_data, "u_memory", f.ghost, EXPLORED_LEVEL, sighted and 1.0 or 0.0, 1.0 / samples)
+  self.uniform_frame = nil
+  self.view:write_floats(0, self.view_data)
+  self.uniform_frame, self.uniform_samples = f, samples
+end
+
 --- Draws the frame into `target`: the map as `f` says, `figures` (the tokens), lit and seen as
 -- `light` has it, with the ground `memory` holds shown dimly where it is out of sight. `target`
 -- needs a stencil buffer for silhouettes.
@@ -350,26 +369,20 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   const blank = f.mode == MODE_BLANK
   const sighted = f.mode == MODE_SIGHT
   const max_band = max_band_of(map, f.plane)
-  st.pieces, st.faded, st.occluded, st.animating = 0, 0, 0, false
-  st.map_texels = self.ground.texels
-  st.target_width, st.target_height = target.width, target.height
-  -- The picture spans the page's `width` x `height` points, whatever the target's pixels.
-  VIEW:set_vec4(self.view_data, "u_view", f.cam_x, f.cam_y, 2.0 * f.zoom / f.width, -2.0 * f.zoom / f.height)
-  VIEW:set_vec4(self.view_data, "u_world", 1.0 / map.cols, 1.0 / map.rows, f.time, f.flicker and 1.0 or 0.0)
-  VIEW:set_vec4(self.view_data, "u_tile", map.half_w, map.half_h, (sighted and f.cutaway) and 1.0 or 0.0, CUTAWAY_ALPHA)
-  VIEW:set_vec4(self.view_data, "u_memory", f.ghost, EXPLORED_LEVEL, sighted and 1.0 or 0.0,
-                1.0 / math.imax(1, light.viewer_samples))
-  -- Visible iso rectangle (plus a margin), and the atlas level for the target's pixels.
-  const hw, hh = f.width / (2.0 * f.zoom), f.height / (2.0 * f.zoom)
+  const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
   local start = 0
   if f.perf then start = timer.monotonic_ns() end
-  self:emit(f, figures, f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0, target.depth)
-  if f.perf then
-    st.emit_ms = (timer.monotonic_ns() - start) / 1.0e6
-  else
-    st.emit_ms, st.upload_ms, st.gpu_ms = 0.0, 0.0, 0.0
+  const hit = self:reuse_sprites(f, figures, level, target)
+  st.map_texels = self.ground.texels
+  st.target_width, st.target_height = target.width, target.height
+  st.emit_ms, st.upload_ms, st.gpu_ms = 0.0, 0.0, 0.0
+  if not hit then
+    const c = self.sprites
+    st.pieces, st.faded, st.occluded, st.animating = 0, 0, 0, false
+    self:emit(f, figures, c.x0, c.y0, c.x1, c.y1, target.depth)
+    st.sprite_emits = st.sprite_emits + 1
+    if f.perf then st.emit_ms = (timer.monotonic_ns() - start) / 1.0e6 end
   end
-  const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
   if not blank then
     self:update_light_fans(light)
     self:update_token_light_fans(light)
@@ -378,14 +391,14 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   end
   local explored_tex, memory_revision = self.blank, -1
   if sighted then explored_tex, memory_revision = self:explored_texture(memory) end
-  self.view:write_floats(0, self.view_data)
-  if f.perf then start = timer.monotonic_ns() end
-  self:upload_sprites()
-  if f.perf then
-    const now = timer.monotonic_ns()
-    st.upload_ms = (now - start) / 1.0e6
-    start = now
+  self:update_view(f, math.imax(1, light.viewer_samples))
+  if not hit and self.batch.quads > 0 then
+    if f.perf then start = timer.monotonic_ns() end
+    self:upload_sprites()
+    st.sprite_uploads = st.sprite_uploads + 1
+    if f.perf then st.upload_ms = (timer.monotonic_ns() - start) / 1.0e6 end
   end
+  if f.perf then start = timer.monotonic_ns() end
   st.quads = self.batch.quads
   if not blank then
     self:draw_lightmap(f, light, sighted)
@@ -460,4 +473,6 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
     end
   end
   if f.perf then st.gpu_ms = (timer.monotonic_ns() - start) / 1.0e6 end
+  self.sprites.frame = f
+  if hit then st.sprite_hits = st.sprite_hits + 1 end
 end

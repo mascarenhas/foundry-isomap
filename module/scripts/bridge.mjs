@@ -280,6 +280,11 @@ export class Bridge {
     this.lightingKey = null;
     this.hooks.push(["sightRefresh", Hooks.on("sightRefresh", () => this.checkBlindness())]);
     this.hooks.push(["lightingRefresh", Hooks.on("lightingRefresh", () => this.checkTokenLights())]);
+    // The viewed Combat can change without any Token update. Only the DOM HUD needs refreshing.
+    for (const name of ["createCombatant", "updateCombatant", "deleteCombatant",
+      "createCombat", "updateCombat", "deleteCombat", "renderCombatTracker"]) {
+      this.hooks.push([name, Hooks.on(name, () => this.onHudRefresh?.())]);
+    }
     // Clear movement tallies automatically on Combat turn/round change or combat end (active GM).
     this.hooks.push(["updateCombat", Hooks.on("updateCombat", (combat, changed) => {
       if (game.users.activeGM !== game.user || !combat.started) return;
@@ -377,7 +382,7 @@ export class Bridge {
     this.changed("lightingRefresh");
   }
 
-  /** Sends the renderer an event (see `watch` in bridge.d.ts); resolves once it handled it. */
+  /** Resolves to `watch`'s acceptance boolean, or undefined if the listener has gone away. */
   send(name, payload) {
     return this.listener?.call(name, payload).catch(() => {}) ?? Promise.resolve();
   }

@@ -64,10 +64,7 @@
 #isomap-stage > .isomap-token-hud[hidden],
 #isomap-stage > .isomap-template-options[hidden],
 #isomap-stage > .isomap-top-bar[hidden],
-.isomap-top-bar > .isomap-perf-bar[hidden],
-.isomap-perf-bar > [hidden],
-.isomap-top-bar > .isomap-surface-bar[hidden],
-.isomap-top-bar > .isomap-gm-light-bar[hidden] {
+.isomap-perf-bar > [hidden] {
   display: none;
 }
 .isomap-hud-bar {
@@ -99,6 +96,10 @@
 .isomap-hud-btn:hover {
   background: rgb(255 255 255 / 16%);
   border-color: rgb(255 214 120 / 60%);
+}
+.isomap-hud-btn:disabled {
+  cursor: wait;
+  opacity: 0.65;
 }
 .isomap-hud-btn.active {
   background: rgb(255 214 120 / 24%);
@@ -254,6 +255,9 @@
   pointer-events: none;
   user-select: none;
 }
+.isomap-top-bar > * {
+  pointer-events: auto;
+}
 .isomap-top-bar > .isomap-perf-bar,
 .isomap-top-bar > .isomap-surface-bar,
 .isomap-top-bar > .isomap-gm-light-bar {
@@ -267,8 +271,10 @@
   color: #f0ede4;
   font-size: 12px;
   box-shadow: 0 4px 14px rgb(0 0 0 / 50%);
-  pointer-events: auto;
   user-select: none;
+}
+.isomap-top-bar > [hidden] {
+  display: none;
 }
 .isomap-top-bar > .isomap-surface-bar {
   min-width: 0;
