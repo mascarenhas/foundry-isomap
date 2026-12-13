@@ -126,15 +126,15 @@ Left-dragging a token previews the routed path around obstacles and its distance
 
 ![Token drag showing a green routed path and measured distance](06-drag-path.png)
 
-Right-clicking open floor walks the selected token around pillars and walls.
+Left-dragging Hero previews a route around the pillar. Right-clicking the floor never moves a token.
 
-![Hero walked around a pillar via right-click movement](06-click-to-move.png)
+![Routed drag around a pillar](06-routed-drag.png)
 
 Dragging across a closed door marks the path red and displays `blocked`.
 
 ![Red blocked path preview stopped by the closed library door](06-blocked-by-closed-door.png)
 
-After clicking the door open, the token routes cleanly through the doorway.
+After `Alt`-clicking the door open, the token routes through the doorway.
 
 ![Hero routed into the library after opening the door](06-through-open-door.png)
 
@@ -163,11 +163,10 @@ opens the Token configuration sheet.
 
 ![Token configuration sheet opened from the simplified right-click Token HUD on the Goblin token](07-right-click-token-sheet.png)
 
-With multiple tokens selected via `Shift`-click, one right-click on the floor walks every
-selected token there while keeping both selected and showing each token's floating movement tally
-pill (`15 ft ×` / `30 ft ×`) above it.
+Select both tokens with `Shift`-click and press `ArrowRight`. Each steps one cell
+and gains a `5 ft` movement tally.
 
-![Hero and Goblin both moved together by a single right-click](16-right-click-moves-both.png)
+![Hero and Goblin after one shared keyboard step](16-step-selection.png)
 
 ## 8. Camera zoom and panning
 

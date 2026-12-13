@@ -153,6 +153,12 @@ Hooks.once("init", () => {
     },
     precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
   });
+  game.keybindings.register(MODULE_ID, "point", {
+    name: "ISOMAP.Keys.point",
+    editable: [{ key: "KeyX" }],
+    onDown: context => currentStage()?.point(context) ?? false,
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
   game.keybindings.register(MODULE_ID, "dismissHud", {
     name: "ISOMAP.Keys.dismissHud",
     editable: [{ key: "Escape" }],

@@ -191,6 +191,7 @@ async function catwalk(page, party, levelId) {
     await waitTokenCell(page, party.duster, 48, y);
     await settle(page);
     assert.equal((await tokenData(page, party.duster)).surface.band, "base", "swims under the catwalk");
+    assert.equal((await tokenData(page, party.duster)).rotation, 270, "rest pose after swimming");
   }
   await page.evaluate(id => canvas.scene.tokens.get(id).update({ movementAction: null }), party.duster);
   await traverse(page, party.duster, levelId, "catwalk", 10);
@@ -272,6 +273,7 @@ async function trap(page, id, levelId) {
   await waitTokenCell(page, id, 7, 20);
   await settle(page);
   assert.equal((await tokenData(page, id)).moved, 2, "restored floor permits a single 2 m step");
+  assert.equal((await tokenData(page, id)).rotation, 270, "successful walk returns to the front pose");
   await release(page);
   await place(50, 20, "catwalk");
 }

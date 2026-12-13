@@ -132,6 +132,7 @@ test-packages test-packages-browser: | check-sdk
 
 # The native cache integration suite is compiled and executed separately by E2E Test 45.
 test-unit:
+	node --test tests/*-host.test.mjs
 	titanc -q --incremental --test $(APP_TREES) -t tools -t tests -o $(NATIVE)/unit/obj --exe $(NATIVE)/unit/suite $(UNIT_MODULES)
 	@$(call run-suite,$(NATIVE)/unit/suite)
 

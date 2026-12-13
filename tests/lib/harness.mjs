@@ -100,6 +100,19 @@ export async function click(page, point, options = {}) {
   await page.waitForTimeout(80);
 }
 
+export async function withAlt(page, asyncFn) {
+  await page.keyboard.down("Alt");
+  try {
+    return await asyncFn();
+  } finally {
+    await page.keyboard.up("Alt");
+  }
+}
+
+export async function altClick(page, point, options = {}) {
+  return withAlt(page, () => click(page, point, options));
+}
+
 export async function drag(page, from, to, { button = "left", hold = null } = {}) {
   await moveTo(page, from, 3);
   await page.mouse.down({ button });

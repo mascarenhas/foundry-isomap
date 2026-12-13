@@ -417,6 +417,20 @@ function Lighting:lit(map: model.Map, x: float, y: float): boolean
   return false
 end
 
+--- One arrival-only LOS probe, independent of the active viewers and their exploration.
+function Lighting:arrival_fan(map: model.Map, x: float, y: float): Fan
+  const x0, y0, x1, y1 = map_box(map, x, y)
+  const points: {float} = {}
+  const count = sight.polygon(self.scratch, map:sight_segments(), x, y, x0, y0, x1, y1, points)
+  return Fan { points = points, count = count, x = x, y = y }
+end
+
+function Lighting:arrival_sees(map: model.Map, fan: Fan, x: float, y: float, range: float, global: boolean): boolean
+  if fan.count < 3 or not sight.contains(fan.points, fan.count, x, y) then return false end
+  const dx, dy = x - fan.x, y - fan.y
+  return global or range < 0.0 or dx * dx + dy * dy <= range * range or self:lit(map, x, y)
+end
+
 --- Whether viewer `i` (`1 <= i <= #self.viewers`) sees what stands at (`x`, `y`): in its line
 -- of sight and angle, and lit by a map light, by the Scene's global light (`global`), or within
 -- the viewer's own range.

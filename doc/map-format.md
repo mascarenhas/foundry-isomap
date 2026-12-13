@@ -300,10 +300,11 @@ a starting point.
 | `version` | integer | Required (`2`) | Enables v2 parsing, stacked supports, materials, terrain, features, secrets, and deep mips |
 | `maxStep` | number | Optional (`0.5`) | Maximum automatic height difference (in cells, `>= 0`) a walking token can step between adjacent cells without a link |
 | `features` | object | Optional (`{}`) | Dictionary of named toggleable feature switches (see [§7](#7-secret-doors-independent-blockers-and-toggleable-features)) |
+| `switches` | object[] | Optional (`[]`) | In-world GM controls on existing cells (see [§7](#7-secret-doors-independent-blockers-and-toggleable-features)) |
 | `cellOverrides` | object[] | Optional (`[]`) | Feature-gated terrain overrides applied over `cells` or deck supports (see [§7](#7-secret-doors-independent-blockers-and-toggleable-features)) |
 | `links` | object[] | Optional (`[]`) | Explicit bidirectional elevation/surface transitions such as ladders and lifts (see [§3](#3-multi-elevation-and-stacked-surfaces-passunder)) |
 
-**Safe ASCII identifier rule (v2):** All v2 `doors[].id`, `features` keys, and `surface` band
+**Safe ASCII identifier rule (v2):** All v2 `doors[].id`, `switches[].id`, `features` keys, and `surface` band
 names must match `[A-Za-z0-9_-]{1,64}` and must not be reserved JavaScript object properties
 (`__proto__`, `prototype`, `constructor`, `toString`, `valueOf`, `hasOwnProperty`,
 `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`, `__defineGetter__`,
@@ -610,7 +611,7 @@ native display resolution.
     `"blockSight": false` admits sight after reveal).
   - Non-GM players see ordinary wall art only: zero hover detection, pointer cursor change,
     tooltip, right-click notice, or public stage door listing.
-  - Gamemasters see a discreet reveal marker on visible secret doors; left-clicking (or using
+  - Gamemasters see a discreet reveal marker on visible secret doors; `Alt` + left-clicking (or using
     the GM **Map features** dialog / `revealDoor(id)`) transitions `secret → closed` (reveal does
     not simultaneously open the door). Gamemasters can re-conceal authored secret doors via the
     dialog or `revealDoor(id, true)`.
@@ -620,6 +621,34 @@ native display resolution.
   from `0` through `max(tileHeight, anchor_y)` combined with transformed sprite alpha hit-testing
   (supporting tall doors on `256×128` maps) and probe sight along the door segment's perpendicular
   normal (supporting diagonal doors).
+
+#### In-world GM `switches`
+
+Hold `Alt` to see the switch markers and `Alt` + left-click the marked cell to use one.
+A normal click still selects a token on that cell. `Alt` + left-click also opens or closes
+doors in v1 and v2; `Alt` + right-click locks or unlocks a door as GM. If a switch and
+door overlap, the switch takes the left click. The **Map features** dialog and the
+on-map controls change the same Level-specific state.
+
+```json
+"switches": [
+  { "id": "winch", "x": 10, "y": 6, "feature": "bridgeSwitch" },
+  { "id": "ventPanel", "x": 8, "y": 5, "surface": "catwalk", "secretDoor": "vent" }
+]
+```
+
+- Declare up to 256 switches. Each needs a unique safe `id`, integer in-grid cell `x`, `y`,
+  and exactly one target. `feature` names a feature to toggle, **not** a visibility gate.
+  `secretDoor` names a door authored with `state: "secret"`. Using its switch reveals the
+  closed door or conceals it again, even if it has since been opened or locked.
+- `surface` defaults to `base`. No two switches may occupy the same cell on the same
+  surface. Choose a cell that can have support (`#`, `x` or `~`); a switch adds no tile,
+  collision or light of its own. A console prop is optional.
+- A switch cannot be used when its support is absent, an open pit, outside the viewed
+  plane or covered by an upper deck, or when its target door is disabled. If a switch
+  removes its own support, use the dialog to restore the feature.
+- Only GMs see or operate switches. This hides controls during play; it does not make
+  `map.json` private. Maps without `switches` need no changes. v1 ignores this field.
 
 #### Toggleable `features` and `cellOverrides`
 

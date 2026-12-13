@@ -9,7 +9,10 @@
  * v2 doorStates + features, and Level-filtered templates), visible V14 Regions with raw
  * shape coordinates, and every Token (position, size, elevation, surface, rotation,
  * disposition, sight, spritesheet, semiGhost, movementAction, committed move correlation,
- * effects, statuses, dead, ownership, control, moved).
+ * effects, statuses, dead, ownership, control, moved, lightAngle, inStartedCombat,
+ * combatHidden, combatDefeated, moveSelf, moveFrom, moveKind, cancelPending, cancelOf, restOf).
+ * Root combatId identifies the active started encounter. showCursor, showRuler, canPing
+ * and reduceMotion drive transient activity, which is never part of this snapshot.
  */
 declare function snapshot(): string;
 
@@ -21,7 +24,12 @@ declare function snapshot(): string;
  * - `event("rotate", "-1" | "1")` when the user cycles controlled Token facings with Ctrl+Left/Right
  * - `event("clipboard", "cut" | "paste")` when the user triggers Cut/Paste teleport
  * - `event("templateConfig", json)` when template tool options (`coneAngle`, `lineWidth`) change
- * - `event("cancel", reason)` when Escape cancels an active drag, measurement, template tool, or cut buffer
+ * - `event("cancel", "escape" | "secondary" | "walk")` to cancel a gesture, chord or own walk
+ * - `event("pointKey", "down" | "up" | "reset")` for the intentional pointer
+ * - `event("alt", "down" | "up")` for hover when the canvas lacks keyboard focus
+ * - `event("tracker", json)` with `{action:"hover"|"out"|"center"|"ping",id}` (Token id)
+ * - `event("presence", json)` with `{userId,name,rgb,canPing,frame}`; null frame clears
+ *   geometry, not a brief tracker pulse. `{userId,drop:true,frame:null}` removes the peer.
  * - `event("surface", bandName)` when the client-local View surface selector changes ("" = Top)
  * - `event("traverse", bandName)` when the user triggers an explicit same-cell link transfer
  * - `event("drop", json)` (`{request, x, y, shift}` canvas points) to invert a v2 Actor drop point
@@ -73,6 +81,15 @@ declare function moveToken(
   surface: string,
   action: string,
 ): void;
+
+/** Retires this live walk. A nonnegative rest is the authorized combat arrival rotation. */
+declare function finishWalk(id: string, moveId: string, rest: number, combatId: string): void;
+
+/** Transient `{cursor,big,halo,path,ping}` JSON, or "" to clear; host scopes and throttles. */
+declare function sendPresence(frameJson: string, immediate: boolean): void;
+
+/** GM-only map action. expected is a JSON-encoded boolean or secret-door state string. */
+declare function useSwitch(id: string, expected: string): void;
 
 /**
  * Clears the movement tally flag on Token `id`, or on the controlled Tokens (or all Tokens on the
@@ -155,6 +172,7 @@ declare function notify(level: string, message: string): void;
 /**
  * Publishes renderer state to the page as JSON under `topic`: "phase" (loading progress and
  * failures), "map" (the bundle's name and size) and "view" (the projection, for mapping page
- * coordinates to Scene coordinates).
+ * coordinates to Scene coordinates). "walkLive" is a private [{id,moveId}] replacement
+ * for the local move owner, not a public status report.
  */
 declare function publish(topic: string, payload: string): void;

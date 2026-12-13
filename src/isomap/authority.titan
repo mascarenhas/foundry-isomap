@@ -30,8 +30,15 @@ function policy(map: model.Map): string
     doors[i] = { ["id"] = d.id, ["initial"] = d.initial, ["feature"] = gate,
                  ["invertFeature"] = d.gate_invert } as Obj
   end
+  const switches: {Obj} = {}
+  for i = 1, #map.switches do
+    const sw = map.switches[i]
+    const f?, d? = sw.feature, sw.secret_door
+    switches[i] = { ["id"] = sw.id, ["feature"] = f ~= nil and f.id or "",
+                    ["secretDoor"] = d ~= nil and d.id or "" }
+  end
   const body: Obj = { ["version"] = map.version, ["bands"] = map.band_names,
-                      ["features"] = features, ["doors"] = doors }
+                      ["features"] = features, ["doors"] = doors, ["switches"] = switches }
   return json.encode({ ["ok"] = true, ["policy"] = body } as Obj)
 end
 
@@ -62,8 +69,8 @@ local function map_action(job: Obj, facts: Obj, intent: Obj, raw: Obj, level: st
   if not v2 and p["version"] ~= 1 then return DENIED end
   const gm = facts["gm"] == true
   const dialog = job["op"] == "dialog"
-  const op = intent["op"]
-  const id = ju.text_or(intent["id"], "")
+  local op = intent["op"]
+  local id = ju.text_or(intent["id"], "")
   const lkey = level == "" and "_" or level
   if v2 and not geom.is_safe_id(lkey) then return DENIED end
   if dialog then
@@ -72,6 +79,25 @@ local function map_action(job: Obj, facts: Obj, intent: Obj, raw: Obj, level: st
     return success({ change("features", { lkey }, nil) })
   elseif id == "" or (v2 and not geom.is_safe_id(id)) then return DENIED end
 
+  -- The requester names only a switch and the state it saw. Resolve the target
+  -- exclusively from this GM's parsed bundle; never accept a supplied target.
+  const switching = op == "switch"
+  if switching then
+    if not gm or not v2 or dialog then return DENIED end
+    const switches = ju.list_or_empty(p["switches"])
+    for i = 1, #switches do
+      const sw: Obj = switches[i]
+      if sw["id"] == id then
+        const feature = ju.text_or(sw["feature"], "")
+        const door = ju.text_or(sw["secretDoor"], "")
+        if (feature == "") == (door == "") then return DENIED end
+        op = feature ~= "" and "feature" or "door"
+        id = feature ~= "" and feature or door
+        break
+      end
+    end
+    if op == "switch" or not geom.is_safe_id(id) then return DENIED end
+  end
   const features = ju.list_or_empty(p["features"])
   const states = flags.features(raw)
   const rows: {Obj} = {}
@@ -82,7 +108,12 @@ local function map_action(job: Obj, facts: Obj, intent: Obj, raw: Obj, level: st
     const initial: boolean = f["active"]
     if not dialog and op ~= "door" and key == id then
       if not gm or not v2 then return DENIED end
-      const target = intent["active"]
+      local target = intent["active"]
+      if switching then
+        const current = ju.flag_or(states[key], initial)
+        if intent["expected"] ~= current then return '{"ok":false,"code":"stale"}' end
+        target = not current
+      end
       if op == "resetFeature" or (op == "feature" and target == initial) then
         return success({ change("features", { lkey, id }, nil) })
       end
@@ -116,7 +147,11 @@ local function map_action(job: Obj, facts: Obj, intent: Obj, raw: Obj, level: st
         if gm then return '{"ok":false,"code":"stale"}' end
         return DENIED
       end
-      const target = ju.text_or(intent["state"], "")
+      local target = ju.text_or(intent["state"], "")
+      if switching then
+        if initial ~= "secret" or expected == "" then return DENIED end
+        target = current == "secret" and "closed" or "secret"
+      end
       if gm then
         if not flags.door_state(target, v2) or (current == "secret" and target ~= "closed")
            or (target == "secret" and initial ~= "secret") then return DENIED end

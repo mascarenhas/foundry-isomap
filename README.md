@@ -10,7 +10,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.3.3).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.3.4).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -64,6 +64,8 @@ illumination, doors, templates, and fog.
   chords (100 ms window + Numpad diagonals), and distance measurement honor all seven Foundry V14
   `GRID_DIAGONALS` rules (`EQUIDISTANT`, `EXACT`, `APPROXIMATE`, `RECTILINEAR`,
   `ALTERNATING_1/2`, and `ILLEGAL`).
+- **Shared pointers and previews (Foundry 14.371+):** Hold `X` to point, click to leave a
+  marker, or show your group a route before you move. No separate pointer module is required.
 - **Simplified right-click Token HUD and multi-band surface controls:** Right-clicking a token
   opens an inline HUD anchored clear of Foundry chrome with Token Configuration, Actor Sheet, a
   Status Effects palette, Movement Mode picker, combat button and GM-only visibility toggle. On stacked v2 maps, a
@@ -148,8 +150,8 @@ Every release includes the compiled WebAssembly renderer, the sample map bundle
 ### Pointer controls
 
 Click a token's sprite or anywhere on its occupied floor tiles. Hovering outlines the full
-footprint, even when the sprite moves during its idle animation. A visible door takes priority
-over a tile hit, and living tokens take priority over bloodsplats underneath them.
+footprint, even during idle animation. A living token takes priority over a bloodsplat.
+Hold `Alt` in Select to target a door instead of the token in front of it.
 
 | Input | Action |
 |---|---|
@@ -162,9 +164,12 @@ over a tile hit, and living tokens take priority over bloodsplats underneath the
 | Right-click a token | Open (or toggle closed) the simplified Token HUD (owners and Gamemaster) |
 | Left-drag a token | Preview its routed path and distance; release to move there and add to its movement tally |
 | `Ctrl` + left-drag a token | Preview a straight violet teleport line to any valid floor cell (including across stacked v2 surfaces on the active view plane); release to teleport there, adding `0` to the movement tally (leaving any existing tally unchanged) |
-| Right-click the floor | Move every selected token there and add to each token's movement tally; notifies once if any selected token cannot reach it |
-| Left-click a door | Open or close an unlocked door; Gamemaster unlocks a locked door or reveals a visible secret door (`secret → closed`); blocked for players while paused |
-| Right-click a door | Gamemaster locks or unlocks the door (players receive a notice) |
+| Right-click the floor in Select | Close the Token HUD without moving any tokens |
+| Right-click during a left drag of a token | Cancel the preview before releasing either button |
+| `Alt` + left-click a door | Open or close an unlocked door. A GM can unlock a locked door or reveal a secret door (`secret → closed`). Players cannot operate doors while paused |
+| `Alt` + right-click a door | Lock or unlock it (GM only) |
+| `Alt` + left-click a switch tile | Toggle its feature or reveal/re-conceal its secret door (GM only, v2 maps with switches) |
+| Hold `X` + left-click | Place or move your marker without selecting a token or operating a door |
 | Left-drag empty floor in Select | Select visible tokens whose center or footprint intersects the box (players: owned tokens only). An empty box clears the GM's selection but keeps a player's selection |
 | `Shift` + left-drag empty floor | Add tokens to the selection without deselecting any |
 | Right-drag or middle-drag anywhere | Pan the camera—even when starting on a token or door—without changing the selection or opening the HUD |
@@ -198,7 +203,8 @@ to Foundry's own bindings.
 | Rotate facing clockwise | `Ctrl+ArrowRight` | Advance one pose and save the facing, even with `lockRotation` |
 | Cut selected tokens for teleport | `Ctrl+X` | Capture selected movable tokens into the teleport buffer (dims them to 65% opacity without deleting; yields when browser text is selected) |
 | Teleport cut tokens to cursor | `Ctrl+V` | Rigidly teleport the cut formation to the pointer cell, adding `0` to movement tallies (yields when browser text is selected) |
-| Close Token HUD or cancel gesture | `Escape` | Close the Token HUD or cancel a selection box, drag, measurement, template tool (returning to Select), or cut buffer without opening Foundry's Main Menu |
+| Point | Hold `X` (`KeyX`) | Show a large hand; release to stop pointing. `Ctrl+X` still cuts tokens |
+| Cancel | `Escape` | Cancel the held gesture first, then an ongoing walk, then close the Token HUD. With no window to dismiss, clear a measurement, template tool, cut buffer or marker |
 | Show the whole map | `0` (`Digit0`), `Home` | Fits the entire map in the viewport |
 | Reset movement tally | `M` (`KeyM`) | Clears the movement tally on controlled tokens (or all tokens for GM when none are selected) |
 
@@ -213,11 +219,18 @@ to Foundry's own bindings.
   token's true v2 surface lift, hides automatically if the token becomes occluded behind an upper
   deck, and clamps inside the unobstructed stage area clear of `#sidebar` (flipping to the token's
   left near the sidebar), `#scene-controls`, and `#hotbar`.
+  If Blinded or Burrowing leaves you with no sight, your own visible tokens and their
+  condition icons remain on the blank map. Right-click your token and use **Status Effects**
+  to clear the condition. Linked tokens share Actor effects; unlinked tokens have their own.
 - **Toggle Combat:** When the Combat Tracker is available, click the crossed swords to add
   the token to the viewed encounter, or remove it if the swords are highlighted. The same
   action applies to the other tokens you control. If there is no encounter, a GM can create
   one with this button; players need an existing encounter and permission to change its
   combatants. Removing the last combatant does not delete the encounter.
+- **Combat Tracker:** Hover a row to highlight the token's footprint. Selecting a combatant
+  through its row or using **Pan To** centers the isometric view at the current zoom. **Ping**
+  briefly marks the token without moving anyone's camera or replacing an `X` marker. Each
+  viewer must be able to see the token on their current surface.
 - **Multi-band Surface selector (stacked v2 maps):** On v2 maps with active `passUnder` decks, a
   client-local **Surface** bar lets you switch between **Top** (all bands), **Base**, and named
   decks without mutating Foundry state or clearing selection. Hiding upper decks also hides their
@@ -248,8 +261,19 @@ to Foundry's own bindings.
   Walls, movement-blocking doors (closed/locked v1 doors, or v2 doors with `blockMove` active —
   `blockMove: false` remains passable), and void corners always block diagonal cuts; normal
   walking may step diagonally past a single interior occupied prop (`x`) when the opposite
-  orthogonal cell is walkable (`#` or `~`). Every move persists its final facing to
-  `TokenDocument.rotation` even when `lockRotation` is enabled.
+  orthogonal cell is walkable (`#` or `~`).
+- **Cancel a walk:** Press `Escape` while your controlled tokens are still walking to undo
+  their latest active steps. Earlier steps stay charged. The module restores the previous
+  cell, surface, facing and tally unless another change superseded them. Sight and carried
+  light stay at the preceding committed step until arrival. Cancellation cannot undo a
+  teleport, a finished walk or a game-system trigger. If Foundry rejects it, the map
+  follows the current Token document.
+- **Facing:** Tokens turn along the route. With both sight and light set to 360°, they
+  rest facing down-right (`se`, 270°). During a started combat, an active combatant
+  instead faces the center of its visible, undefeated opponents (neutral tokens consider
+  all other eligible combatants). With none in sight, it faces down-right. A narrower
+  sight or light cone keeps its travel direction. Manual turns override the arrival pose
+  and persist until the next move, even with `lockRotation`.
 - **Semi-ghost, Fly, Jump, Swim, and v2 terrain:**
   - **Semi-Ghost Movement** (`flags.foundry-isomap.semiGhost`, in Token Configuration and Prototype
     Token Configuration **Appearance**): routes a token using a single grid-aligned anchor cell so
@@ -284,7 +308,7 @@ to Foundry's own bindings.
   - **`Ctrl+Left-Drag`:** Teleports a single token directly to any valid floor cell (or transfers
     band at the same `(x, y)`) and adds **`0`** to its movement tally (leaving any existing tally
     unchanged).
-  - **HUD `blink` mode:** Normal drag, right-click move, or keyboard step teleports directly and
+  - **HUD `blink` mode:** A normal drag or keyboard step teleports directly and
     **adds measured distance** to the movement tally.
   - **`Ctrl+X` / `Ctrl+V`:** Teleports one or more cut tokens as a rigid formation centered at the
     pointer, preserving relative offsets and each token's existing facing, adding **`0`** to
@@ -378,6 +402,9 @@ to Foundry's own bindings.
   requests; a blank map, active gesture or change of sight can prevent a move.
 - **Top bar:** Click the gauge, Surface or Global Light controls directly. The gaps between
   them let you interact with the map underneath.
+- **On-map switches (GM):** In Select, hold `Alt` to show switches on visible, active
+  tiles. `Alt`-click to use one. The map and dialog share the same state. Map authors can
+  assign a feature or a secret door to a tile using [v2 `switches`](doc/map-format.md#in-world-gm-switches).
 - **GM Map Features & Secret Doors dialog:** Opens a native Foundry dialog listing every named v2
   feature switch (showing **Default** vs. **Override** state, plus **Reset all to defaults**) and
   every authored secret door (**Reveal** / **Re-conceal**). All door and feature writes go through
@@ -391,7 +418,30 @@ to Foundry's own bindings.
 - **Player selection & blank-map prompts:** On a Token Vision Scene, non-GM players automatically
   select an owned token on load and keep at least one owned token selected when clicking empty floor.
   When a player has no active sightlines (owns no token in the Scene, or their selected token cannot
-  see), the stage displays a centered prompt explaining why.
+  see), a prompt explains why the map is blank.
+
+### Sharing pointers, rulers and drag previews
+
+On Foundry 14.371 or later, others on the same Scene and Level can see your cursor and
+name in your user color. Hold `X` to point with a large hand. Click while holding it to
+leave a ring. Release `X` to keep the ring there; click normally or press `Escape` to
+clear it. Moving the pointer off the map clears your cursor and preview but keeps a
+placed ring. Changing Scene or Level, or disconnecting, clears everything. Foundry permissions for cursors,
+rulers and pings govern ordinary pointers, measurements and move previews, and intentional
+marks respectively.
+
+In Token Vision, ordinary cursors, tracker pings and drag previews require current
+visibility. Hands, rings and ruler measurements can also appear on explored ground.
+If any cell the path touches fails its visibility check, the whole path and its distance
+are omitted. A marker requires a visible or otherwise permitted **anchor**: its ring,
+hand or label can extend beyond that tile, so it still works beside a wall or over a
+narrow bridge. The blank map shows no shared overlays.
+
+**Privacy:** Hidden or secret token drags, including mixed selections, are suppressed
+before sending. Other activity uses Foundry’s transient `userActivity` channel, not
+document or chat writes. Foundry distributes these packets world-wide. Scene, Level,
+surface and sight filtering control what the map displays, **not** what a user inspecting
+network traffic can read. Do not point at a secret location you need to keep confidential.
 
 ## Troubleshooting
 
@@ -456,7 +506,7 @@ plans routes, and renders the Scene.
   On `canvasTearDown`, it flushes pending fog exploration, disposes the Wasm instance and HUD, and
   removes the stage. Foundry's `#board` stays alive and hidden underneath so `canvas.tokens`
   remains authoritative for selection.
-- **Live view:** [`bridge.d.ts`](src/isomap/bridge.d.ts) defines 25 bindings. The host sends a
+- **Live view:** [`bridge.d.ts`](src/isomap/bridge.d.ts) defines 28 bindings. The host sends a
   Scene snapshot and input events. Titan converts Scene units and reads flags in `state.titan`
   and `flags.titan`, combines movement keys in `keys.titan`, and asks Foundry to measure paths
   and apply changes. The host checks permissions against the live documents.
@@ -574,16 +624,15 @@ export TITAN_CHROME=/path/to/chrome
 make test                   # build, native package and application tests, then the Foundry suite
 make test-packages          # 21 native tests across the three packages
 make test-packages-browser  # the same 21 tests compiled to Wasm and run in Node.js
-make test-unit              # 17 native tests: authority, input, and sample tools
+make test-unit              # Native Titan application tests and Node host-policy tests
 make test-scifi             # build and run just the Sci-Fi Dungeon case
 ```
 
-The Foundry runner has **67 cases**: 46 in `tests/run.mjs`, nine in `tests/lib/v2-tests.mjs`,
-one in `tests/lib/scifi-tests.mjs`, six in `tests/lib/cache-tests.mjs`, two in
-`tests/lib/reload-tests.mjs`, and one each in `tests/lib/{frame,combat,pull}-tests.mjs`.
-The runner's `reset()` deletes every Combat in the scratch world. Cache case 45 runs
-seven native tests from `tests/cache_unit_test.titan`. After building, pass a name substring
-to run a subset, for example `node tests/run.mjs "55. Sci-Fi Dungeon"`.
+The Foundry runner has **75 cases**, including multi-client tests for movement rollback,
+conditions, shared pointers and paths, map switches, Combat Tracker actions and facing.
+`reset()` deletes scratch Combats, restores token and user permissions and clears
+temporary controls. Cache case 45 also runs seven native cache tests. After building,
+pass one or more name substrings, for example `node tests/run.mjs "61." "62."`.
 
 Use a free port for the scratch Foundry VTT **V14** server (default `30614`, override with
 `ISOMAP_FOUNDRY_PORT`). The runner reuses a server already listening there. Set:

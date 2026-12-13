@@ -1,6 +1,8 @@
 --- Exercise the same JSON envelopes as the GM adapter without a DOM or browser.
 local authority = import "isomap.authority"
 local flags = import "isomap.flags"
+local model = import "isomap.model"
+local strings = import "string"
 local json = import "json"
 local ju = import "isomap.jsonutil"
 local test = import "test"
@@ -89,6 +91,83 @@ function test_features_and_dialog(_: test.Context)
   const dialog = run(job)
   test.assert(dialog["canReset"] == true and json.encode(dialog["secrets"]) == '[{"enabled":false,"id":"vent","state":"secret"}]')
   test.assert(json.encode(dialog["features"]) == '[{"active":false,"id":"power","label":"Power","overridden":true}]')
+end
+
+local const SWITCH_MAP = '{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":2},' ..
+  '"projection":{"tileWidth":128,"tileHeight":64},"cells":["###.","####"],' ..
+  '"tiles":{"a":{"image":"a.png","anchor":[64,32]}},"features":{"bridge":{"active":false}},' ..
+  '"doors":[{"id":"vent","x":0,"y":0,"kind":"wall-e","a":[0,0],"b":[0,1],"state":"secret",' ..
+  '"tiles":{"closed":"a","open":"a"},"feature":"bridge"},' ..
+  '{"id":"gate","x":1,"y":1,"kind":"wall-w","a":[0,1],"b":[1,1],"state":"closed",' ..
+  '"tiles":{"closed":"a","open":"a"}}],"layers":[{"kind":"ground","passUnder":true,"elevation":1,' ..
+  '"surface":"deck","feature":"bridge","tiles":[{"x":2,"y":0,"tile":"a"}]}],"switches":'
+local const POWER = '{"id":"lever","x":2,"y":0,"feature":"bridge"}'
+local const VENT = '{"id":"hatch","x":2,"y":0,"surface":"deck","secretDoor":"vent"}'
+
+local function switch_error(items: string): string
+  model.parse(SWITCH_MAP .. '[' .. items .. ']}')
+  return ""
+catch
+  return strings.tostring(error)
+end
+
+function test_switch_validation(_: test.Context)
+  const bad = {
+    '{"id":"lever","x":2,"y":0}',
+    '{"id":"constructor","x":2,"y":0,"feature":"bridge"}',
+    '{"id":"lever","x":2,"y":0,"feature":"bridge","secretDoor":"vent"}',
+    '{"id":"lever","x":2,"y":0,"feature":"missing"}',
+    '{"id":"lever","x":2,"y":0,"secretDoor":"gate"}',
+    '{"id":"lever","x":2,"y":0,"secretDoor":"missing"}',
+    '{"id":"lever","x":0,"y":1,"surface":"deck","feature":"bridge"}',
+    '{"id":"lever","x":2,"y":0,"surface":"unknown","feature":"bridge"}',
+    '{"id":"lever","x":3,"y":0,"feature":"bridge"}',
+    '{"id":"lever","x":4,"y":0,"feature":"bridge"}',
+    '{"id":"lever","x":2.5,"y":1,"feature":"bridge"}',
+    POWER .. ',{"id":"lever","x":1,"y":1,"secretDoor":"vent"}',
+    POWER .. ',{"id":"other","x":2,"y":0,"secretDoor":"vent"}'
+  } as {string}
+  for i = 1, #bad do
+    const reason = switch_error(bad[i])
+    test.assert(strings.find(reason, "switches", 1, true) ~= nil, bad[i] .. ": " .. reason)
+  end
+  const legacy = model.parse('{"format":"foundry-isomap","version":1,"grid":{"cols":1,"rows":1},' ..
+      '"projection":{"tileWidth":128,"tileHeight":64},"tiles":{},"cells":["#"],"switches":false}')
+  test.assert(#legacy.switches == 0)
+end
+
+function test_switch_policy(_: test.Context)
+  const m = model.parse(SWITCH_MAP .. '[' .. POWER .. ',' .. VENT .. ']}')
+  const policy: Obj = json.decode(authority.policy(m))
+  const intent: Obj = { ["op"] = "switch", ["id"] = "lever", ["expected"] = false,
+                        ["target"] = "vent", ["state"] = "secret" }
+  const job = map_job(true, intent)
+  job["policy"] = policy["policy"]
+  const add = only_change(run(job))
+  test.assert(add["bucket"] == "features" and json.encode(add["keys"]) == '["L","bridge"]' and add["value"] == true)
+  const facts: Obj = job["facts"]
+  facts["gm"] = false
+  test.assert(run(job)["code"] == "denied", "no player writes, even when supplying target and expected state")
+  facts["gm"] = true
+  intent["id"] = "missing"
+  test.assert(run(job)["code"] == "denied")
+  intent["id"], intent["expected"] = "hatch", "secret"
+  test.assert(run(job)["code"] == "denied", "inactive secret-door gate")
+  const raw: Obj = json.decode('{"features":{"bridge":true}}')
+  job["flags"] = raw
+  const reveal = only_change(run(job))
+  test.assert(reveal["bucket"] == "doorStates" and json.encode(reveal["keys"]) == '["L","vent"]'
+              and reveal["value"] == "closed")
+  raw["doorStates"] = json.decode('{"vent":"open"}')
+  test.assert(run(job)["code"] == "stale")
+  intent["expected"] = "open"
+  test.assert(only_change(run(job))["delete"] == true, "re-conceal an open door")
+  intent["id"], intent["expected"] = "lever", "true"
+  test.assert(run(job)["ok"] == false)
+  intent["expected"] = false
+  test.assert(run(job)["code"] == "stale")
+  intent["expected"] = true
+  test.assert(only_change(run(job))["delete"] == true, "feature back to authored state")
 end
 
 local function templates(t: Obj, stored: Obj): Obj

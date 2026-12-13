@@ -246,6 +246,16 @@ record Feature
   active: boolean
 end
 
+--- A GM-only control drawn over an existing v2 support. Exactly one target is present.
+record Switch
+  const id: string
+  const x: integer
+  const y: integer
+  const band: integer
+  const feature: Feature?
+  const secret_door: Door?
+end
+
 --- An explicit bidirectional v2 vertical/stair link between same-XY or cardinal-neighbor supports.
 record Link
   const fx: integer
@@ -322,6 +332,7 @@ record Map
   const lights: const {Light}
   const doors: const {Door}
   const features: const {Feature}
+  const switches: const {Switch}
   const links: const {Link}
   --- Distinct signed active lifts across all active supports, highest first (updated in place).
   const lift_levels: {float}
@@ -1204,6 +1215,102 @@ local function parse_cell_overrides(p: Parser, doc: {string: value}): {CellOverr
   return out
 end
 
+-- Last applicable override wins. Search backwards, requiring later gates to be
+-- inactive. No enumeration of the map's global feature combinations is needed.
+local function can_host_switch(cell: integer, ovs: {CellOverride}?, fl: Flat?): boolean
+  const required: {integer: boolean} = {}
+  if fl ~= nil then
+    if fl.layer_gate ~= 0 then required[fl.layer_gate] = not fl.layer_invert end
+    if fl.gate ~= 0 then
+      if required[fl.gate] == fl.gate_invert then return false end
+      required[fl.gate] = not fl.gate_invert
+    end
+  end
+  if ovs ~= nil then
+    for i = #ovs, 1, -1 do
+      const co = ovs[i]
+      if co.terrain ~= CELL_VOID and co.terrain ~= CELL_PIT
+         and (co.gate == 0 or required[co.gate] ~= co.gate_invert) then return true end
+      if co.gate == 0 or required[co.gate] == (not co.gate_invert) then return false end
+      required[co.gate] = co.gate_invert
+    end
+  end
+  return cell ~= CELL_VOID and cell ~= CELL_PIT
+end
+
+local function parse_switches(p: Parser, doc: {string: value}, features: {Feature}, doors: {Door},
+                              cells: {integer}, flats: {Flat}, overrides: {CellOverride}): {Switch}
+  const out: {Switch} = {}
+  if p.version < 2 or doc["switches"] == nil then return out end
+  const items = list(doc["switches"], "switches")
+  if #items > 256 then fail("switches: at most 256 switches are supported") end
+  if #items == 0 then return out end
+  const names: {string: boolean} = {}
+  const slots: {integer: integer} = {}
+  const secrets: {string: Door} = {}
+  for i = 1, #doors do
+    const d = doors[i]
+    if d.initial == SECRET then secrets[d.id] = d end
+  end
+  const n = p.cols * p.rows
+  for i = 1, #items do
+    const what = "switches[" .. i .. "]"
+    const entry = object(items[i], what)
+    const id = text(entry["id"], what .. ".id")
+    if not geom.is_safe_id(id) or names[id] then fail(what .. ": invalid or duplicate switch id '" .. id .. "'") end
+    const x, y = p:cell(entry, what)
+    const band = p:opt_band(entry["surface"], 1, what .. ".surface")
+    const slot = (band - 1) * n + y * p.cols + x + 1
+    if slots[slot] ~= nil then fail(what .. ": another switch occupies this cell and surface") end
+    names[id], slots[slot] = true, i
+    if (entry["feature"] == nil) == (entry["secretDoor"] == nil) then
+      fail(what .. ": specify exactly one of feature and secretDoor")
+    end
+    local feature: Feature? = nil
+    local door: Door? = nil
+    if entry["feature"] ~= nil then
+      const key = text(entry["feature"], what .. ".feature")
+      const fi? = p.feature_index[key]
+      if fi == nil then fail(what .. ".feature references unknown feature '" .. key .. "'")
+      else feature = features[fi] end
+    else
+      const key = text(entry["secretDoor"], what .. ".secretDoor")
+      door = secrets[key]
+      if door == nil then fail(what .. ".secretDoor must name an authored secret door") end
+    end
+    out[i] = Switch { id = id, x = x, y = y, band = band, feature = feature, secret_door = door }
+  end
+  const changes: {integer: {CellOverride}} = {}
+  for i = 1, #overrides do
+    const co = overrides[i]
+    const idx? = slots[(co.band - 1) * n + co.y * p.cols + co.x + 1]
+    if idx ~= nil then
+      local bucket? = changes[idx]
+      if bucket == nil then
+        bucket = {}
+        changes[idx] = bucket
+      end
+      bucket[#bucket + 1] = co
+    end
+  end
+  const possible: {integer: boolean} = {}
+  for i = 1, #flats do
+    const fl = flats[i]
+    if fl.floor and fl.band > 1 then
+      const idx? = slots[(fl.band - 1) * n + fl.y * p.cols + fl.x + 1]
+      if idx ~= nil and not possible[idx] and can_host_switch(fl.terrain, changes[idx], fl) then
+        possible[idx] = true
+      end
+    end
+  end
+  for i = 1, #out do
+    const sw = out[i]
+    if sw.band == 1 then possible[i] = can_host_switch(cells[sw.y * p.cols + sw.x + 1], changes[i], nil) end
+    if not possible[i] then fail("switches[" .. i .. "]: no possible support on this surface") end
+  end
+  return out
+end
+
 -- Surface conflict validation (v2) ------------------------------------------------------------
 
 local function add_local_feat(feat_slot: {integer: integer}, count: integer, g: integer): integer
@@ -1874,6 +1981,7 @@ function parse(source: string): Map
   const lights = parse_lights(p, doc)
   const links = parse_links(p, doc)
   const cell_overrides = parse_cell_overrides(p, doc)
+  const switches = parse_switches(p, doc, features, doors, base_cells, flats, cell_overrides)
   if v2 then
     validate_v2_surfaces(cols, rows, band_names, base_cells, flats, cell_overrides)
     sort_flats_v2(flats)
@@ -1969,6 +2077,7 @@ function parse(source: string): Map
     max_step = max_step, band_count = bc, band_names = band_names as const {string},
     tiles = tiles as const {Tile}, flats = flats as const {Flat}, pieces = pieces as const {Piece},
     lights = lights as const {Light}, doors = doors as const {Door}, features = features as const {Feature},
+    switches = switches as const {Switch},
     links = links as const {Link}, lift_levels = {}, flat_band_first = flat_first as const {integer},
     flat_band_last = flat_last as const {integer}, piece_band_first = piece_first as const {integer},
     piece_band_last = piece_last as const {integer}, revision = 0, support_revision = 1, sight_revision = 1,

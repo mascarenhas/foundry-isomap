@@ -31,6 +31,69 @@ function fastSolidPng(width, height, color, cornerAlphaDelta = 0) {
   ]);
 }
 
+/** A uniformly lit floor, a pillar detour, a raised ledge and a sealed dark-to-the-viewer room. */
+export function presenceFixture() {
+  const cols = 18, rows = 14;
+  const floor = Array.from({ length: cols * rows }, (_, i) => ({ x: i % cols, y: Math.floor(i / cols), tile: "floor" }));
+  return v2Bundle({
+    name: "Presence controls", cols, rows,
+    cells: makeCells(cols, rows, (x, y) => {
+      if (x >= 6 && x <= 9 && (y === 4 || y === 2)) return "_";
+      return x === 6 && y === 6 ? "x" : "#";
+    }),
+    tiles: {
+      floor: { png: diamond([92, 92, 92, 255]), anchor: [64, 32] },
+      deck: { png: diamond([146, 139, 130, 255]), anchor: [64, 32] },
+    },
+    layers: [
+      { name: "floor", kind: "ground", tiles: floor },
+      { name: "deck", kind: "ground", passUnder: true, surface: "deck", elevation: 1,
+        tiles: [6, 7, 8, 9].map(x => ({ x, y: 4, tile: "deck" })) },
+    ],
+    walls: [
+      { a: [11.5, -0.5], b: [11.5, rows - 0.5], move: true, sight: true },
+      // Only (8,11) is dark among the four cells touching (7.5,10.5).
+      { a: [7.8, 10.8], b: [8.2, 10.8], move: false, sight: true },
+      { a: [8.2, 10.8], b: [8.2, 11.2], move: false, sight: true },
+      { a: [8.2, 11.2], b: [7.8, 11.2], move: false, sight: true },
+      { a: [7.8, 11.2], b: [7.8, 10.8], move: false, sight: true },
+    ],
+  });
+}
+
+/** A switch, token and door can share (4, 4). The panel is mounted on an optional deck. */
+export function switchFixture() {
+  const cols = 12, rows = 10;
+  const stone = diamond([102, 101, 99, 255]);
+  const deck = diamond([160, 116, 60, 255]);
+  const tokens = Array.from({ length: cols * rows }, (_, i) => ({ tile: "stone", x: i % cols, y: Math.floor(i / cols) }));
+  const door = (id, x, state) => ({
+    id, x, y: 4, kind: "wall-e", state, tiles: { closed: "closed", open: "open" },
+    a: [x - 0.5, 3.65], b: [x - 0.5, 4.35],
+  });
+  return v2Bundle({
+    name: "Switch controls", cols, rows,
+    tiles: {
+      stone: { png: stone, anchor: [64, 32] },
+      deck: { png: deck, anchor: [64, 32] },
+      closed: { png: panelPng(68, 70, [180, 100, 32, 255]), anchor: [34, 60] },
+      open: { png: panelPng(14, 70, [80, 60, 30, 255]), anchor: [7, 60] },
+    },
+    layers: [
+      { name: "floor", kind: "ground", tiles: tokens },
+      { name: "gallery", kind: "ground", passUnder: true, surface: "deck", elevation: 1,
+        feature: "lift", tiles: [{ x: 8, y: 6, tile: "deck" }] },
+    ],
+    features: { lift: { active: false, gmOnly: false }, bank: { active: false } },
+    doors: [door("gate", 4, "closed"), door("vent", 8, "secret")],
+    extra: { switches: [
+      { id: "lever", x: 4, y: 4, feature: "lift" },
+      { id: "floorLever", x: 3, y: 6, feature: "bank" },
+      { id: "panel", x: 8, y: 6, surface: "deck", secretDoor: "vent" },
+    ] },
+  });
+}
+
 /** Builds an ASCII cell grid (`rows` strings of length `cols`) using a fill function `(x, y) => char`. */
 function makeCells(cols, rows, cellAt) {
   const out = [];
@@ -1018,6 +1081,7 @@ export function legacyV1RegressionFixture() {
     extra: {
       maxStep: 0.5,
       features: { ignored: { active: false } },
+      switches: [{ id: "ignored", x: 7, y: 5, feature: "nonexistent" }],
     },
   });
 }

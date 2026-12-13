@@ -1,0 +1,168 @@
+--- Contributor of `main`: correlate a reversible visual leg with Foundry's committed move.
+
+local function eye_origin(a: Actor): (float, float, integer)
+  const leg? = a.leg
+  if leg ~= nil and a.moving then return leg.x, leg.y, leg.band end
+  return a.tx, a.ty, a.tband
+end
+
+local function View:vision_source(t: state.Token): (float, float, integer, float)
+  const a? = self.actors[t.id]
+  if a ~= nil then
+    const leg? = a.leg
+    if leg ~= nil and a.moving then return leg.x, leg.y, leg.band, leg.rotation end
+    return a.tx, a.ty, a.tband, t.rotation
+  end
+  const x, y = self:token_ground(t)
+  return x, y, 1, t.rotation
+end
+
+local function View:rebuild_sources()
+  self.eye_sources = self:viewers_of()
+  self.token_lights = self:token_lights_of()
+  self.surface_dirty = true
+end
+
+local function View:walk_frozen(a: Actor): boolean
+  if a.leg == nil then return false end
+  const t? = self:token(a.id)
+  return t ~= nil and t.cancel_pending
+end
+
+-- Retain the unspent prefix, including current segment progress. A held key can commit
+-- the next step before the previous one has finished even at the normal walk speed.
+local function View:start_leg(a: Actor, t: state.Token, gx: float, gy: float, band: integer, lift: float)
+  local sx, sy, sb, sr = a.tx, a.ty, a.tband, a.last_rotation
+  const from? = t.move_from
+  if from ~= nil then
+    sr = from.rotation
+    const s = self.snap
+    const x = (from.x - s.origin_x) / s.grid_size + t.width * 0.5 - 0.5
+    const y = (from.y - s.origin_y) / s.grid_size + t.height * 0.5 - 0.5
+    -- Multiple native updates may have coalesced before this frame. Reconstruct the
+    -- preceding committed target instead of smoothing a turn straight through it.
+    if x ~= sx or y ~= sy then
+      const ax, ay, _, _ = model.anchor_of(t.width, t.height, x, y)
+      const surface? = self.map:resolve_surface(ax, ay, self.map:band_of(from.surface), t.movement_action == "swim")
+      if surface ~= nil then
+        sx, sy, sb = x, y, surface.band
+        self:walk(a, t, x, y, sb, surface.lift)
+      end
+    end
+  end
+  local boundary = 0
+  if a.moving then
+    const mode = self:move_mode(t, false)
+    const path? = self.map:route_surface(sx, sy, sb, gx, gy, band, t.width, t.height, mode,
+                                        t.movement_action == "swim")
+    if path ~= nil and #path.xy >= 2 then
+      const xy, bands, lifts = a.route, a.route_bands, a.route_lifts
+      const spent = a.route_at - 1
+      boundary = #xy - spent
+      if spent > 0 then
+        for k = 1, boundary do xy[k] = xy[k + spent] end
+        for k = 1, boundary // 2 do
+          bands[k], lifts[k] = bands[k + spent // 2], lifts[k + spent // 2]
+        end
+        for k = #xy, boundary + 1, -1 do xy[k] = nil end
+        for k = #bands, boundary // 2 + 1, -1 do bands[k], lifts[k] = nil, nil end
+        a.route_at = 1
+      end
+      for k = 1, #path.xy do xy[boundary + k] = path.xy[k] end
+      for k = 1, #path.bands do
+        bands[boundary // 2 + k], lifts[boundary // 2 + k] = path.bands[k], path.lifts[k]
+      end
+      a.tx, a.ty, a.tband, a.tlift = gx, gy, band, lift
+      a.walk_turned, a.move_anim = false, t.movement_action
+    end
+  end
+  if boundary == 0 then self:walk(a, t, gx, gy, band, lift) end
+  local combat = ""
+  if t.move_kind == "walk" and pose.participant(t) then combat = self.snap.combat_id end
+  a.leg = WalkLeg { id = t.move_id, x = sx, y = sy, band = sb, rotation = sr, boundary = boundary,
+                    combat_id = combat }
+end
+
+local function View:undo_walk(a: Actor, t: state.Token, gx: float, gy: float, band: integer, lift: float)
+  const leg? = a.leg
+  a.tx, a.ty, a.tband, a.tlift = gx, gy, band, lift
+  a.tp_phase, a.tp_time = 0, 0.0
+  a.walk_turned, a.last_rotation = false, t.pose
+  if leg ~= nil and leg.id == t.cancel_of and a.moving and leg.boundary >= a.route_at
+     and leg.x == gx and leg.y == gy and leg.band == band then
+    for i = #a.route, leg.boundary + 1, -1 do a.route[i] = nil end
+    for i = #a.route_bands, leg.boundary // 2 + 1, -1 do a.route_bands[i], a.route_lifts[i] = nil, nil end
+    -- Finish the already charged prefix; its destination is no longer undoable.
+    a.leg = WalkLeg { id = "", x = gx, y = gy, band = band, rotation = t.rotation, boundary = 0, combat_id = "" }
+  else
+    a.leg, a.moving, a.walked = nil, false, 0.0
+    a.x, a.y, a.band, a.lift = gx, gy, band, lift
+    a.route, a.route_bands, a.route_lifts, a.route_at = {}, {}, {}, 1
+    const dx, dy = direction_of(t.pose)
+    a.facing = pawn.facing_of(dx, dy)
+  end
+  self.plan_key = ""
+  self:invalidate_pills()
+  self.needs_redraw = true
+end
+
+-- A camera or GM's omniscience must not turn a visible combatant towards a hidden enemy.
+local function View:rest_angle(t: state.Token, a: Actor): float
+  const snap = self.snap
+  if snap.token_vision and not t.sees then return pose.FRONT end
+  const map = self.map
+  local fan: lighting.Fan? = nil
+  local dx, dy = 0.0, 0.0
+  for i = 1, #snap.tokens do
+    const other = snap.tokens[i]
+    if pose.opponent(t, other) and self:tracker_figure(other.id) ~= nil then
+      const target? = self.actors[other.id]
+      if target ~= nil and target.tp_phase == 0
+         and not (a.tband > target.tband and self:under_active_deck(other.width, other.height,
+                                                                    target.tx, target.ty, target.tband))
+         and self:shows_at(other, target.tx, target.ty, target.tband) then
+        if fan == nil then fan = self.light:arrival_fan(map, a.tx, a.ty) end
+        const global = not snap.token_vision or snap.global_light
+        if self.light:arrival_sees(map, fan, target.tx, target.ty, t.sight_radius, global)
+           and (not target.moving or self.light:arrival_sees(map, fan, target.x, target.y, t.sight_radius, global)) then
+          dx, dy = dx + (target.tx - a.tx), dy + (target.ty - a.ty)
+        end
+      end
+    end
+  end
+  return pose.toward(dx, dy)
+end
+
+-- Issue the one-shot completion before removing it from the host's private live set.
+local function View:sync_walks()
+  if not self.walk_dirty or self.scene == nil then return end
+  self.walk_dirty = false
+  local live: {value}? = nil
+  for i = 1, #self.snap.tokens do
+    const t = self.snap.tokens[i]
+    const a = self.actors[t.id]
+    const leg? = a.leg
+    if leg ~= nil then
+      const initiated = t.move_self and leg.id ~= "" and leg.id == t.move_id
+      if not a.moving then
+        local rest = -1.0
+        if initiated and not a.walk_turned and leg.combat_id ~= "" and self.snap.combat_id == leg.combat_id
+           and pose.participant(t) and pose.omnidirectional(t) then
+          rest = self:rest_angle(t, a)
+        end
+        if initiated then bridge.finish_walk(t.id, leg.id, rest, leg.combat_id) end
+        a.leg = nil
+      elseif initiated then
+        if live == nil then live = {} end
+        live[#live + 1] = { ["id"] = t.id, ["moveId"] = leg.id } as {string: value}
+      end
+    end
+  end
+  if live == nil and self.last_walks == "" then return end
+  local payload = "[]"
+  if live ~= nil then payload = json.encode(live) end
+  if self.last_walks ~= payload then
+    bridge.publish("walkLive", payload)
+    self.last_walks = payload
+  end
+end

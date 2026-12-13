@@ -1,6 +1,7 @@
 // Foundry owns caller identity, document access, source lifetimes and serialized writes. Titan
 // owns the bundle schema, effective states, transitions, template rules and flag encoding.
 import { MODULE_ID, bundlePath } from "./scene.mjs";
+import { updatesFor } from "./map-actions-patch.mjs";
 import { createWasmInstance, navigationPending, suspendForNavigation } from "./wasm-runtime.mjs";
 
 export const SURFACE_FLAG = "surface";
@@ -379,29 +380,8 @@ export function registerPolicyInvalidationHooks() {
   window.addEventListener("pagehide", leave);
 }
 
-// Mutation host. Reject mismatched buckets and depths before translating data into V14
-// operations. Always use literal keys (including legacy v1 IDs), never a caller's update path.
-function updatesFor(changes, channel, intent, version, levelId) {
-  const flags = {};
-  for (const { bucket, keys, value, delete: remove } of changes) {
-    const depth = keys.length;
-    if (channel === "template") {
-      if (bucket !== "templates" || depth !== 1) throw DENIED;
-    } else if (version === 1) {
-      if (intent.op !== "door" || (bucket !== "doors" && bucket !== "doorsEncoded") || depth !== 1) throw DENIED;
-    } else {
-      const resetAll = intent.op === "resetFeature" && !intent.id;
-      if (bucket !== (intent.op === "door" ? "doorStates" : "features")
-          || depth !== (resetAll ? 1 : 2) || keys[0] !== (levelId || "_")) throw DENIED;
-    }
-    const root = flags[bucket] ??= {};
-    const parent = depth === 2 ? (root[keys[0]] ??= {}) : root;
-    Object.defineProperty(parent, keys.at(-1), {
-      value: remove ? new foundry.data.operators.ForcedDeletion() : value,
-      enumerable: true, writable: true, configurable: true,
-    });
-  }
-  return { flags: { [MODULE_ID]: flags } };
+function forcedDeletion() {
+  return new foundry.data.operators.ForcedDeletion();
 }
 
 function enqueueMutation(key, fn) {
@@ -445,6 +425,7 @@ async function handle(channel, request, user) {
   let intent;
   if (channel === "map") {
     if (op === "door") intent = { op, id, state: request.state, expected: request.expected };
+    else if (op === "switch" && user.isGM) intent = { op, id, expected: request.expected };
     else if (user.isGM && (op === "feature" || op === "resetFeature")) intent = { op, id, active: request.active };
     else return DENIED;
   } else if (op === "add") {
@@ -474,10 +455,10 @@ async function handle(channel, request, user) {
       if (!reply.ok) return { ok: false, code: reply.code };
       // No await between rechecking every authenticated fact plus touched flags and submission.
       if (inputs() !== before) return DENIED;
-      if (reply.changes.length) {
-        const updates = updatesFor(reply.changes, channel, intent, policy?.version, auth.levelId);
+      if (reply.changes.length || op === "switch") {
+        const flags = updatesFor(reply.changes, channel, intent, policy, auth.levelId, forcedDeletion);
         if (Date.now() >= stop) return TIMEOUT;
-        await scene.update(updates);
+        await scene.update({ flags: { [MODULE_ID]: flags } });
       }
       const result = { ok: true };
       for (const key of ["state", "id", "removed"]) if (Object.hasOwn(reply, key)) result[key] = reply[key];
@@ -532,6 +513,11 @@ async function dispatch(scene, levelId, channel, intent, explicitSrc) {
 
 export function requestDoor(scene, levelId, id, state, expected = "") {
   return dispatch(scene, levelId, "map", { op: "door", id, state, expected });
+}
+
+export function requestSwitch(scene, levelId, id, expected) {
+  if (!game.user.isGM) return Promise.resolve(DENIED);
+  return dispatch(scene, levelId, "map", { op: "switch", id, expected });
 }
 
 export function requestFeature(scene, levelId, id, active) {

@@ -29,18 +29,17 @@ local function View:viewers_of(): {lighting.Viewer}
     if t.owner then owned_count = owned_count + 1 end
     if t.controlled then controlled_count = controlled_count + 1 end
     if snap.token_vision and t.controlled and t.located and t.sees then
-      const gx, gy = self:token_ground(t)
+      const gx, gy, band, rotation = self:vision_source(t)
       local range = t.sight_radius
       if range < 0.0 then range = (self.map.cols + self.map.rows) * 1.0 end
-      const dx, dy = direction_of(t.rotation)
+      const dx, dy = direction_of(rotation)
       local cone = -2.0
       if t.sight_angle < 360.0 then cone = math.cos(t.sight_angle * math.pi / 360.0) end
       const lr, lg, lb = vision_light(t.vision_mode)
       const idx = #viewers + 1
       viewers[idx] = lighting.Viewer { x = gx, y = gy, range = range, attenuation = t.attenuation,
                                        dir_x = dx, dir_y = dy, cone = cone, r = lr, g = lg, b = lb }
-      const va? = self.actors[t.id]
-      vbands[idx] = (va ~= nil) and va.tband or 1
+      vbands[idx] = band
     end
   end
   self.owned_count, self.controlled_count = owned_count, controlled_count
@@ -62,8 +61,8 @@ local function View:token_lights_of(): {lighting.TokenLight}
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
     if t.located and not t.hidden and t.light_radius > 0.0 then
-      const gx, gy = self:token_ground(t)
-      const dx, dy = direction_of(t.rotation)
+      const gx, gy, _, rotation = self:vision_source(t)
+      const dx, dy = direction_of(rotation)
       local cone = -2.0
       if t.light_angle < 360.0 then cone = math.cos(t.light_angle * math.pi / 360.0) end
       const lum = clamp(t.light_luminosity, 0.0, 1.0)
@@ -381,11 +380,8 @@ end
 local function View:shows_at(t: state.Token, gx: float, gy: float, band: integer): boolean
   const snap = self.snap
   if t.hidden and not snap.is_gm then return false end
+  if self.mode == renderer.MODE_BLANK then return t.owner end
   if t.controlled then return true end
-  if self.mode == renderer.MODE_BLANK then
-    -- A player with nothing selected still sees their own tokens, to select one.
-    return t.owner
-  end
   if self.mode == renderer.MODE_SIGHT then
     const m = self.map
     if self:under_active_deck(t.width, t.height, gx, gy, band) then
@@ -485,6 +481,12 @@ end
 -- Only the ground-band pass paints hover outlines. A token uses its live visual footprint,
 -- which can be displaced from the cell under the cursor during a walk or a flight.
 local function View:hover_footprint(sc: renderer.Renderer): (integer, float, float, float, float, float)
+  if self.tracker_hover ~= "" and self.gesture == IDLE then
+    const fg? = self:tracker_figure(self.tracker_hover)
+    const t? = self:token(self.tracker_hover)
+    if fg ~= nil and t ~= nil then return fg.band, fg.x, fg.y, t.width, t.height, fg.lift end
+    self.tracker_hover = ""
+  end
   if self.mode ~= renderer.MODE_BLANK and #self.path < 4 and (self.gesture == IDLE or self.gesture == PRESSED)
      and self.hover_tally == "" and self.hover_template == "" and self.hover_door == "" then
     if self.hover_token ~= "" then
@@ -1572,7 +1574,15 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
   const tpl_pills = self.template_pills
   for i = #tpl_pills, 1, -1 do tpl_pills[i] = nil end
   if self.mode == renderer.MODE_BLANK then
-    label(ui, d, w * 0.5, h * 0.5, self:blank_text(), WHITE, 15.0)
+    for i = 1, #self.figures do
+      const t? = self:token(self.figure_ids[i])
+      const fg = self.figures[i]
+      if t ~= nil and t.owner and not t.hidden and fg.alpha > 0.0 and #t.effects > 0
+         and (not t.dead or t.controlled or self.hover_token == t.id) then
+        self:draw_effect_icons(ui, d, t, fg)
+      end
+    end
+    label(ui, d, w * 0.5, h * 0.15, self:blank_text(), WHITE, 15.0)
     return
   end
 
@@ -1614,6 +1624,9 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
       end
     end
   end
+
+  if self.snap.is_gm and self.alt_down and map.version >= 2 then self:draw_switches(d) end
+  self:draw_presence(ui, d)
 
   -- 2. Token condition icons (top-left) and movement-tally pills (top-center), gated behind upper decks.
   if sc ~= nil then

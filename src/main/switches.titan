@@ -1,0 +1,63 @@
+--- GM switches are controls over authored ground, not ordinary world sprites.
+local function View:switch_surface(sw: model.Switch): model.Surface?
+  if not self.snap.is_gm or self.mode == renderer.MODE_BLANK or not self.alt_down
+     or self.snap.tool ~= "select" then return nil end
+  const plane = self:effective_plane()
+  if plane > 0 and sw.band > plane then return nil end
+  const door? = sw.secret_door
+  if door ~= nil and not door.active then return nil end
+  const s? = self.map:surface_at(sw.x, sw.y, sw.band)
+  if s == nil or s.terrain == model.CELL_VOID or s.terrain == model.CELL_PIT then return nil end
+  if self.mode == renderer.MODE_SIGHT
+     and not self.light:sees(self.map, sw.x * 1.0, sw.y * 1.0, self.snap.global_light) then return nil end
+  if self:cell_deck_occluded(self.scene, sw.x, sw.y, sw.band, s.lift, plane) then return nil end
+  return s
+end
+
+local function View:switch_at(mx: float, my: float): string
+  const switches = self.map.switches
+  if not self.snap.is_gm or not self.alt_down or #switches == 0 then return "" end
+  const gx, gy, band, _, hit = self:pick_at(mx, my)
+  if not hit then return "" end
+  const x, y = model.cell_of(gx, gy)
+  for i = 1, #switches do
+    const sw = switches[i]
+    if sw.x == x and sw.y == y and sw.band == band and self:switch_surface(sw) ~= nil then return sw.id end
+  end
+  return ""
+end
+
+local function View:use_switch(id: string)
+  if not self.snap.is_gm or id == "" then return end
+  const switches = self.map.switches
+  for i = 1, #switches do
+    const sw = switches[i]
+    if sw.id == id and self:switch_surface(sw) ~= nil then
+      const f?, d? = sw.feature, sw.secret_door
+      if f ~= nil then bridge.use_switch(id, json.encode(f.active))
+      elseif d ~= nil then bridge.use_switch(id, json.encode(d.state)) end
+      return
+    end
+  end
+end
+
+local function View:draw_switches(d: draw.DrawList)
+  if not self.snap.is_gm or not self.alt_down or #self.map.switches == 0 then return end
+  const r = clamp(self.map.half_h * self.zoom * 0.35, 7.0, 13.0)
+  const switches = self.map.switches
+  for i = 1, #switches do
+    const sw = switches[i]
+    const s? = self:switch_surface(sw)
+    if s ~= nil then
+      const x, y = self:point_at_lift(sw.x * 1.0, sw.y * 1.0, s.lift)
+      const f?, door? = sw.feature, sw.secret_door
+      const active = (f ~= nil and f.active) or (door ~= nil and door.state ~= model.SECRET)
+      const hover = self.hover_switch == sw.id
+      const color = hover and WHITE or (active and GOOD or DOOR_COLOR)
+      d:rect_border(x - r, y - r, r * 2.0, r * 2.0, INK, color, hover and 2.0 or 1.0, 4.0)
+      const dx = (active and 0.45 or -0.45) * r
+      d:line(x - dx, y + r * 0.45, x + dx, y - r * 0.45, 2.0, color)
+      d:rect(x + dx - 2.5, y - r * 0.45 - 2.5, 5.0, 5.0, color, 2.5)
+    end
+  end
+end

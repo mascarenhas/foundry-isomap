@@ -1,0 +1,27 @@
+--- Automatic rest facing for isometric XY walks. The caller supplies only visible opponents.
+local math = import "math"
+local state = import "isomap.state"
+
+const FRONT: float = 270.0
+
+function omnidirectional(t: state.Token): boolean
+  return t.sight_angle >= 360.0 and t.light_angle >= 360.0
+end
+
+function participant(t: state.Token): boolean
+  return t.in_started_combat and t.located and not t.hidden and not t.combat_hidden
+     and not t.combat_defeated and not t.dead and t.disposition >= -1 and t.disposition <= 1
+end
+
+function opponent(t: state.Token, other: state.Token): boolean
+  return t.id ~= other.id and participant(other) and (t.disposition == 0 or other.disposition == -t.disposition)
+end
+
+--- Rotation of the sum of vectors from the mover to the eligible targets. Dividing by
+-- the count would change only its magnitude; empty and balanced sets both face front.
+function toward(dx: float, dy: float): float
+  if dx * dx + dy * dy < 1.0e-12 then return FRONT end
+  const angle = math.atan(-dx, dy) * 180.0 / math.pi
+  if angle < 0.0 then return angle + 360.0 end
+  return angle
+end
