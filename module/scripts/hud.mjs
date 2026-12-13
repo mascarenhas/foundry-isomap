@@ -1,6 +1,6 @@
 // Lightweight DOM overlays mounted inside #isomap-stage:
 // 1. Simplified Token HUD (right-click on a token): Token Config, Actor Sheet, Status Effects
-//    palette, Foundry V14 native Movement Mode picker (including Default / inferred), and GM visibility toggle.
+//    palette, Movement Mode (including Default / inferred), combat and GM visibility toggles.
 // 2. Floating Spell Template options pill (Cone angle / Line width) when placing cones or lines.
 // 3. Top floating bar: local performance metrics, Surface selector and GM Global Light toggle.
 import { MODULE_ID } from "./scene.mjs";
@@ -172,6 +172,20 @@ function isolatePointerEvents(el, signal) {
 }
 
 export class IsomapHud {
+  #combatPending = false;
+
+  #addPill(className, role) {
+    const pill = document.createElement("div");
+    pill.className = className;
+    pill.hidden = true;
+    pill.setAttribute("role", role);
+    // Also works when an older cached stylesheet only enables specific pill classes.
+    pill.style.pointerEvents = "auto";
+    isolatePointerEvents(pill, this.listeners.signal);
+    this.topBarEl.append(pill);
+    return pill;
+  }
+
   /**
    * @param {import("./stage.mjs").Stage} stage
    * @param {((cfg: {coneAngle: number, lineWidth: number}) => void) | {
@@ -223,12 +237,8 @@ export class IsomapHud {
     this.topBarEl.hidden = true;
     stage.element.append(this.topBarEl);
 
-    this.perfEl = document.createElement("div");
-    this.perfEl.className = "isomap-perf-bar";
-    this.perfEl.hidden = true;
-    this.perfEl.setAttribute("role", "region");
+    this.perfEl = this.#addPill("isomap-perf-bar", "region");
     this.perfEl.setAttribute("aria-label", loc("ISOMAP.Settings.PerfMetrics.Name"));
-    isolatePointerEvents(this.perfEl, signal);
     this.perfToggleBtn = document.createElement("button");
     this.perfToggleBtn.type = "button";
     this.perfToggleBtn.className = "isomap-perf-toggle";
@@ -246,20 +256,9 @@ export class IsomapHud {
     this.perfCopyBtn.append(makeActionIcon({ icon: "fa-solid fa-copy" }));
     this.perfCopyBtn.addEventListener("click", () => this.copyPerf(), { signal });
     this.perfEl.append(this.perfToggleBtn, this.perfReadout, this.perfCopyBtn);
-    this.topBarEl.append(this.perfEl);
 
-    this.surfaceEl = document.createElement("div");
-    this.surfaceEl.className = "isomap-surface-bar";
-    this.surfaceEl.hidden = true;
-    this.surfaceEl.setAttribute("role", "toolbar");
-    isolatePointerEvents(this.surfaceEl, signal);
-    this.topBarEl.append(this.surfaceEl);
-
-    this.gmLightEl = document.createElement("div");
-    this.gmLightEl.className = "isomap-gm-light-bar";
-    this.gmLightEl.hidden = true;
-    this.gmLightEl.setAttribute("role", "toolbar");
-    isolatePointerEvents(this.gmLightEl, signal);
+    this.surfaceEl = this.#addPill("isomap-surface-bar", "toolbar");
+    this.gmLightEl = this.#addPill("isomap-gm-light-bar", "toolbar");
     this.gmLightBtn = document.createElement("button");
     this.gmLightBtn.type = "button";
     this.gmLightBtn.className = "isomap-gm-light-btn";
@@ -277,7 +276,6 @@ export class IsomapHud {
       game.settings.set(MODULE_ID, "gmGlobalLight", next);
     });
     this.gmLightEl.append(this.gmLightBtn);
-    this.topBarEl.append(this.gmLightEl);
 
     // Keep overlays clear of Foundry chrome when the viewport resizes or sidebar toggles.
     const onLayout = () => this.reposition();
@@ -393,7 +391,7 @@ export class IsomapHud {
     if (this.anchor) this.position();
   }
 
-  /** Refreshes the open HUD when Foundry documents change (ActiveEffects, Token, Actor). */
+  /** Refreshes the open HUD when its documents or the viewed encounter change. */
   refresh() {
     if (!this.tokenId) return;
     if (!this.activeDocument()) {
@@ -481,7 +479,18 @@ export class IsomapHud {
     });
     bar.append(moveBtn);
 
-    // 5. GM-only Token Visibility (`hidden`) toggle, matching Foundry's native Token HUD.
+    // 5. Like V14's TokenHUD, owners can join a viewed encounter; only GMs can create one.
+    if (ui.combat !== null) {
+      const active = doc.inCombat;
+      const combat = this.#makeBarButton("combat", active ? "HUD.ExitCombat" : "HUD.EnterCombat", "fa-solid fa-swords");
+      combat.classList.toggle("active", active);
+      combat.setAttribute("aria-pressed", String(active));
+      combat.disabled = this.#combatPending;
+      combat.addEventListener("click", () => this.#toggleCombat(doc, combat));
+      bar.append(combat);
+    }
+
+    // 6. GM-only Token Visibility (`hidden`) toggle, matching Foundry's native Token HUD.
     if (game.user?.isGM) {
       const visBtn = this.#makeBarButton("visibility", "ISOMAP.Hud.Visibility", "fa-solid fa-eye-slash");
       visBtn.classList.toggle("active", doc.hidden === true);
@@ -501,6 +510,30 @@ export class IsomapHud {
       this.root.append(this.#buildEffectsPanel(doc));
     } else if (this.openPanel === "movement") {
       this.root.append(this.#buildMovementPanel(doc, moveInfo));
+    }
+  }
+
+  async #toggleCombat(doc, button) {
+    const { stage } = this;
+    if (this.#combatPending || ui.combat === null || !button.isConnected || this.root.hidden
+        || this.activeDocument() !== doc || stage !== game.modules.get(MODULE_ID).api.stage
+        || !canvas.ready || canvas.scene !== stage.scene || (canvas.level?.id ?? null) !== stage.bridge.levelId
+        || !stage.isSourceCurrent()) return;
+    // The clicked document determines the direction for the entire selection, not each token.
+    const level = stage.bridge.level;
+    const tokens = canvas.tokens.controlled.map(token => token.document).filter(t =>
+      t.parent === stage.scene && (game.user.isGM || t.isOwner) && (!level || t.includedInLevel(level)));
+    if (!tokens.includes(doc)) tokens.push(doc);
+    const Token = foundry.documents.TokenDocument.implementation;
+    this.#combatPending = button.disabled = true;
+    try {
+      if (doc.inCombat) await Token.deleteCombatants(tokens);
+      else await Token.createCombatants(tokens);
+    } catch (err) {
+      ui.notifications.warn(err.message);
+    } finally {
+      this.#combatPending = false;
+      this.refresh();
     }
   }
 

@@ -1,7 +1,7 @@
 // Foundry owns caller identity, document access, source lifetimes and serialized writes. Titan
 // owns the bundle schema, effective states, transitions, template rules and flag encoding.
 import { MODULE_ID, bundlePath } from "./scene.mjs";
-import { createWasmInstance } from "./wasm-runtime.mjs";
+import { createWasmInstance, navigationPending, suspendForNavigation } from "./wasm-runtime.mjs";
 
 export const SURFACE_FLAG = "surface";
 const MAP_QUERY = `${MODULE_ID}.mapAction`;
@@ -182,8 +182,11 @@ let readTail = Promise.resolve();
 
 async function startService(owner) {
   const instance = await createWasmInstance({}, {
-    registerAuthority(fn) { owner.dispatch = fn; },
-  }, { profile: "policy" });
+    registerAuthority(fn) {
+      if (service === owner) owner.dispatch = fn;
+      else fn.release();
+    },
+  }, { profile: "policy", signal: owner.controller.signal });
   if (service !== owner) {
     await instance.dispose();
     throw NO_GM;
@@ -198,14 +201,15 @@ function stopService(owner) {
   if (!owner || service !== owner) return;
   service = null;
   clearTimeout(owner.timer);
+  owner.controller.abort();
   owner.dispatch?.release();
-  owner.instance?.dispose().catch(error => console.error(`${MODULE_ID} |`, error));
+  owner.instance?.dispose({ force: navigationPending() }).catch(error => console.error(`${MODULE_ID} |`, error));
 }
 
 async function withService(fn, target, deadline) {
-  if (game.users.activeGM !== game.user) throw NO_GM;
+  if (navigationPending() || game.users.activeGM !== game.user) throw NO_GM;
   if (!service) {
-    const owner = service = { users: 0 };
+    const owner = service = { users: 0, controller: new AbortController() };
     owner.ready = startService(owner).catch(error => {
       stopService(owner);
       throw error;
@@ -365,7 +369,14 @@ export function registerPolicyInvalidationHooks() {
   Hooks.on("userConnected", user => checkGM(user));
   Hooks.on("updateUser", (user, diff) => checkGM(user, Object.hasOwn(diff, "role")));
   Hooks.on("deleteUser", user => checkGM(user));
-  window.addEventListener("beforeunload", retireAuthority, { once: true });
+  // The headless reader can be parked even on a plain Scene. A cancelled navigation
+  // does not re-run Foundry's ready hook, so these page-lifetime listeners must survive.
+  const leave = event => {
+    suspendForNavigation(event);
+    retireAuthority();
+  };
+  window.addEventListener("beforeunload", leave);
+  window.addEventListener("pagehide", leave);
 }
 
 // Mutation host. Reject mismatched buckets and depths before translating data into V14
@@ -423,7 +434,7 @@ function planInputs(target, scene, callerId, channel, intent, policy, issuedId) 
 
 async function handle(channel, request, user) {
   const start = Date.now();
-  if (game.users.activeGM !== game.user) return NO_GM;
+  if (navigationPending() || game.users.activeGM !== game.user) return NO_GM;
   if (!(user instanceof foundry.documents.User) || typeof request?.scene !== "string") return DENIED;
   const { op, id, levelId = null, bundleSrc } = request;
   if (levelId !== null && typeof levelId !== "string") return DENIED;

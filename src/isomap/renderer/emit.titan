@@ -774,6 +774,49 @@ local function Renderer:emit_silhouettes_band(b: integer, figures: {Figure})
   self.band_sil_last[b] = batch.runs
 end
 
+-- Every field participates in emission, depth, cutaway, selection or silhouette probes.
+-- `figures` is cleared by the caller on every compose, but each Figure is immutable.
+local function same_figures(previous: {Figure}, figures: {Figure}): boolean
+  if #previous ~= #figures then return false end
+  for i = 1, #figures do
+    const a, b = previous[i], figures[i]
+    if a.x ~= b.x or a.y ~= b.y or a.lift ~= b.lift or a.band ~= b.band
+       or a.texture ~= b.texture or a.sprite ~= b.sprite or a.ground ~= b.ground
+       or a.u0 ~= b.u0 or a.u1 ~= b.u1 or a.v0 ~= b.v0 or a.v1 ~= b.v1
+       or a.w ~= b.w or a.h ~= b.h or a.ox ~= b.ox or a.oy ~= b.oy
+       or a.alpha ~= b.alpha or a.unlit ~= b.unlit or a.selected ~= b.selected
+       or a.ring ~= b.ring or a.r ~= b.r or a.g ~= b.g or a.b ~= b.b then return false end
+  end
+  return true
+end
+
+-- Returns true when the existing batch still covers the requested viewport. Only a pan
+-- past its edge earns extra coverage; a changing scene should not pay to draw the margin.
+local function Renderer:reuse_sprites(f: Frame, figures: {Figure}, level: integer, target: gpu.Target): boolean
+  const c = self.sprites
+  const prev? = c.frame
+  c.frame = nil
+  const st = self.stats
+  const hw, hh = f.width / (2.0 * f.zoom), f.height / (2.0 * f.zoom)
+  local x0, y0, x1, y1 = f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0
+  if prev ~= nil and not st.animating and c.revision == self.map.revision and c.level == level
+     and c.stencil == target.depth and st.target_width == target.width and st.target_height == target.height
+     and prev.zoom == f.zoom and prev.width == f.width and prev.height == f.height
+     and prev.mode == f.mode and prev.plane == f.plane and prev.cutaway == f.cutaway
+     and prev.hover_band == f.hover_band and prev.hover_x == f.hover_x and prev.hover_y == f.hover_y
+     and prev.hover_w == f.hover_w and prev.hover_h == f.hover_h and prev.hover_lift == f.hover_lift
+     and same_figures(c.figures, figures) then
+    if x0 >= c.x0 and y0 >= c.y0 and x1 <= c.x1 and y1 <= c.y1 then return true end
+    const px, py = math.min(256.0, hw * 0.25), math.min(256.0, hh * 0.25)
+    x0, y0, x1, y1 = x0 - px, y0 - py, x1 + px, y1 + py
+  end
+  c.x0, c.y0, c.x1, c.y1 = x0, y0, x1, y1
+  c.revision, c.level, c.stencil = self.map.revision, level, target.depth
+  for i = 1, #figures do c.figures[i] = figures[i] end
+  for i = #c.figures, #figures + 1, -1 do c.figures[i] = nil end
+  return false
+end
+
 -- Emits all visible bands `1 .. max_band` in authored support-band order, with per-band cutaway
 -- scoping and per-band stencil/silhouette sections.
 local function Renderer:emit(f: Frame, figures: {Figure}, vx0: float, vy0: float, vx1: float, vy1: float,

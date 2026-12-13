@@ -11,6 +11,7 @@ import {
 } from "./scene.mjs";
 import { accelerationNotice, currentStage, onMoveKey, probeWebGL2, releaseKeys, showScene } from "./stage.mjs";
 import { addSpritesheetField, semiGhostOf, spritesheetOf } from "./token-config.mjs";
+import { pullPlayersToView, registerPullView } from "./pull-view.mjs";
 
 /** The movement keybindings: the direction each steps, and its default keys (editable). */
 const MOVE_KEYS = {
@@ -160,6 +161,7 @@ Hooks.once("init", () => {
   });
 
   registerMapQueries();
+  registerPullView(currentStage);
   setLivePolicyListener(() => {
     if (game.user?.isGM && ui.controls?.rendered) ui.controls.render({ reset: true });
   });
@@ -208,6 +210,7 @@ Hooks.on("canvasTearDown", () => showScene(null, null));
 
 Hooks.on("getSceneControlButtons", controls => filterControls(controls, {
   fitView: () => currentStage()?.fitView(),
+  pullView: () => pullPlayersToView(currentStage()),
   resetMovement: () => currentStage()?.bridge?.resetMovement(""),
   clearTemplates: () => currentStage()?.bridge?.clearTemplates(),
   mapFeatures: () => openMapFeaturesDialog(currentStage()),

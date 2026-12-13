@@ -7,7 +7,7 @@ import {
   registerLiveStagePolicy, registerMountedStage, releaseLiveStagePolicy, releaseMountedStage,
 } from "./map-actions.mjs";
 import { MODULE_ID, bundlePath } from "./scene.mjs";
-import { createWasmInstance } from "./wasm-runtime.mjs";
+import { createWasmInstance, navigationPending, suspendForNavigation } from "./wasm-runtime.mjs";
 
 const decoder = new TextDecoder();
 const DROP_EXPIRE_MS = 5000;
@@ -55,6 +55,22 @@ let warnedSoftware = false;
 let current = null;
 /** Mounts and unmounts run one after the other. */
 let queue = Promise.resolve();
+let sceneGeneration = 0;
+
+// Capture only the pin, never a retired Stage, VM, or DOM tree.
+function recoveryFor(generation, sceneId, levelId, source, bundle) {
+  return input => {
+    const scene = canvas.scene;
+    if (sceneGeneration !== generation || current || !canvas.ready || scene?.id !== sceneId
+        || (canvas.level?.id ?? null) !== levelId
+        || (canvas.level ?? scene).background?.src !== source) return;
+    // The first deliberate interaction brings the overlay back, not a gesture on the board below.
+    input.stopImmediatePropagation();
+    // Suppress a click through to the board, but preserve native keys such as F5 and chat input.
+    if (input.type === "pointerdown") input.preventDefault();
+    showScene(scene, bundle);
+  };
+}
 
 export function currentStage() {
   return current;
@@ -62,13 +78,14 @@ export function currentStage() {
 
 /** Replaces the stage: unmounts the current one, then mounts `scene` (null: none). */
 export function showScene(scene, bundle) {
+  const generation = ++sceneGeneration;
   queue = queue.then(async () => {
     if (current) {
       const stage = current;
       current = null;
       await stage.unmount();
     }
-    if (scene && bundle) {
+    if (scene && bundle && generation === sceneGeneration && !navigationPending()) {
       current = new Stage(scene, bundle);
       await current.mount();
     }
@@ -79,6 +96,30 @@ export function showScene(scene, bundle) {
 export class Stage {
   #livePolicyEntry = null;
   #perf = null;
+  #input = new AbortController();
+  #retirement;
+  #draining;
+  #leaving = false;
+
+  #onPageExit(event) {
+    if (this.#leaving) return;
+    this.#leaving = true;
+    let restore;
+    if (current === this) {
+      current = null;
+      if (this.mountedBundleSrc) {
+        restore = recoveryFor(sceneGeneration, this.scene.id, this.bridge.levelId, this.mountedBundleSrc, this.bundle);
+      }
+    }
+    suspendForNavigation(event, restore);
+    // titan#481: pagehide is too late to schedule JSPI unwinding. Do not await fog, OPFS
+    // or the scene queue before forcing the parked drive (including an in-flight disposal).
+    this.listeners.abort();
+    if (this.#draining) this.#draining.dispose({ force: true });
+    else this.disposeInstance(this.instance);
+    const retired = this.unmount();
+    queue = Promise.all([queue, retired]).then(() => {}, error => console.error(`${MODULE_ID} |`, error));
+  }
 
   #releaseAuthority() {
     releaseLiveStagePolicy(this.#livePolicyEntry);
@@ -226,7 +267,10 @@ export class Stage {
       ui.notifications.warn(game.i18n.format("ISOMAP.SquareGrid", { scene: this.scene.name }));
     }
 
-    const signal = this.listeners.signal;
+    const leave = event => this.#onPageExit(event);
+    window.addEventListener("beforeunload", leave, { signal: this.listeners.signal });
+    window.addEventListener("pagehide", leave, { signal: this.listeners.signal });
+    const signal = this.#input.signal;
     element.addEventListener("contextmenu", event => event.preventDefault(), { signal });
     // The interface over the stage takes the pointer without the canvas hearing of it.
     element.addEventListener("pointerleave", () => this.bridge?.send("pointer", "leave"), { signal });
@@ -252,7 +296,9 @@ export class Stage {
     try {
       await this.start();
     } catch (error) {
+      if (this.#leaving && error === this.listeners.signal.reason) return;
       console.error(`${MODULE_ID} |`, error);
+      if (this.#leaving) return;
       const missing = /Failed to fetch dynamically imported module|404/.test(String(error));
       this.fail(missing ? game.i18n.localize("ISOMAP.NotBuilt") : String(error?.message ?? error));
     }
@@ -325,11 +371,13 @@ export class Stage {
         onStdout: text => console.log(`${MODULE_ID} | ${text}`),
         onStderr: text => console.log(`${MODULE_ID} | ! ${text}`),
         atlasCache: true,
+        signal: this.listeners.signal,
       });
     } finally {
       this.state.initMs = Math.round((performance.now() - initStart) * 10) / 10;
     }
     if (this.listeners.signal.aborted || !this.element || !this.isSourceCurrent()) {
+      if (this.#leaving) return this.disposeInstance(instance);
       for (const [name, id] of this.stageHooks) Hooks.off(name, id);
       this.stageHooks = [];
       this.mountedBundleSrc = null;
@@ -365,22 +413,26 @@ export class Stage {
   }
 
   /** Disposes this Stage's Wasm instance once and awaits completion (releasing OPFS lock promptly). */
-  async disposeInstance(instance) {
-    if (!instance) return;
-    this.#releaseAuthority();
+  disposeInstance(instance) {
+    if (!instance || this.disposing) return this.disposing;
     if (this.instance === instance) this.instance = null;
-    if (!this.disposing) {
-      this.disposing = Promise.resolve(instance.dispose?.()).catch(error => {
-        console.error(`${MODULE_ID} |`, error);
-      });
-    }
-    await this.disposing;
+    this.#draining = instance;
+    this.disposing = instance.dispose({ force: this.#leaving }).catch(error => {
+      if (this.#leaving && error?.code === "TITAN_BROWSER_DISPOSED_DIRTY") return;
+      console.error(`${MODULE_ID} |`, error);
+    }).finally(() => { this.#draining = null; });
+    this.#releaseAuthority();
+    return this.disposing;
   }
 
-  async unmount() {
-    this.listeners.abort();
+  unmount() {
+    return this.#retirement ??= this.#retire();
+  }
+
+  async #retire() {
+    this.#input.abort();
     this.syncPerfMetrics();
-    releaseKeys(this);
+    if (!this.#leaving) releaseKeys(this);
     for (const [name, id] of this.stageHooks) Hooks.off(name, id);
     this.stageHooks = [];
     this.clearPendingDrops();
@@ -391,7 +443,7 @@ export class Stage {
     if (this.state.view) lastViews.set(this.scene.id, this.state.view);
     // What the user's Tokens explored since the last store is stored before the renderer goes.
     try {
-      if (this.state.phase.state === "ready") await this.bridge?.flush();
+      if (!this.#leaving && this.state.phase.state === "ready") await this.bridge?.flush();
     } catch (error) {
       console.error(`${MODULE_ID} |`, error);
     }
@@ -402,7 +454,6 @@ export class Stage {
     this.bridge?.dispose();
     try {
       await this.disposeInstance(instance);
-      await this.disposing;
     } catch (error) {
       console.error(`${MODULE_ID} |`, error);
     }
@@ -411,6 +462,7 @@ export class Stage {
     } catch (error) {
       console.error(`${MODULE_ID} |`, error);
     }
+    this.listeners.abort();
     this.element?.remove();
     this.element = null;
     document.body.classList.remove("isomap-active");
@@ -435,7 +487,7 @@ export class Stage {
 
   /** Sample the browser independently of Titan: the renderer can sleep between input events. */
   syncPerfMetrics() {
-    const ready = this.state.phase.state === "ready" && !this.listeners.signal.aborted;
+    const ready = this.state.phase.state === "ready" && !this.#input.signal.aborted;
     const enabled = ready && game.settings.get(MODULE_ID, "perfMetrics");
     if (!enabled) {
       if (this.#perf) cancelAnimationFrame(this.#perf.frame);
@@ -542,8 +594,7 @@ export class Stage {
   /** The pointer's shape for what is under it and what the pointer is doing. */
   updateCursor(stats) {
     const canvasElement = this.element?.querySelector("canvas");
-    if (!canvasElement) return;
-    canvasElement.dataset.cursor = stats.cursor;
+    if (canvasElement && canvasElement.dataset.cursor !== stats.cursor) canvasElement.dataset.cursor = stats.cursor;
   }
 
   /** Shows the whole map again. */

@@ -408,7 +408,7 @@ local function View:compose(sc: renderer.Renderer): (float, float, float)
   const snap = self.snap
   const map = self.map
   self.ambient_wakeup = 0.0
-  const viewers = self:viewers_of()
+  const viewers = self.eye_sources
   self.light:configure(map, self.quality)
   self.light:update(map, viewers, self.token_lights)
   local mode = renderer.MODE_FULL

@@ -5,7 +5,7 @@
 local record Report
   last_view: string
   last_stats: string
-  -- The values the stats were made from.
+  -- The projection changes independently of game statistics.
   cam_x: float
   cam_y: float
   zoom: float
@@ -33,8 +33,8 @@ local record Report
   hover_door: string
   hover_tally: string
   hover_template: string
-  hover_x: integer
-  hover_y: integer
+  hover_cell: boolean
+  button: integer
   path_points: integer
   path_label: string
   path_ok: boolean
@@ -76,7 +76,7 @@ local function new_report(): Report
                   map_texels = -1, viewer_samples = -1, light_samples = -1, light_rebuilds = -1, active_lights = -1,
                   token_lights = -1, gm_global_light = false, viewers = -1, owned = -1, controlled = -1,
                   figure_ids = {}, hover_token = "",
-                  hover_door = "", hover_tally = "", hover_template = "", hover_x = -2, hover_y = -2,
+                  hover_door = "", hover_tally = "", hover_template = "", hover_cell = false, button = 0,
                   path_points = -1, path_label = "", path_ok = false, path_teleport = false, tpl_label = "",
                   template_count = -1, cut_count = -1, gesture = -1, map_revision = -1, memory_revision = -1,
                   memory_saved = -1, animating = false, moving = false, teleporting = false, tool = "",
@@ -132,14 +132,13 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
   const cb = is_gm and cs.bytes or -1
   const spt = is_gm and self.sheet_preload_timed_out
   const isp = is_gm and self.initial_sheet_pending or -1
-  if same_figures and r.cam_x == self.cam_x and r.cam_y == self.cam_y and r.zoom == self.zoom
-     and r.width == self.width and r.height == self.height and r.mode == self.mode and r.plane == plane
+  if same_figures and r.mode == self.mode and r.plane == plane and r.button == self.button
      and r.is_gm == is_gm and r.quality == q and r.target_width == tw and r.target_height == th
      and r.map_texels == mt and r.viewer_samples == vs and r.light_samples == ls
      and r.light_rebuilds == lr and r.active_lights == al and r.token_lights == tl and r.gm_global_light == ggl
      and r.viewers == self.viewers and r.owned == self.owned_count and r.controlled == self.controlled_count
      and r.hover_token == self.hover_token and r.hover_door == self.hover_door and r.hover_tally == self.hover_tally
-     and r.hover_template == self.hover_template and r.hover_x == self.hover_x and r.hover_y == self.hover_y
+     and r.hover_template == self.hover_template and r.hover_cell == (self.hover_x >= 0)
      and r.path_points == #self.path and r.path_label == self.path_label and r.path_ok == self.path_ok
      and r.path_teleport == self.path_teleport and r.tpl_label == self.tpl_label
      and r.template_count == tpl_count and r.cut_count == cut_count and r.gesture == self.gesture
@@ -157,13 +156,13 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
      and r.sheet_preload_timed_out == spt and r.initial_sheet_pending == isp then
     return false
   end
-  r.cam_x, r.cam_y, r.zoom, r.width, r.height = self.cam_x, self.cam_y, self.zoom, self.width, self.height
+  r.button = self.button
   r.mode, r.plane, r.is_gm = self.mode, plane, is_gm
   r.quality, r.target_width, r.target_height, r.map_texels, r.viewer_samples = q, tw, th, mt, vs
   r.light_samples, r.light_rebuilds, r.active_lights, r.token_lights, r.gm_global_light = ls, lr, al, tl, ggl
   r.viewers, r.owned, r.controlled = self.viewers, self.owned_count, self.controlled_count
   r.hover_token, r.hover_door, r.hover_tally = self.hover_token, self.hover_door, self.hover_tally
-  r.hover_template, r.hover_x, r.hover_y = self.hover_template, self.hover_x, self.hover_y
+  r.hover_template, r.hover_cell = self.hover_template, self.hover_x >= 0
   r.path_points, r.path_label, r.path_ok, r.path_teleport = #self.path, self.path_label, self.path_ok, self.path_teleport
   r.tpl_label, r.template_count, r.cut_count, r.gesture = self.tpl_label, tpl_count, cut_count, self.gesture
   r.map_revision, r.memory_revision, r.memory_saved = self.map.revision, self.memory.revision, self.memory_saved
@@ -296,11 +295,28 @@ local function View:record_perf(p: PerfWindow, frame_ns: integer)
     ["quality"] = quality_name(self.quality.index), ["mode"] = mode_name(self.mode) }
   if self.snap.is_gm then
     fields["lightRebuilds"] = self.light.light_rebuilds
+    fields["spriteEmits"] = st.sprite_emits
+    fields["spriteUploads"] = st.sprite_uploads
+    fields["spriteHits"] = st.sprite_hits
     fields["activeLights"] = self.light.active_lights
     fields["tokenLights"] = #self.light.token_lights
     fields["mapTexels"] = st.map_texels
   end
   bridge.publish("perf", json.encode(fields))
+end
+
+local function View:report_view()
+  const r = self.report
+  if r.cam_x == self.cam_x and r.cam_y == self.cam_y and r.zoom == self.zoom
+     and r.width == self.width and r.height == self.height then return end
+  r.cam_x, r.cam_y, r.zoom, r.width, r.height = self.cam_x, self.cam_y, self.zoom, self.width, self.height
+  const m = self.map
+  const view = strings.format('{"camX":%.3f,"camY":%.3f,"zoom":%.5f,"width":%.1f,"height":%.1f,"halfW":%.2f,"halfH":%.2f}',
+                              self.cam_x, self.cam_y, self.zoom, self.width, self.height, m.half_w, m.half_h)
+  if view ~= r.last_view then
+    r.last_view = view
+    bridge.publish("view", view)
+  end
 end
 
 -- Tells the page what changed.
@@ -319,14 +335,9 @@ local function View:report_state()
   end
   const cs = self.store:stats()
   const plane = (self.map.version >= 2) and self:effective_plane() or 0
+  self:report_view()
   if not self:report_changed(sc, cs, plane, moving, teleporting) then return end
   const m = self.map
-  const view = strings.format('{"camX":%.3f,"camY":%.3f,"zoom":%.5f,"width":%.1f,"height":%.1f,"halfW":%.2f,"halfH":%.2f}',
-                              self.cam_x, self.cam_y, self.zoom, self.width, self.height, m.half_w, m.half_h)
-  if view ~= self.report.last_view then
-    self.report.last_view = view
-    bridge.publish("view", view)
-  end
   -- The tokens shown, in id order (the snapshot's order is Foundry's).
   const shown: {string} = {}
   for k = 1, #self.figure_ids do shown[k] = self.figure_ids[k] end

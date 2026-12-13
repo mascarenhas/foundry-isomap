@@ -10,7 +10,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.3.2).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.3.3).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -66,7 +66,7 @@ illumination, doors, templates, and fog.
   `ALTERNATING_1/2`, and `ILLEGAL`).
 - **Simplified right-click Token HUD and multi-band surface controls:** Right-clicking a token
   opens an inline HUD anchored clear of Foundry chrome with Token Configuration, Actor Sheet, a
-  Status Effects palette, Movement Mode picker, and GM-only visibility toggle. On stacked v2 maps, a
+  Status Effects palette, Movement Mode picker, combat button and GM-only visibility toggle. On stacked v2 maps, a
   floating **Surface** selector switches between **Top**, **Base**, and named decks (with
   same-cell vertical link buttons) while keeping hidden decks and covered tokens non-interactive.
 - **GM Map Features & Secret Doors:** On v2 maps that declare toggleable features or secret
@@ -213,6 +213,11 @@ to Foundry's own bindings.
   token's true v2 surface lift, hides automatically if the token becomes occluded behind an upper
   deck, and clamps inside the unobstructed stage area clear of `#sidebar` (flipping to the token's
   left near the sidebar), `#scene-controls`, and `#hotbar`.
+- **Toggle Combat:** When the Combat Tracker is available, click the crossed swords to add
+  the token to the viewed encounter, or remove it if the swords are highlighted. The same
+  action applies to the other tokens you control. If there is no encounter, a GM can create
+  one with this button; players need an existing encounter and permission to change its
+  combatants. Removing the last combatant does not delete the encounter.
 - **Multi-band Surface selector (stacked v2 maps):** On v2 maps with active `passUnder` decks, a
   client-local **Surface** bar lets you switch between **Top** (all bands), **Base**, and named
   decks without mutating Foundry state or clearing selection. Hiding upper decks also hides their
@@ -348,6 +353,9 @@ to Foundry's own bindings.
     diagnostic snapshot. Active frame rates and frame-time percentiles skip pauses over
     500 ms; raw FPS includes them. GPU timing measures command submission, not how long
     the graphics card takes to finish.
+    The GM's copied snapshot also counts sprite batches built (`spriteEmits`), uploaded
+    (`spriteUploads`), and reused (`spriteHits`) since the renderer was created. The counters
+    restart when the renderer is replaced, for example after WebGL context loss.
   - **Flickering lights** (default: on): animates map lights and token lights with torch, flame,
     or pulse animations. Takes effect immediately.
   - **Wall cutaway** (default: on): fades walls and tall furniture near selected tokens where
@@ -357,12 +365,19 @@ to Foundry's own bindings.
   lighting, regions, templates, tiles, drawings, sounds, and notes controls are hidden). Inside
   **Tokens**, the active tools are **Select**, **Measure Distance** (Ruler), **Unconstrained
   Movement** (GM), **Spell template: Circle**, **Spell template: Cone**, **Spell template: Line**,
-  **Clear spell templates**, **Map features & secret doors** (GM, shown on v2 maps that declare
+  **Clear spell templates**, **Pull Players to View** (GM), **Map features & secret doors** (GM, shown on v2 maps that declare
   features or secret doors), **Show the whole isometric map**, **Reset movement tally**, and
   **Reset Fog of War** (GM); the **Target** tool is removed. Movement tallies also clear
   automatically when a Foundry Combat advances turn or round, or ends. Creating `Wall`,
   `AmbientLight`, or `Region` documents on an isometric Scene (including from macros or other
   modules) is refused because the map bundle defines them.
+- **Pull Players to View (GM):** Center your map and choose a zoom, then click the crosshairs
+  in **Tokens**. Players viewing the same Scene and Level receive your camera position and
+  zoom, limited to their own screen and map bounds. Their Surface selection, tokens and sight
+  stay local. Players can pan or zoom immediately afterward. The count reports accepted
+  requests; a blank map, active gesture or change of sight can prevent a move.
+- **Top bar:** Click the gauge, Surface or Global Light controls directly. The gaps between
+  them let you interact with the map underneath.
 - **GM Map Features & Secret Doors dialog:** Opens a native Foundry dialog listing every named v2
   feature switch (showing **Default** vs. **Override** state, plus **Reset all to defaults**) and
   every authored secret door (**Reveal** / **Re-conceal**). All door and feature writes go through
@@ -379,6 +394,15 @@ to Foundry's own bindings.
   see), the stage displays a centered prompt explaining why.
 
 ## Troubleshooting
+
+**The map disappeared after I cancelled a reload.** Click once or press a key to restore
+the local view. **Reload the page before resuming play.** Foundry V14 closes its server
+connection when the browser starts to leave, even if you choose **Stay**. You can still
+pan or zoom locally, but changes such as opening a door may not reach the server.
+
+To release the previous page's memory ([Titan issue 481](https://github.com/mascarenhas/titan/issues/481)),
+the module stops its renderer before the page unloads. Even a cancelled reload can discard
+in-progress local atlas-cache writes. Missing entries are rebuilt from the source images.
 
 Fatal renderer errors (missing JSPI, missing WebGL2, or a broken bundle) appear once on a
 centered error card over the stage whose text can be selected and copied.
@@ -436,6 +460,10 @@ plans routes, and renders the Scene.
   Scene snapshot and input events. Titan converts Scene units and reads flags in `state.titan`
   and `flags.titan`, combines movement keys in `keys.titan`, and asks Foundry to measure paths
   and apply changes. The host checks permissions against the live documents.
+- **Sprite batches:** Vertices are in isometric world coordinates. A stationary picture or a
+  short pan can reuse the last uploaded batch while lighting and camera uniforms remain live.
+  A pan past the last viewport builds a small margin. Changes to figures, hover, fading,
+  zoom, surfaces or map geometry rebuild the batch without that margin.
 - **GM decisions:** [`authority_host.d.ts`](src/isomap/authority_host.d.ts) defines one private
   binding, `registerAuthority`. The active GM's `authority.titan` checks door, feature, and
   spell-template requests and returns proposed flag changes. `map-actions.mjs` authenticates
@@ -475,6 +503,14 @@ plans routes, and renders the Scene.
   artifacts. Each band uses a fresh D24S8 stencil pass to mark exact pixels where opaque upright
   tiles cover tokens on that band—including selected tokens when cutaway is off—and draws
   disposition-colored silhouettes only on those pixels before rendering higher decks.
+- **Sprite reuse while panning:** The renderer can reuse an uploaded batch while the viewport
+  stays within its bounds and the figures, hover outline, zoom and visibility are unchanged.
+  To compare against 0.3.2, load the [Sci-Fi Dungeon](examples/scifi-dungeon/) with all seven
+  sheets warm, choose Medium, disable flicker, and pan about 30 pixels around the catwalk at
+  `(48, 20)` at 0.65× zoom. On a Radeon 890M in Chromium 156 (1920×1220, DPR 2), three paired
+  128-frame runs used 0.20 instead of 1.00 sprite uploads per frame. Median time from renderer
+  wake to the last draw submission fell from 5.0 to 4.0 ms; the 95th percentile was nearly
+  unchanged (6.6 to 6.7 ms). This measures CPU time including submission waits, not display FPS.
 - **Exploration:** Whenever a viewer's Foundry position, sight, or illumination changes, its
   visibility polygon is scan-filled into an explored-ground bitmask where lit and persisted as a
   run-length encoded flag on the user's `FogExploration` document.
@@ -542,8 +578,10 @@ make test-unit              # 17 native tests: authority, input, and sample tool
 make test-scifi             # build and run just the Sci-Fi Dungeon case
 ```
 
-The Foundry runner has **62 cases**: 46 in `tests/run.mjs`, nine in `tests/lib/v2-tests.mjs`,
-one in `tests/lib/scifi-tests.mjs`, and six in `tests/lib/cache-tests.mjs`. Cache case 45 runs
+The Foundry runner has **67 cases**: 46 in `tests/run.mjs`, nine in `tests/lib/v2-tests.mjs`,
+one in `tests/lib/scifi-tests.mjs`, six in `tests/lib/cache-tests.mjs`, two in
+`tests/lib/reload-tests.mjs`, and one each in `tests/lib/{frame,combat,pull}-tests.mjs`.
+The runner's `reset()` deletes every Combat in the scratch world. Cache case 45 runs
 seven native tests from `tests/cache_unit_test.titan`. After building, pass a name substring
 to run a subset, for example `node tests/run.mjs "55. Sci-Fi Dungeon"`.
 

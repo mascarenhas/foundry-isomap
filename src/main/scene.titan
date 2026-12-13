@@ -26,7 +26,8 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     window = window, host = host, view = vp, map = map, floor_lifts = distinct_lifts(map), lift_bounds_rev = -1,
     lift_lo = 0.0, lift_hi = 0.0, layout = packed, pawns = pawns, ring = ring, atlas_limit = atlas_limit,
     store = store, closed = false,
-    light = lighting.Lighting(), token_lights = {}, quality = lighting.quality(1), flame_time = 0.0, flame_frozen = false,
+    light = lighting.Lighting(), token_lights = {}, eye_sources = {}, quality = lighting.quality(1),
+    flame_time = 0.0, flame_frozen = false,
     seen_grid = {}, seen_cell_stamp = {}, seen_stamp = 0, seen_lrev = -1, seen_llrev = -1, seen_tlrev = -1,
     seen_mrev = -1,
     seen_srev = -1, seen_mode = -1, seen_global = false, seen_fog = false,
@@ -35,6 +36,7 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     start_view = start_view, scene = nil, snap = state.empty(), tokens_by_id = {}, stale = true, needs_redraw = false,
     movement = keys.Movement(), rotate_steps = 0, cancel_pending = false,
     ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
+    surface_dirty = true, surface_mode = -1, surface_revision = -1, pending_pull = nil,
     last_surface_json = "", last_hud_key = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0,
     actors = {}, sheet_cache = {}, sheet_by_key = {}, sheet_flights = {}, sheet_tasks = {},
     next_sheet_task_id = 0, sheet_preload_timed_out = false, initial_sheet_pending = 0,
@@ -92,8 +94,13 @@ local function View:invalidate_pills()
 end
 
 -- What the page says between frames (see `watch` in bridge.d.ts).
-local function View:on_event(name: string, payload: string)
-  if name == "fog" then
+local function View:on_event(name: string, payload: string): boolean
+  if name == "pullView" then
+    if not self:can_pull() then return false end
+    const pull? = decode_pull(payload)
+    if pull == nil then return false end
+    self.pending_pull = pull
+  elseif name == "fog" then
     if payload == "flush" then
       -- The stage is going away: store what was explored now.
       self:save_memory(true)
@@ -119,6 +126,7 @@ local function View:on_event(name: string, payload: string)
     self.pointer_inside = payload == "enter"
   elseif name == "view" then
     -- Back to the whole map.
+    self.pending_pull = nil
     self.fitted = false
     self.pan_vx, self.pan_vy, self.pan_time = 0.0, 0.0, self.ambient_time
   elseif name == "moveKey" then
@@ -140,6 +148,7 @@ local function View:on_event(name: string, payload: string)
       if payload == "" then
         if self.view_plane ~= 0 then
           self.view_plane = 0
+          self.surface_dirty = true
           self:invalidate_pills()
           self.needs_redraw = true
           self.plan_key = ""
@@ -148,6 +157,7 @@ local function View:on_event(name: string, payload: string)
         const b = self.map:band_of(payload)
         if b >= 1 and b <= self.map.band_count and self.view_plane ~= b then
           self.view_plane = b
+          self.surface_dirty = true
           self:invalidate_pills()
           self.needs_redraw = true
           self.plan_key = ""
@@ -178,6 +188,7 @@ local function View:on_event(name: string, payload: string)
   else
     self.stale = true
   end
+  return true
 end
 
 -- Stores the explored record when it changed: at most every `SAVE_INTERVAL` seconds while things
@@ -256,10 +267,15 @@ local function View:band_allowed_in_view(band: integer): boolean
   return false
 end
 
--- Effective view plane (`0` = Top/all, `1..band_count` = view through band), clamping away any
--- plane that is inactive or unauthorized in the current mode.
+-- The last choice calculation also validated the effective plane against the active supports.
+local function View:surface_current(): boolean
+  return not self.surface_dirty and self.mode == self.surface_mode and self.map.revision == self.surface_revision
+end
+
+-- Top (0) shows all active bands. Never use a stale authorization after a snapshot or mode change.
 local function View:effective_plane(): integer
-  if self.view_plane == 0 then return 0 end
+  if self.view_plane == 0 or self.mode == renderer.MODE_BLANK then return 0 end
+  if self:surface_current() then return self.view_plane end
   if self:band_allowed_in_view(self.view_plane) then return self.view_plane end
   return 0
 end
@@ -285,6 +301,9 @@ end
 -- Takes a new snapshot: door & feature state, movement rules, icons/sheets, and token destinations.
 local function View:refresh()
   self.stale = false
+  -- Covers every committed actor mutation below (new, removed, retargeted, walk and
+  -- transfer), permission/selection changes, inactive-band clamps and map overrides.
+  self.surface_dirty = true
   const old_scene = self.snap.scene
   const old_level = self.snap.level_id
   const old_tool = self.snap.tool
@@ -311,6 +330,7 @@ local function View:refresh()
     end
     if old_scene ~= "" then self.movement:reset() end
     self.view_plane = 0
+    self.pending_pull = nil
     self.traverse_cmd = ""
     self.last_surface_json = ""
     self.last_hud_key = ""
@@ -468,6 +488,7 @@ local function View:refresh()
   for id, _ in iteration.pairs(self.actors) do
     if present[id] == nil then self.actors[id] = nil end
   end
+  self.eye_sources = self:viewers_of()
   -- Invalidate the entire cut-for-teleport buffer if any member disappeared, lost move permission,
   -- or changed footprint size (never leave a partial formation behind).
   if #self.cut_tokens > 0 then
@@ -1158,7 +1179,11 @@ end
 
 -- Pushes client-local View surface selector choices & actionable same-cell links when changed.
 local function View:sync_surface_choices()
+  if self:surface_current() then return end
   const m = self.map
+  const ep = self:effective_plane()
+  self.surface_dirty, self.surface_mode, self.surface_revision = false, self.mode, m.revision
+  if self.mode ~= renderer.MODE_BLANK then self.view_plane = ep end
   if m.version < 2 or not m:has_active_decks() or self.mode == renderer.MODE_BLANK then
     if self.last_surface_json ~= "" then
       self.last_surface_json = ""
@@ -1166,8 +1191,6 @@ local function View:sync_surface_choices()
     end
     return
   end
-  const ep = self:effective_plane()
-  if self.view_plane ~= ep then self.view_plane = ep end
   const choices: {value} = {}
   choices[1] = { ["id"] = "" } as {string: value}
   for b = 1, m.band_count do
@@ -1276,6 +1299,15 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: 
     return
   end
   if not self.fitted then self:fit(r.w, r.h) end
+  const pull? = self.pending_pull
+  if pull ~= nil then
+    self.pending_pull = nil
+    if self:can_pull() and not r.pressed and not r.clicked and wheel == 0.0
+       and not ui:mouse_down(cui.MOUSE_RIGHT) and not ui:mouse_down(cui.MOUSE_MIDDLE)
+       and not ui:mouse_clicked(cui.MOUSE_RIGHT) and not ui:mouse_clicked(cui.MOUSE_MIDDLE) then
+      self:apply_pull(pull)
+    end
+  end
   self:ensure_seen_cache()
   self:process_drops()
   local input_ns = 0

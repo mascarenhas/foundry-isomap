@@ -14,6 +14,41 @@ const load = name => import(new URL(name, WASM).href);
 const locateFile = name => new URL(name, WASM).href;
 let compiled;
 
+// A beforeunload prompt can leave the old page running whether the user chose Stay or Leave.
+// Keep both VM profiles closed until fresh, intentional input in the surviving document.
+let navigation;
+export function navigationPending() {
+  return navigation !== undefined;
+}
+
+export function suspendForNavigation(event, restore) {
+  if (!navigation) {
+    const controller = new AbortController();
+    navigation = { controller, hidden: false };
+    const options = { signal: controller.signal, capture: true };
+    const resume = input => {
+      if (!input.isTrusted || input.repeat || navigation.hidden || document.visibilityState !== "visible") return;
+      const recover = navigation.restore;
+      navigation = undefined;
+      controller.abort();
+      recover?.(input);
+    };
+    window.addEventListener("pointerdown", resume, options);
+    window.addEventListener("keydown", resume, options);
+    window.addEventListener("pageshow", e => {
+      if (e.persisted) navigation.hidden = false;
+    }, options);
+  }
+  if (restore) navigation.restore = restore;
+  if (event.type === "pagehide") {
+    navigation.hidden = true;
+    if (!event.persisted) {
+      navigation.controller.abort();
+      navigation.restore = undefined;
+    }
+  }
+}
+
 /** Per page, share only immutable code and trace data, never VM state, mounts or bindings. */
 function compiledImage() {
   return compiled ??= load("isomap.mjs").then(async image => ({
@@ -82,6 +117,7 @@ function isStorageStartupFailure(error, storageReady, timedOut) {
  */
 export async function createWasmInstance(roots, customBindings, {
   profile = "stage",
+  signal,
   onStdout,
   onStderr,
   atlasCache = false,
@@ -89,6 +125,7 @@ export async function createWasmInstance(roots, customBindings, {
   storageTimeoutMs = STORAGE_START_TIMEOUT_MS,
 } = {}) {
   if (profile !== "stage" && profile !== "policy") throw new TypeError(`Unknown Wasm profile: ${profile}`);
+  signal?.throwIfAborted();
   const [{ create, bundle }, authority, ...ui] = await Promise.all([
     compiledImage(),
     load("isomap/authority_host.bindings.mjs"),
@@ -100,6 +137,7 @@ export async function createWasmInstance(roots, customBindings, {
       load("isomap/bridge.bindings.mjs"),
     ],
   ]);
+  signal?.throwIfAborted();
   const generated = [authority.createGenerated()];
   for (const m of ui) generated.push(m.createGenerated(roots, { allowAmbient: m.requestedGlobalAnchors }));
   const composed = authority.composeBindings(generated, customBindings);
@@ -110,6 +148,22 @@ export async function createWasmInstance(roots, customBindings, {
   const stdout = log(onStdout);
   const stderr = log(onStderr);
   const options = { ...bundle, ...composed, stdout, stderr, locateFile };
+
+  // Before initialize returns the caller cannot see this owner. Forcing disposal
+  // also settles the pending storage-worker request (titan#481).
+  const start = owner => {
+    let disposing;
+    const abort = () => {
+      disposing = owner.dispose({ force: true }).catch(error => {
+        if (error?.code !== "TITAN_BROWSER_DISPOSED_DIRTY") console.error(error);
+      });
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    return owner.initialize().finally(() => {
+      signal?.removeEventListener("abort", abort);
+      return disposing;
+    });
+  };
 
   if (profile === "stage" && atlasCache && canUseOpfsCache()) {
     let storageReady = false;
@@ -134,8 +188,7 @@ export async function createWasmInstance(roots, customBindings, {
         maxHydratedBytes,
       },
     });
-    const initPromise = vfsInstance.initialize();
-    initPromise.catch(() => {});
+    const initPromise = start(vfsInstance);
     const timeoutMs = Number.isFinite(storageTimeoutMs) && storageTimeoutMs > 0
       ? storageTimeoutMs
       : STORAGE_START_TIMEOUT_MS;
@@ -154,12 +207,14 @@ export async function createWasmInstance(roots, customBindings, {
 
     try {
       await Promise.race([initPromise, watchdogPromise]);
+      signal?.throwIfAborted();
       clearTimeout(storageTimer);
       storageTimer = null;
       return vfsInstance;
     } catch (error) {
       clearTimeout(storageTimer);
       storageTimer = null;
+      signal?.throwIfAborted();
       if (!isStorageStartupFailure(error, storageReady, timedOut)) {
         try { await vfsInstance.dispose?.(); } catch { /* best-effort cleanup */ }
         throw error;
@@ -171,19 +226,19 @@ export async function createWasmInstance(roots, customBindings, {
       } catch {
         /* expected DISPOSED_DIRTY on forced storage teardown */
       }
-      try {
-        await initPromise;
-      } catch {
-        /* settled after forced teardown */
-      }
+      // Settle the original attempt before deciding whether a new VM is allowed.
+      await initPromise.catch(() => {});
+      signal?.throwIfAborted();
     }
   }
 
   const instance = create(options);
   try {
-    await instance.initialize();
+    await start(instance);
+    signal?.throwIfAborted();
     return instance;
   } catch (error) {
+    signal?.throwIfAborted();
     try { await instance.dispose(); } catch { /* keep original initialization error */ }
     throw error;
   }
