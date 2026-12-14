@@ -808,8 +808,12 @@ local function AppState:report_status(ui: cui.Context, good: boolean)
   if w.notice ~= self.last_notice or w.failed ~= self.last_failed then
     if self.last_failed and not w.failed then self.port.status("error", { ["message"] = "" }) end
     self.last_notice, self.last_failed = w.notice, w.failed
-    if w.failed then self.port.status("error", { ["message"] = w.notice })
-    elseif #w.issues > 0 then self.port.status("issues", { ["message"] = w.notice }) end
+    if w.failed then
+      self.port.status("error", { ["message"] = w.notice })
+      self.port.status("issues", { ["message"] = "" })
+    else
+      self.port.status("issues", { ["message"] = #w.issues > 0 and w.notice or "" })
+    end
   end
   if good then
     const facts = selection_facts(s, w, self.surface.area, self.fitter)

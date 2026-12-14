@@ -49,6 +49,7 @@ record Harness
   saves: integer
   last_saved_name: string
   last_locale: string
+  last_issues: string
   last_selection: Obj
   chooses: integer
 end
@@ -72,8 +73,12 @@ local function make_harness(w: integer, h: integer): Harness
       return true
     end,
     status = function (topic: string, data: Obj)
-      if #out_ref > 0 and topic == "selection" then
-        out_ref[1].last_selection = data
+      if #out_ref > 0 then
+        if topic == "selection" then out_ref[1].last_selection = data
+        elseif topic == "issues" then
+          const msg = data["message"]
+          out_ref[1].last_issues = (msg ~= nil and msg is string) and (msg as string) or ""
+        end
       end
     end,
     fallback = function (): gpu.Device? return nil end,
@@ -87,7 +92,7 @@ local function make_harness(w: integer, h: integer): Harness
   const app = token_app.AppState(ui, session, port, false, nil)
   const hr: Harness = {
     ui = ui, session = session, app = app,
-    saves = 0, last_saved_name = "", last_locale = "", last_selection = {}, chooses = 0
+    saves = 0, last_saved_name = "", last_locale = "", last_issues = "", last_selection = {}, chooses = 0
   }
   out_ref[1] = hr
   return hr
@@ -378,4 +383,34 @@ function test_touch_pinch_cooldown_and_foot_handle(_: test.Context)
   const sh_end = hr.session:packed().sheet
   test.assert(math.abs(sh_end.anchor_x - 16.0) > 0.5 or math.abs(sh_end.anchor_y - 48.0) > 0.5,
               "touch foot drag moved anchor")
+end
+
+function test_raw_onboarding_no_sticky_banner_and_clear_issues(_: test.Context)
+  i18n.set_lang("pt-BR")
+  const hr = make_harness(390, 844)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  -- Opening a raw untagged PNG in compact pt-BR must NOT emit an untranslated English
+  -- floating issues banner (the localized onboarding wizard is already visible).
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw.png", make_sheet_png(false)) }))
+  step(hr, 4)
+  test.assert(hr.session.sheet ~= nil and hr.session.sheet.raw, "raw sheet opened")
+  test.assert(hr.app.notice == "" and hr.last_issues == "",
+              "raw onboarding must not emit floating frame-review toast")
+  const sf0 = token_app.selection_facts(hr.session, hr.app.stage_area, hr.app.compact,
+                                        hr.app.handle_x, hr.app.handle_y, hr.app.has_handle)
+  test.assert(sf0["cols"] == 3 and sf0["rows"] == 4,
+              "selection_facts publishes detected cols/rows")
+
+  -- Switching raw candidate live updates packed preview & selection_facts without mutating revision/dirty.
+  const doc = hr.session.sheet
+  const cands = doc:detect()
+  test.assert(doc:preview_raw(1, nil, nil, nil))
+  step(hr, 2)
+  const sf1 = token_app.selection_facts(hr.session, hr.app.stage_area, hr.app.compact,
+                                        hr.app.handle_x, hr.app.handle_y, hr.app.has_handle)
+  test.assert(sf1["cols"] == cands[2]["cols"] and sf1["rows"] == cands[2]["rows"],
+              "live raw candidate switch updates packed preview & selection_facts")
+  test.assert(hr.session:revision() == 0 and not hr.session:dirty(), "preview keeps raw clean")
 end

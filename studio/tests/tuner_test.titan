@@ -141,3 +141,74 @@ function test_invalid_edit_is_atomic(_: test.Context)
   for i = 1, #bad do test.assert(rejected(function () doc:apply(obj(bad[i])) end), bad[i]) end
   test.assert(doc.revision == 0 and not doc.dirty and not doc:undo() and doc:export() == original)
 end
+
+function test_raw_non_divisor_opaque_and_live_preview(_: test.Context)
+  -- 1. Non-exact-divisor sheet (335x128 = 11 cols x 4 rows of 30x32 + 5px remainder,
+  --    with two adjacent poses touching horizontally across a seam).
+  const nd = image.Canvas(335, 128)
+  const body = image.Image(18, 22, strings.rep(RED, 18 * 22))
+  const wide = image.Image(30, 22, strings.rep(BLUE, 30 * 22))
+  for row = 0, 3 do
+    for col = 0, 10 do
+      if col == 3 or col == 4 then
+        nd:blit(wide, col * 30, row * 32 + 6)
+      else
+        nd:blit(body, col * 30 + 6, row * 32 + 6)
+      end
+    end
+  end
+  const nd_doc = tuner.open(types.File("adnaan-like.png", writer.encode(nd:finish())))
+  const nd_list = nd_doc:detect()
+  test.assert(nd_list[1]["cols"] == 11 and nd_list[1]["rows"] == 4,
+              "non-divisor touching sheet must detect 11x4 as top candidate")
+
+  -- 2. Non-mutating live preview switches packed sheet between candidates & manual frames
+  --    without altering raw, dirty, or revision.
+  const p0 = nd_doc:pack(128.0, 4096)
+  test.assert(p0.sheet.columns == 11 and p0.sheet.lines == 4)
+  test.assert(nd_doc:preview_raw(1, nil, nil, nil), "candidate 1 live preview succeeds")
+  const p1 = nd_doc:pack(128.0, 4096)
+  const c1_cols = types.whole(nd_list[2]["cols"], "cols", 1)
+  const c1_rows = types.whole(nd_list[2]["rows"], "rows", 1)
+  test.assert(p1.sheet.columns == c1_cols and p1.sheet.lines == c1_rows,
+              "packed preview must update immediately when switching candidate")
+  test.assert(nd_doc.raw and not nd_doc.dirty and nd_doc.revision == 0,
+              "live raw preview must remain unconfirmed, clean, revision 0")
+  test.assert(nd_doc:preview_raw(nil, nil, 67, 64), "manual frame live preview succeeds")
+  const pm = nd_doc:pack(128.0, 4096)
+  test.assert(pm.sheet.columns == 5 and pm.sheet.lines == 2 and pm.sheet.frame_w == 67 and pm.sheet.frame_h == 64)
+  test.assert(nd_doc.raw and not nd_doc.dirty and nd_doc.revision == 0)
+
+  -- 3. Opaque checkerboard sheet with 2px red gridlines (240x128 = 6x4 of 40x32).
+  const dark1 = "\x1a\x1d\x21\xff"
+  const dark2 = "\x26\x29\x2d\xff"
+  const grid_r = "\xe0\x2f\x41\xff"
+  const fg_col = "\xd2\x96\x3c\xff"
+  const sq1 = image.Image(8, 8, strings.rep(dark1, 64))
+  const sq2 = image.Image(8, 8, strings.rep(dark2, 64))
+  const op = image.Canvas(240, 128)
+  for ty = 0, 15 do
+    for tx = 0, 29 do
+      op:blit(((tx + ty) % 2 == 0) and sq1 or sq2, tx * 8, ty * 8)
+    end
+  end
+  const hline = image.Image(240, 1, strings.rep(grid_r, 240))
+  const vline = image.Image(1, 128, strings.rep(grid_r, 128))
+  const sprite = image.Image(16, 20, strings.rep(fg_col, 16 * 20))
+  for row = 0, 3 do
+    op:blit(hline, 0, row * 32)
+    op:blit(hline, 0, row * 32 + 31)
+    for col = 0, 5 do
+      op:blit(sprite, col * 40 + 12, row * 32 + 6)
+    end
+  end
+  for col = 0, 5 do
+    op:blit(vline, col * 40, 0)
+    op:blit(vline, col * 40 + 39, 0)
+  end
+  const op_im = op:finish()
+  const op_doc = tuner.open(types.File("qc-grid.png", writer.encode(op_im)))
+  const op_list = op_doc:detect()
+  test.assert(op_list[1]["cols"] == 6 and op_list[1]["rows"] == 4,
+              "opaque checkerboard sheet with red gridlines must detect 6x4")
+end

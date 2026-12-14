@@ -8,6 +8,7 @@ local draw = import "cui.draw"
 local inputs = import "cui.inputs"
 local layout = import "cui.layout"
 local overlay = import "cui.overlay"
+local theme = import "cui.theme"
 local gpu = import "gpu"
 local gcui = import "gpu.cui"
 local iter = import "iteration"
@@ -200,21 +201,55 @@ local function authored_facing_set(doc: t.Obj): {string: boolean}
   return set
 end
 
---- Custom sized button via draw.canvas so compact 44x44 targets and direction strips never clip.
+--- Trim a UTF-8 label with ASCII ellipsis so measured width stays within `max_w`.
+local function fit_label(ui: cui.Context, text: string, fs: float, font_role: integer,
+                         max_w: float): (string, float, float)
+  const tm = theme.measure_text(ui, text, fs, font_role)
+  if tm.width <= max_w or #text <= 3 then return text, tm.width, tm.height end
+  local len = #text
+  while len > 1 do
+    len = len - 1
+    while len > 1 do
+      const b = str.byte(text, len + 1) or 0
+      if b < 128 or b >= 192 then break end
+      len = len - 1
+    end
+    const cand = str.sub(text, 1, len) .. "..."
+    const m = theme.measure_text(ui, cand, fs, font_role)
+    if m.width <= max_w then return cand, m.width, m.height end
+  end
+  const fallback = theme.measure_text(ui, "...", fs, font_role)
+  return "...", fallback.width, fallback.height
+end
+
+local function preset_facings(preset: integer, rows: integer): const {string}?
+  if preset == 4 then return PRESET_4_DIR end
+  if preset == 8 then return PRESET_8_DIR end
+  if rows == 8 then return PRESET_8_DIR end
+  if rows == 4 then return PRESET_4_DIR end
+  return nil
+end
+
+--- Custom sized button via draw.canvas using measured Inter UI font so buttons never clip.
 local function tactile_button(ui: cui.Context, id: string, label: string, active: boolean,
-                              muted: boolean, w: float, h: float, tooltip: string?): boolean
+                              muted: boolean, w: float, h: float, tooltip: string?,
+                              font: integer?): boolean
+  const font_role = font or cui.FONT_MEDIUM
+  const fs = h >= 40.0 and 13.0 or 11.5
+  const tm = theme.measure_text(ui, label, fs, font_role)
+  const w_eff = w > 0.0 and math.max(w, tm.width + 12.0) or math.max(44.0, tm.width + 22.0)
   local hovered = false
   const res = draw.canvas {
-    ui = ui, id = id, width = cui.px(w), height = cui.px(h),
+    ui = ui, id = id, width = cui.px(w_eff), height = cui.px(h),
     focusable = true, component_input = false,
     paint = function (dl: draw.DrawList, cw: float, ch: float)
       const bg = active and BG_DIR_ACTIVE or (hovered and BG_DIR_HOVER or (muted and BG_DIR_BORROWED or BG_DIR_IDLE))
       const border = active and BORDER_ACTIVE or BORDER_SUBTLE
       const fg = active and FG_CYAN or (muted and FG_DIM or FG_PLAIN)
       dl:rect_border(0.0, 0.0, cw, ch, bg, border, active and 1.5 or 1.0, 6.0)
-      const fs = ch >= 40.0 and 12.5 or 11.5
-      const tw = #label * fs * 0.56
-      dl:text(math.max(3.0, (cw - tw) * 0.5), math.max(2.0, (ch - fs) * 0.5 - 1.0), label, fg, fs, cui.FONT_MONO)
+      const tx = math.max(4.0, (cw - tm.width) * 0.5)
+      const ty = math.max(2.0, (ch - tm.height) * 0.5)
+      dl:text(tx, ty, label, fg, fs, font_role)
     end
   }
   hovered = res.hovered
@@ -241,6 +276,8 @@ function selection_facts(s: sv.SheetSession, area: StageArea, compact: boolean,
     d["tileWidth"] = s.view.tile_width
     d["scale"] = doc:scale_of()
     const sh = s:packed().sheet
+    d["cols"] = sh.columns
+    d["rows"] = sh.lines
     d["anchor"] = { sh.anchor_x, sh.anchor_y } as {float}
     if has_handle then
       d["handle"] = { area.x + hx, area.y + hy } as {float}
@@ -385,15 +422,44 @@ end
 local function AppState:feedback(reply: t.Reply, ok_msg: string?)
   self.failed = not reply:ok()
   if #reply.issues > 0 then
-    local first = reply.issues[1]
+    -- Suppress the expected unconfirmed-raw prompt in the floating banner while the
+    -- localized Raw Onboarding panel is already on screen; keep real warnings/errors.
+    const raw_open = self.session.sheet ~= nil and self.session.sheet.raw and reply:ok()
+    local first: t.Issue? = nil
     for i = 1, #reply.issues do
-      if reply.issues[i].severity == "error" then first = reply.issues[i]; break end
+      const iss = reply.issues[i]
+      if not (raw_open and iss.code == "invalid_sheet" and iss.path == "frame") then
+        if first == nil or iss.severity == "error" then first = iss end
+        if iss.severity == "error" then break end
+      end
     end
-    self.notice = i18n.issue(first)
+    self.notice = first ~= nil and i18n.issue(first) or ""
   elseif ok_msg ~= nil then
     self.notice = ok_msg
   else
     self.notice = ""
+  end
+end
+
+local function AppState:sync_raw_preview(ui: cui.Context)
+  const doc? = self.session.sheet
+  if doc == nil or not doc.raw then return end
+  local facings: const {string}? = nil
+  if self.raw_preset == 4 then facings = PRESET_4_DIR
+  elseif self.raw_preset == 8 then facings = PRESET_8_DIR end
+  local changed = false
+  if self.raw_manual then
+    changed = doc:preview_raw(nil, facings, self.f_fw, self.f_fh)
+  else
+    changed = doc:preview_raw(self.raw_candidate, facings, nil, nil)
+  end
+  if changed then
+    self.session.view.frame = 0
+    const sh = self.session:packed().sheet
+    self.f_fw, self.f_fh = sh.frame_w, sh.frame_h
+    self.f_cols, self.f_rows = sh.columns, sh.lines
+    self.last_selection = ""
+    ui:request_redraw()
   end
 end
 
@@ -583,7 +649,9 @@ function AppState:handle_action(ui: cui.Context, action: string)
 end
 
 -- Stage canvas painting (GPU viewport + stage pill + height ruler ticks + drag hint).
-local function AppState:paint_stage(d: draw.DrawList, w: float, h: float)
+local function AppState:paint_stage(d: draw.DrawList, w: float, h: float,
+                                    pill_text: string, pill_tw: float, pill_th: float,
+                                    pill_fs: float, hint_text: string, hint_tw: float)
   d:wheel_region(self.wheel_id, 0.0, 0.0, w, h)
   -- Phase B (titan-cui 0.4.0): 1-finger yields to parent scroll unless claim_touch() fires on foot handle.
   pcui.touch_region(d, 0.0, 0.0, w, h, true)
@@ -613,15 +681,32 @@ local function AppState:paint_stage(d: draw.DrawList, w: float, h: float)
   end
 
   -- Active localized Animation · Condition stage pill.
+  -- On compact/mobile, sit inline at y=14 between [1x1] (0..58) and [Undo][Fit] (w-102..w)
+  -- so it never drops down over the character's head on zoomed phone viewports.
   const packed = s:packed()
-  const pill_text = sv.stage_label(packed.sheet, s.view, i18n.lang())
-  const pill_fs = self.compact and 11.5 or 12.5
-  const pill_w = math.min(w - 24.0, #pill_text * pill_fs * 0.58 + 22.0)
-  const pill_h = 24.0
-  const pill_y = self.compact and 54.0 or 10.0
-  const pill_x = math.max(8.0, (w - pill_w) * 0.5)
-  d:rect_border(pill_x, pill_y, pill_w, pill_h, BG_PILL, BORDER_ACTIVE, 1.0, 12.0)
-  d:text(pill_x + 11.0, pill_y + 5.0, pill_text, FG_PLAIN, pill_fs)
+  if pill_text ~= "" then
+    const pill_h = 24.0
+    if self.compact then
+      const avail = w - 160.0
+      if avail >= 76.0 then
+        const pill_w = math.min(avail, pill_tw + 18.0)
+        const pill_y = 14.0
+        const pill_x = 58.0 + (avail - pill_w) * 0.5
+        d:rect_border(pill_x, pill_y, pill_w, pill_h, BG_PILL, BORDER_ACTIVE, 1.0, 12.0)
+        d:text(pill_x + math.max(6.0, (pill_w - pill_tw) * 0.5),
+               pill_y + math.max(3.0, (pill_h - pill_th) * 0.5),
+               pill_text, FG_PLAIN, pill_fs, cui.FONT_MEDIUM)
+      end
+    else
+      const pill_w = math.min(w - 24.0, pill_tw + 22.0)
+      const pill_y = 10.0
+      const pill_x = math.max(8.0, (w - pill_w) * 0.5)
+      d:rect_border(pill_x, pill_y, pill_w, pill_h, BG_PILL, BORDER_ACTIVE, 1.0, 12.0)
+      d:text(pill_x + math.max(8.0, (pill_w - pill_tw) * 0.5),
+             pill_y + math.max(3.0, (pill_h - pill_th) * 0.5),
+             pill_text, FG_PLAIN, pill_fs, cui.FONT_MEDIUM)
+    end
+  end
 
   -- Crisp 0.0..2.0x height ruler labels beside the GPU ruler ticks.
   if s.view.guides and not s.view.contact then
@@ -636,11 +721,9 @@ local function AppState:paint_stage(d: draw.DrawList, w: float, h: float)
       end
     end
     -- Subtle non-interactive drag hint under the tile diamond.
-    if not doc.raw and s.view.condition ~= "splat" and h >= 210.0 then
-      const hint = i18n.t("token.ground.drag_hint")
-      const hw = #hint * 6.0
+    if not doc.raw and s.view.condition ~= "splat" and h >= 210.0 and hint_text ~= "" then
       const hy = math.min(h - 18.0, pos.y + pos.tile * 0.25 + 14.0)
-      d:text(math.max(8.0, (w - hw) * 0.5), hy, hint, FG_DIM, 11.0)
+      d:text(math.max(8.0, (w - hint_tw) * 0.5), hy, hint_text, FG_DIM, 11.0, cui.FONT_BODY)
     end
   end
 end
@@ -892,7 +975,7 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
       overlay.end_popover(ui)
     end
     const exp_short = (s:dirty() and "* " or "") .. i18n.t("map.export_short")
-    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw, doc == nil or doc.raw, 78.0, 44.0, i18n.t("token.export_png")) then
+    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw, doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export_png")) then
       if doc ~= nil and not doc.raw then self:export_png(ui) end
     end
   end
@@ -1047,13 +1130,28 @@ local function AppState:draw_stage_pane(ui: cui.Context, compact: boolean, touch
     self:draw_stage_controls(ui, false, touch)
   end
 
+  local pill_text, pill_tw, pill_th = "", 0.0, 0.0
+  const pill_fs = compact and 11.5 or 12.5
+  local hint_text, hint_tw = "", 0.0
+  if self.session.sheet ~= nil then
+    const raw_pill = sv.stage_label(self.session:packed().sheet, self.session.view, i18n.lang())
+    const stage_w = self.stage_area.w > 1.0 and self.stage_area.w or (compact and 390.0 or 800.0)
+    const avail = compact and (stage_w - 160.0) or (stage_w - 24.0)
+    if not compact or avail >= 76.0 then
+      const max_tw = math.max(58.0, avail - (compact and 18.0 or 22.0))
+      pill_text, pill_tw, pill_th = fit_label(ui, raw_pill, pill_fs, cui.FONT_MEDIUM, max_tw)
+    end
+    hint_text = i18n.t("token.ground.drag_hint")
+    hint_tw = theme.measure_text(ui, hint_text, 11.0, cui.FONT_BODY).width
+  end
+
   layout.begin_box { ui = ui, id = "stage.stack", dir = cui.STACK, width = cui.FILL, height = cui.FILL }
   self.wheel_id = ui:make_id("token.stage.wheel")
   const r = draw.canvas {
     ui = ui, id = "token.stage.canvas", width = cui.FILL, height = cui.FILL,
     focusable = true, component_input = true,
     paint = function (d: draw.DrawList, w: float, h: float)
-      self:paint_stage(d, w, h)
+      self:paint_stage(d, w, h, pill_text, pill_tw, pill_th, pill_fs, hint_text, hint_tw)
     end
   }
   if r.w ~= self.stage_area.w or r.h ~= self.stage_area.h or r.x ~= self.stage_area.x or r.y ~= self.stage_area.y then
@@ -1092,61 +1190,98 @@ local function AppState:draw_raw_onboarding(ui: cui.Context, compact: boolean, t
     ui:push_id("raw.cand." .. i)
     if controls.button {
       ui = ui, label = lbl, full_width = true,
-      variant = (self.raw_candidate == i - 1) and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY,
+      variant = (not self.raw_manual and self.raw_candidate == i - 1) and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY,
       size = touch and cui.SIZE_LG or cui.SIZE_SM
     } then
       self.raw_candidate = i - 1
+      self.raw_manual = false
       self.raw_preset = 0
-      ui:request_redraw()
+      self:sync_raw_preview(ui)
     end
     ui:pop_id()
   end
 
   const picked = candidates[self.raw_candidate + 1]
-  const picked_rows = t.whole(picked["rows"], "rows", 1)
+  const picked_rows = self.raw_manual and self.f_rows or t.whole(picked["rows"], "rows", 1)
 
   controls.text { ui = ui, text = i18n.t("token.raw.step2"), size = 12.5, color = FG_AMBER }
   layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
   if tactile_button(ui, "raw.dir.auto", "Auto", self.raw_preset == 0, false, 72.0, btn_h) then
     self.raw_preset = 0
+    self:sync_raw_preview(ui)
   end
   if picked_rows >= 4 then
     if tactile_button(ui, "raw.dir.4", "4-dir", self.raw_preset == 4, false, 72.0, btn_h) then
       self.raw_preset = 4
+      self:sync_raw_preview(ui)
     end
   end
   if picked_rows >= 8 then
     if tactile_button(ui, "raw.dir.8", "8-dir", self.raw_preset == 8, false, 72.0, btn_h) then
       self.raw_preset = 8
+      self:sync_raw_preview(ui)
     end
   end
   layout.end_row(ui)
 
-  if not compact then
-    ui:push_id("raw.manual.toggle")
-    if controls.button { ui = ui, label = i18n.t("token.raw.manual"), variant = cui.BUTTON_GHOST, size = cui.SIZE_SM } then
-      self.raw_manual = not self.raw_manual
-    end
-    ui:pop_id()
-    if self.raw_manual then
+  ui:push_id("raw.manual.toggle")
+  if controls.button { ui = ui, label = i18n.t("token.raw.manual"), variant = cui.BUTTON_GHOST,
+                       size = touch and cui.SIZE_MD or cui.SIZE_SM } then
+    self.raw_manual = not self.raw_manual
+    self:sync_raw_preview(ui)
+  end
+  ui:pop_id()
+
+  if self.raw_manual then
+    if not compact then
+      const prev_fw, prev_fh = self.f_fw, self.f_fh
       layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
       const _, nfw = inputs.number { ui = ui, id = "raw.fw", label = "Frame W", value = self.f_fw * 1.0, min = 1.0, max = doc.image.width * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
       const _, nfh = inputs.number { ui = ui, id = "raw.fh", label = "Frame H", value = self.f_fh * 1.0, min = 1.0, max = doc.image.height * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
       self.f_fw, self.f_fh = math.imax(1, round_int(nfw)), math.imax(1, round_int(nfh))
       layout.end_row(ui)
+      if self.f_fw ~= prev_fw or self.f_fh ~= prev_fh then
+        self:sync_raw_preview(ui)
+      end
+    else
+      -- Mobile tactile Cols x Rows steppers so unusual sheets are always tunable on phones.
+      const prev_c, prev_r = self.f_cols, self.f_rows
+      const max_c = math.imin(64, math.imax(1, doc.image.width // 8))
+      const max_r = math.imin(16, math.imax(1, doc.image.height // 8))
+      layout.begin_row { ui = ui, id = "raw.m.cols", width = cui.FILL, height = cui.FIT, gap = 6.0, align = cui.ALIGN_CENTER }
+      controls.text { ui = ui, text = str.format("Cols: %d (%d px)", self.f_cols, self.f_fw), size = 12.5, color = FG_PLAIN, width = cui.FILL }
+      if pcui.icon_button(ui, "raw.c.dec", "action.minus", nil, false, self.f_cols <= 1, 44.0, 44.0) then
+        self.f_cols = math.imax(1, self.f_cols - 1)
+      end
+      if pcui.icon_button(ui, "raw.c.inc", "action.plus", nil, false, self.f_cols >= max_c, 44.0, 44.0) then
+        self.f_cols = math.imin(max_c, self.f_cols + 1)
+      end
+      layout.end_row(ui)
+      layout.begin_row { ui = ui, id = "raw.m.rows", width = cui.FILL, height = cui.FIT, gap = 6.0, align = cui.ALIGN_CENTER }
+      controls.text { ui = ui, text = str.format("Rows: %d (%d px)", self.f_rows, self.f_fh), size = 12.5, color = FG_PLAIN, width = cui.FILL }
+      if pcui.icon_button(ui, "raw.r.dec", "action.minus", nil, false, self.f_rows <= 1, 44.0, 44.0) then
+        self.f_rows = math.imax(1, self.f_rows - 1)
+      end
+      if pcui.icon_button(ui, "raw.r.inc", "action.plus", nil, false, self.f_rows >= max_r, 44.0, 44.0) then
+        self.f_rows = math.imin(max_r, self.f_rows + 1)
+      end
+      layout.end_row(ui)
+      if self.f_cols ~= prev_c or self.f_rows ~= prev_r then
+        self.f_fw = math.imax(1, doc.image.width // self.f_cols)
+        self.f_fh = math.imax(1, doc.image.height // self.f_rows)
+        self:sync_raw_preview(ui)
+      end
     end
-  else
-    controls.text { ui = ui, text = i18n.t("token.raw.compact_note"), size = 12.0, color = FG_MUTED, width = cui.FILL }
   end
 
   ui:push_id("raw.confirm")
   if controls.button { ui = ui, label = i18n.t("token.raw.step3"), variant = cui.BUTTON_PRIMARY,
                        full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
     const args: Obj = {}
-    if self.raw_manual and not compact then
+    if self.raw_manual then
       const p: Obj = { ["frame"] = { self.f_fw, self.f_fh } as {integer} }
-      if self.raw_preset == 4 then p["facings"] = PRESET_4_DIR
-      elseif self.raw_preset == 8 then p["facings"] = PRESET_8_DIR end
+      const facings? = preset_facings(self.raw_preset, self.f_rows)
+      if facings ~= nil then p["facings"] = facings end
       args["patch"] = p
     else
       args["candidate"] = self.raw_candidate
@@ -1199,7 +1334,7 @@ local function AppState:draw_scale_section(ui: cui.Context, touch: boolean)
   for i = 1, #SCALE_PRESETS do
     const val = SCALE_PRESETS[i]
     const active = math.abs(doc:scale_of() - val) < 0.03
-    if tactile_button(ui, "scale.preset." .. i, SCALE_LABELS[i], active, false, touch and 82.0 or 68.0, btn_h) then
+    if tactile_button(ui, "scale.preset." .. i, SCALE_LABELS[i], active, false, touch and 72.0 or 68.0, btn_h) then
       if doc:opaque_height() > 0.0 then
         self:perform(t.Op("sheet_edit", { ["heightTiles"] = val }, {}), "")
         ui:request_redraw()
@@ -1807,8 +1942,12 @@ local function AppState:report_status(ui: cui.Context, good: boolean)
   if self.notice ~= self.last_notice or self.failed ~= self.last_failed then
     if self.last_failed and not self.failed then self.port.status("error", { ["message"] = "" }) end
     self.last_notice, self.last_failed = self.notice, self.failed
-    if self.failed then self.port.status("error", { ["message"] = self.notice })
-    elseif self.notice ~= "" then self.port.status("issues", { ["message"] = self.notice }) end
+    if self.failed then
+      self.port.status("error", { ["message"] = self.notice })
+      self.port.status("issues", { ["message"] = "" })
+    else
+      self.port.status("issues", { ["message"] = self.notice })
+    end
   end
   if good then
     const facts = selection_facts(s, self.stage_area, self.compact, self.handle_x, self.handle_y, self.has_handle)
