@@ -101,9 +101,9 @@ function replace_text(source: string, key: string, text: string): string
     const kind = strings.sub(source, at + 4, at + 7)
     const after = at + size + 12
     local keep = true
-    if kind == "tEXt" then
+    if kind == "tEXt" or kind == "iTXt" then
       const zero? = strings.find(source, "\0", at + 8)
-      if zero == nil or zero >= at + 8 + size then raise "image.png_writer: malformed tEXt" end
+      if zero == nil or zero >= at + 8 + size then raise "image.png_writer: malformed " .. kind end
       -- The source may contain nonstandard keywords. Only validate our replacement.
       keep = zero - at - 8 ~= #key or strings.sub(source, at + 8, zero - 1) ~= key
     end
@@ -183,7 +183,7 @@ function encode(im: image.Image): string
   chunk(out, "IHDR", strings.pack(">I4I4BBBBB", im.width, im.height, 8, 6, 0, 0, 0))
   for k = 1, #keys do
     const key = keys[k]
-    chunk(out, "tEXt", key .. "\0" .. im.text[key])
+    chunk(out, "tEXt", key .. "\0" .. ascii_json(im.text[key]))
   end
   chunk(out, "IDAT", deflate.zlib(filtered(im)))
   chunk(out, "IEND", "")

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { decode, difference, mean } from "../../../tests/lib/png.mjs";
 import { renderer } from "../../../site/tests/host.mjs";
 
 const output = "build/verify/studio-browser";
 mkdirSync(output, { recursive: true });
+
+export const canvasOf = page => page.locator("#studio-panel canvas");
+export const inputOf = page => page.locator("#studio-panel textarea");
 
 export function chunks(bytes) {
   assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a");
@@ -51,8 +54,13 @@ export function manifest(bytes) {
   assert.fail("No map.json");
 }
 
-export const file = (name, buffer) => ({ name, buffer,
-  mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".json") ? "application/json" : "application/zip" });
+export const file = (name, buffer) => ({
+  name,
+  buffer,
+  mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".json") ? "application/json" : "application/zip",
+});
+
+export const fromPath = filePath => file(basename(filePath), readFileSync(filePath));
 
 export async function frames(page, count = 3) {
   await page.evaluate(async n => { while (n-- > 0) await new Promise(requestAnimationFrame); }, count);
@@ -63,12 +71,20 @@ export async function open(page, path) {
   await page.waitForSelector("[data-ready=true], #studio-error:not(:empty)", { timeout: 30000 });
   await healthy(page);
   assert.ok(await renderer(page));
-  return page.locator("#studio-canvas");
+  return canvasOf(page);
+}
+
+export async function openGuarded(page, path) {
+  await page.goto(path);
+  await page.waitForSelector("[data-guarded=true]", { timeout: 10000 });
+  assert.equal(await page.locator("#studio-error").textContent(), "", "Guarded page must not show startup error");
+  assert.equal(await page.locator("#map-viewport-guard").isVisible(), true);
+  assert.equal(await page.locator("[data-ready=true]").count(), 0);
 }
 
 export async function healthy(page) {
   assert.equal(await page.locator("#studio-error").textContent(), "", "Studio display error");
-  assert.equal(await page.locator("[data-studio]").getAttribute("data-ready"), "true");
+  assert.equal(await page.locator("[data-app]").getAttribute("data-ready"), "true");
 }
 
 export async function facts(page) {
@@ -89,16 +105,17 @@ export async function waitFor(page, predicate, label, timeout = 12000) {
   assert.fail(`${label}: ${JSON.stringify(info)} ${JSON.stringify(message)}`);
 }
 
-export async function pick(page, action, files) {
+export async function chooseVia(page, trigger, files) {
   const chooser = page.waitForEvent("filechooser");
-  await page.locator(`button[data-open="${action}"]`).click();
+  await trigger();
   await (await chooser).setFiles(files);
   await frames(page);
 }
 
 export async function drop(page, files) {
-  const source = files.map(({ name, buffer, mimeType }) => [name, Array.from(buffer), mimeType]);
-  await page.locator("#studio-canvas").evaluate((canvas, input) => {
+  const list = (Array.isArray(files) ? files : [files]).map(item => typeof item === "string" ? fromPath(item) : item);
+  const source = list.map(({ name, buffer, mimeType }) => [name, Array.from(buffer), mimeType]);
+  await canvasOf(page).evaluate((canvas, input) => {
     const transfer = new DataTransfer();
     for (const [name, bytes, type] of input) transfer.items.add(new File([Uint8Array.from(bytes)], name, { type }));
     const e = new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true });
@@ -108,19 +125,23 @@ export async function drop(page, files) {
 }
 
 export async function canvasClick(page, x, y, options = {}) {
-  await page.locator("#studio-canvas").click({ position: { x, y }, ...options });
+  await canvasOf(page).click({ position: { x, y }, ...options });
   await frames(page);
 }
 
 export async function pane(page, dx, y) {
-  const { width } = await page.locator("#studio-canvas").boundingBox();
+  const { width } = await canvasOf(page).boundingBox();
   await canvasClick(page, width - dx, y);
 }
 
-export async function save(page, directory, name) {
+export async function save(page, directory, name, trigger = null) {
   const pending = page.waitForEvent("download", { timeout: 30000 });
-  const { width } = await page.locator("#studio-canvas").boundingBox();
-  await pane(page, width >= 800 ? 55 : 43, 25);
+  if (trigger) {
+    await trigger();
+  } else {
+    const { width } = await canvasOf(page).boundingBox();
+    await pane(page, width >= 860 ? 55 : 46, 24);
+  }
   const download = await pending;
   const suggested = download.suggestedFilename();
   assert.ok(suggested.endsWith(name.slice(name.lastIndexOf("."))) && !/[<>:/\\]/.test(suggested), suggested);
@@ -133,10 +154,9 @@ export async function save(page, directory, name) {
 }
 
 export async function key(page, shortcut) {
-  // Return from the DOM picker/nav to the application through non-interactive chrome.
   // Never move focus if CUI already owns the keyboard, including while editing a field.
-  if (!await page.locator("#studio-input").evaluate(e => e === document.activeElement)) {
-    const { height } = await page.locator("#studio-canvas").boundingBox();
+  if (!await inputOf(page).evaluate(e => e === document.activeElement)) {
+    const { height } = await canvasOf(page).boundingBox();
     await canvasClick(page, 9, height - 16);
   }
   await page.keyboard.press(shortcut);
@@ -155,7 +175,7 @@ export function cell(info, x, y, elevation = 0) {
 
 export async function clickAt(page, pos, end, options = {}) {
   const info = await facts(page);
-  const box = await page.locator("#studio-canvas").boundingBox();
+  const box = await canvasOf(page).boundingBox();
   const a = cell(info, ...pos);
   await page.mouse.move(box.x + a.x, box.y + a.y);
   await page.mouse.down(options);
@@ -165,12 +185,12 @@ export async function clickAt(page, pos, end, options = {}) {
     await page.mouse.move(box.x + b.x, box.y + b.y, { steps: 7 });
   }
   await page.mouse.up(options);
-  await page.mouse.move(box.x + 20, box.y + 25);
+  await page.mouse.move(box.x + 20, box.y + 24);
   await frames(page);
 }
 
 export async function shot(page, label) {
-  const bytes = await page.locator("#studio-canvas").screenshot({ scale: "css", path: label ? `${output}/${label}.png` : undefined });
+  const bytes = await canvasOf(page).screenshot({ scale: "css", path: label ? `${output}/${label}.png` : undefined });
   return decode(bytes);
 }
 

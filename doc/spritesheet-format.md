@@ -2,7 +2,7 @@
 
 A token's **Isometric Spritesheet** (`flags.foundry-isomap.spritesheet`, configured under **Appearance** in Token Configuration or Prototype Token Configuration) is an **8-bit non-interlaced PNG**. It follows the same PNG decoding limits as [map bundle tiles](map-format.md#archive-and-image-constraints) (`8,192 × 8,192` px max per side, `16,777,216` max total pixels), plus a hard limit of **4,096 frames** per spritesheet (`columns × rows <= 4096`).
 
-Frame layout, facing rows, named animations, and optional auto-rescaling are stored as JSON in a PNG `tEXt` chunk with keyword `isomap`. Studio escapes non-ASCII characters as JSON `\u` sequences for compatibility with PNG text readers; historical UTF-8 JSON remains readable. Map art uses a [separate tileset format](tileset-format.md).
+Frame layout, facing rows, named animations, and optional auto-rescaling are stored as JSON in a PNG `tEXt` chunk (or UTF-8 `iTXt` chunk on read) with keyword `isomap`. The **Isomap Token Editor** writes a single uncompressed `tEXt` chunk with ASCII `\uXXXX`-escaped JSON via `image.png_writer.replace_text`—preserving `IDAT` pixels, palette, alpha, color profile, and unrelated chunks byte for byte—while continuing to read both `tEXt` and UTF-8 `iTXt` chunks. Map art uses a [separate tileset format](tileset-format.md).
 
 ```json
 {
@@ -51,17 +51,17 @@ A 136 × 199 px sheet with four 32 × 48 px frames across and four down can reta
 - `cols` and `rows` are required positive integers. Their product must not exceed 4,096.
 - `margin: [left, top]` and `gap: [horizontal, vertical]` are pairs of nonnegative pixel counts up to 8,192. Each pair defaults to `[0,0]`.
 - A frame at zero-based `(column,row)` starts at `left + column × (width + horizontal)` and `top + row × (height + vertical)`. Its entire rectangle must fit inside the PNG. Extra pixels at the right or bottom are ignored. The anchor is measured **inside the frame**, not from the PNG's origin.
-- Invalid explicit grids are errors. With **0.3.4** compatibility selected, Studio refuses to export a `frameGrid` because older renderers would sample the wrong pixels. Tight layouts matching the default grid do not need this field.
+- Invalid explicit grids are errors. `frameGrid` requires Foundry module **0.4.0+**; older renderers slice strictly by `floor(image_size / frame)` and cannot read spaced grids. Tight layouts matching the default grid omit `frameGrid` automatically.
 
-## Grounding and scale in the Tuner
+## Grounding and scale in the Token Editor
 
 The ground point is fixed at the world position of the token. Moving the artwork right by `dx` and down by `dy` source pixels subtracts those offsets from `anchor`; for example, lowering a floating character 3 px changes `[16,44]` to `[16,41]`. There is no separate `foot` or `offset` field.
 
-A size multiplier `k` changes `tile_size` to `old_tile_size / k` (use `128` when omitted). For a reference frame with opaque height `H` pixels and a desired height of `h` **tile widths** on a one-cell token, the equivalent `tile_size` is `H / h`. The chosen projection and token footprint affect the preview, not the source pixels. Neither `scale` nor `heightTiles` needs a separate runtime field.
+In the **Isomap Token Editor**, the live **Scale** slider uses a stable physical reference: **`1.00×`** means the character's measured opaque height (`H` pixels on the default `idle` frame) equals `1.00` tile width (`tile_size = H / scale`). Changing scale adjusts `tile_size` immediately without modifying pixels, and **Reset to file** restores the opened PNG's original metadata baseline in one undoable step. A relative multiplier `k` likewise maps to `old_tile_size / k` (using `128` when omitted). The preview tile projection, `1×1`/`2×2`/`3×3` footprint, and procedural `Defeated · Splat` bloodsplat preview affect only the stage, never the source pixels. Neither `scale` nor `heightTiles` needs a separate runtime field.
 
-Without usable metadata, the Tuner proposes layouts from transparency and frame spacing. The suggested ground point uses the first nonempty frame in each row. Opaque backgrounds, empty art or irregular gaps may require a manual grid. A suggestion alone is not exportable: confirm a layout or specify the frame size and row mapping. Review facing labels and animation ranges before saving.
+Without usable metadata, the Token Editor runs a non-destructive alpha scan and guides you through a 3-step onboarding card (confirming up to three ranked grid candidates, labeling facing rows and animations, and opening the stage). The suggested ground point uses the first nonempty frame in each row. Opaque backgrounds, empty art, or irregular gaps may require a manual grid. A suggestion alone is not exportable until confirmed or entered manually.
 
-The Tuner replaces only the `isomap` text chunk. The image data, palette, transparency, color profile, unrelated text and unknown metadata fields on valid sheets survive metadata edits. Animation column spans apply to every row.
+Exporting replaces only the `isomap` text chunk (removing duplicate `tEXt`/`iTXt` chunks for that keyword and writing one uncompressed `tEXt` chunk right after `IHDR`). The image data, palette, transparency, color profile, unrelated text, and unknown metadata fields on valid sheets survive metadata edits. Animation column spans apply to every row.
 
 ## `animations`
 
@@ -133,4 +133,4 @@ to crop the Kenney sources and halve their dimensions with Lanczos-3 in premulti
 byte space. Runtime `tile_size` resampling uses linear light instead.
 
 - [`make_sample_token.titan`](../tools/make_sample_token.titan) builds `module/tokens/kenney-adventurer.png` and embeds its `isomap` `tEXt` chunk with `image.png_writer`.
-- [`make_sample_map.titan`](../tools/make_sample_map.titan) builds `module/maps/arcane-library.zip` from a plain-text floorplan and Kenney's CC0 tiles (see [Map Bundle Format Reference](map-format.md)).
+- [`make_sample_map.titan`](../tools/make_sample_map.titan) builds the v2 `module/maps/arcane-library.zip` bundle (with an embedded self-describing `sheets/kenney.png` tileset) from a plain-text floorplan and Kenney's CC0 tiles (see [Map Bundle Format Reference](map-format.md)).

@@ -19,18 +19,31 @@ illumination, doors, templates, and fog.
 
 ## Build maps and align token art
 
-[Isometric Studio](https://foundry-isomap.mascarenhas.site/) runs separately from Foundry.
-Open the [Map Editor](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi)
-to edit a ZIP, import a tileset, bake loose tiles or test a character's sight around a door.
-Use the [Spritesheet Tuner](https://foundry-isomap.mascarenhas.site/tuner/?sample=kenney)
-to align a character's feet, inspect facing rows and adjust animation timing without
-re-encoding the pixels. The browser runs the tools locally; it does not upload your files.
+Two separate pure-`titan-cui` authoring apps run locally in your browser (in **English** and
+**Brazilian Portuguese** at [foundry-isomap.mascarenhas.site](https://foundry-isomap.mascarenhas.site/)
+and [/pt-br/](https://foundry-isomap.mascarenhas.site/pt-br/)) or natively on Linux—without
+Foundry, a server, or file uploads:
 
-The Linux executable includes both workspaces and a display-free MCP server. See the
-[Studio guide](doc/studio.md), [tileset format](doc/tileset-format.md) and
-[MCP tool reference](doc/mcp.md). Module **0.4.0** adds v2 light `optics` and explicit
-spritesheet `frameGrid` spacing. For an older game, validate against **0.3.4** before
-exporting: that version ignores optics and cannot read spaced frames correctly.
+- **[Map Editor](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi)** (`isomap-editor`
+  on Linux, `/editor/` and `/pt-br/editor/` in the browser on desktop and `>= 9"` landscape
+  tablets): author `version: 2` map bundles with four universal tools (`Select`, `Paint`,
+  `Flood Fill`, `Rectangle Fill`), self-describing tileset PNGs (`isomap.tileset` v2), semantic
+  walls/windows/doors/attached lights/ON-OFF toggles, colorblind-safe edge overlays, and a live
+  **Test Sight** sandbox. Convert legacy v1 map ZIPs on the CLI with
+  `isomap-editor --upgrade-v1 input.zip output.zip` (or `tools/upgrade_v1_map.titan`).
+- **[Token Editor](https://foundry-isomap.mascarenhas.site/tokens/?sample=kenney)**
+  (`isomap-token-editor` on Linux, `/tokens/` and `/pt-br/tokens/` in the browser on desktop and
+  mobile; `/tuner/` redirects `301` to `/tokens/`): preview icon-based Animation and Foundry
+  Condition chips (including procedural `Defeated · Splat` bloodsplats), 8-way directions, live
+  absolute `1.00×` scale with **Reset to file**, and an explicit amber foot handle (`>= 44 × 44 pt`)
+  with lossless `tEXt` PNG export and 3-step raw PNG onboarding.
+
+The native `isomap-editor` executable also embeds the display-free 23-tool MCP server
+(`isomap-editor --mcp --root ./project`, covering both maps and spritesheets). See the
+[Editors & CLI guide](doc/studio.md), [tileset format](doc/tileset-format.md), and
+[MCP tool reference](doc/mcp.md). Module **0.4.0+** adds v2 light `optics` and explicit
+spritesheet `frameGrid` spacing (older **0.3.4** clients ignore `optics` and require tightly
+packed sheets without `frameGrid`).
 
 ## Highlights
 
@@ -620,24 +633,26 @@ with their parent directory. The native Titan tools `tools/make_sample_map.titan
 samples, testing, and packaging require no Python. The optional Python scripts in
 `.agent/skills/` are for authors creating maps and spritesheets independently of the build.
 
-### Standalone Studio and the static site
+### Standalone editors and the bilingual static site
 
 Install the matching native **`titan-cui` 0.3.3+** and **`titan-gpu` 0.2.0+** providers for
 desktop and MCP builds. Linux offscreen rendering uses Mesa's `libEGL.so.1` and OpenGL ES 3;
 it works without a display. Install Node dependencies with `npm ci` to generate the site.
 
 ```sh
-make studio-native       # build/studio/native/isomap-editor
-make studio-install      # binary and notices under the Titan prefix; override with PREFIX=...
-make studio-gen-check    # verify Studio's separate web file bindings
-make studio-browser      # shared Wasm image for both workspaces
-make site                # static HTML, docs, examples and apps in build/site/
+make studio-native       # build/studio/native/{isomap-editor,isomap-token-editor}
+make studio-install      # binaries and notices under the Titan prefix; override with PREFIX=...
+make studio-gen-check    # verify Studio's web bindings and generated en/pt-BR i18n catalogs
+make studio-browser      # isolated map-editor.wasm and token-editor.wasm browser bundles
+make site                # bilingual static site (/ and /pt-br/), docs, samples, and both apps in build/site/
 make clean-studio        # remove Studio and generated site outputs
 ```
 
-Serve `build/site/` over HTTP with its `_headers` rules, not as local `file:` URLs.
-`make site-dry` uses the Cloudflare `cf` CLI for an assets-only dry run. It does not publish.
-Studio and the site are never part of the Foundry module ZIP.
+Both browser apps load zero `.wasm.trace.bin` bytes on normal boot (`?debug=trace` opts in) and
+share one deduplicated set of binaries, CC0 samples, and gallery PNGs across `/` (`en`) and
+`/pt-br/` (`pt-BR`). Serve `build/site/` over HTTP with its `_headers` and `_redirects` rules,
+not as local `file:` URLs. `make site-dry` uses the Cloudflare `cf` CLI for an assets-only dry
+run without publishing. Neither editor nor the site is ever packaged into the Foundry module ZIP.
 
 ### Reusable Titan packages
 
@@ -684,10 +699,12 @@ Use a free port for the scratch Foundry VTT **V14** server (default `30614`, ove
 - `ISOMAP_TEST_WEBGL=software` — optional; runs the main suite on SwiftShader instead of the
   host GPU.
 
-`make test-scifi` uses the prebuilt [Sci-Fi Dungeon](examples/scifi-dungeon/) and all seven
-spritesheets. It checks cold and warm atlas loads, token picking and lighting, swimming under
-the catwalk, feature toggles, and secret doors. A full, unfiltered run also checks the Kenney
-samples and synthetic fixtures and refreshes all 70 [gallery screenshots](shots/README.md).
+`make test-scifi` uses the prebuilt [Sci-Fi Dungeon](examples/scifi-dungeon/) (with 13 in-world
+GM switches, 10 features, 12 doors, and 29 lights) and all seven spritesheets. It checks cold and
+warm atlas loads, token picking and lighting, swimming under the catwalk, live `Alt+Click` GM
+switches, feature toggles, and secret doors. A full, unfiltered run also checks the upgraded v2
+Kenney Arcane Library sample (`module/maps/arcane-library.zip`, embedding `sheets/kenney.png`),
+legacy v1 runtime fixtures, and synthetic fixtures, refreshing all 70 [gallery screenshots](shots/README.md).
 
 ## Credits
 

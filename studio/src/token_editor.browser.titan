@@ -1,0 +1,83 @@
+--- Browser-only Token Editor entrypoint (`token-editor.wasm.bin`).
+-- No filesystem, persistent storage, Worker, map, zip, visibility or MCP code.
+local cui_app = import "cui.app"
+local gpu = import "gpu"
+local str = import "string"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local sv = import "studio.sheet_view"
+local token_app = import "studio.token_app"
+local web = import "studio.webio"
+
+local function parse_lang(args: {string}): string
+  local i = 1
+  while i <= #args do
+    const a = args[i]
+    if a == "--lang" and i + 1 <= #args then
+      return i18n.normalize(args[i + 1])
+    elseif str.sub(a, 1, 7) == "--lang=" then
+      return i18n.normalize(str.sub(a, 8))
+    end
+    i = i + 1
+  end
+  return "en"
+end
+
+local function web_port(): t.Port
+  local window: cui_app.App? = nil
+  local queued: t.Batch? = nil
+  local batch, action, bytes = "", "", 0
+  local files: {t.File} = {}
+  const reset = function ()
+    batch, action, bytes, files = "", "", 0, {}
+  end
+  const receive = function (what: string, key: string, name: string, body: string, last: boolean): boolean
+    if window == nil or window:is_closed() then return false end
+    if what == "abort" then
+      if batch == key then reset() end
+      return true
+    end
+    if queued ~= nil or key == "" or (batch ~= "" and (batch ~= key or action ~= what)) then return false end
+    -- Strictly accept Token Editor intents only.
+    if what ~= "sheet" and what ~= "auto" then return false end
+    if #files >= t.MAX_BATCH_FILES or #body > t.MAX_FILE_BYTES or #body > t.MAX_BATCH_BYTES - bytes then
+      reset()
+      return false
+    end
+    batch, action, bytes = key, what, bytes + #body
+    files[#files + 1] = t.File(name, body)
+    if last then
+      queued = t.Batch(action, files)
+      reset()
+      window:request_redraw()
+    end
+    return true
+  end
+  return t.Port {
+    attach = function (w: cui_app.App)
+      window = w
+      web.connect(receive)
+    end,
+    choose = function (what: string) web.choose_files(what) end,
+    take = function (): t.Batch?
+      const result? = queued
+      queued = nil
+      return result
+    end,
+    save = function (file: t.File, mime: string): boolean
+      web.save_file(file.name, mime, file.bytes)
+      return true
+    end,
+    status = function (topic: string, data: t.Obj) web.publish_status(topic, t.encode(data)) end,
+    fallback = function (): gpu.Device? return nil end,
+    close = function () window, queued = nil, nil; reset() end,
+    set_locale = function (lang: string) web.set_locale(lang) end,
+    open_url = function (url: string) web.open_url(url) end,
+    load_sample = function (id: string) web.load_sample(id) end
+  }
+end
+
+function main(args: {string}): integer
+  i18n.set_lang(parse_lang(args))
+  return token_app.run(sv.SheetSession(), web_port(), false)
+end

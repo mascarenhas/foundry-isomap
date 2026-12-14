@@ -101,6 +101,95 @@ function test_png_roundtrip_and_keywords(_: test.Context)
   test.assert(rejects(function () writer.encode(image.Image(1, 1, RED, { ["note"] = "a\0b" })) end))
 end
 
+-- Build a compact valid fixed-Huffman zlib stream inflating to `1 + reps * 258` zero bytes.
+local function zlib_zeros_bomb(reps: integer): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("\x78\x01")
+  local acc, bits = 3 | (0x0c << 3), 11  -- bfinal=1, btype=01, literal 0 (0x0c reversed)
+  for _ = 1, reps do
+    acc = acc | (0xa3 << bits)           -- length 258 (sym 285 -> 0xa3 reversed), dist 1 (5 zero bits)
+    bits = bits + 13
+    while bits >= 8 do
+      out:write(strings.char(acc & 255))
+      acc = acc >> 8
+      bits = bits - 8
+    end
+  end
+  bits = bits + 7                        -- end-of-block (sym 256 -> 7 zero bits)
+  while bits > 0 do
+    out:write(strings.char(acc & 255))
+    acc = acc >> 8
+    bits = bits - 8
+  end
+  const total = 1 + reps * 258
+  out:write(strings.pack(">I4", ((total % 65521) << 16) | 1))
+  return out:drain()
+end
+
+function test_encode_json_text_and_itxt(_: test.Context)
+  -- encode() escapes non-ASCII UTF-8 in JSON tEXt chunks while leaving ASCII and non-JSON byte-exact.
+  const utf8_json = '{"en":"Shallow Water","pt-BR":"Água Rasa","sym":"𝄞"}'
+  const expected_json = '{"en":"Shallow Water","pt-BR":"\\u00C1gua Rasa","sym":"\\uD834\\uDD1E"}'
+  const encoded = writer.encode(image.Image(1, 1, RED, {
+    ["catalog"] = utf8_json,
+    ["ascii"] = '{"ok":true}',
+    ["raw"] = "Café \xe9"
+  }))
+  const dec = png.decode(encoded)
+  test.assert(dec.text["catalog"] == expected_json)
+  test.assert(dec.text["ascii"] == '{"ok":true}')
+  test.assert(dec.text["raw"] == "Café \xe9")
+  test.assert(writer.encode(dec) == encoded)
+
+  -- Uncompressed iTXt (flag 0) and zlib-compressed iTXt (flag 1), including empty and > 1 KiB payloads.
+  const big_utf8 = '{"pt-BR":"' .. strings.rep("Água Rasa — Escada de Pedra; ", 48) .. '"}'
+  const itxt_plain = chunk("iTXt", "catalog\0\0\0pt-BR\0Conjunto\0" .. utf8_json)
+  const itxt_zlib = chunk("iTXt", "compressed\0\1\0en\0\0" .. deflate.zlib(big_utf8))
+  const itxt_empty = chunk("iTXt", "empty\0\1\0\0\0" .. deflate.zlib(""))
+  const with_itxt = fixture(6, 1, 1, "\0" .. RED, itxt_plain .. itxt_zlib .. itxt_empty)
+  const read_itxt = png.decode(with_itxt)
+  test.assert(read_itxt.text["catalog"] == utf8_json)
+  test.assert(read_itxt.text["compressed"] == big_utf8)
+  test.assert(read_itxt.text["empty"] == "")
+
+  -- replace_text replaces a prior iTXt chunk of the same keyword without leaving stale shadows.
+  const replaced = writer.replace_text(with_itxt, "catalog", '{"v":2}')
+  const read_replaced = png.decode(replaced)
+  test.assert(read_replaced.text["catalog"] == '{"v":2}')
+  test.assert(read_replaced.text["compressed"] == big_utf8)
+
+  -- Explicit tEXt wins over iTXt regardless of chunk order (tEXt before iTXt OR iTXt before tEXt).
+  const text_chunk = chunk("tEXt", "catalog\0from_text")
+  const itxt_chunk = chunk("iTXt", "catalog\0\0\0\0\0from_itxt")
+  const text_first = png.decode(fixture(6, 1, 1, "\0" .. RED, text_chunk .. itxt_chunk))
+  const itxt_first = png.decode(fixture(6, 1, 1, "\0" .. RED, itxt_chunk .. text_chunk))
+  test.assert(text_first.pixels == RED and text_first.text["catalog"] == "from_text")
+  test.assert(itxt_first.pixels == RED and itxt_first.text["catalog"] == "from_text")
+
+  -- Ancillary iTXt errors (malformed, unsupported flag/method, corrupt zlib, bad Adler-32, > 4 MiB)
+  -- are gracefully skipped so pixel data and valid tEXt chunks still decode intact.
+  const bad_adler = deflate.zlib("hello")
+  const corrupt_adler = strings.sub(bad_adler, 1, -2) .. strings.char((strings.byte(bad_adler, -1) ~ 1) & 0xff)
+  const odd_chunks = chunk("iTXt", "bad\0\0\0")
+    .. chunk("iTXt", "\0\0\0\0\0x")
+    .. chunk("iTXt", "badflag\0\2\0\0\0x")
+    .. chunk("iTXt", "badmethod\0\1\1\0\0" .. deflate.zlib("x"))
+    .. chunk("iTXt", "badzlib\0\1\0\0\0notzlib")
+    .. chunk("iTXt", "badadler\0\1\0\0\0" .. corrupt_adler)
+    .. chunk("iTXt", "over_raw\0\0\0\0\0" .. strings.rep("x", 4 * 1024 * 1024 + 1))
+    .. chunk("iTXt", "over_zlib\0\1\0\0\0" .. zlib_zeros_bomb(16257))
+    .. chunk("tEXt", "valid\0kept")
+  -- Positive control: smaller stream from the same generator decodes cleanly, so over_zlib tests the 4 MiB cap.
+  const ok_small = png.decode(fixture(6, 1, 1, "\0" .. RED, chunk("iTXt", "ok_z\0\1\0\0\0" .. zlib_zeros_bomb(1))))
+  test.assert(ok_small.text["ok_z"] == strings.rep("\0", 259))
+  const survived = png.decode(fixture(6, 1, 1, "\0" .. RED, odd_chunks))
+  test.assert(survived.pixels == RED and survived.text["valid"] == "kept")
+  test.assert(survived.text["bad"] == nil and survived.text[""] == nil and survived.text["badflag"] == nil)
+  test.assert(survived.text["badmethod"] == nil and survived.text["badzlib"] == nil and survived.text["badadler"] == nil)
+  test.assert(survived.text["over_raw"] == nil and survived.text["over_zlib"] == nil)
+end
+
 function test_text_splice(_: test.Context)
   const palette = chunk("PLTE", "\xff\0\0\0\xff\0") .. chunk("tRNS", "\0\x80")
   -- Old exporters sometimes wrote a keyword with consecutive spaces.

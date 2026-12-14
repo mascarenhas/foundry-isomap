@@ -1,0 +1,191 @@
+--- Shared portable core types for Map Editor, Token Editor and native MCP.
+-- Strictly free of map-model, visibility, zip and Foundry imports so the
+-- Token Editor links only PNG/sheet/atlas/CUI/GPU code.
+local app = import "cui.app"
+local gpu = import "gpu"
+local json = import "json"
+local atlas = import "isomap.atlas"
+local sheets = import "isomap.sheet"
+
+type Obj = {string: value}
+local record Null end
+const NULL: value = Null()
+const MAX_FILE_BYTES = 64 * 1024 * 1024
+const MAX_BATCH_BYTES = 128 * 1024 * 1024
+const MAX_BATCH_FILES = 256
+const FACINGS: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
+
+record File
+  const name: string
+  const bytes: string
+end
+
+record Issue
+  const severity: string
+  const code: string
+  const path: string
+  const message: string
+  const params: Obj?
+end
+
+function Issue.new(severity: string, code: string, path: string, message: string, params: Obj?): Issue
+  return { severity = severity, code = code, path = path, message = message, params = params }
+end
+
+record Reply
+  const data: Obj
+  const files: {File}
+  const issues: {Issue}
+end
+
+function Reply:ok(): boolean
+  for i = 1, #self.issues do
+    if self.issues[i].severity == "error" then return false end
+  end
+  return true
+end
+
+function success(data: Obj?, files: {File}?, issues: {Issue}?): Reply
+  return Reply { data = data or {}, files = files or {}, issues = issues or {} }
+end
+
+function failure(code: string, path: string, message: string, params: Obj?): Reply
+  return Reply { data = {}, files = {}, issues = { Issue("error", code, path, message, params) } }
+end
+
+--- Structured error for leaf validators. Dispatch handles these, not cancellation or device loss.
+function invalid(path: string, message: string)
+  raise Issue("error", "invalid_argument", path, message)
+end
+
+--- Keep absent properties distinct from explicit nulls, even at the tail of arrays.
+function decode(source: string): value
+  return json.decode(source, nil, json.DecodeOption.null_value(NULL))
+catch
+  if error is json.Error then
+    const cause: json.Error = error
+    raise Issue("error", "invalid_json", "$", cause.message, { ["message"] = cause.message })
+  end
+  raise
+end
+
+function encode(data: value): string
+  return json.encode(data, json.EncodeOption.null_value(NULL))
+end
+
+function object(v: value, path: string): Obj
+  if v ~= nil and v is Obj then return v as Obj end
+  raise Issue("error", "invalid_argument", path, "Expected an object")
+end
+
+function array(v: value, path: string): {value}
+  if v ~= nil and v is {value} then return v as {value} end
+  raise Issue("error", "invalid_argument", path, "Expected an array")
+end
+
+function text(v: value, path: string, fallback: string?): string
+  if v == nil and fallback ~= nil then return fallback end
+  if v ~= nil and v is string then return v as string end
+  raise Issue("error", "invalid_argument", path, "Expected a string")
+end
+
+function flag(v: value, path: string, fallback: boolean?): boolean
+  if v == nil and fallback ~= nil then return fallback end
+  if v == true then return true end
+  if v == false then return false end
+  raise Issue("error", "invalid_argument", path, "Expected a boolean")
+end
+
+function number(v: value, path: string, fallback: float?): float
+  if v == nil and fallback ~= nil then return fallback end
+  if v ~= nil and v is float then
+    const x = v as float
+    if x - x == 0.0 then return x end
+  end
+  raise Issue("error", "invalid_argument", path, "Expected a finite number")
+end
+
+function whole(v: value, path: string, fallback: integer?): integer
+  if v == nil and fallback ~= nil then return fallback end
+  if v ~= nil and v is integer then return v as integer end
+  raise Issue("error", "invalid_argument", path, "Expected a whole number")
+end
+
+function facing(name: string): integer
+  for i = 1, #FACINGS do if name == FACINGS[i] then return i end end
+  invalid("view.facing", "Unknown facing: " .. name)
+  return 0
+end
+
+record Op
+  const name: string
+  const args: Obj
+  const files: {File}
+end
+
+--- A handler closes over its concrete document. The revision is sampled immediately
+-- before dispatch, not when a menu action, browser import or tool call was queued.
+record Handler
+  const revision: function (): integer
+  const perform: function (Op): Reply
+end
+
+record Batch
+  const action: string
+  const files: {File}
+end
+
+--- Validate both incremental browser deliveries and the assembled command.
+function check_size(count: integer, previous_bytes: integer, bytes: integer)
+  if count > MAX_BATCH_FILES or bytes > MAX_FILE_BYTES or bytes > MAX_BATCH_BYTES - previous_bytes then
+    raise Issue("error", "file_limit", "files", "Maximum 256 files, 64 MiB per file and 128 MiB per batch")
+  end
+end
+
+--- GUI transport, not the native MCP filesystem. Attach once after app.create;
+-- choose starts a picker and take returns each finished batch once. Save returns
+-- false on cancel. A missing fallback device in a browser means wait for restore.
+record Port
+  const attach: function (app.App)
+  const choose: function (string)
+  const take: function (): Batch?
+  const save: function (File, string): boolean
+  const status: function (string, Obj)
+  const fallback: function (): gpu.Device?
+  const close: function ()
+  const set_locale: (function (string))?
+  const open_url: (function (string))?
+  const load_sample: (function (string))?
+end
+
+record SheetView
+  width: integer
+  height: integer
+  tile_width: integer
+  footprint: integer
+  zoom: float
+  background: string
+  animation: string
+  condition: string
+  frame: integer
+  facing: string
+  play: boolean
+  speed: float
+  turntable: boolean
+  contact: boolean
+  guides: boolean
+  compare: boolean
+end
+
+function SheetView.new(): SheetView
+  return { width = 1280, height = 800, tile_width = 128, footprint = 1, zoom = 1.0,
+           background = "dark", animation = "idle", condition = "normal", frame = 0, facing = "se",
+           play = false, speed = 1.0, turntable = false, contact = false, guides = true, compare = false }
+end
+
+--- A key identifies a packed revision, not just the file name. No GPU resources.
+record SheetPreview
+  const key: string
+  const sheet: sheets.Sheet
+  const layout: atlas.Layout
+end

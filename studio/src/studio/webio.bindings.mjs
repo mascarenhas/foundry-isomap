@@ -3,7 +3,7 @@
 export const requestedImports = Object.freeze([]);
 export const requestedRoots = Object.freeze([]);
 export const requestedGlobalAnchors = Object.freeze([]);
-export const requiredCustomBindings = Object.freeze(["chooseFiles", "connect", "publishStatus", "saveFile"]);
+export const requiredCustomBindings = Object.freeze(["chooseFiles", "connect", "loadSample", "openUrl", "publishStatus", "saveFile", "setLocale"]);
 
 const __dts_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");
 

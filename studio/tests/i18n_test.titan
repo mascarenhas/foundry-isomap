@@ -1,0 +1,123 @@
+--- Portable i18n, CLDR plural, Issue localization and platform_cui semantic glyph tests.
+local test = import "test"
+local cui = import "cui"
+local draw = import "cui.draw"
+local layout = import "cui.layout"
+local core = import "studio.core"
+local i18n = import "studio.i18n"
+local data = import "studio.i18n_data"
+local pcui = import "studio.platform_cui"
+local iter = import "iteration"
+
+function test_i18n_parity_and_plurals(_: test.Context)
+  defer i18n.set_lang("en")
+  -- 100% EN <-> PT-BR key parity.
+  for k, _ in iter.pairs(data.EN) do test.assert(data.PT[k] ~= nil, "missing pt-BR string: " .. k) end
+  for k, _ in iter.pairs(data.PT) do test.assert(data.EN[k] ~= nil, "extra pt-BR string: " .. k) end
+  for k, _ in iter.pairs(data.EN_ZERO) do
+    test.assert(data.PT_ZERO[k] ~= nil and data.PT_ONE[k] ~= nil and data.PT_OTHER[k] ~= nil, "missing pt-BR plural: " .. k)
+  end
+
+  -- Locale normalization.
+  test.assert(i18n.normalize("pt") == "pt-BR")
+  test.assert(i18n.normalize("pt_BR.UTF-8") == "pt-BR")
+  test.assert(i18n.normalize("en-US") == "en")
+  test.assert(i18n.normalize(nil) == "en")
+
+  -- Exact CLDR plurals (critical: pt-BR maps 0 to one in CLDR, so =0 must match zero first).
+  i18n.set_lang("en")
+  test.assert(i18n.plural("issues.count", 0) == "No issues")
+  test.assert(i18n.plural("issues.count", 1) == "1 issue")
+  test.assert(i18n.plural("issues.count", 2) == "2 issues")
+  test.assert(i18n.plural("selection.count", 1) == "1 item selected")
+  test.assert(i18n.plural("selection.count", 5) == "5 items selected")
+
+  i18n.set_lang("pt-BR")
+  test.assert(i18n.plural("issues.count", 0) == "Nenhum problema")
+  test.assert(i18n.plural("issues.count", 1) == "1 problema")
+  test.assert(i18n.plural("issues.count", 2) == "2 problemas")
+  test.assert(i18n.plural("toggle.affects", 0) == "Afeta 0 objetos")
+  test.assert(i18n.plural("toggle.affects", 1) == "Afeta 1 objeto")
+  test.assert(i18n.plural("toggle.affects", 3) == "Afeta 3 objetos")
+
+  -- Parameter formatting and localized core.Issue rendering.
+  test.assert(i18n.fmt("inspector.dimensions", { ["cols"] = 24, ["rows"] = 24, ["tw"] = 128, ["th"] = 64 })
+              == "24×24 células · 128×64 px")
+  const iss = core.Issue("warning", "light_budget", "lights", "Too many lights", { ["n"] = 70 })
+  test.assert(i18n.issue(iss, "en") == "Map exceeds 64 active lights (70). Consider trimming lights for performance.")
+  test.assert(i18n.issue(iss, "pt-BR") == "O mapa excede 64 luzes ativas (70). Considere reduzir luzes para manter desempenho.")
+  const unknown = core.Issue("error", "unmapped_code", "doors[0]", "Raw fallback text")
+  test.assert(i18n.issue(unknown, "pt-BR") == "doors[0]: Raw fallback text")
+end
+
+function test_stable_widget_ids_and_platform_cui(_: test.Context)
+  defer i18n.set_lang("en")
+  const ui = cui.Context.offscreen(480, 240)
+  defer ui:close()
+  local scale_val = 1.0
+  local clicks = 0
+  local target_id = 0
+  local target_rect = cui.Rect(0.0, 0.0, 0.0, 0.0)
+  const glyphs: {string} = {
+    "tool.select", "tool.paint", "tool.fill", "tool.rect", "tool.erase", "tool.pick", "tool.pan",
+    "door.closed", "door.open", "toggle.off", "toggle.on",
+    "wall.solid", "wall.window", "wall.low", "wall.curtain", "wall.invisible", "wall.sight",
+    "anim.idle", "anim.walk", "anim.run", "anim.jump", "anim.fly", "anim.swim", "anim.climb",
+    "anim.attack", "anim.cast", "anim.teleport",
+    "cond.normal", "cond.prone", "cond.unconscious", "cond.stunned", "cond.dead", "cond.splat"
+  }
+  const paint = function (u: cui.Context)
+    pcui.set_density(u, true)
+    layout.begin_column { ui = u, width = cui.FILL, height = cui.FILL, pad = 8.0, gap = 6.0 }
+    defer layout.end_column(u)
+    const _, next_val = pcui.slider(u, "token.scale", i18n.t("token.section.scale"), 0.5, 2.0, scale_val, 0.05, true, "%.2f")
+    scale_val = next_val
+    draw.canvas {
+      ui = u, id = "touch.stage", width = cui.FILL, height = cui.px(44.0),
+      paint = function (dl: draw.DrawList, w: float, h: float)
+        pcui.touch_region(dl, 0.0, 0.0, w, h, true)
+      end
+    }
+    pcui.claim_touch(u)
+    pcui.begin_scroll(u, "glyph.row", cui.FILL, cui.FILL, 4.0, 4.0)
+    defer pcui.end_scroll(u)
+    layout.begin_row { ui = u, width = cui.FILL, height = cui.FIT, gap = 4.0 }
+    for i = 1, 6 do
+      const id = "btn." .. glyphs[i]
+      if pcui.icon_button(u, id, glyphs[i], i18n.t("tool.select"), i == 1, false, 44.0, 44.0) then
+        clicks = clicks + 1
+      end
+      if i == 1 then
+        target_id = u:make_id(id)
+        target_rect = u:rect_of(target_id)
+      end
+    end
+    layout.end_row(u)
+    layout.begin_row { ui = u, width = cui.FILL, height = cui.FIT, gap = 4.0 }
+    for i = 7, #glyphs do
+      pcui.icon_button(u, "btn." .. glyphs[i], glyphs[i], nil, false, false, 30.0, 30.0)
+    end
+    layout.end_row(u)
+  end
+
+  i18n.set_lang("en")
+  ui:frame(paint)
+  test.assert(target_id ~= 0, "stable widget id captured")
+  ui:focus_id(target_id)
+  ui:frame(paint)
+  test.assert(ui:focused_id() == target_id, "focus acquired in en")
+
+  -- Switching locale live must preserve focus and widget identity.
+  const id_en = target_id
+  i18n.set_lang("pt-BR")
+  ui:frame(paint)
+  test.assert(target_id == id_en, "widget id identical across en -> pt-BR toggle")
+  test.assert(ui:focused_id() == target_id, "focus preserved across en -> pt-BR toggle")
+  test.assert(target_rect.w == 44.0 and target_rect.h == 44.0, "compact icon button honors 44x44 target")
+  test.assert(pcui.min_target(true) == 44.0 and pcui.min_target(false) == 30.0)
+  const insets = pcui.safe_area(nil)
+  test.assert(insets.top == 0.0 and insets.left == 0.0)
+  test.assert(not pcui.has_coarse_pointer(nil) and not pcui.close_requested(nil) and not pcui.is_touch_pointer(ui))
+  pcui.set_intercept_close(nil, true)
+  test.assert(not pcui.poll_pinch(ui, target_rect).active)
+end

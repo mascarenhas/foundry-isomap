@@ -1,0 +1,755 @@
+--- GPU Map Editor viewport with Phase A -> titan-cui 0.4.0 touch_region seam,
+-- Foundry V14 pointer grammar (right-drag pan, right-click cancel/context menu,
+-- Select click/marquee/move, Paint/Fill/Rect previews, Alt+Click test/eyedrop).
+local cui = import "cui"
+local draw = import "cui.draw"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local model = import "isomap.model"
+local t = import "studio.core"
+local mt = import "studio.types"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
+local chrome = import "studio.map_chrome"
+local pcui = import "studio.platform_cui"
+local preview = import "studio.preview"
+local projection = import "studio.projection"
+local session = import "studio.session"
+local type Obj = t.Obj
+
+local const DRAG_THRESHOLD: float = 5.0
+
+record Area
+  const x: float
+  const y: float
+  const w: float
+  const h: float
+end
+
+--- Completed user gesture returned by Surface:interact for map_app dispatch.
+record Gesture
+  const kind: string
+  const x: integer
+  const y: integer
+  const ex: integer
+  const ey: integer
+  const band: integer
+  const lift: float
+  const gx: float
+  const gy: float
+  const points: {{integer}}
+  const shift: boolean
+  const alt: boolean
+  const sx0: float
+  const sy0: float
+  const sx1: float
+  const sy1: float
+end
+
+local record LeftStroke
+  const mode: string
+  const x: integer
+  const y: integer
+  const band: integer
+  const lift: float
+  const sx: float
+  const sy: float
+  const shift: boolean
+  const alt: boolean
+  const points: {{integer}}
+  ex: integer
+  ey: integer
+  gx: float
+  gy: float
+  last_x: float
+  last_y: float
+  dragged: boolean
+end
+
+local function LeftStroke.new(mode: string, x: integer, y: integer, band: integer, lift: float,
+                              mx: float, my: float, shift: boolean, alt: boolean): LeftStroke
+  return {
+    mode = mode, x = x, y = y, ex = x, ey = y, band = band, lift = lift,
+    sx = mx, sy = my, last_x = mx, last_y = my, gx = x * 1.0, gy = y * 1.0,
+    shift = shift, alt = alt, points = { { x, y } }, dragged = false
+  }
+end
+
+local function LeftStroke:sample(cx: integer, cy: integer, gx: float, gy: float)
+  self.gx, self.gy = gx, gy
+  if cx == self.ex and cy == self.ey then return end
+  self.ex, self.ey = cx, cy
+  if self.mode == "paint" then
+    self.points[#self.points + 1] = { cx, cy }
+  end
+end
+
+record Surface
+  area: Area
+  ready: boolean
+  hover_x: integer
+  hover_y: integer
+  hover_band: integer
+  local lift: float
+  local dx: float
+  local dy: float
+  local left_stroke: LeftStroke?
+  local panning: boolean
+  local pan_btn: integer
+  local pan_sx: float
+  local pan_sy: float
+  local pan_last_x: float
+  local pan_last_y: float
+  local pan_dragged: boolean
+  local pinch_active: boolean
+  local pinch_zoom: float
+  local const host: gcui.Host
+  local const viewport: gcui.Viewport
+  local scene: preview.Scene?
+  local texture: gpu.Texture?
+  local target: gpu.Target?
+  local bitmap: draw.Image?
+  local fallback: boolean
+  local active: boolean
+  local wheel_id: integer
+  local hovered: boolean
+  local const fitter: projection.Fitter
+  local hover_revision: integer
+  local epoch: integer
+  local unavailable_epoch: integer
+end
+
+function Surface.new(ui: cui.Context): Surface
+  const host = gcui.attach(ui)
+  return {
+    area = Area(0.0, 0.0, 0.0, 0.0), ready = false,
+    hover_x = -1, hover_y = -1, hover_band = 0, lift = 0.0, dx = 0.0, dy = 0.0,
+    left_stroke = nil, panning = false, pan_btn = 0, pan_sx = 0.0, pan_sy = 0.0,
+    pan_last_x = 0.0, pan_last_y = 0.0, pan_dragged = false,
+    pinch_active = false, pinch_zoom = 1.0,
+    host = host, viewport = host:viewport(true),
+    scene = nil, texture = nil, target = nil, bitmap = nil,
+    fallback = false, active = false, wheel_id = 0, hovered = false,
+    fitter = projection.Fitter(), hover_revision = -1, epoch = -1, unavailable_epoch = -1
+  }
+end
+
+local function Surface:release_scene()
+  if self.scene ~= nil then self.scene:close(); self.scene = nil end
+  if self.target ~= nil then self.target:close(); self.target = nil end
+  if self.texture ~= nil then self.texture:close(); self.texture = nil end
+  if self.bitmap ~= nil then self.bitmap:close(); self.bitmap = nil end
+  self.ready = false
+end
+
+function Surface:close()
+  self:release_scene()
+  self.viewport:close()
+  self.host:close()
+end
+
+function Surface:cancel()
+  self.left_stroke = nil
+  self.panning, self.pan_dragged = false, false
+  self.pinch_active = false
+  self.dx, self.dy = 0.0, 0.0
+  self.hover_x, self.hover_y, self.hover_revision = -1, -1, -1
+end
+
+local function bound(v: float, lo: float, hi: float): float
+  return math.min(hi, math.max(lo, v))
+end
+
+function zoom(live: mt.Live, cam: projection.Camera, x: float, y: float, factor: float)
+  const ix, iy = cam:iso(x, y)
+  const level = bound(cam.zoom * factor, 0.00001, 64.0)
+  projection.set_camera(live, ix - (x - cam.width * 0.5) / level, iy - (y - cam.height * 0.5) / level, level)
+end
+
+function Surface:magnify(s: session.Session, factor: float)
+  self.dx, self.dy = 0.0, 0.0
+  const live? = s.live
+  if live == nil then return end
+  const v = live.view
+  if factor == 0.0 then
+    v.fit, v.center = true, nil
+  else
+    zoom(live, projection.camera(live, self.fitter), v.width * 0.5, v.height * 0.5, factor)
+  end
+end
+
+function Surface:camera_of(live: mt.Live): projection.Camera
+  return projection.camera(live, self.fitter)
+end
+
+local function draw_diamond(d: draw.DrawList, cam: projection.Camera, m: model.Map,
+                            x: float, y: float, lift: float, width: float, height: float,
+                            color: cui.Color, fill: cui.Color?)
+  const ax, ay = cam:project(m, x - 0.5, y - 0.5, lift)
+  const bx, by = cam:project(m, x + width - 0.5, y - 0.5, lift)
+  const cx, cy = cam:project(m, x + width - 0.5, y + height - 0.5, lift)
+  const dx, dy = cam:project(m, x - 0.5, y + height - 0.5, lift)
+  if fill ~= nil then d:polygon({ ax, ay, bx, by, cx, cy, dx, dy }, fill) end
+  d:line(ax, ay, bx, by, 1.8, color)
+  d:line(bx, by, cx, cy, 1.8, color)
+  d:line(cx, cy, dx, dy, 1.8, color)
+  d:line(dx, dy, ax, ay, 1.8, color)
+end
+
+local function is_cell_selected(w: chrome.Workspace, cx: integer, cy: integer, surf: string): boolean
+  for i = 1, #w.selected do
+    const it = w.selected[i]
+    if it.x == cx and it.y == cy and (it.surface == surf or surf == "") then return true end
+  end
+  return false
+end
+
+local function Surface:paint(d: draw.DrawList, width: float, height: float, s: session.Session, w: chrome.Workspace)
+  d:wheel_region(self.wheel_id, 0.0, 0.0, width, height)
+  -- Phase A -> titan-cui 0.4.0 seam: canvas keeps 1-finger and raw 2-finger touch gestures.
+  pcui.touch_region(d, 0.0, 0.0, width, height, false)
+
+  if not self.active then
+    d:rect_gradient(0.0, 0.0, width, height, cui.rgb(0x141f2c), cui.rgb(0x0c121c))
+    const mx, my = width * 0.5, height * 0.45
+    for i = -7, 7 do
+      const x = i * 42.0
+      d:line(mx + x - 172.0, my - 86.0, mx + x + 172.0, my + 86.0, 1.0, cui.rgba(0x87bfd522))
+      d:line(mx + x - 172.0, my + 86.0, mx + x + 172.0, my - 86.0, 1.0, cui.rgba(0x87bfd522))
+    end
+    d:rect_border(mx - 190.0, my - 56.0, 380.0, 112.0, chrome.BG_BAR, chrome.BORDER, 1.0, 10.0)
+    d:text(mx - 166.0, my - 36.0, chrome.clipped(i18n.t("map.empty.title"), 34), chrome.FG_AMBER, 18.0)
+    d:text(mx - 166.0, my + 4.0, chrome.clipped(i18n.t("map.empty.body"), 48), chrome.FG_PLAIN, 12.5)
+    return
+  end
+
+  if not self.ready then
+    d:rect(0.0, 0.0, width, height, chrome.BG_BAR)
+    if self.unavailable_epoch >= 0 then
+      d:text(20.0, 20.0, "Preview unavailable", chrome.FG_AMBER, 16.0)
+      d:text(20.0, 46.0, "OpenGL ES 3 or WebGL 2 required.", chrome.FG_MUTED, 13.0)
+    else
+      d:text(20.0, 20.0, i18n.t("app.status.working"), chrome.FG_MUTED, 14.0)
+    end
+    return
+  end
+
+  if self.fallback then
+    if self.bitmap ~= nil then d:image(self.bitmap, 0.0, 0.0, width, height) end
+  else
+    self.viewport:paint(d, 0.0, 0.0, width, height)
+  end
+
+  const live? = s.live
+  if live == nil then return end
+  const cam = projection.camera(live, self.fitter)
+  const m = live.live_model
+
+  -- Sandbox banner when Test Sight is active.
+  if live.view.mode == "sight" then
+    const banner = i18n.t("sandbox.banner")
+    const bw = math.min(width - 24.0, math.max(240.0, #banner * 7.5 + 24.0))
+    const bx = (width - bw) * 0.5
+    d:rect_border(bx, 10.0, bw, 28.0, chrome.BG_PILL, chrome.FG_AMBER, 1.5, 6.0)
+    d:text(bx + 12.0, 17.0, chrome.clipped(banner, 52), chrome.FG_AMBER, 12.0, cui.FONT_MONO)
+  end
+
+  -- Highlight selected authoring items on canvas.
+  if live.view.mode == "gm" and #w.selected > 0 then
+    const sel_fill = cui.rgba(0x62e3db28)
+    for i = 1, math.imin(#w.selected, 256) do
+      const it = w.selected[i]
+      const b = m:band_of(it.surface)
+      local lift = 0.0
+      if b > 0 and m:in_bounds(it.x, it.y) then
+        const surf? = m:surface_at(it.x, it.y, b)
+        if surf ~= nil then lift = surf.lift end
+      end
+      draw_diamond(d, cam, m, it.x * 1.0, it.y * 1.0, lift, 1.0, 1.0, chrome.FG_CYAN, sel_fill)
+    end
+  end
+
+  -- Draw active left-button stroke preview (marquee, move ghost, rect fill, paint trail).
+  const st? = self.left_stroke
+  if st ~= nil then
+    if st.mode == "marquee" and st.dragged then
+      const rx = math.min(st.sx, st.last_x)
+      const ry = math.min(st.sy, st.last_y)
+      const rw = math.abs(st.last_x - st.sx)
+      const rh = math.abs(st.last_y - st.sy)
+      d:rect_border(rx, ry, rw, rh, cui.rgba(0x62e3db22), chrome.FG_CYAN, 1.5, 2.0)
+    elseif st.mode == "move" and st.dragged then
+      const dx_c = st.ex - st.x
+      const dy_c = st.ey - st.y
+      const ghost_fill = cui.rgba(0xf5bf6830)
+      for i = 1, math.imin(#w.selected, 128) do
+        const it = w.selected[i]
+        const nx, ny = it.x + dx_c, it.y + dy_c
+        if m:in_bounds(nx, ny) then
+          draw_diamond(d, cam, m, nx * 1.0, ny * 1.0, st.lift, 1.0, 1.0, chrome.FG_AMBER, ghost_fill)
+        end
+      end
+    elseif st.mode == "rect" then
+      const x0 = math.min(st.x, st.ex) * 1.0
+      const y0 = math.min(st.y, st.ey) * 1.0
+      const rw = (math.abs(st.ex - st.x) + 1) * 1.0
+      const rh = (math.abs(st.ey - st.y) + 1) * 1.0
+      draw_diamond(d, cam, m, x0, y0, st.lift, rw, rh, chrome.FG_AMBER, cui.rgba(0xf5bf6822))
+    elseif st.mode == "paint" then
+      for i = math.imax(1, #st.points - 256), #st.points do
+        draw_diamond(d, cam, m, st.points[i][1] * 1.0, st.points[i][2] * 1.0, st.lift, 1.0, 1.0, chrome.FG_AMBER, cui.rgba(0xf5bf6822))
+      end
+    elseif st.mode == "sandbox" then
+      const ax, ay = cam:project(m, st.x * 1.0, st.y * 1.0, st.lift)
+      const bx, by = cam:project(m, st.ex * 1.0, st.ey * 1.0, st.lift)
+      d:line(ax, ay, bx, by, 2.0, chrome.FG_AMBER)
+      d:circle(bx, by, 5.0, chrome.FG_AMBER)
+    end
+  end
+
+  -- Hover diamond preview (ghost fill in paint/fill/rect, crisp outline in select).
+  if self.hovered and self.hover_x >= 0 and not self.panning and (st == nil or st.mode == "select") then
+    const is_paint = w.tool == "paint" or w.tool == "fill" or w.tool == "rect"
+    const col = is_paint and chrome.FG_AMBER or chrome.FG_CYAN
+    const fill: cui.Color? = is_paint and cui.rgba(0xf5bf6820)
+    draw_diamond(d, cam, m, self.hover_x * 1.0, self.hover_y * 1.0, self.lift, 1.0, 1.0, col, fill)
+  end
+end
+
+local function Surface:update_hover(w: chrome.Workspace, s: session.Session,
+                                    cx: integer, cy: integer, b: integer, lift: float)
+  if self.hover_x == cx and self.hover_y == cy and self.hover_band == b
+     and self.hover_revision == s.live.generation then return end
+  self.hover_x, self.hover_y, self.hover_band, self.lift = cx, cy, b, lift
+  self.hover_revision = s.live.generation
+  const m = s.live.live_model
+  const sname = m:band_name(b)
+  w.hover = str.format("%d, %d  %s  z %+.2f", cx, cy, sname, lift / math.max(1.0, m.half_h * 2.0))
+end
+
+local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Workspace,
+                             s: session.Session, dt: float, wheel: float): Gesture?
+  const live = s.live
+  const m = live.live_model
+  const mx, my = r.mouse_x, r.mouse_y
+  self.hovered = r.hovered
+  if not r.hovered then w.hover, self.hover_x = "", -1 end
+  if r.clicked then draw.request_component_focus(ui, ui:make_id("studio-view")) end
+
+  -- Phase B (titan-cui 0.4.0) 2-finger pinch/pan inside the map canvas.
+  const pinch = pcui.poll_pinch(ui, cui.Rect(r.x, r.y, r.w, r.h))
+  if pinch.active then
+    self.left_stroke = nil
+    self.panning = false
+    const cam = projection.camera(live, self.fitter)
+    if not self.pinch_active then
+      self.pinch_active = true
+      self.pinch_zoom = cam.zoom
+    end
+    const factor = bound(pinch.scale, 0.25, 4.0)
+    const lx, ly = pinch.cx - r.x, pinch.cy - r.y
+    const target_zoom = bound(self.pinch_zoom * factor, 0.00001, 64.0)
+    const rel = target_zoom / math.max(0.00001, cam.zoom)
+    zoom(live, cam, lx, ly, rel)
+    if pinch.dx ~= 0.0 or pinch.dy ~= 0.0 then
+      const c2 = projection.camera(live, self.fitter)
+      projection.set_camera(live, c2.x - pinch.dx / c2.zoom, c2.y - pinch.dy / c2.zoom, c2.zoom)
+    end
+    ui:request_redraw()
+    return nil
+  else
+    self.pinch_active = false
+  end
+
+  -- Wheel zoom pivoted at cursor.
+  if not self.panning and self.left_stroke == nil and wheel ~= 0.0 and r.hovered then
+    zoom(live, projection.camera(live, self.fitter), mx, my, 1.14 ^ bound(wheel, -8.0, 8.0))
+    ui:request_redraw()
+  end
+
+  const cam = projection.camera(live, self.fitter)
+  const gx, gy, raw_b, lift = cam:pick(m, mx, my)
+  const cx, cy = model.cell_of(gx, gy)
+  const valid = m:in_bounds(cx, cy)
+  const b = raw_b >= 1 and raw_b or (cam.plane > 0 and cam.plane or 1)
+  if r.hovered and valid then
+    self:update_hover(w, s, cx, cy, b, lift)
+  elseif not r.hovered or not valid then
+    self.hover_x, w.hover = -1, ""
+  end
+
+  const left_down = ui:mouse_down(cui.MOUSE_LEFT) or r.pressed
+  const right_down = ui:mouse_down(cui.MOUSE_RIGHT)
+  const mid_down = ui:mouse_down(cui.MOUSE_MIDDLE)
+  const space_pan = ui:key_down(cui.KEY_SPACE) and not ui:wants_keyboard()
+  const mods = ui:key_mods()
+  const shift = (mods & cui.MOD_SHIFT) ~= 0
+  const alt = (mods & cui.MOD_ALT) ~= 0
+
+  -- 1. Start Pan on Right-press, Middle-press, or Space+Left-press (Foundry V14 grammar).
+  if not self.panning and self.left_stroke == nil and r.hovered then
+    if ui:mouse_clicked(cui.MOUSE_RIGHT) then
+      self.panning, self.pan_btn = true, cui.MOUSE_RIGHT
+      self.pan_sx, self.pan_sy, self.pan_last_x, self.pan_last_y = mx, my, mx, my
+      self.pan_dragged, self.dx, self.dy = false, 0.0, 0.0
+    elseif ui:mouse_clicked(cui.MOUSE_MIDDLE) then
+      self.panning, self.pan_btn = true, cui.MOUSE_MIDDLE
+      self.pan_sx, self.pan_sy, self.pan_last_x, self.pan_last_y = mx, my, mx, my
+      self.pan_dragged, self.dx, self.dy = true, 0.0, 0.0
+    elseif space_pan and (ui:mouse_clicked(cui.MOUSE_LEFT) or r.clicked) then
+      self.panning, self.pan_btn = true, cui.MOUSE_LEFT
+      self.pan_sx, self.pan_sy, self.pan_last_x, self.pan_last_y = mx, my, mx, my
+      self.pan_dragged, self.dx, self.dy = true, 0.0, 0.0
+    end
+  end
+
+  -- 2. Active Pan tracking (Right-drag >= 5 px, Middle-drag, Space+Left-drag).
+  if self.panning then
+    const held = (self.pan_btn == cui.MOUSE_RIGHT and right_down)
+                 or (self.pan_btn == cui.MOUSE_MIDDLE and mid_down)
+                 or (self.pan_btn == cui.MOUSE_LEFT and left_down)
+    if not self.pan_dragged then
+      const dist = math.sqrt((mx - self.pan_sx) * (mx - self.pan_sx) + (my - self.pan_sy) * (my - self.pan_sy))
+      if dist >= DRAG_THRESHOLD then self.pan_dragged = true end
+    end
+    if self.pan_dragged then
+      ui:set_cursor(cui.CURSOR_MOVE)
+      const ddx, ddy = mx - self.pan_last_x, my - self.pan_last_y
+      if ddx ~= 0.0 or ddy ~= 0.0 then
+        const cnow = projection.camera(live, self.fitter)
+        projection.set_camera(live, cnow.x - ddx / cnow.zoom, cnow.y - ddy / cnow.zoom, cnow.zoom)
+        self.dx = ddx / math.max(dt, 0.008)
+        self.dy = ddy / math.max(dt, 0.008)
+        ui:request_redraw()
+      else
+        const decay = math.exp(-dt * 27.0)
+        self.dx, self.dy = self.dx * decay, self.dy * decay
+      end
+    end
+    self.pan_last_x, self.pan_last_y = mx, my
+    if not held then
+      const was_right_click = self.pan_btn == cui.MOUSE_RIGHT and not self.pan_dragged
+      self.panning, self.pan_dragged = false, false
+      if was_right_click then
+        self.dx, self.dy = 0.0, 0.0
+        return Gesture("right_click", cx, cy, cx, cy, b, lift, gx, gy, {}, shift, alt, r.x + mx, r.y + my, r.x + mx, r.y + my)
+      end
+    end
+    return nil
+  end
+
+  -- 3. Right-click while an active left-button stroke is in progress cancels it immediately.
+  if self.left_stroke ~= nil and ui:mouse_clicked(cui.MOUSE_RIGHT) then
+    self.left_stroke = nil
+    return Gesture("right_cancel", cx, cy, cx, cy, b, lift, gx, gy, {}, shift, alt, r.x + mx, r.y + my, r.x + mx, r.y + my)
+  end
+
+  -- 4. Start Left-button stroke (Select/Marquee/Move, Paint, Fill, Rect, Alt+Click, or Sandbox).
+  if self.left_stroke == nil and r.hovered and (ui:mouse_clicked(cui.MOUSE_LEFT) or r.clicked) then
+    if alt and valid then
+      self.left_stroke = LeftStroke("alt", cx, cy, b, lift, mx, my, shift, true)
+    elseif live.view.mode == "sight" then
+      if valid then
+        self.left_stroke = LeftStroke("sandbox", cx, cy, b, lift, mx, my, shift, false)
+      end
+    elseif w.tool == "select" then
+      const sname = m:band_name(b)
+      const on_selected = valid and not shift and #w.selected > 0 and is_cell_selected(w, cx, cy, sname)
+      const smode = on_selected and "move" or "marquee"
+      self.left_stroke = LeftStroke(smode, cx, cy, b, lift, mx, my, shift, false)
+    elseif valid then
+      self.left_stroke = LeftStroke(w.tool, cx, cy, b, lift, mx, my, shift, false)
+    end
+  end
+
+  -- 5. Update & commit active Left-button stroke.
+  const st? = self.left_stroke
+  if st ~= nil then
+    const dist = math.sqrt((mx - st.sx) * (mx - st.sx) + (my - st.sy) * (my - st.sy))
+    if dist >= DRAG_THRESHOLD then st.dragged = true end
+    if valid then st:sample(cx, cy, gx, gy) end
+    st.last_x, st.last_y = mx, my
+    if not left_down then
+      self.left_stroke = nil
+      if st.mode == "alt" then
+        return Gesture("alt_interact", st.x, st.y, st.x, st.y, st.band, st.lift, st.gx, st.gy, {}, st.shift, true,
+                       r.x + st.sx, r.y + st.sy, r.x + st.sx, r.y + st.sy)
+      elseif st.mode == "marquee" then
+        if st.dragged then
+          const x0, x1 = math.min(st.sx, st.last_x), math.max(st.sx, st.last_x)
+          const y0, y1 = math.min(st.sy, st.last_y), math.max(st.sy, st.last_y)
+          return Gesture("marquee", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, x0, y0, x1, y1)
+        elseif valid then
+          return Gesture("select_click", st.x, st.y, st.x, st.y, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.sx, st.sy)
+        end
+      elseif st.mode == "move" then
+        if st.dragged and (st.ex ~= st.x or st.ey ~= st.y) then
+          return Gesture("move_selection", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.last_x, st.last_y)
+        elseif valid then
+          return Gesture("select_click", st.x, st.y, st.x, st.y, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.sx, st.sy)
+        end
+      elseif st.mode == "sandbox" then
+        if valid then
+          return Gesture("sandbox", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.last_x, st.last_y)
+        end
+      elseif valid then
+        return Gesture(st.mode, st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, st.points, st.shift, false, st.sx, st.sy, st.last_x, st.last_y)
+      end
+    end
+    return nil
+  end
+
+  -- 6. Gentle camera pan inertia after release.
+  if math.abs(self.dx) > 4.0 or math.abs(self.dy) > 4.0 then
+    const cnow = projection.camera(live, self.fitter)
+    projection.set_camera(live, cnow.x - self.dx * dt / cnow.zoom, cnow.y - self.dy * dt / cnow.zoom, cnow.zoom)
+    const decay = math.exp(-dt * 10.0)
+    self.dx, self.dy = self.dx * decay, self.dy * decay
+    ui:request_redraw()
+  end
+  return nil
+end
+
+function Surface:interact(ui: cui.Context, s: session.Session, w: chrome.Workspace, dt: float): Gesture?
+  self.wheel_id = ui:make_id("studio-wheel")
+  const r = draw.canvas {
+    ui = ui, id = "studio-view", width = cui.FILL, height = cui.FILL,
+    focusable = true, component_input = true,
+    paint = function (d: draw.DrawList, width: float, height: float)
+      self:paint(d, width, height, s, w)
+    end
+  }
+  if r.w ~= self.area.w or r.h ~= self.area.h or r.x ~= self.area.x or r.y ~= self.area.y then
+    self.area = Area(r.x, r.y, r.w, r.h)
+  end
+  const wheel? = draw.wheel_take(ui, self.wheel_id)
+  if r.w < 1.0 or r.h < 1.0 then ui:request_redraw(); return nil end
+  const live? = s.live
+  if live == nil then self:cancel(); return nil end
+  live.view.width = math.tointeger(math.floor(r.w + 0.5)) or 1
+  live.view.height = math.tointeger(math.floor(r.h + 0.5)) or 1
+  return self:input(ui, r, w, s, dt, wheel ~= nil and wheel.y or 0.0)
+end
+
+local function Surface:software_target(dev: gpu.Device, width: integer, height: integer): gpu.Target
+  if self.target ~= nil and self.target.width == width and self.target.height == height then return self.target end
+  if self.target ~= nil then self.target:close(); self.target = nil end
+  if self.texture ~= nil then self.texture:close(); self.texture = nil end
+  self.texture = dev:create_texture(width, height, nil, gpu.FORMAT_RGBA8)
+  self.target = dev:create_target(self.texture, true, true)
+  if self.bitmap ~= nil then self.bitmap:close(); self.bitmap = nil end
+  return self.target
+end
+
+function Surface:unavailable(ui: cui.Context): boolean
+  return self.unavailable_epoch == ui:gl_epoch()
+end
+
+local function Surface:no_device(ui: cui.Context, port: t.Port, message: string): boolean
+  self:release_scene()
+  self.unavailable_epoch = ui:gl_epoch()
+  port.status("error", { ["message"] = message })
+  return false
+end
+
+local function Surface:render_frame(ui: cui.Context, s: session.Session, port: t.Port): boolean
+  const shared? = self.host:device()
+  self.fallback = shared == nil
+  local device? = shared
+  if device == nil then device = port.fallback() end
+  if device == nil then return self:no_device(ui, port, "Preview unavailable: OpenGL ES 3 or WebGL 2 required.") end
+  const dev: gpu.Device = device
+  const limit = dev:limits().max_texture_size
+  s.limit = math.imin(limit, 8192)
+  if self.scene == nil or self.scene:device() ~= dev or self.epoch ~= ui:gl_epoch() then
+    self:release_scene()
+    self.scene = preview.Scene(dev)
+    self.epoch = ui:gl_epoch()
+  end
+  const pw = math.imin(limit, math.tointeger(math.floor(self.area.w * ui:dpi_scale() + 0.5)) or 0)
+  const ph = math.imin(limit, math.tointeger(math.floor(self.area.h * ui:dpi_scale() + 0.5)) or 0)
+  if pw < 1 or ph < 1 then return false end
+  local target: gpu.Target? = nil
+  if self.fallback then target = self:software_target(dev, pw, ph)
+  else target = self.viewport:target_for(pw, ph) end
+  if target == nil then return false end
+  self.scene:render(target, s.live, s:guide_meta())
+  if self.fallback then
+    const rgba = dev:read_pixels(target)
+    if self.bitmap == nil then self.bitmap = draw.create_image(ui, pw, ph, rgba)
+    else self.bitmap:update(0, 0, pw, ph, rgba) end
+  end
+  return true
+end
+
+function is_loss(e: value): boolean
+  if e is gpu.Error then return (e as gpu.Error).operation == "gpu.lost" end
+  if e is cui.Error then
+    const op = (e as cui.Error).operation
+    return op == "gl.unavailable" or op == "image.lost"
+  end
+  return false
+end
+
+function Surface:render(ui: cui.Context, s: session.Session, port: t.Port): boolean
+  self.active = s.live ~= nil
+  if self.unavailable_epoch >= 0 and not self:unavailable(ui) then
+    self.unavailable_epoch = -1
+    port.status("error", { ["message"] = "" })
+  end
+  if not self.active then self.ready = true; return true end
+  if self:unavailable(ui) then self.ready = false; return false end
+  self.ready = self:render_frame(ui, s, port)
+  if not self.ready and not self:unavailable(ui) then ui:request_wakeup(0.12) end
+  return self.ready
+catch
+  if error is t.Issue and (error as t.Issue).code == "egl_unavailable" then
+    return self:no_device(ui, port, (error as t.Issue).message)
+  end
+  if not is_loss(error) then raise end
+  self:release_scene()
+  ui:request_wakeup(0.12)
+  return false
+end
+
+--- Helper to find authoring items whose cell center projects inside a marquee screen rectangle.
+function marquee_items(s: session.Session, cam: projection.Camera,
+                       x0: float, y0: float, x1: float, y1: float): {chrome.SelectedItem}
+  const out: {chrome.SelectedItem} = {}
+  const doc?, live? = s.map, s.live
+  if doc == nil or live == nil then return out end
+  const m = live.live_model
+  const src = doc.source
+  const studio = edits.field(src, "studio")
+  const toggles = edits.field(studio, "toggles")
+
+  const inside = function (gx: float, gy: float, surf: string): boolean
+    const b = m:band_of(surf)
+    const cx, cy = model.cell_of(gx, gy)
+    local lift = 0.0
+    if b > 0 and m:in_bounds(cx, cy) then
+      const sf? = m:surface_at(cx, cy, b)
+      if sf ~= nil then lift = sf.lift end
+    end
+    const sx, sy = cam:project(m, gx, gy, lift)
+    return sx >= x0 and sx <= x1 and sy >= y0 and sy <= y1
+  end
+
+  -- Map toggle placement studioId -> toggle id so we select the toggle once rather than its raw placements.
+  const place_to_toggle: {string: string} = {}
+  for tid, raw in iter.pairs(toggles) do
+    if raw ~= nil and raw is Obj then
+      const tobj = raw as Obj
+      const off_p = edits.opt_text(tobj["offPlacement"], "offPlacement")
+      const on_p = edits.opt_text(tobj["onPlacement"], "onPlacement")
+      if off_p ~= "" then place_to_toggle[off_p] = tid end
+      if on_p ~= "" then place_to_toggle[on_p] = tid end
+    end
+  end
+  const seen_toggles: {string: boolean} = {}
+
+  -- 1. Doors.
+  const doors = edits.list(src, "doors")
+  for i = 1, #doors do
+    const d = t.object(doors[i], "doors")
+    const x, y = t.whole(d["x"], "x", 0), t.whole(d["y"], "y", 0)
+    const surf = t.text(d["surface"], "surface", "base")
+    if inside(x * 1.0, y * 1.0, surf) then
+      const sid = edits.opt_text(d["studioId"], "studioId")
+      const did = t.text(d["id"], "id", "")
+      out[#out + 1] = chrome.SelectedItem("door", sid ~= "" and sid or did, -1, i - 1, x, y, surf)
+    end
+  end
+
+  -- 2. Upright placements (and toggles via their off/on placement). Never select derived child walls/lights!
+  const layers = edits.list(src, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "upright" and live.view.hidden_layers[li - 1] ~= true then
+      const lsurf = edits.surface(layer)
+      const tiles = edits.list(layer, "tiles")
+      for ti = 1, #tiles do
+        const p = t.object(tiles[ti], "tiles")
+        const x, y = t.whole(p["x"], "x", 0), t.whole(p["y"], "y", 0)
+        const surf = t.text(p["surface"], "surface", lsurf)
+        if inside(x * 1.0, y * 1.0, surf) then
+          const sid = edits.opt_text(p["studioId"], "studioId")
+          const tid? = sid ~= "" and place_to_toggle[sid]
+          if tid ~= nil then
+            if not seen_toggles[tid] then
+              seen_toggles[tid] = true
+              out[#out + 1] = chrome.SelectedItem("toggle", tid, li - 1, ti - 1, x, y, surf)
+            end
+          else
+            out[#out + 1] = chrome.SelectedItem("placement", sid, li - 1, ti - 1, x, y, surf)
+          end
+        end
+      end
+    end
+  end
+
+  -- 3. Free lights only (owned lights have studioId ~= "" and are edited via their parent tile).
+  const lights = edits.list(src, "lights")
+  for i = 1, #lights do
+    const l = t.object(lights[i], "lights")
+    if edits.opt_text(l["studioId"], "studioId") == "" then
+      const lx, ly = t.number(l["x"], "x", 0.0), t.number(l["y"], "y", 0.0)
+      const surf = t.text(l["surface"], "surface", "base")
+      if inside(lx, ly, surf) then
+        const cx, cy = model.cell_of(lx, ly)
+        out[#out + 1] = chrome.SelectedItem("light", "", -1, i - 1, cx, cy, surf)
+      end
+    end
+  end
+
+  -- 4. Free walls only (owned walls have studioId ~= "" and are edited via their parent tile).
+  const walls = edits.list(src, "walls")
+  for i = 1, #walls do
+    const wobj = t.object(walls[i], "walls")
+    if edits.opt_text(wobj["studioId"], "studioId") == "" then
+      const a = edits.list(wobj, "a")
+      const b_pt = edits.list(wobj, "b")
+      if #a == 2 and #b_pt == 2 then
+        const mx = (t.number(a[1], "a") + t.number(b_pt[1], "b")) * 0.5
+        const my = (t.number(a[2], "a") + t.number(b_pt[2], "b")) * 0.5
+        const surf = t.text(wobj["surface"], "surface", "base")
+        if inside(mx, my, surf) then
+          const cx, cy = model.cell_of(mx, my)
+          out[#out + 1] = chrome.SelectedItem("wall", "", -1, i - 1, cx, cy, surf)
+        end
+      end
+    end
+  end
+
+  -- 5. Standalone switches (excluding switches owned by a toggle).
+  const switches = edits.list(src, "switches")
+  for i = 1, #switches do
+    const sw = t.object(switches[i], "switches")
+    if edits.opt_text(sw["studioId"], "studioId") == "" then
+      const x, y = t.whole(sw["x"], "x", 0), t.whole(sw["y"], "y", 0)
+      const surf = t.text(sw["surface"], "surface", "base")
+      if inside(x * 1.0, y * 1.0, surf) then
+        out[#out + 1] = chrome.SelectedItem("switch", t.text(sw["id"], "id", ""), -1, i - 1, x, y, surf)
+      end
+    end
+  end
+
+  -- 6. Deck links.
+  const links = edits.list(src, "links")
+  for i = 1, #links do
+    const lk = t.object(links[i], "links")
+    const from = edits.list(lk, "from")
+    if #from >= 2 then
+      const x, y = t.whole(from[1], "x", 0), t.whole(from[2], "y", 0)
+      const surf = #from >= 3 and t.text(from[3], "surface", "base") or "base"
+      if inside(x * 1.0, y * 1.0, surf) then
+        out[#out + 1] = chrome.SelectedItem("link", "", -1, i - 1, x, y, surf)
+      end
+    end
+  end
+
+  return out
+end

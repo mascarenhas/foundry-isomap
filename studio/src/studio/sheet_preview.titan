@@ -1,0 +1,409 @@
+--- Dedicated GPU SheetScene for the standalone Token Editor and MCP sheet_capture.
+-- Renders isometric floor diamonds (1x1/2x2/3x3 + subtle neighbors), 0.0..2.0x height ruler,
+-- explicit draggable amber foot handle, before/after Compare ghost, teleport fallback, and
+-- live procedural isomap.bloodsplat preview. Strictly free of map/visibility/zip imports.
+local gpu = import "gpu"
+local batch = import "gpu.batch"
+local gmath = import "gpu.math"
+local math = import "math"
+local atlas = import "isomap.atlas"
+local bloodsplat = import "isomap.bloodsplat"
+local t = import "studio.core"
+local sv = import "studio.sheet_view"
+
+local const DARK = gpu.rgba(0.06, 0.08, 0.11, 1.0)
+local const LIGHT = gpu.rgba(0.93, 0.95, 0.96, 1.0)
+local const BLACK = gpu.rgba(0.0, 0.0, 0.0, 1.0)
+local const WHITE = gpu.rgba(1.0, 1.0, 1.0, 1.0)
+local const CHECK_A = gpu.rgba(0.18, 0.21, 0.26, 1.0)
+local const CHECK_B = gpu.rgba(0.24, 0.28, 0.34, 1.0)
+
+local const INK = gpu.rgba(0.03, 0.05, 0.09, 0.85)
+local const STONE = gpu.rgba(0.27, 0.38, 0.46, 1.0)
+local const PALE = gpu.rgba(0.78, 0.85, 0.89, 1.0)
+local const NEIGHBOR_DARK = gpu.rgba(0.20, 0.28, 0.35, 0.28)
+local const NEIGHBOR_LIGHT = gpu.rgba(0.55, 0.63, 0.70, 0.28)
+local const NEIGHBOR_EDGE = gpu.rgba(0.30, 0.82, 1.0, 0.22)
+local const GRID = gpu.rgba(0.74, 0.90, 1.0, 0.28)
+local const SKY = gpu.rgba(0.30, 0.82, 1.0, 0.95)
+local const RULER_MAJOR = gpu.rgba(0.54, 0.92, 1.0, 0.92)
+local const RULER_MINOR = gpu.rgba(0.42, 0.76, 0.90, 0.52)
+local const GOLD = gpu.rgba(1.0, 0.76, 0.27, 0.98)
+local const AMBER_RING = gpu.rgba(1.0, 0.72, 0.22, 0.96)
+local const AMBER_FILL = gpu.rgba(1.0, 0.72, 0.22, 0.22)
+local const AMBER_ACTIVE = gpu.rgba(1.0, 0.84, 0.40, 0.42)
+local const GHOST = gpu.rgba(0.46, 0.88, 0.95, 0.48)
+
+record RulerTick
+  const x: float
+  const y: float
+  const value: float
+end
+
+local function line(b: batch.Batch, x: float, y: float, u: float, v: float, weight: float, c: gpu.Color)
+  const dx, dy = u - x, v - y
+  const length = math.sqrt(dx * dx + dy * dy)
+  if length < 0.001 then return end
+  const a, d = -dy * weight * 0.5 / length, dx * weight * 0.5 / length
+  b:corners(x - a, y - d, u - a, v - d, u + a, v + d, x + a, y + d,
+            nil, nil, nil, nil, c.r, c.g, c.b, c.a)
+end
+
+local function stroke(b: batch.Batch, x: float, y: float, u: float, v: float, c: gpu.Color)
+  line(b, x, y, u, v, 4.0, INK)
+  line(b, x, y, u, v, 2.0, c)
+end
+
+local function diamond(b: batch.Batch, x: float, y: float, w: float, h: float, c: gpu.Color)
+  b:corners(x, y - h, x + w, y, x, y + h, x - w, y, nil, nil, nil, nil, c.r, c.g, c.b, c.a)
+end
+
+local function outline(b: batch.Batch, x: float, y: float, w: float, h: float, c: gpu.Color, weight: float?)
+  const wt = weight or 1.0
+  line(b, x, y - h, x + w, y, wt, c)
+  line(b, x + w, y, x, y + h, wt, c)
+  line(b, x, y + h, x - w, y, wt, c)
+  line(b, x - w, y, x, y - h, wt, c)
+end
+
+local function ring_oct(b: batch.Batch, cx: float, cy: float, r: float, weight: float,
+                        fill: gpu.Color, edge: gpu.Color)
+  const k = r * 0.70710678
+  -- Soft translucent fill (two quads forming an octagon).
+  b:corners(cx - r, cy, cx - k, cy - k, cx + k, cy - k, cx + r, cy, nil, nil, nil, nil, fill.r, fill.g, fill.b, fill.a)
+  b:corners(cx - r, cy, cx + r, cy, cx + k, cy + k, cx - k, cy + k, nil, nil, nil, nil, fill.r, fill.g, fill.b, fill.a)
+  b:corners(cx - k, cy - k, cx, cy - r, cx + k, cy - k, cx, cy - k, nil, nil, nil, nil, fill.r, fill.g, fill.b, fill.a)
+  b:corners(cx - k, cy + k, cx, cy + k, cx + k, cy + k, cx, cy + r, nil, nil, nil, nil, fill.r, fill.g, fill.b, fill.a)
+  -- Crisp 12-segment ring border.
+  local px, py = cx + r, cy
+  for i = 1, 12 do
+    const ang = (6.28318530718 * i) / 12.0
+    const nx, ny = cx + math.cos(ang) * r, cy + math.sin(ang) * r
+    line(b, px, py, nx, ny, weight + 1.5, INK)
+    line(b, px, py, nx, ny, weight, edge)
+    px, py = nx, ny
+  end
+end
+
+--- Compute 1-based bloodsplat sprite slot (`1..21`) for previewing `condition == "splat"`.
+function bloodsplat_frame(key: string, view: t.SheetView): integer
+  const variant = bloodsplat.variant_of(key)
+  local f = view.frame + 1
+  if f < 1 then f = 1 elseif f > bloodsplat.FRAMES then f = bloodsplat.FRAMES end
+  return variant * bloodsplat.FRAMES + f
+end
+
+--- Pure CPU positions of the `0.0..2.0x` height ruler major ticks (in logical view points),
+-- so CUI overlays can draw crisp numeric labels next to GPU ruler strokes.
+function ruler_ticks(pos: sv.SheetLayout, view: t.SheetView): {RulerTick}
+  const out: {RulerTick} = {}
+  if not view.guides then return out end
+  const u = pos.x - math.min(pos.pitch * 0.5 - 12.0, pos.tile * 0.55 + 10.0)
+  const unit = pos.tile / (view.footprint * 1.0)
+  if unit < 2.0 then return out end
+  for k = 0, 4 do
+    const val = k * 0.5
+    const ty = pos.y - unit * val
+    if ty >= 6.0 then
+      out[#out + 1] = RulerTick(u, ty, val)
+    end
+  end
+  return out
+end
+
+--- Subtle 16 pt checkerboard for inspecting alpha fringes (`background == "checker"`).
+function build_checker(b: batch.Batch, width: float, height: float)
+  const step = 16.0
+  const cols = math.tointeger(math.ceil(width / step)) or 1
+  const rows = math.tointeger(math.ceil(height / step)) or 1
+  for r = 0, rows - 1 do
+    const y = r * step
+    for c = 0, cols - 1 do
+      if (r + c) % 2 == 1 then
+        b:quad(c * step, y, step, step, nil, nil, nil, nil, CHECK_B.r, CHECK_B.g, CHECK_B.b, CHECK_B.a)
+      end
+    end
+  end
+end
+
+--- Neutral control floor under the sprite: main diamond, footprint sub-grid, 4 subtle neighbor
+-- tiles (in single-pose view), and reference silhouette when comparing without an initial edit.
+function build_floor(b: batch.Batch, pos: sv.SheetLayout, view: t.SheetView, has_reference: boolean)
+  const w, h = pos.tile * 0.5, pos.tile * 0.25
+  const light_bg = view.background == "light" or view.background == "white"
+  const n_fill = light_bg and NEIGHBOR_LIGHT or NEIGHBOR_DARK
+  for i = 1, #pos.frames do
+    const x, y = pos.x + (i - 1) * pos.pitch, pos.y
+    -- Subtle 4 surrounding diamonds in single-pose view for immediate scale context.
+    if view.guides and not view.contact and #pos.frames == 1 then
+      const nw, nh = w / view.footprint, h / view.footprint
+      const ox, oy = w + nw, h + nh
+      const dx_list: const {float} = { -w, w, -w, w }
+      const dy_list: const {float} = { -h, -h, h, h }
+      for n = 1, 4 do
+        const nx = x + dx_list[n] * (ox / math.max(w, 0.1)) * 0.5
+        const ny = y + dy_list[n] * (oy / math.max(h, 0.1)) * 0.5
+        diamond(b, nx, ny, nw, nh, n_fill)
+        outline(b, nx, ny, nw, nh, NEIGHBOR_EDGE, 1.0)
+      end
+    end
+    diamond(b, x, y + 3.0, w, h, INK)
+    diamond(b, x, y, w, h, light_bg and PALE or STONE)
+    if view.guides then
+      outline(b, x, y, w, h, SKY, 1.25)
+      for j = 1, view.footprint - 1 do
+        const k = j / view.footprint
+        line(b, x + w * k, y - h + h * k, x - w + w * k, y + h * k, 1.0, GRID)
+        line(b, x - w * k, y - h + h * k, x + w - w * k, y + h * k, 1.0, GRID)
+      end
+    end
+    if view.compare and not has_reference and view.condition ~= "splat" then
+      local u = x + w * 0.67
+      if u + h * 0.4 >= pos.pitch * i then u = x - w * 0.67 end
+      const v = y + h * 0.2
+      diamond(b, u, v - w * 0.96, w * 0.12, w * 0.14, GHOST)
+      b:quad(u - w * 0.15, v - w * 0.8, w * 0.3, w * 0.36, nil, nil, nil, nil, GHOST.r, GHOST.g, GHOST.b, GHOST.a)
+      line(b, u, v - w * 0.46, u - w * 0.11, v, w * 0.11, GHOST)
+      line(b, u, v - w * 0.46, u + w * 0.11, v, w * 0.11, GHOST)
+    end
+  end
+end
+
+--- Tile-center crosshair, 0.0..2.0x height ruler, and explicit amber foot drag handle.
+function build_feet(b: batch.Batch, pos: sv.SheetLayout, view: t.SheetView,
+                    dx: float?, dy: float?, handle_active: boolean?)
+  if not view.guides then return end
+  const unit = pos.tile / (view.footprint * 1.0)
+  const quarter = unit * 0.25
+  for i = 1, #pos.frames do
+    const x, y = pos.x + (i - 1) * pos.pitch, pos.y
+    -- Stationary ground crosshair on the diamond center.
+    stroke(b, x - 9.0, y, x + 9.0, y, SKY)
+    stroke(b, x, y - 9.0, x, y + 9.0, SKY)
+    -- Discreet 0.0..2.0x height ruler on the left (8 quarter-tile steps).
+    const u = x - math.min(pos.pitch * 0.5 - 12.0, pos.tile * 0.55 + 10.0)
+    if quarter >= 1.0 then
+      local top_k = 8
+      while top_k > 0 and y - quarter * top_k < 6.0 do top_k = top_k - 1 end
+      if top_k > 0 then
+        line(b, u, y, u, y - quarter * top_k, 1.2, RULER_MINOR)
+        for k = 0, top_k do
+          const ty = y - quarter * k
+          const major = (k % 2 == 0)
+          const whole = (k % 4 == 0)
+          const tick_w = whole and 10.0 or (major and 7.0 or 4.0)
+          line(b, u, ty, u + tick_w, ty, whole and 1.6 or 1.0, major and RULER_MAJOR or RULER_MINOR)
+        end
+      end
+    end
+  end
+  -- Explicit amber foot handle on the primary tile (hidden during bloodsplat condition).
+  if not view.contact and view.condition ~= "splat" then
+    const hx, hy = sv.foot_handle_pos(pos, dx, dy)
+    const active = handle_active == true
+    ring_oct(b, hx, hy, active and 15.0 or 12.5, active and 2.4 or 2.0,
+             active and AMBER_ACTIVE or AMBER_FILL, AMBER_RING)
+    diamond(b, hx, hy, 4.5, 4.5, INK)
+    diamond(b, hx, hy, 3.0, 3.0, GOLD)
+  end
+end
+
+record SheetScene
+  local const dev: gpu.Device
+  local const colors: gpu.Pipeline
+  local const sprites: gpu.Pipeline
+  local const sampler: gpu.Sampler
+  local const batch: batch.Batch
+  local sheet_image: atlas.Textures?
+  local sheet_layout: atlas.Layout?
+  local before: t.SheetPreview?
+  local before_image: atlas.Textures?
+  local const blood_layouts: {integer: atlas.Layout}
+  local const blood_textures: {integer: atlas.Textures}
+  local closed: boolean
+end
+
+function SheetScene.new(dev: gpu.Device): SheetScene
+  local ready = false
+  const colors = batch.pipeline(dev, gpu.BLEND_ALPHA, false)
+  defer if not ready then colors:close() end
+  const sprites = batch.pipeline(dev, gpu.BLEND_PREMULTIPLIED, true)
+  defer if not ready then sprites:close() end
+  const sampler = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  defer if not ready then sampler:close() end
+  const scene: SheetScene = {
+    dev = dev, colors = colors, sprites = sprites, sampler = sampler, batch = batch.new(),
+    sheet_image = nil, sheet_layout = nil, before = nil, before_image = nil,
+    blood_layouts = {}, blood_textures = {}, closed = false
+  }
+  ready = true
+  return scene
+end
+
+function SheetScene:device(): gpu.Device
+  return self.dev
+end
+
+--- Set or clear a before/after comparison reference without re-uploading unchanged atlases.
+function SheetScene:reference(initial: t.SheetPreview?)
+  if self.before == initial then return end
+  const old? = self.before_image
+  if old ~= nil then old:close() end
+  self.before_image, self.before = nil, initial
+end
+
+function SheetScene:close()
+  if self.closed then return end
+  self.closed = true
+  self:reference(nil)
+  const tex? = self.sheet_image
+  if tex ~= nil then tex:close() end
+  for tier = 1, bloodsplat.TIERS do
+    const bt? = self.blood_textures[tier]
+    if bt ~= nil then bt:close() end
+    self.blood_textures[tier] = nil
+    self.blood_layouts[tier] = nil
+  end
+  self.batch:close()
+  self.sampler:close()
+  self.sprites:close()
+  self.colors:close()
+  self.sheet_image, self.sheet_layout = nil, nil
+end
+
+local function SheetScene:check(target: gpu.Target)
+  if self.closed then raise "studio.sheet_preview: closed scene" end
+  if not self.dev:is_live() then raise gpu.Error("gpu.lost", "The preview device is no longer live") end
+  if not target:is_usable() then raise "studio.sheet_preview: unusable target" end
+end
+
+local function SheetScene:sheet_tex(layout: atlas.Layout): atlas.Textures
+  const old? = self.sheet_image
+  if old ~= nil and self.sheet_layout == layout then return old end
+  const tex = atlas.Textures(self.dev, layout)
+  if old ~= nil then old:close() end
+  self.sheet_image, self.sheet_layout = tex, layout
+  return tex
+end
+
+local function SheetScene:blood_tex(tier: integer): (atlas.Layout, atlas.Textures)
+  local bl? = self.blood_layouts[tier]
+  if bl == nil then
+    bl = bloodsplat.layout(tier, 2048)
+    self.blood_layouts[tier] = bl
+  end
+  local bt? = self.blood_textures[tier]
+  if bt == nil then
+    bt = atlas.Textures(self.dev, bl)
+    self.blood_textures[tier] = bt
+  end
+  return bl, bt
+end
+
+--- Render one sheet preview frame onto `target`.
+-- `dx`, `dy`: transient foot-handle drag offsets in source pixels (floor stays stationary).
+-- `effect_time`: seconds elapsed for procedural teleport fallback animation.
+-- `handle_active`: highlights the amber foot handle while hovered or dragged.
+function SheetScene:render(target: gpu.Target, packed: t.SheetPreview, view: t.SheetView,
+                           dx: float?, dy: float?, effect_time: float?, handle_active: boolean?)
+  self:check(target)
+  const pos = sv.sheet_layout(packed, view)
+  const state = sv.resolve_clip(packed.sheet, view)
+  const b = self.batch
+  b:clear()
+
+  if view.background == "checker" then
+    build_checker(b, view.width * 1.0, view.height * 1.0)
+  end
+
+  const before? = self.before
+  local previous: {integer}? = nil
+  if view.compare and before ~= nil and not state.bloodsplat then
+    previous = sv.reference_frames(before.sheet, packed.sheet, view, #pos.frames)
+  end
+  build_floor(b, pos, view, previous ~= nil)
+  const floor_end = b:index_count()
+
+  const density = math.min(target.width / view.width, target.height / view.height)
+  local ghost: gpu.Texture? = nil
+  local main_tex: gpu.Texture? = nil
+  local first = floor_end
+  local after = floor_end
+
+  if state.bloodsplat then
+    const fp = view.footprint * 1.0
+    const tier = bloodsplat.tier_of(fp, fp)
+    const bl, bt = self:blood_tex(tier)
+    const bsprite = bloodsplat_frame(packed.key, view)
+    const bsp = bl.sprites[bsprite]
+    const bscale = bloodsplat.draw_scale(tier, fp, fp, (pos.tile / fp) * 0.5)
+    b:quad(pos.x + bsp.ox * bscale, pos.y + bsp.oy * bscale,
+           bsp.w * bscale, bsp.h * bscale, bsp.u0, bsp.v0, bsp.u1, bsp.v1)
+    after = b:index_count()
+    main_tex = bt:at(atlas.level_for(bscale * density))
+  else
+    const tex = self:sheet_tex(packed.layout)
+    if previous ~= nil and before ~= nil then
+      const scale = before.sheet:draw_scale(view.tile_width * 0.5) * pos.tile / view.tile_width
+      const level = atlas.level_for(scale * density)
+      if before.layout == packed.layout then
+        ghost = tex:at(level)
+      else
+        if self.before_image == nil then self.before_image = atlas.Textures(self.dev, before.layout) end
+        ghost = self.before_image:at(level)
+      end
+      for i = 1, #previous do
+        const sp = before.layout.sprites[previous[i]]
+        b:quad(pos.x + (i - 1) * pos.pitch + sp.ox * scale, pos.y + sp.oy * scale,
+               sp.w * scale, sp.h * scale, sp.u0, sp.v0, sp.u1, sp.v1, 0.2, 0.52, 0.58, 0.58)
+      end
+    end
+    first = b:index_count()
+    local sx, sy, alpha = 1.0, 1.0, 1.0
+    if state.teleport_fallback then
+      sx, sy, alpha = sv.teleport_fallback_factors(effect_time or 0.0)
+    end
+    const x, y = pos.x + (dx or 0.0) * pos.source_x, pos.y + (dy or 0.0) * pos.source_y
+    if alpha > 0.001 then
+      for i = 1, #pos.frames do
+        const sp = packed.layout.sprites[pos.frames[i]]
+        const qw, qh = sp.w * pos.scale * sx, sp.h * pos.scale * sy
+        const qox, qoy = sp.ox * pos.scale * sx, sp.oy * pos.scale * sy
+        b:quad(x + (i - 1) * pos.pitch + qox, y + qoy, qw, qh,
+               sp.u0, sp.v0, sp.u1, sp.v1, alpha, alpha, alpha, alpha)
+      end
+    end
+    after = b:index_count()
+    main_tex = tex:at(atlas.level_for(pos.scale * density))
+  end
+
+  build_feet(b, pos, view, dx, dy, handle_active)
+  const guide_count = b:index_count() - after
+  b:upload(self.dev, gmath.ortho(0.0, view.width * 1.0, view.height * 1.0, 0.0, -1.0, 1.0))
+
+  local bg = DARK
+  if view.background == "light" then bg = LIGHT
+  elseif view.background == "black" then bg = BLACK
+  elseif view.background == "white" then bg = WHITE
+  elseif view.background == "checker" then bg = CHECK_A end
+
+  self.dev:pass(target, function (pass: gpu.Pass)
+    if floor_end > 0 then
+      pass:set_pipeline(self.colors)
+      b:draw(pass, 0, floor_end)
+    end
+    pass:set_pipeline(self.sprites)
+    if ghost ~= nil and first > floor_end then
+      pass:set_texture(0, ghost, self.sampler)
+      b:draw(pass, floor_end, first - floor_end)
+    end
+    if main_tex ~= nil and after > first then
+      pass:set_texture(0, main_tex, self.sampler)
+      b:draw(pass, first, after - first)
+    end
+    if guide_count > 0 then
+      pass:set_pipeline(self.colors)
+      b:draw(pass, after, guide_count)
+    end
+  end, bg)
+end

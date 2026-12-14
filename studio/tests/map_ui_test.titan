@@ -1,0 +1,417 @@
+--- Portable offscreen CUI tests for the standalone pure-titan-cui Map Editor.
+-- Runs on both native and Node browser Wasm with zero display, GPU or Worker.
+local test = import "test"
+local cui = import "cui"
+local cui_app = import "cui.app"
+local gpu = import "gpu"
+local image = import "image"
+local png_writer = import "image.png_writer"
+local zw = import "archive.zip_writer"
+local math = import "math"
+local str = import "string"
+local t = import "studio.core"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
+local map_app = import "studio.map_app"
+local canvas = import "studio.map_canvas"
+local chrome = import "studio.map_chrome"
+local map_import = import "studio.map_import"
+local projection = import "studio.projection"
+local session = import "studio.session"
+local type Obj = t.Obj
+
+local function solid_png(r: integer, g: integer, b: integer): string
+  const px = str.char(r, g, b, 255)
+  return png_writer.encode(image.from_rgba(8, 4, str.rep(px, 32)))
+end
+
+local function make_semantic_v2_zip(): string
+  const w = zw.Writer()
+  const manifest = [[{"format":"foundry-isomap","version":2,"name":"private-map",
+    "grid":{"cols":10,"rows":10},"projection":{"tileWidth":128,"tileHeight":64},
+    "tiles":{
+      "floor_N":{"image":"f.png","anchor":[4,2]},
+      "wall_N":{"image":"w.png","anchor":[4,4]},
+      "wall_E":{"image":"w.png","anchor":[4,4]},
+      "candle_N":{"image":"c.png","anchor":[4,4]},
+      "lever_off":{"image":"lo.png","anchor":[4,4]},
+      "lever_on":{"image":"ln.png","anchor":[4,4]}
+    },
+    "cells":["##########","##########","##########","##########","##########",
+             "##########","##########","##########","##########","##########"],
+    "features":{"gate":{"active":false,"label":"Gate"}},
+    "layers":[
+      {"kind":"ground","name":"Floor","tiles":[
+        {"x":2,"y":2,"tile":"floor_N"},{"x":3,"y":2,"tile":"floor_N"},
+        {"x":4,"y":2,"tile":"floor_N"},{"x":5,"y":2,"tile":"floor_N"}
+      ]},
+      {"kind":"upright","name":"Objects","tiles":[]}
+    ],
+    "walls":[],"doors":[],"lights":[],"switches":[],
+    "studio":{"version":2,"nextId":1,"tileDefaults":{
+      "floor_N":{"category":"floor","terrain":"#","floor":true,"label":{"en":"Stone Floor","pt-BR":"Piso de Pedra"}},
+      "wall_N":{"category":"wall","wall":{"side":"n","move":true,"sight":true,"cutaway":true},"label":{"en":"Wall N","pt-BR":"Parede N"}},
+      "wall_E":{"category":"wall","wall":{"side":"e","move":true,"sight":true,"cutaway":true},"label":{"en":"Wall E","pt-BR":"Parede L"}},
+      "candle_N":{"category":"prop","prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+        "lights":[{"offset":[0.0,0.0],"height":32.0,"radius":4.5,"color":[1.0,0.7,0.35],"flicker":true,"halo":true,"haloRadius":0.9}]},
+      "lever_off":{"category":"prop","prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+        "toggle":{"off":"lever_off","on":"lever_on","defaultState":"off"}},
+      "lever_on":{"category":"prop","role":"toggleOn"}
+    },"owned":{},"toggles":{}}}]]
+  w:add("map.json", manifest, 8)
+  w:add("f.png", solid_png(120, 125, 130), 0)
+  w:add("w.png", solid_png(190, 110, 60), 0)
+  w:add("c.png", solid_png(240, 190, 80), 0)
+  w:add("lo.png", solid_png(180, 60, 60), 0)
+  w:add("ln.png", solid_png(60, 210, 120), 0)
+  return w:finish()
+end
+
+local function make_legacy_v1_zip(): string
+  const w = zw.Writer()
+  w:add("map.json", [[{"format":"foundry-isomap","version":1,"name":"OldV1",
+    "grid":{"cols":4,"rows":4,"cells":["####","####","####","####"]},
+    "projection":{"tileWidth":128,"tileHeight":64},
+    "tiles":{"f":{"image":"f.png","anchor":[4,2]}},
+    "layers":[{"kind":"ground","name":"Floor","tiles":[{"x":1,"y":1,"tile":"f"}]}],
+    "walls":[],"doors":[],"lights":[]}]], 8)
+  w:add("f.png", solid_png(100, 100, 100), 0)
+  return w:finish()
+end
+
+record Harness
+  const ui: cui.Context
+  const session: session.Session
+  const app: map_app.AppState
+  saves: integer
+  last_saved: string
+  last_locale: string
+  last_error: string
+  error_count: integer
+  fallback_probes: integer
+  fail_egl: boolean
+end
+
+local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
+  const ui = cui.Context.offscreen(w, h)
+  const sess = session.Session()
+  const ref: {Harness} = {}
+  const port = t.Port {
+    attach = function (_: cui_app.App) end,
+    choose = function (_: string) end,
+    take = function (): t.Batch? return nil end,
+    save = function (file: t.File, mime: string): boolean
+      test.assert(mime == "application/zip" or mime == "image/png")
+      if #ref > 0 then
+        ref[1].saves = ref[1].saves + 1
+        ref[1].last_saved = file.name
+      end
+      return true
+    end,
+    status = function (topic: string, data: Obj)
+      if #ref > 0 and topic == "error" then
+        const msg = t.text(data["message"], "message", "")
+        if msg ~= "" then
+          ref[1].last_error = msg
+          ref[1].error_count = ref[1].error_count + 1
+        end
+      end
+    end,
+    fallback = function (): gpu.Device?
+      if #ref > 0 then
+        ref[1].fallback_probes = ref[1].fallback_probes + 1
+        if ref[1].fail_egl then raise t.Issue("error", "egl_unavailable", "", "No display context") end
+      end
+      return nil
+    end,
+    close = function () end,
+    set_locale = function (lang: string)
+      if #ref > 0 then ref[1].last_locale = lang end
+    end,
+    open_url = function (_: string) end,
+    load_sample = function (_: string) end
+  }
+  const app = map_app.AppState(ui, sess, port, false, nil)
+  const hr: Harness = {
+    ui = ui, session = sess, app = app,
+    saves = 0, last_saved = "", last_locale = "", last_error = "",
+    error_count = 0, fallback_probes = 0, fail_egl = fail_egl == true
+  }
+  ref[1] = hr
+  return hr
+end
+
+local function step(hr: Harness, count: integer?)
+  const n = count or 1
+  for _ = 1, n do
+    hr.ui:frame(function (u: cui.Context)
+      hr.app:frame(u, 0.016)
+    end)
+  end
+end
+
+local function click_btn(hr: Harness, btn: integer, x: float, y: float)
+  hr.ui:input_mouse_move(x, y)
+  step(hr, 1)
+  hr.ui:input_mouse_button(btn, true)
+  step(hr, 1)
+  hr.ui:input_mouse_button(btn, false)
+  step(hr, 2)
+end
+
+local function drag_btn(hr: Harness, btn: integer, x0: float, y0: float, x1: float, y1: float)
+  hr.ui:input_mouse_move(x0, y0)
+  step(hr, 1)
+  hr.ui:input_mouse_button(btn, true)
+  step(hr, 1)
+  hr.ui:input_mouse_move((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+  step(hr, 1)
+  hr.ui:input_mouse_move(x1, y1)
+  step(hr, 1)
+  hr.ui:input_mouse_button(btn, false)
+  step(hr, 2)
+end
+
+function test_topbar_responsive_locale_and_shortcuts(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("map", { t.File("private-map.zip", make_semantic_v2_zip()) }), hr.ui)
+  step(hr, 4)
+  test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "v2 map opened cleanly")
+  test.assert(not hr.session:dirty(), "opening a v2 map must remain clean across idle frames")
+  const area = hr.app.surface.area
+  test.assert(area.x == 268.0 and area.y == 48.0 and area.w == 1172.0 and area.h == 826.0,
+              str.format("idle desktop map viewport must match 1172x826: %.1f %.1f %.1f %.1f", area.x, area.y, area.w, area.h))
+
+  -- Desktop 1440x900 top-right Export ZIP hit box at (w - 55, 24).
+  click_btn(hr, cui.MOUSE_LEFT, 1440.0 - 55.0, 24.0)
+  test.assert(hr.saves == 1 and str.sub(hr.last_saved, -4) == ".zip", "1440x900 Export ZIP clickable")
+
+  -- 4 universal tool shortcuts: V/B/G/R.
+  hr.ui:input_key(cui.KEY_B, true); hr.ui:input_key(cui.KEY_B, false); step(hr, 2)
+  test.assert(hr.app.w.tool == "paint", "B selects Paint")
+  hr.ui:input_key(cui.KEY_G, true); hr.ui:input_key(cui.KEY_G, false); step(hr, 2)
+  test.assert(hr.app.w.tool == "fill", "G selects Flood Fill")
+  hr.ui:input_key(cui.KEY_R, true); hr.ui:input_key(cui.KEY_R, false); step(hr, 2)
+  test.assert(hr.app.w.tool == "rect", "R selects Rect")
+  hr.ui:input_key(cui.KEY_V, true); hr.ui:input_key(cui.KEY_V, false); step(hr, 2)
+  test.assert(hr.app.w.tool == "select", "V selects Select")
+
+  -- Variant cycle (`[` / `]`) & flip (`X`).
+  hr.app.palette.selected = "wall_N"
+  step(hr, 1)
+  hr.ui:input_key(cui.KEY_RIGHT_BRACKET, true); hr.ui:input_key(cui.KEY_RIGHT_BRACKET, false); step(hr, 2)
+  test.assert(hr.app.palette.selected == "wall_E", "] cycles wall_N -> wall_E")
+  hr.ui:input_key(cui.KEY_X, true); hr.ui:input_key(cui.KEY_X, false); step(hr, 2)
+  test.assert(hr.app.w.flip_x == true, "X toggles flipX when nothing selected")
+
+  -- Live EN -> PT-BR toggle preserves state and fits cleanly at 960x600!
+  const rev_before = hr.session:revision("map")
+  hr.app:toggle_lang(hr.ui)
+  hr.ui:set_viewport(960, 600)
+  step(hr, 4)
+  test.assert(i18n.lang() == "pt-BR" and hr.last_locale == "pt-BR", "switched live to pt-BR")
+  test.assert(hr.session:revision("map") == rev_before, "locale toggle preserves map revision")
+  test.assert(hr.app.surface.area.w >= 380.0 and hr.app.surface.area.h >= 500.0, "960x600 pt-BR canvas generous")
+  click_btn(hr, cui.MOUSE_LEFT, 960.0 - 55.0, 24.0)
+  test.assert(hr.saves == 2, "960x600 pt-BR Exportar ZIP clickable at w-55,24")
+
+  -- Neutral telemetry matches boot.mjs allowlist and never leaks filenames or tile names.
+  const facts = map_app.selection_facts(hr.session, hr.app.w, hr.app.surface.area, projection.Fitter())
+  test.assert(facts["mode"] == "map" and facts["lang"] == "pt-BR" and facts["cols"] == 10, "neutral selection facts")
+  test.assert(str.find(t.encode(facts), "private") == nil, "no private strings in selection telemetry")
+
+  i18n.set_lang("en")
+end
+
+function test_foundry_pointer_pan_marquee_and_delete(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", make_semantic_v2_zip()) }), hr.ui)
+  step(hr, 4)
+
+  -- 1. Right-drag pans camera smoothly (Foundry V14 grammar); F restores Fit.
+  const a = hr.app.surface.area
+  const cx, cy = a.x + a.w * 0.5, a.y + a.h * 0.5
+  const cam0 = hr.app.surface:camera_of(hr.session.live)
+  drag_btn(hr, cui.MOUSE_RIGHT, cx, cy, cx + 60.0, cy + 30.0)
+  const cam1 = hr.app.surface:camera_of(hr.session.live)
+  test.assert(math.abs(cam1.x - cam0.x) > 5.0, "right-drag must pan camera")
+  hr.ui:input_key(cui.KEY_F, true); hr.ui:input_key(cui.KEY_F, false); step(hr, 2)
+  const cam2 = hr.app.surface:camera_of(hr.session.live)
+  test.assert(math.abs(cam2.x - cam0.x) < 1.0, "F fits camera back")
+
+  -- 2. Clean right-click (< 5 px) in Paint cancels back to Select.
+  hr.app.w:use_tool("paint")
+  step(hr, 1)
+  click_btn(hr, cui.MOUSE_RIGHT, cx, cy)
+  test.assert(hr.app.w.tool == "select", "right-click in Paint cancels back to Select")
+
+  -- 3. Paint two semantic walls + candle, then marquee-select and Delete atomically!
+  const p1 = hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "wall_N", ["at"] = { 4, 4 } as {integer} } as Obj,
+    { ["op"] = "paint_semantic", ["tile"] = "candle_N", ["at"] = { 5, 5 } as {integer} } as Obj
+  } }, {}))
+  test.assert(p1:ok() and #edits.list(hr.session.map.source, "walls") == 1 and #edits.list(hr.session.map.source, "lights") == 1)
+  step(hr, 2)
+
+  -- Drag a marquee across the whole map canvas in Select mode.
+  drag_btn(hr, cui.MOUSE_LEFT, a.x + 20.0, a.y + 20.0, a.x + a.w - 20.0, a.y + a.h - 20.0)
+  test.assert(#hr.app.w.selected == 2, "marquee selects the 2 parent placements only (never child walls/lights)")
+
+  -- Press Delete -> deletes both placements AND their owned wall + light in one undoable transaction!
+  hr.ui:input_key(cui.KEY_DELETE, true); hr.ui:input_key(cui.KEY_DELETE, false); step(hr, 2)
+  test.assert(#edits.list(hr.session.map.source, "walls") == 0 and #edits.list(hr.session.map.source, "lights") == 0,
+              "Delete cascades owned wall & light")
+
+  -- Single-frame Ctrl+Z chord restores both cleanly.
+  hr.ui:input_key(cui.KEY_Z, true, cui.MOD_CTRL)
+  hr.ui:input_key(cui.KEY_Z, false, cui.MOD_CTRL)
+  hr.ui:input_key(cui.KEY_NONE, false, 0)
+  step(hr, 2)
+  test.assert(#edits.list(hr.session.map.source, "walls") == 1 and #edits.list(hr.session.map.source, "lights") == 1,
+              "Ctrl+Z restores marquee-deleted owned entities")
+
+  -- 4. Multi-frame Alt+Click on a switch must fire alt_interact ONCE (not on both press and release).
+  const add_sw = hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "add", ["collection"] = "switches", ["value"] = {
+      ["id"] = "sw_gate", ["x"] = 3, ["y"] = 2, ["surface"] = "base", ["feature"] = "gate"
+    } as Obj } as Obj
+  } }, {}))
+  test.assert(add_sw:ok(), "added test switch")
+  step(hr, 2)
+  const cam_sw = hr.app.surface:camera_of(hr.session.live)
+  const sx_sw, sy_sw = cam_sw:project(hr.session.live.live_model, 3.0, 2.0, 0.0)
+  const px_sw, py_sw = a.x + sx_sw, a.y + sy_sw
+  test.assert(hr.session.live.live_model.features[1].active == false, "gate starts inactive")
+  hr.ui:input_key(cui.KEY_NONE, true, cui.MOD_ALT)
+  hr.ui:input_mouse_move(px_sw, py_sw)
+  step(hr, 1)
+  hr.ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  step(hr, 1)
+  hr.ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  step(hr, 2)
+  hr.ui:input_key(cui.KEY_NONE, false, 0)
+  step(hr, 1)
+  test.assert(hr.session.live.live_model.features[1].active == true,
+              "Alt+Click on switch must toggle feature ONCE (not double-toggle back to false)")
+end
+
+function test_semantic_toggle_light_guard_v1_reject_and_gl_latch(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900, true)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", make_semantic_v2_zip()) }), hr.ui)
+  step(hr, 5)
+  -- Missing GL must latch per gl_epoch and probe/alert only ONCE across 5 frames.
+  test.assert(hr.fallback_probes == 1 and hr.error_count == 1, "missing GL latched once per epoch")
+
+  -- 1. Place ON/OFF toggle via semantic gesture -> auto-selected in inspector, edit feature & switch!
+  hr.app.palette.selected = "lever_off"
+  hr.app.w.tile = "lever_off"
+  hr.app.w:use_tool("paint")
+  hr.app:handle_gesture(canvas.Gesture("paint", 3, 3, 3, 3, 1, 0.0, 3.0, 3.0, { { 3, 3 } }, false, false, 0.0, 0.0, 0.0, 0.0), hr.ui)
+  step(hr, 2)
+  test.assert(#hr.app.w.selected == 1 and hr.app.w.selected[1].kind == "toggle", "placed toggle auto-selected")
+  const tid = hr.app.w.selected[1].id
+  const upd = hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "toggle_update", ["id"] = tid, ["feature"] = "gate", ["active"] = true, ["switch"] = true } as Obj
+  } }, {}))
+  test.assert(upd:ok(), "toggle linked to feature + GM switch")
+  step(hr, 2)
+  test.assert(t.object(edits.field(hr.session.map.source, "features")["gate"], "gate")["active"] == true,
+              "toggle_update mutated features.gate.active")
+
+  -- 2. Rect fill of 3x4 = 12 candles triggers > 8 light guard modal; choosing art_only creates 0 lights!
+  hr.app.palette.selected = "candle_N"
+  hr.app.w.tile = "candle_N"
+  hr.app:handle_gesture(canvas.Gesture("rect", 1, 1, 3, 4, 1, 0.0, 3.0, 4.0, {}, false, false, 0.0, 0.0, 0.0, 0.0), hr.ui)
+  test.assert(hr.app.w.pending_fill_ops ~= nil and hr.app.w.pending_fill_lights == 12, ">8 light guard armed")
+  step(hr, 2)
+  hr.app:handle_action(hr.ui, "fill_confirm:art_only")
+  step(hr, 2)
+  test.assert(hr.app.w.pending_fill_ops == nil and #edits.list(hr.session.map.source, "lights") == 0,
+              "art_only places 12 candles with 0 lights")
+
+  -- 2b. Selecting a light with non-step optics.intensity=1.25 and stepping idle frames must stay clean!
+  const add_l = hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "add", ["collection"] = "lights", ["value"] = {
+      ["x"] = 2.0, ["y"] = 2.0, ["surface"] = "base", ["radius"] = 3.0, ["height"] = 24.0,
+      ["color"] = { 1.0, 0.8, 0.5 } as {float}, ["optics"] = { ["intensity"] = 1.25, ["bright"] = 0.25, ["angle"] = 110.0, ["direction"] = 0.0 } as Obj
+    } as Obj } as Obj
+  } }, {}))
+  test.assert(add_l:ok(), "added light with optics.intensity=1.25")
+  const exp_rep = hr.session:perform(t.Op("map_export", {}, {}))
+  test.assert(exp_rep:ok(), "map_export succeeded before mark_saved")
+  const rev_saved = hr.session:revision("map")
+  hr.session:mark_saved("map", rev_saved)
+  test.assert(not hr.session:dirty(), "mark_saved cleared dirty")
+  hr.app.w:select_single(chrome.SelectedItem("light", "", -1, 0, 2, 2, "base"))
+  step(hr, 4)
+  test.assert(not hr.session:dirty() and hr.session:revision("map") == rev_saved,
+              "inspecting optics.intensity=1.25 light must not fire Frame-1 slider drift")
+  hr.app.w:clear_selection()
+  step(hr, 2)
+  test.assert(hr.app.surface.area.w == 1172.0, "clearing selection collapses contextual inspector back to 1172")
+
+  -- 3. Dropping a legacy v1 ZIP rejects with v1_unsupported, opens localized v1 notice, keeps open v2 map!
+  const before_cols = hr.session.live.live_model.cols
+  hr.app:receive_batch(t.Batch("map", { t.File("legacy-v1.zip", make_legacy_v1_zip()) }), hr.ui)
+  step(hr, 3)
+  test.assert(hr.app.w.v1_notice == true, "v1 migration notice opened")
+  test.assert(hr.session.live.live_model.cols == before_cols, "open v2 map stays intact after v1 rejection")
+  test.assert(str.find(str.lower(hr.app.w.notice), "upgrade") ~= nil or str.find(str.lower(hr.app.w.notice), "v1") ~= nil,
+              "v1 error mentions upgrade/v1: " .. hr.app.w.notice)
+end
+
+function test_untagged_png_classify_and_import_flows(_: test.Context)
+  i18n.set_lang("en")
+  const blue_png = solid_png(32, 96, 240)
+  const red_png = solid_png(230, 48, 32)
+  const catalog_json = [[{"format":"foundry-isomap-tileset","version":2,"image":"two.png",
+    "tileWidth":128,"tileHeight":64,"tiles":[
+      {"name":"brick","kind":"ground","category":"floor","terrain":"#","anchor":[4,2],"rect":[0,0,8,4]},
+      {"name":"wave","kind":"ground","category":"floor","terrain":"~","anchor":[4,2],"rect":[0,0,8,4]}
+    ]}]]
+
+  -- 1. Untagged PNG + companion JSON classifies as "tileset" without crashing on nil tEXt return.
+  const rect_batch = t.Batch("auto", { t.File("two.png", red_png), t.File("catalog.json", catalog_json) })
+  test.assert(map_import.classify(rect_batch) == "tileset", "untagged PNG + companion JSON -> tileset")
+
+  -- 2. Multiple loose untagged PNGs classify as "tiles".
+  const loose_batch = t.Batch("auto", { t.File("wave.png", blue_png), t.File("brick.png", red_png) })
+  test.assert(map_import.classify(loose_batch) == "tiles", "loose untagged PNGs -> tiles")
+
+  -- 3. End-to-end loose-file import review: pane(160, 122) creates map, and (48, 383) picks 2nd tile ("brick").
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  hr.app:receive_batch(loose_batch, hr.ui)
+  step(hr, 4)
+  test.assert(hr.app.importer.active and hr.app.importer.action == "tiles", "loose PNGs open import review")
+  click_btn(hr, cui.MOUSE_LEFT, 1440.0 - 160.0, 122.0)
+  step(hr, 4)
+  test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "pane(160, 122) created map from loose PNGs")
+  test.assert(hr.app.palette.selected == "wave", "incoming order puts wave first")
+  click_btn(hr, cui.MOUSE_LEFT, 48.0, 383.0)
+  test.assert(hr.app.palette.selected == "brick", "clicking (48, 383) picks second palette row (brick)")
+
+  -- 4. Companion-JSON rect tileset import review also succeeds cleanly.
+  const hr2 = make_harness(1440, 900)
+  defer hr2.ui:close()
+  defer hr2.app:close(hr2.ui)
+  hr2.app:receive_batch(rect_batch, hr2.ui)
+  step(hr2, 4)
+  test.assert(hr2.app.importer.active and hr2.app.importer.action == "tileset", "rect tileset opens import review")
+  click_btn(hr2, cui.MOUSE_LEFT, 1440.0 - 160.0, 122.0)
+  step(hr2, 4)
+  test.assert(hr2.session.map ~= nil and hr2.app.palette.selected == "brick", "rect tileset created map with brick first")
+end

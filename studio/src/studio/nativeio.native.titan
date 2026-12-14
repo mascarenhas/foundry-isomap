@@ -11,7 +11,7 @@ local path = import "path"
 local str = import "string"
 local buf = import "archive.bytes"
 local headless = import "studio.headless"
-local types = import "studio.types"
+local types = import "studio.core"
 
 local function checked(status: foreign int): integer
   if status < 0 then
@@ -67,6 +67,14 @@ function Root:write(name: string, data: string, overwrite: boolean?)
   types.check_size(1, 0, #data)
   const replace = overwrite == true and 1 or 0
   checked(ffi.studio_atomic(self.fd, name, data, (#data) as foreign int, replace as foreign int))
+end
+
+--- Read one local file via the same pinned-parent safeio descriptor as Root:read.
+function read_path(source: string): string
+  check_path(source)
+  const root = Root(path.dirname(source))
+  defer root:close()
+  return root:read(path.basename(source), types.MAX_FILE_BYTES)
 end
 
 --- A text-path fallback for the desktop Save dialog. The normal picker asks
@@ -129,7 +137,7 @@ function port(initial_path: string?, token_path: string?): types.Port
   local token? = token_path
   local action = token ~= nil and "map" or "auto"
   local destination: string? = nil
-  local title = "Isometric Studio"
+  local title = "Isomap Map Editor"
   local dirty = false
   const gl = headless.HeadlessGL()
   return types.Port {
@@ -185,10 +193,11 @@ function port(initial_path: string?, token_path: string?): types.Port
     end,
     status = function (topic: string, data: types.Obj)
       if topic == "mode" or topic == "ready" then
-        title = data["mode"] == "tuner" and "Spritesheet Tuner" or "Map Editor"
+        const m = data["mode"]
+        title = (m == "token" or m == "tuner") and "Isomap Token Editor" or "Isomap Map Editor"
       elseif topic == "dirty" then dirty = data["dirty"] == true
       else return end
-      if window ~= nil then window:set_title((dirty and "* " or "") .. title .. " — Isometric Studio") end
+      if window ~= nil then window:set_title((dirty and "* " or "") .. title) end
     end,
     fallback = function (): gpu.Device? return gl:device() end,
     close = function () gl:close(); window = nil end

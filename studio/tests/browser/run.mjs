@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { client, renderer, withSite } from "../../../site/tests/host.mjs";
 import { connect } from "../mcp.mjs";
-import { delta, facts, file, frames, healthy, key, manifest, metadata, open, pane, pick, sameArt, save, shot, waitFor } from "./driver.mjs";
+import { canvasOf, delta, drop, facts, file, frames, healthy, key, manifest, metadata, open, openGuarded,
+  sameArt, save, shot, waitFor } from "./driver.mjs";
 import { editor, importArt } from "./editor.mjs";
-import { strip } from "./fixtures.mjs";
+import { legacyV1Map, strip } from "./fixtures.mjs";
 import { tuner } from "./tuner.mjs";
 
 async function interop(page, input, output) {
@@ -17,15 +18,16 @@ async function interop(page, input, output) {
   const map = manifest(bundle);
   assert.ok(map.lights.some(light => light.optics));
   assert.ok(metadata(sheet).frameGrid);
+
   await open(page, "/editor/");
-  await pick(page, "map", join(input, "optics.zip"));
+  await drop(page, join(input, "optics.zip"));
   await waitFor(page, x => x.cols === map.grid.cols && x.rows === map.grid.rows && x.camera, "MCP map opened");
   const saved = manifest(await save(page, output, "optics.zip"));
   assert.deepEqual(saved.lights, map.lights);
   assert.deepEqual(saved.layers, map.layers);
-  await page.locator('[data-mode="tuner"]').click();
-  await page.waitForURL("**/tuner/");
-  await pick(page, "sheet", join(input, "grid.png"));
+
+  await open(page, "/tokens/");
+  await drop(page, join(input, "grid.png"));
   await waitFor(page, x => x.raw === false && x.anchor, "MCP sheet opened");
   const savedSheet = await save(page, output, "grid.png");
   assert.deepEqual(metadata(savedSheet).frameGrid, metadata(sheet).frameGrid);
@@ -38,44 +40,24 @@ async function reload(page) {
   await healthy(page);
 }
 
-async function samples(page, { gets }) {
+async function samples(page, { gets, dir }) {
+  // 1. Unknown sample ignored; Map Editor downloads ONLY map-editor.wasm.bin and 0 traces.
   await open(page, "/editor/?sample=not-a-path");
   console.log("WebGL2", await renderer(page));
   assert.ok(!gets.some(path => path.startsWith("/samples/")));
-  await page.locator('[data-sample="library"]').click();
-  await waitFor(page, f => f.cols === 24 && f.rows === 24, "Library button");
-  await shot(page, "library");
-  await page.locator('[data-mode="tuner"]').click();
-  await page.waitForURL("**/tuner/");
-  await page.locator('[data-sample="kenney"]').click();
-  await waitFor(page, f => f.anchor?.[1] === 72, "Kenney sample");
-  await pane(page, 272, 122);
-  await waitFor(page, f => f.anchor?.[0] === 32, "one source-pixel nudge");
-  const edited = await shot(page);
-  await page.goBack();
-  await waitFor(page, f => f.mode === "editor" && f.cols === 24, "Back keeps map");
-  await page.goForward();
-  const resumed = await waitFor(page, f => f.mode === "tuner" && f.anchor?.[0] === 32, "Forward keeps edited Tuner");
-  assert.ok(delta(edited, await shot(page), resumed.viewport) < 1);
-  assert.equal(gets.filter(path => path.endsWith(".wasm.bin")).length, 1, "mode switches reuse the VM");
-  assert.equal(gets.filter(path => path.endsWith(".wasm.trace")).length, 1);
+  assert.equal(gets.filter(path => path.endsWith("map-editor.wasm.bin")).length, 1);
+  assert.equal(gets.filter(path => path.endsWith("token-editor.wasm.bin")).length, 0);
+  assert.equal(gets.filter(path => path.includes(".wasm.trace")).length, 0, "0 B cold trace on Map Editor");
   assert.ok(!gets.some(path => path.endsWith(".wasm")));
-  // Dismiss a real navigation prompt: the page's owner and dirty pixels must survive.
-  const prompt = page.waitForEvent("dialog");
-  await page.evaluate(() => { setTimeout(() => location.reload(), 0); });
-  const dialog = await prompt;
-  assert.equal(dialog.type(), "beforeunload");
-  await dialog.dismiss();
-  await key(page, "Control+z");
-  await waitFor(page, f => f.anchor?.[0] === 31, "Undo after Stay");
-  await key(page, "Control+y");
-  await waitFor(page, f => f.anchor?.[0] === 32, "Redo after Stay");
-  page.once("dialog", d => d.accept());
-  await reload(page);
-  await reload(page);
-  await open(page, "/tuner/?sample=duster");
-  await waitFor(page, x => x.anchor?.[0] === 96 && x.anchor[1] === 184, "Duster deep link", 30000);
-  await shot(page, "duster");
+
+  // 2. Arcane Library deep link loads upgraded v2 map bundle.
+  await open(page, "/editor/?sample=library");
+  await waitFor(page, f => f.cols === 24 && f.rows === 24 && f.camera, "Library v2 sample", 30000);
+  await shot(page, "library");
+  const libZip = await save(page, dir, "library-v2.zip");
+  assert.equal(manifest(libZip).version, 2, "arcane-library.zip is v2");
+
+  // 3. Sci-Fi Dungeon deep link zooms and fits cleanly.
   await open(page, "/editor/?sample=scifi");
   const world = await waitFor(page, x => x.cols === 76 && x.rows === 54 && x.camera, "Sci-Fi deep link", 30000);
   const before = await shot(page, "scifi");
@@ -84,21 +66,61 @@ async function samples(page, { gets }) {
   assert.ok(delta(before, await shot(page), world.viewport) > 4);
   await key(page, "f");
   await waitFor(page, x => x.camera?.[2] === world.camera[2], "Fit");
+
+  // 4. Legacy /tuner/ and /pt-br/tuner/ redirect 301 to /tokens/ and /pt-br/tokens/.
+  await page.goto("/tuner/");
+  await page.waitForSelector("[data-ready=true]", { timeout: 30000 });
+  assert.equal(new URL(page.url()).pathname, "/tokens/");
+  await page.goto("/pt-br/tuner/");
+  await page.waitForSelector("[data-ready=true]", { timeout: 30000 });
+  assert.equal(new URL(page.url()).pathname, "/pt-br/tokens/");
+  assert.equal(await page.evaluate(() => document.documentElement.lang), "pt-BR");
+
+  // 5. Token Editor downloads ONLY token-editor.wasm.bin and 0 traces.
+  const tokenStart = gets.length;
+  await open(page, "/tokens/?sample=kenney");
+  await waitFor(page, f => f.anchor?.[1] === 72, "Kenney sample", 30000);
+  const tokenGets = gets.slice(tokenStart);
+  assert.equal(tokenGets.filter(path => path.endsWith("token-editor.wasm.bin")).length, 1);
+  assert.equal(tokenGets.filter(path => path.endsWith("map-editor.wasm.bin")).length, 0);
+  assert.equal(tokenGets.filter(path => path.includes(".wasm.trace")).length, 0, "0 B cold trace on Token Editor");
+
+  await open(page, "/tokens/?sample=duster");
+  await waitFor(page, x => x.anchor?.[0] === 96 && x.anchor[1] === 184, "Duster deep link", 30000);
+  await shot(page, "duster");
+  await reload(page);
+}
+
+async function optInDebugTrace(page, { gets }) {
+  await open(page, "/editor/?debug=trace");
+  assert.equal(gets.filter(path => path.endsWith("map-editor.wasm.trace.bin")).length, 1, "?debug=trace fetches map trace");
+  await open(page, "/tokens/?debug=trace");
+  assert.equal(gets.filter(path => path.endsWith("token-editor.wasm.trace.bin")).length, 1, "?debug=trace fetches token trace");
 }
 
 async function resilience(page, { dir }) {
   await open(page, "/editor/");
   const map = "module/maps/arcane-library.zip";
-  await pick(page, "map", map);
-  const library = await waitFor(page, f => f.cols === 24 && f.camera, "local v1 upload");
+  await drop(page, map);
+  const library = await waitFor(page, f => f.cols === 24 && f.camera, "local v2 library drop");
   const bytes = await save(page, dir, "library.zip");
+  assert.equal(manifest(bytes).version, 2);
   assert.deepEqual(manifest(bytes).doors, manifest(readFileSync(map)).doors);
-  await pick(page, "map", file("not-valid.zip", Buffer.from("not a zip")));
+
+  // Bad ZIP leaves previous document open.
+  await drop(page, [file("not-valid.zip", Buffer.from("not a zip"))]);
   await page.locator("#studio-error:not(:empty)").waitFor();
   assert.equal((await facts(page)).cols, 24, "bad ZIP leaves previous document open");
-  await pick(page, "map", map);
+
+  // Legacy v1 ZIP is rejected with upgrade guidance without crashing or losing the open map.
+  await drop(page, [legacyV1Map()]);
+  await page.locator("#studio-error:not(:empty)").waitFor();
+  assert.match(await page.locator("#studio-error").textContent(), /upgrade|v1|v2/i);
+  assert.equal((await facts(page)).cols, 24, "v1 rejection keeps previous document open");
+
+  await drop(page, map);
   await healthy(page);
-  const canvas = page.locator("#studio-canvas");
+  const canvas = canvasOf(page);
   const image = await shot(page);
   await canvas.evaluate(async c => {
     const gl = c.getContext("webgl2"), loss = gl.getExtension("WEBGL_lose_context");
@@ -113,17 +135,15 @@ async function resilience(page, { dir }) {
   await frames(page, 8);
   await key(page, "f");
   assert.ok(delta(image, await shot(page), library.viewport) < 3, "context restoration preserves the scene");
-  await key(page, "g");
-  assert.ok(delta(image, await shot(page), library.viewport) > 0.1, "working grid redraw after restore");
-  await page.setViewportSize({ width: 943, height: 706 });
-  await waitFor(page, x => x.viewport?.[0] === 0 && x.viewport[2] > 800, "panel collapse after resize");
+  await page.setViewportSize({ width: 960, height: 600 });
+  await waitFor(page, x => x.viewport && x.viewport[2] > 300, "narrow desktop 960×600");
   await page.setViewportSize({ width: 1440, height: 900 });
-  await waitFor(page, x => x.viewport?.[0] > 0, "wide restore");
+  await waitFor(page, x => x.viewport && x.viewport[2] > 600, "wide restore 1440×900");
 }
 
 async function rejectFiles(page) {
-  await open(page, "/tuner/");
-  const canvas = page.locator("#studio-canvas");
+  await open(page, "/tokens/");
+  const canvas = canvasOf(page);
   for (const [n, length] of [[257, 1], [1, 64 * 1024 ** 2 + 1], [3, 46 * 1024 ** 2]]) {
     await canvas.evaluate((c, [n, length]) => {
       const dt = new DataTransfer();
@@ -134,7 +154,6 @@ async function rejectFiles(page) {
     assert.match(await page.locator("#studio-error").textContent(), /256 files/);
   }
   // Force a browser read failure on part 2 after a real part 1 has been accepted.
-  // A subsequent unrelated import must succeed rather than join that abandoned batch.
   await canvas.evaluate(c => {
     const dt = new DataTransfer();
     for (const name of ["first.png", "stop.png"]) dt.items.add(new File([name], name));
@@ -147,7 +166,7 @@ async function rejectFiles(page) {
     c.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
   });
   await page.locator("#studio-error").filter({ hasText: "Read interrupted" }).waitFor();
-  await pick(page, "sheet", strip(true));
+  await drop(page, [strip(true)]);
   await waitFor(page, x => x.anchor?.[0] === 16, "successful fresh batch after abort");
   await healthy(page);
 }
@@ -167,33 +186,43 @@ async function unsupported(page, { feature }) {
   assert.equal(await page.locator("[data-ready]").count(), 0);
 }
 
-async function viewport(page, { viewport, deviceScaleFactor, dir }) {
-  await open(page, "/editor/?sample=library");
-  const info = await waitFor(page, f => f.cols === 24 && f.viewport, "responsive editor");
-  const backing = await page.locator("#studio-canvas").evaluate(c => c.width / c.clientWidth);
-  assert.ok(Math.abs(backing - deviceScaleFactor) < 0.1);
-  assert.ok(info.viewport[2] >= 300 && info.viewport[3] > 200);
-  const image = await shot(page, `editor-${viewport.width}-${deviceScaleFactor}`);
-  await key(page, "=");
-  await waitFor(page, x => x.camera?.[2] > info.camera[2], "responsive zoom");
-  assert.ok(delta(image, await shot(page), info.viewport) > 3);
-  assert.equal(manifest(await save(page, dir, `responsive-${viewport.width}.zip`)).grid.cols, 24);
-  await page.locator('[data-mode="tuner"]').click();
-  await page.waitForURL("**/tuner/");
-  await pick(page, "sheet", strip(true));
-  const sheet = await waitFor(page, x => x.anchor?.[0] === 16 && x.viewport, "responsive Tuner");
-  assert.ok(sheet.viewport[2] > 300 && sheet.viewport[3] > 200);
-  await shot(page, `tuner-${viewport.width}-${deviceScaleFactor}`);
-  sameArt(strip(true).buffer, await save(page, dir, `responsive-${viewport.width}.png`));
+async function viewport(page, { viewport: size, deviceScaleFactor, dir, gets }) {
+  const expectGuard = size.width < 768 || size.height < 500 || (size.width < 900 && size.height > size.width);
+  if (expectGuard) {
+    const before = gets.length;
+    await openGuarded(page, "/editor/?sample=library");
+    assert.equal(gets.slice(before).filter(p => p.endsWith(".wasm.bin")).length, 0,
+      `Map Editor guarded at ${size.width}×${size.height} must not fetch Wasm`);
+  } else {
+    await open(page, "/editor/?sample=library");
+    const info = await waitFor(page, f => f.cols === 24 && f.viewport, `responsive editor ${size.width}×${size.height}`);
+    const backing = await canvasOf(page).evaluate(c => c.width / c.clientWidth);
+    assert.ok(Math.abs(backing - deviceScaleFactor) < 0.1);
+    assert.ok(info.viewport[2] >= 300 && info.viewport[3] > 200);
+    const image = await shot(page, `editor-${size.width}x${size.height}-${deviceScaleFactor}`);
+    await key(page, "=");
+    await waitFor(page, x => x.camera?.[2] > info.camera[2], "responsive zoom");
+    assert.ok(delta(image, await shot(page), info.viewport) > 3);
+    assert.equal(manifest(await save(page, dir, `responsive-${size.width}x${size.height}.zip`)).grid.cols, 24);
+  }
+
+  // Token Editor runs on EVERY viewport (desktop, tablet, portrait phone, landscape phone).
+  await open(page, "/tokens/");
+  await drop(page, [strip(true)]);
+  const sheet = await waitFor(page, x => x.anchor?.[0] === 16 && x.viewport, `responsive Token Editor ${size.width}×${size.height}`);
+  assert.equal(sheet.compact, size.width < 860, `compact flag at ${size.width}×${size.height}`);
+  assert.ok(sheet.viewport[2] > 180 && sheet.viewport[3] > 140);
+  await shot(page, `tokens-${size.width}x${size.height}-${deviceScaleFactor}`);
+  sameArt(strip(true).buffer, await save(page, dir, `responsive-${size.width}x${size.height}.png`));
 }
 
 async function validateNative(dir) {
   const native = await connect(dir);
   try {
-    for (const name of ["library.zip", "room.zip", "grid.zip", "rect.zip", "baked.zip", "raw.png", "edited.png"]) {
+    for (const name of ["library.zip", "room.zip", "grid.zip", "rect.zip", "baked.zip", "edited.png"]) {
       const kind = name.endsWith(".zip") ? "map" : "sheet";
       await native.call(`${kind}_open`, { path: name, discardDirty: true });
-      await native.call(`${kind}_validate`, { compatibility: "current" });
+      await native.call(`${kind}_validate`, {});
     }
   } finally { await native.close(); }
 }
@@ -203,11 +232,15 @@ assert.equal(Boolean(input), Boolean(output), "Both interop directories are requ
 const dir = mkdtempSync(join(tmpdir(), "studio-browser-"));
 try {
   await withSite(async (browser, site) => {
-    const run = async (name, test, options = {}) => {
-      const { viewport, deviceScaleFactor } = options;
-      const c = await client(browser, site, { viewport: viewport ?? { width: 1440, height: 900 }, deviceScaleFactor: deviceScaleFactor ?? 1 });
+    const run = async (name, testFn, options = {}) => {
+      const { viewport: vp, deviceScaleFactor, debugTrace } = options;
+      const c = await client(browser, site, {
+        viewport: vp ?? { width: 1440, height: 900 },
+        deviceScaleFactor: deviceScaleFactor ?? 1,
+        debugTrace: debugTrace === true,
+      });
       try {
-        await test(c.page, { ...c, dir, ...options });
+        await testFn(c.page, { ...c, dir, ...options });
         console.log(`ok ${name} (${c.gets.length} same-origin static GETs)`);
       } catch (error) {
         await c.page.screenshot({ path: "build/verify/studio-browser/failure.png" });
@@ -219,16 +252,17 @@ try {
       await run("MCP → real browser → files", page => interop(page, input, output));
       return;
     }
-    await run("blank, samples, same-VM history, canceled close and reload", samples);
-    await run("local upload, malformed file, WebGL loss/restore, resize", resilience);
+    await run("two-app samples, 0 B trace, /tuner/ 301 redirect and v2 library", samples);
+    await run("opt-in ?debug=trace fetches compressed trace", optInDebugTrace, { debugTrace: true });
+    await run("local upload, malformed/v1 rejection, WebGL loss/restore, resize", resilience);
     await run("quotas and rejected partial batches", rejectFiles);
     for (const feature of ["JSPI", "WebGL2"]) await run(`missing ${feature}`, unsupported, { feature });
-    for (const [width, height, dpr] of [[1440, 900, 2], [1024, 768, 1], [390, 844, 1]]) {
+    for (const [width, height, dpr] of [[1440, 900, 2], [960, 600, 1], [1024, 768, 1], [390, 844, 1], [844, 390, 1]]) {
       await run(`responsive ${width}×${height} @${dpr}`, viewport, { viewport: { width, height }, deviceScaleFactor: dpr });
     }
     for (const kind of ["grid", "rect", "baked"]) await run(`palette ${kind}`, importArt, { kind });
     await run("editor, layers, undo, switches, optics and token sight", editor);
-    await run("Tuner, raw pitch, facings, playback, grounding and metadata", tuner);
+    await run("Token Editor, raw confirmation, safe handle, grounding and compact resize", tuner);
     await validateNative(dir);
     console.log("STUDIO_BROWSER_AND_NATIVE_EXPORTS_VERIFIED");
   });

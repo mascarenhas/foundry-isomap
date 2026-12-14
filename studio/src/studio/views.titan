@@ -1,9 +1,8 @@
---- Staged view updates for UI, query and temporary capture. No GPU resources.
-local t = import "studio.types"
+--- Staged map view updates for UI, query and temporary capture. No GPU resources.
+local t = import "studio.core"
+local mt = import "studio.types"
 local edits = import "studio.edits"
-local projection = import "studio.projection"
 local model = import "isomap.model"
-local math = import "math"
 local iter = import "iteration"
 local type Obj = t.Obj
 
@@ -29,10 +28,10 @@ local function size(v: Obj, w: integer, h: integer): (integer, integer)
 end
 
 local const OVERLAYS: {string: boolean} = { ["grid"] = true, ["walls"] = true, ["doors"] = true,
-  ["lights"] = true, ["links"] = true, ["switches"] = true, ["terrain"] = true, ["sight"] = true,
-  ["selection"] = true }
+  ["lights"] = true, ["links"] = true, ["switches"] = true, ["toggles"] = true,
+  ["terrain"] = true, ["sight"] = true, ["selection"] = true }
 
-function map_view(prev: t.View, v: Obj, map: model.Map, layers: integer): t.View
+function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.View
   const w, h = size(v, prev.width, prev.height)
   const mode = t.text(v["mode"], "view.mode", prev.mode)
   if mode ~= "gm" and mode ~= "sight" then t.invalid("view.mode", "Expected gm or sight") end
@@ -71,7 +70,7 @@ function map_view(prev: t.View, v: Obj, map: model.Map, layers: integer): t.View
       hidden[k] = true
     end
   end
-  const result = t.View()
+  const result = mt.View()
   result.width, result.height, result.fit, result.center = w, h, fit, center
   result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.00001, 64.0, "view.zoom")
   result.plane, result.mode = plane, mode
@@ -86,7 +85,6 @@ function map_view(prev: t.View, v: Obj, map: model.Map, layers: integer): t.View
 end
 
 --- v2 keeps all collision, elevation and band definitions; hiding a layer hides art only.
--- v1 does not parse alpha, so omit its hidden placements in this preview projection.
 function derived(source: Obj, base: model.Map, hidden: {integer: boolean}): model.Map
   local changed = false
   const original = edits.list(source, "layers")
@@ -101,12 +99,10 @@ function derived(source: Obj, base: model.Map, hidden: {integer: boolean}): mode
     else
       const layer = edits.copy(t.object(original[i], "layers"))
       const items, tiles = edits.list(layer, "tiles"), {} as {value}
-      if base.version >= 2 then
-        for j = 1, #items do
-          const tile = edits.copy(t.object(items[j], "tiles"))
-          tile["alpha"] = 0.0
-          tiles[j] = tile
-        end
+      for j = 1, #items do
+        const tile = edits.copy(t.object(items[j], "tiles"))
+        tile["alpha"] = 0.0
+        tiles[j] = tile
       end
       layer["tiles"], layers[i] = tiles, layer
     end
@@ -115,69 +111,4 @@ function derived(source: Obj, base: model.Map, hidden: {integer: boolean}): mode
   const m = model.parse(t.encode(doc))
   for i = 1, #m.tiles do m.tiles[i].slot = base.tiles[i].slot end
   return m
-end
-
-function sheet_view(prev: t.SheetView, v: Obj): t.SheetView
-  const w, h = size(v, prev.width, prev.height)
-  const tile = t.whole(v["tileWidth"], "view.tileWidth", prev.tile_width)
-  const footprint = t.whole(v["footprint"], "view.footprint", prev.footprint)
-  if tile < 8 or tile > 4096 then t.invalid("view.tileWidth", "Expected 8..4096") end
-  if footprint < 1 or footprint > 3 then t.invalid("view.footprint", "Expected 1, 2 or 3") end
-  const bg = t.text(v["background"], "view.background", prev.background)
-  if bg ~= "dark" and bg ~= "light" and bg ~= "black" and bg ~= "white" then
-    t.invalid("view.background", "Expected dark, light, black or white")
-  end
-  const anim = t.text(v["animation"], "view.animation", prev.animation)
-  const face = t.text(v["facing"], "view.facing", prev.facing)
-  projection.facing(face)
-  const result = t.SheetView()
-  result.width, result.height, result.tile_width, result.footprint = w, h, tile, footprint
-  result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.001, 64.0, "view.zoom")
-  result.background, result.animation, result.facing = bg, anim, face
-  result.frame = t.whole(v["frame"], "view.frame", anim == prev.animation and prev.frame or 0)
-  result.speed = bounded(t.number(v["speed"], "view.speed", prev.speed), 0.01, 64.0, "view.speed")
-  result.play = t.flag(v["play"], "view.play", prev.play)
-  result.turntable = t.flag(v["turntable"], "view.turntable", prev.turntable)
-  result.contact = t.flag(v["contact"], "view.contact", prev.contact)
-  result.guides = t.flag(v["guides"], "view.guides", prev.guides)
-  result.compare = t.flag(v["compare"], "view.compare", prev.compare)
-  return result
-end
-
-const FACINGS: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
-
---- Fractional frames and turns carry between paints instead of rounding elapsed time per tick.
-record Clock
-  frame: float
-  turn: float
-end
-
-function Clock:advance(view: t.SheetView, packed: t.SheetPreview, dt: float): boolean
-  local changed = false
-  const s = packed.sheet
-  if view.play then
-    const count = s:count_of(view.animation)
-    self.frame = self.frame + dt * view.speed * s:fps_of(view.animation)
-    const steps = math.tointeger(math.floor(self.frame)) or 0
-    self.frame = self.frame - steps
-    if count > 0 and steps > 0 then
-      const idx = view.frame + steps
-      if not s:loops(view.animation) and idx >= count then
-        view.frame, view.play = count - 1, false
-      else
-        view.frame = idx % count
-      end
-      changed = true
-    end
-  end
-  if view.turntable then
-    self.turn = self.turn + dt * view.speed * 2.0
-    const n = math.tointeger(math.floor(self.turn)) or 0
-    if n > 0 then
-      self.turn = self.turn - n
-      view.facing = FACINGS[s:turn(projection.facing(view.facing), n)]
-      changed = true
-    end
-  end
-  return changed
 end

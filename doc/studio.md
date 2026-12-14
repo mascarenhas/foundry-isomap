@@ -1,91 +1,132 @@
-# How to prepare a map and token art for Foundry
+# Isomap Editors & CLI Reference
 
-Use the **Map Editor** to make a map bundle and the **Spritesheet Tuner** to align a token's artwork. They share a workspace. You can switch between them without closing either document. Neither needs a Foundry installation, a game world or a sign-in.
+**Isometric Maps** ships two separate, pure-`titan-cui` authoring applications that share the same validated Titan rendering, lighting, and codec engines as Foundry VTT without requiring a Foundry server, game world, or sign-in:
 
-The two files you take into Foundry are a **map ZIP** and a **token PNG**. Test tokens and camera settings are not a saved game. Export each changed document separately before closing the workspace.
+1. **Isomap Map Editor (`isomap-editor` / `/editor/`):** Desktop and landscape-tablet (`>= 9"`, `>= 768 × 500`) workspace for creating, editing, validating, and testing `version: 2` isometric map bundles (`.zip`) and self-describing tileset PNGs (`isomap.tileset` v2).
+2. **Isomap Token Editor (`isomap-token-editor` / `/tokens/`):** Responsive desktop and mobile workspace (`>= 860 pt` desktop layout switching live to `< 860 pt` compact portrait/landscape layout) for previewing animations, Foundry conditions, procedural bloodsplats, scale, and foot grounding on 8-bit token spritesheet PNGs without re-encoding image pixels.
 
-## Open Studio
+Both applications are fully bilingual (**English** `en` and **Brazilian Portuguese** `pt-BR`) from a single generated catalog (`studio/i18n/catalog.json`). The two files you bring into Foundry VTT are a **map ZIP** (`version: 2`) and a **token PNG**; test tokens, camera settings, and sight previews are never written into your map bundle.
 
-- **Browser:** open the [Map Editor](https://foundry-isomap.mascarenhas.site/editor/) or [Spritesheet Tuner](https://foundry-isomap.mascarenhas.site/tuner/) in a current Chromium-based browser with WebGL2 and WebAssembly JavaScript Promise Integration (JSPI). Use hardware acceleration. The app downloads its runtime and any samples you select. Files you pick or drop stay in the tab; Studio does not upload them or keep a server copy. If an automatic download is blocked, use **Save ready**.
-- **Desktop:** on Linux, run `isomap-editor` with a graphical display. If a system picker is unavailable, use the path controls instead. The app uses OpenGL for the viewport; the software-window fallback needs Mesa with surfaceless EGL and OpenGL ES 3, which can run through llvmpipe.
-- **Automation:** [use the native MCP server](mcp.md) for the same documents and offscreen PNG captures without a desktop. There is no server in the browser build.
+---
+
+## Launching the editors (Browser & Native Linux)
+
+### Browser (zero installation, zero uploads)
+
+Open the [Map Editor](https://foundry-isomap.mascarenhas.site/editor/) (`/pt-br/editor/` in Portuguese) or the [Token Editor](https://foundry-isomap.mascarenhas.site/tokens/) (`/pt-br/tokens/` in Portuguese; legacy `/tuner/` URLs redirect `301` to `/tokens/`) in a current Chromium-based browser with WebGL2 and WebAssembly JavaScript Promise Integration (JSPI).
+
+- **Local-first execution:** Files you pick or drop never leave your browser tab. Each app loads only its own isolated WebAssembly bundle (`map-editor.wasm.bin` or `token-editor.wasm.bin`), with `worker-src 'none'` and zero server uploads.
+- **Zero cold trace download:** Symbolicated `.wasm.trace.bin` files are not fetched on normal boot (`0 B` cold transfer). Append `?debug=trace` when diagnosing a runtime error.
+- **Live language switching:** Toggle `EN | PT-BR` inside either editor without reloading or losing unsaved edits; the URL updates via `history.replaceState` (`/editor/` ↔ `/pt-br/editor/`, `/tokens/` ↔ `/pt-br/tokens/`) and persists to `localStorage("isomap.lang")`.
+- **Save fallback:** If the browser blocks an automatic download, click **Save ready** (**Download pronto**) to download the exported file locally.
+
+### Native Linux desktop & CLI
+
+Install both standalone Linux executables with `make studio-install` (into `$(PREFIX)/bin/`):
 
 ```sh
-isomap-editor --editor ruins.zip
-isomap-editor --editor ruins.zip --token scout.png
-isomap-editor --tuner scout.png
-isomap-editor --mcp --root ./project
+# Map Editor (desktop GUI, headless MCP server, and v1->v2 map converter)
+isomap-editor                                           # Open Map Editor
+isomap-editor [--lang en|pt-BR] dungeon.zip             # Open a v2 map bundle directly
+isomap-editor dungeon.zip --token scout.png             # Open v2 map + preload sandbox token
+isomap-editor --upgrade-v1 [--rename old=new] in.zip out.zip  # Convert a legacy v1 map ZIP to v2
+isomap-editor --mcp --root ./project                    # Run headless MCP server (alias: mcp)
+
+# Token Editor (responsive desktop <-> compact/mobile GUI)
+isomap-token-editor                                     # Open Token Editor
+isomap-token-editor [--lang en|pt-BR] scout.png         # Open a raw or tagged PNG directly
 ```
 
-`--editor` is the default. With `--token`, choose a map with room for a test figure at cell `(5,5)`, measured from zero. This opens the map first and uses the companion as a sandbox token, not as a tile or background.
+- **Native locale precedence:** `--lang <en|pt-BR>` > saved preference in `~/.config/foundry-isomap/prefs.json` > `LC_ALL` > `LC_MESSAGES` > `LANG` > `"en"`.
+- **Standalone v1 converter & removed `--tuner` flag:** Legacy v1 map bundles remain playable in Foundry VTT, while the Map Editor edits `version: 2` bundles exclusively. Convert any v1 map using `isomap-editor --upgrade-v1 <input.zip> <output.zip> [--rename old=new ...]` (or `tools/upgrade_v1_map.titan`) before editing. Passing the legacy `--tuner` flag to `isomap-editor` exits non-zero and points you to `isomap-token-editor`.
+- **Graphics backend:** Native windows use OpenGL; the software-window fallback and headless MCP captures use Mesa surfaceless EGL with OpenGL ES 3 (including `llvmpipe`).
+- **Path rules:** Native file pickers resolve the parent directory to its real path. Pick a regular file (never a symlink) whose name does not start with `.` or contain `:` or `\`. Typed save paths must target a new filename; use the system picker to confirm overwriting an existing file.
+- **Automation:** See the [MCP Server Reference](mcp.md) for all 23 headless tools exposed by `isomap-editor --mcp` (covering both maps and token spritesheets).
 
-## Choose an import workflow
+---
 
-| What you have | How to open it | What to check before editing |
+## Map Editor workflow
+
+### Import sources
+
+| Source | How to open | Notes |
 |---|---|---|
-| A v1 or v2 `.zip` | Open the ZIP as a map. Try the [Arcane Library](https://foundry-isomap.mascarenhas.site/editor/?sample=library) or [Sci-Fi Dungeon](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi). | Confirm the dimensions, tile projection and surface list. A failed import does not replace a working map. |
-| A shared tilesheet | Open the PNG with its embedded `isomap.tileset` metadata or supply its companion JSON with the PNG. | Review grid cells or individual rectangles, anchors, wall sides and tags. Choose a new grid or append to a v2 palette. |
-| Loose tile PNGs | Select or drop the PNGs together, optionally with one JSON manifest. On desktop you can select a folder. Bake the selection into shared sheets. | Unspecified tiles default to ground art. Give upright pieces a foot anchor and wall pieces the intended orientation. Resolve naming conflicts before appending. |
-| Character PNGs for playtesting | Import one or more **token** sheets, select a sheet from the roster and place a test token. Use the Tuner first for an untagged PNG. | Check the facing and size on several tiles. The roster stays separate from the map ZIP. |
+| A v2 `.zip` bundle | **File → Open Map (.zip)** or drop onto the canvas. Try [Sci-Fi Dungeon](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi) or [Arcane Library](https://foundry-isomap.mascarenhas.site/editor/?sample=library). | Opening a v2 map runs deterministic, non-dirty baseline reconciliation: stale `studioId` entries are pruned and coincident free wall segments (`<= 1e-4` cells on the same `(surface, elevation)`) are adopted into `studio.owned`. |
+| A self-describing tileset PNG (`isomap.tileset` v2) | Drop the PNG or use **Import Tileset / Loose Tiles…** | Populates the semantic palette (`All`, `Floors`, `Walls`, `Doors`, `Props`) immediately with zero extra dialogs, storing semantic defaults in `studio.tileDefaults` (light-emitting tiles appear under `Props` with light badges). Version 1 tileset manifests upgrade automatically on read. |
+| Loose tile PNGs (+ optional JSON) | Drop or select multiple PNGs together (or a folder on desktop) | Bakes tiles deterministically onto shared PNG sheets with 2 px transparent gutters. Re-export a single sheet with **Export Reusable Tileset PNG** to embed `isomap.tileset` v2 losslessly. |
+| Stripped tilesheet PNG (no `tEXt` chunk) | Drop the PNG into the import flow | Opens assisted grid slicing (`frame`, `margin`, `gap`, skipping empty cells) so you can classify and save it as a self-describing v2 tileset. |
+| Token PNGs for playtesting | Drop a token PNG in **Test Sight** (or use the token roster) | Places a sandbox token (`1×1`–`3×3`) to test A* movement, doors, switches, cutaway, shadows, and sightlines. Sandbox tokens are never saved into the map `.zip`. |
 
-Import batches are limited to 256 files, 64 MiB per file and 128 MiB total. The [tileset reference](tileset-format.md) describes the companion file, including aliases for reusing one rectangle with more than one anchor. A tileset grid describes *source pixels*; a map grid describes *playable cells*.
+Import batches accept at most `256` files, `64 MiB` per file, and `128 MiB` total. See the [Tileset Format Reference](tileset-format.md) and [Map Format Reference](map-format.md) for full schemas.
 
-The desktop file picker resolves the parent directory to its real path. Pick a regular file, not a symbolic link. Its filename must not start with a dot or contain `:` or `\`. The same filename rules apply to the typed path controls.
+### Modeless navigation & 4 universal tools
 
-## Build a playable map
+The Map Editor uses a single `48 pt` top bar and four tools—camera pan and erase are never separate modes:
 
-1. Start a blank v2 map or open an existing bundle. Choose the grid size and tile projection. For a conventional 2:1 diamond use `128 × 64` or `256 × 128` pixels. **Resizing the grid can crop terrain and art**; inspect the affected area before confirming a crop.
-2. Choose a ground layer and a palette tile. Paint a stroke, draw a rectangle or fill a connected area. Undo applies to the whole stroke. Inspect a cell to distinguish overlapping layers and placements; hiding a layer for inspection does not erase its source tiles.
-3. Set terrain and support elevations. A floor's signed elevation lifts it by `elevation × tileHeight` pixels. For a bridge, keep the lower floor, create a named `passUnder` deck and paint the raised floor there. Link the surfaces at a ladder or stair. A high platform does not by itself create a route up.
-4. Put upright art on a separate layer. Choose the visible wall side, span, anchor and lighting probe for the drawing. **Add a wall segment separately** to block sight or movement. The visible height comes from the image above its anchor; changing a collision segment does not stretch that image.
-5. Add doors with both leaf tiles and their initial state. For a feature such as a retractable bridge, gate the relevant placements and obstacles on the same feature, then add an on-map switch targeting that feature. Alternatively point a switch at an initially secret door. See the [map format](map-format.md) for the supported pairs and limits.
-6. Position lights. `radius` is the outer reach; `bright` is the inner radius. For a beam narrower than 360°, `direction` is in degrees, with 0 looking along increasing grid Y and 90 toward decreasing X. `intensity: 0` extinguishes the light, including its halo. Preview with global lighting off so that the beam and shadows are visible.
+- **Tools:**
+  1. **`Select` (`V` / `S`):** Click to select an authored placement or free object (repeated clicks cycle stacked elements at that cell); drag to marquee-select; `Shift+Click` / `Shift+Drag` toggles selection; drag selected items to move them atomically with their owned walls, lights, and toggles; press **`Delete` / `Backspace`** to remove selected items and their owned children in one undoable step. Derived child walls and lights are edited through their parent placement's inspector (or promoted via **Detach light**) rather than selected separately.
+  2. **`Paint` (`B`):** Click or drag to paint the active palette item with live ghost preview. Painting a semantic wall, window, curtain, door, lit prop, or ON/OFF toggle automatically spawns its exact half-grid collision geometry and attached lights, replacing coincident owned/adopted walls on the same edge without duplicates.
+  3. **`Flood Fill` (`G`):** Fill a contiguous region of matching cells. If a fill with a light-bearing tile would add more than `8` lights, the editor asks whether to keep the lights, place art only, or cancel.
+  4. **`Rectangle Fill` (`R`):** Drag an isometric rectangle on the grid (with the same `> 8` light confirmation guard).
+- **Camera & quick actions (active in every tool):**
+  - **Right-drag (`>= 5 px`)** or **middle-drag** (or `Space + drag`): pan the camera (Foundry V14 parity).
+  - **Right-click (`< 5 px`):** cancels an active paint stroke and returns to `Select`, opens a compact context menu over a selected item, or clears selection on empty space.
+  - **Mouse wheel:** zoom toward the cursor; **`F`** or **Fit** frames the whole map.
+  - **`Alt+Click`:** eyedropper while editing (picks the tile under the cursor into the palette); toggles doors and GM switches when in **Test Sight**.
+  - **`[` / `]`:** cycle orientation variants (`N`/`E`/`S`/`W`, bevels) of the active palette family; **`X`** flips selected items horizontally (`flipX`).
 
-A v1 bundle stays v1 until you explicitly upgrade it. Save a copy before upgrading. Resolve invalid identifiers or references indicated by validation. Upgrading is an undoable edit, not an automatic side effect of opening a map.
+### Semantic palette, overlays & contextual inspector
 
-### Check movement, sight and dynamic state
+- **6-category palette (`2×3` tabs):** **All**, **Floors**, **Walls**, **Doors**, **Props**, and **Special** (*Invisible Wall*, *Sight Blocker*, *Low Barrier*, *Water Zone*, *Pit / Void*, *Stair / Deck Link*, *GM Switch*, *Free Light Source*). Light-emitting tiles (including tilesets using `category: "light"`) are grouped under **Props** with light badges, while standalone **Free Light Source** lives under **Special**. Helper tiles marked `role: "openLeaf"` or `role: "toggleOn"` stay tucked behind their primary door or toggle entry.
+- **Colorblind-safe edge overlays & toggleable legend:** Six distinct line patterns + vector icons distinguish **Solid Wall** (`move: true, sight: true`), **Window / Grate** (`move: true, sight: false`), **Low Barrier** (`move: "walk", sight: false`), **Curtain / Foliage** (`move: false, sight: true`), **Invisible Wall**, and **Sight Blocker**, plus solid vs. dashed rings for attached vs. free lights. Click **Overlays** on the canvas corner to toggle visibility and open the 6-row legend.
+- **Contextual right inspector:** Displays only the properties of the active selection—human-readable terrain labels (*Walkable*, *Blocked*, *Water*, *Pit / Void*, *Empty*), elevation and surface band, wall/prop `move`/`sight`/`cutaway`, attached light controls (*Emit light*, radius/color/flicker/optics, *Reset to tileset default*, *Detach light*), door initial state (`closed`/`open`/`locked`/`secret`) and *Test Toggle Door*, or ON/OFF toggle controls (*Linked Feature*, *Feature Default: Off | On* with `Affects N objects` counter, *Invert this object*, validated *Also act as GM Switch*, and *Test Toggle Live*). With nothing selected, the inspector shows the map summary and diagnostics.
+- **Layers & Features popover:** Manage ground/upright layers, `passUnder` deck surfaces, and full `features` CRUD (create, rename, toggle default `active`, and delete with usage count).
+- **Authoring-only ground painter's order:** Painting on a non-additive ground layer inserts the new tile at its canonical `(x + y, y, x)` draw-order slot without disturbing existing placements. Out-of-order layers surface a non-blocking `painter_order` warning with a one-click undoable **Normalize layer draw order** repair.
+- **Test Sight sandbox:** Switch into **Test Sight** to drop or move test tokens across rooms and stacked decks, inspect directional cones, soft shadows, cutaway, doors, and GM switches, and reset or apply tested defaults before exporting.
 
-Start in the GM overview. Place a test token on a valid support, then move it across an open area, into a blocked edge and between linked bands. A token's position is the top-left cell of its footprint; its sprite stands at the center. Elevation on the token adds a vertical offset above that support. A forced placement bypasses routing and does not establish that a path is walkable.
+### Map Editor keyboard shortcuts
 
-Select a test viewer and switch to sight mode. Check the viewing cone, the sight polygon and the illuminated area independently: an unobstructed line may end in darkness beyond the viewer's range. Try a carried light and open and close a door. Stacked surfaces share sight in the ground plane; switching the visible plane controls which deck art can occlude the lower floor. The preview does not model a second Foundry Level or another user's permissions.
-
-Use a switch or a door control to change the **preview**. Reset the preview to return to the authored values. Use **Apply as initial** only if the next exported map should start in the tested state. Test figures and exploration are never written into the map. Foundry uses its own Scene grid distance, units, illumination and fog settings during play.
-
-### Keyboard and pointer controls
-
-| Action | Control |
+| Action | Shortcut |
 |---|---|
-| Open, save, new map | `Ctrl+O`, `Ctrl+S`, `Ctrl+N` |
-| Desktop only: type an input path, type a new output path, quit | `Ctrl+Shift+O`, `Ctrl+Shift+S`, `Ctrl+Q` |
-| Switch to Editor or Tuner | `Ctrl+1`, `Ctrl+2` |
-| Undo, redo | `Ctrl+Z`, `Ctrl+Y` or `Ctrl+Shift+Z` |
-| Fit map, zoom, pan | `F`, wheel, middle drag or hold `Space` and drag; `P` selects Pan |
-| Paint, erase, rectangle, fill, inspect | `B`, `E`, `R`, `U`, `I` |
-| Toggle grid, cutaway, sight mode or cycle planes | `G`, `C`, `V`, `N` |
-| Place or move a test token | `T`, `M` |
-| Select wall, door, light, switch or link | `W`, `D`, `L`, `X`, `J` |
-| Layers, previous/next layer, reorder | `A`, `1` / `2`, `Shift+1` / `Shift+2` |
-| Validate | `K` |
-| Try a switch or door | `Alt` + click the control |
-| Cancel the current gesture | `Escape` |
+| Select, Paint, Flood Fill, Rectangle Fill | `V` (or `S`), `B`, `G`, `R` |
+| Cycle tile orientation variant / Flip X | `[` / `]`, `X` |
+| Eyedropper (edit) / Toggle door or switch (Test Sight) | `Alt` + click |
+| Delete selected items & owned children | `Delete` or `Backspace` |
+| Duplicate selection | `Ctrl+D` |
+| Undo, Redo | `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y` |
+| Fit map, Zoom, Pan | `F`, wheel, right-drag / middle-drag / `Space` + drag |
+| New, Open, Export ZIP | `Ctrl+N`, `Ctrl+O`, `Ctrl+S` |
+| Desktop only: Open by path, Save to path, Quit (dirty check) | `Ctrl+Shift+O`, `Ctrl+Shift+S`, `Ctrl+Q` |
+| Cancel active stroke or clear selection | `Escape` |
 
-Use the on-screen controls if the browser reserves a shortcut. Finish typing in a field before using a tool shortcut. On a narrow display, open the panel you need and use the explicit pan and zoom controls to frame a cell.
+---
 
-**On desktop, use `Ctrl+Q` to quit with a check for unsaved work.** The operating system's window close button can close Studio without a prompt. The typed save path must be a new file; use the system picker to confirm replacing an existing file.
+## Token Editor workflow
 
-## Ground a character on the diamond
+The standalone **Isomap Token Editor** (`/tokens/`, `/pt-br/tokens/`, and native `isomap-token-editor`) opens raw or tagged 8-bit PNG spritesheets and switches live between **Desktop** (`>= 860 pt`, stage left + `320`–`360 pt` right rail + calm status strip) and **Compact/Mobile** (`< 860 pt`, portrait stage-over-scroll or landscape `48%`/`52%` split) whenever the viewport or native window resizes.
 
-1. Open a tagged PNG or try [Kenney Adventurer](https://foundry-isomap.mascarenhas.site/tuner/?sample=kenney). With an untagged PNG, compare the suggested grids against the source. A confidence score describes the spacing of the pixels, not the intended actions. Confirm a candidate or enter the frame size yourself before exporting.
-2. Check row and column counts, **left/top margin** and **horizontal/vertical gap**. Follow the last frame as well as the first. A wrong gap accumulates an error with every column. Blank frames, cut-off feet and inconsistent baselines warrant inspection before you adjust scale.
-3. Put the foot anchor on the ground crosshair. If the character floats, move the art down: a three-pixel downward offset changes anchor `[16,44]` to `[16,41]`. This is one anchor for the sheet. A jump in only one frame may require fixing the source illustration.
-4. Choose a nominal tile width and test the scale at several footprints. A smaller `tile_size` makes the same character **larger** on a given map. Changing the preview tile width or footprint alone does not edit the PNG.
-5. Label the facing rows in source order. Scrub each animation using its zero-based starting column, frame count, FPS and loop setting. Compare the turntable, contact strip and previous alignment. Try the edited character on the map before saving.
-6. Validate and export the PNG. Studio changes the embedded `isomap` metadata, not the image pixels. Keep that PNG intact: an optimizer that strips text chunks will discard the adjustment.
+1. **Open a PNG or sample:** Click **Open PNG** (or drop a PNG on desktop) or pick any of the 8 CC0 sample sheets ([Kenney Adventurer](https://foundry-isomap.mascarenhas.site/tokens/?sample=kenney), [Duster](https://foundry-isomap.mascarenhas.site/tokens/?sample=duster), Doc, Wraith, Sparky, Smoca, Preserved, Preserved Mercenary).
+2. **Raw PNG 3-step onboarding:** Opening a PNG without an `isomap` chunk runs a non-destructive alpha scan and presents up to three ranked grid candidates, facing/animation labels, and a **Confirm & Open Stage** action. Manual frame/margin/gap editing is available on desktop.
+3. **Preview animations, Foundry conditions & directions:**
+   - **Icon-based Animation & Condition chips** (`Idle`, `Run`, `Jump`, `Fly`, `Swim`, `Teleport`, etc. and `Normal`, `Prone`, `Unconscious`, `Stunned`, `Defeated · Splat`) keep controls compact across desktop and mobile while displaying the full localized active state in the **stage pill** (including procedural `Teleport` fallback notices and live procedural `isomap.bloodsplat` rendering for `Defeated · Splat`).
+   - **8-way Direction compass / strip** (`NW`..`SE`, plus **Turntable**) highlights authored facing rows and shows which row Foundry borrows for omitted angles.
+   - **Stage controls:** Switch `1×1` / `2×2` / `3×3` footprint diamonds, toggle **Compare** (translucent reference ghost), pick `Dark` / `Light` / `Checker` contrast backgrounds, and scrub frames with playback speed (`0.5×`–`2.0×`) beside the labeled `0.0`–`2.0×` height ruler.
+4. **Calibrate scale & ground feet safely:**
+   - **Live Scale slider:** Uses an absolute reference where **`1.00×`** equals opaque sprite height = 1 tile width (`tile_size = opaque_height / scale`), with numeric presets (`0.75×`, `1.00×`, `1.25×`, `1.50×`) and an undoable **Reset to file** button.
+   - **Explicit amber foot handle (`>= 44 × 44 pt`):** Dragging the amber handle on the floor diamond shifts `anchor` live (with an `8 pt` dead-zone and `Escape` cancel; dragging or swiping outside the handle never mutates `anchor` or `revision`). Quick buttons **Auto-detect feet** and **Center on tile** align the sprite in one click.
+5. **Desktop `Advanced` accordion (collapsed by default; omitted `< 860 pt`):** Expands exact `Anchor X/Y` + `1 px` nudge, exact `tile_size`, `Frame Grid` (`frame`, `cols`, `rows`, `margin`, `gap`), `Rows & Clips` (`facings[]` and `animations.*`), and read-only `Metadata JSON` diagnostics.
+6. **Lossless PNG export:** Click **Export PNG** to write only the updated `tEXt` `isomap` chunk (`image.png_writer.replace_text`) while preserving `IDAT` pixels, palette, alpha, and unrelated chunks byte for byte.
 
-For exact field names, ranges and animation fallback rules, see the [spritesheet format](spritesheet-format.md).
+### Token Editor keyboard shortcuts
 
-## Export for the target module
+| Action | Shortcut |
+|---|---|
+| Play / Pause animation | `Space` |
+| Turn facing CCW / CW | `Left` / `Right` or `[` / `]` |
+| Fit stage / Zoom in / Zoom out | `F`, `+` (`=`), `-` |
+| Undo, Redo | `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y` |
+| Open PNG, Export PNG | `Ctrl+O`, `Ctrl+S` |
+| Desktop only: Open by path, Save to path, Quit (dirty check) | `Ctrl+Shift+O`, `Ctrl+Shift+S`, `Ctrl+Q` |
+| Cancel in-flight foot drag | `Escape` |
 
-The **current** profile targets Isometric Maps **0.4.0**. Select **0.3.4** when preparing files for an older game. That version ignores map-light `optics`, so validation warns that the light may appear round or brighter than expected. A sheet with explicit `frameGrid` margins or gutters would sample the wrong pixels in 0.3.4: export is blocked under that profile. Use a tightly packed source or update the module.
-
-Reopen the exported files and verify a doorway, a sightline and the standing pose. To use them in Foundry, put the map ZIP in the viewed Level's background with a leading `#` and assign the PNG as the token's isometric spritesheet. The ZIP contains the map and its own assets; keep the token PNG available separately.
+For exact metadata schemas and Foundry V14 runtime rules, see the [Map Format](map-format.md), [Tileset Format](tileset-format.md), and [Spritesheet Format](spritesheet-format.md) references.

@@ -5,13 +5,84 @@
 -- @module image.png
 foreign import "string.h"
 local async = import "async"
+local math = import "math"
+local strings = import "string"
 local timer = import "timer"
 local buf = import "archive.bytes"
 local deflate = import "archive.deflate"
 local image = import "image"
 
+local const MAX_ITXT_BYTES: integer = 4 * 1024 * 1024
+
 local function fail(message: string)
   raise "image.png: " .. message
+end
+
+local function find_nul(d: buf.Bytes, from: integer, stop: integer): integer
+  for i = from, stop - 1 do
+    if (d[i] as integer) == 0 then return i end
+  end
+  return -1
+end
+
+local function try_inflate_zlib(d: buf.Bytes, offset: integer, length: integer,
+                              size: integer, yield_ns: integer?): (buf.Bytes?, string?)
+  return deflate.inflate_zlib(d, offset, length, size, yield_ns), nil
+catch
+  return nil, strings.tostring(error)
+end
+
+local function inflate_itxt(d: buf.Bytes, offset: integer, length: integer, yield_ns: integer?): string?
+  if length < 6 or length > MAX_ITXT_BYTES then return nil end
+  local cap = math.imin(MAX_ITXT_BYTES, math.imax(256, length * 4))
+  while true do
+    const out?, err? = try_inflate_zlib(d, offset, length, cap, yield_ns)
+    if out ~= nil then return buf.text_of(out, 0, cap) end
+    const msg = err or ""
+    if msg == "archive.deflate: output larger than expected" then
+      if cap >= MAX_ITXT_BYTES then return nil end
+      cap = math.imin(MAX_ITXT_BYTES, cap * 4)
+    else
+      const prefix = "archive.deflate: output has "
+      if strings.sub(msg, 1, #prefix) == prefix then
+        const tail? = strings.find(msg, " bytes, expected ", #prefix + 1)
+        local exact: integer? = nil
+        if tail ~= nil then exact = math.tointeger(strings.sub(msg, #prefix + 1, tail - 1)) end
+        if exact == nil or exact < 0 or exact > MAX_ITXT_BYTES then return nil end
+        const final_out? = try_inflate_zlib(d, offset, length, exact, yield_ns)
+        if final_out == nil then return nil end
+        return buf.text_of(final_out, 0, exact)
+      end
+      return nil
+    end
+  end
+end
+
+-- Ancillary iTXt decoder: returns `(nil, nil)` on any malformed layout, unsupported
+-- compression flag/method, oversized body, or corrupt zlib stream so pixel decoding succeeds.
+local function decode_itxt(d: buf.Bytes, body: integer, len: integer, yield_ns: integer?): (string?, string?)
+  const stop = body + len
+  const zero1 = find_nul(d, body, stop)
+  if zero1 <= body or zero1 + 5 > stop then return nil, nil end
+  const comp_flag = d[zero1 + 1] as integer
+  const comp_method = d[zero1 + 2] as integer
+  const zero2 = find_nul(d, zero1 + 3, stop)
+  if zero2 < 0 then return nil, nil end
+  const zero3 = find_nul(d, zero2 + 1, stop)
+  if zero3 < 0 then return nil, nil end
+  const key = buf.text_of(d, body, zero1 - body)
+  const text_at = zero3 + 1
+  const text_len = stop - text_at
+  if comp_flag == 0 then
+    if text_len > MAX_ITXT_BYTES then return nil, nil end
+    return key, buf.text_of(d, text_at, text_len)
+  elseif comp_flag == 1 then
+    if comp_method ~= 0 then return nil, nil end
+    const inflated? = inflate_itxt(d, text_at, text_len, yield_ns)
+    if inflated == nil then return nil, nil end
+    return key, inflated
+  end
+  return nil, nil
 end
 
 local function u32be(d: buf.Bytes, at: integer): integer
@@ -311,14 +382,11 @@ function decode_bytes(d: buf.Bytes, offset: integer, length: integer, yield_ns: 
       idat[#idat + 1] = len
       packed_size = packed_size + len
     elseif kind == "tEXt" then
-      local zero = -1
-      for i = body, body + len - 1 do
-        if (d[i] as integer) == 0 then
-          zero = i
-          break
-        end
-      end
+      const zero = find_nul(d, body, body + len)
       if zero >= 0 then text[buf.text_of(d, body, zero - body)] = buf.text_of(d, zero + 1, body + len - zero - 1) end
+    elseif kind == "iTXt" then
+      const k?, v? = decode_itxt(d, body, len, yield_ns)
+      if k ~= nil and v ~= nil and text[k] == nil then text[k] = v end
     elseif kind == "IEND" then
       if len ~= 0 then fail("invalid IEND") end
       ended = true

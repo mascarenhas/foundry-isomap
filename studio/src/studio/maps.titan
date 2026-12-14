@@ -1,7 +1,8 @@
---- Authoring source is the lossless manifest and immutable file bytes. A commit
+--- Authoring source is the lossless v2 manifest and immutable file bytes. A commit
 -- publishes one freshly parsed projection to the session, never an independent
 -- second simulation; the preview can mutate its overrides without changing ZIPs.
-local t = import "studio.types"
+local t = import "studio.core"
+local mt = import "studio.types"
 local edits = import "studio.edits"
 local history = import "studio.history"
 local checks = import "studio.diagnostics"
@@ -21,6 +22,7 @@ local type List = {value}
 local type Assets = {string: string}
 local const EXPANDED = 256 * 1024 * 1024
 local const MANIFEST = "map.json"
+local const ADOPT_EPS: float = 1.0e-4
 
 record Draft
   const source: Obj
@@ -69,6 +71,12 @@ local function names_of(entries: Obj): {string}
   return names
 end
 
+local function clone_list(src: List): List
+  const out: List = {}
+  for i = 1, #src do out[i] = src[i] end
+  return out
+end
+
 local function checked_size(size: integer, total: integer): integer
   if size > zip.MAX_ENTRY or size > EXPANDED - total then
     raise t.Issue("error", "archive_limit", "assets", "A file exceeds 64 MiB or the expanded bundle exceeds 256 MiB")
@@ -76,8 +84,15 @@ local function checked_size(size: integer, total: integer): integer
   return total + size
 end
 
---- Keep a failed import separate from the open document. Only an explicit repair
--- request stages edits on this tree before validating the corrected document.
+local function require_v2(src: Obj)
+  if src["version"] == 1 then
+    raise t.Issue("error", "v1_unsupported", "version",
+      "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.zip first.")
+  end
+end
+
+--- Keep a failed import separate from the open document. Also used by studio.upgrade
+-- to read raw v1 archives before converting them to v2.
 function draft(bytes: string): Draft
   if #bytes > t.MAX_FILE_BYTES then t.invalid("files", "Bundle exceeds 64 MiB") end
   const archive = zip.open(bytes)
@@ -97,6 +112,379 @@ function draft(bytes: string): Draft
     if name ~= MANIFEST then assets[name] = archive:read(name) end
   end
   return Draft(source, assets)
+end
+
+local record WallCand
+  const li: integer
+  const ti: integer
+  const ax: float
+  const ay: float
+  const bx: float
+  const by: float
+  const surf: string
+  const feat: string
+  const inv: boolean
+  const tile: string
+  const existing_sid: string
+end
+
+--- Deterministic open-time reconciliation & 1-to-1 free-wall adoption (S1).
+-- Runs on the opened baseline (NOT dirty, NOT undoable, byte-deterministic across hosts).
+-- Accepts studioId parents in BOTH layers[].tiles[] and doors[].
+function reconcile(src: Obj, issues: {t.Issue}): Obj
+  if src["version"] ~= 2 then return src end
+  local doc = src
+  local mutated = false
+  const mutate = function (): Obj
+    if not mutated then
+      doc = edits.copy(src)
+      mutated = true
+    end
+    return doc
+  end
+
+  -- 1. Collect live studioIds across placements, doors, walls, lights, switches.
+  const live_placements: {string: boolean} = {}
+  const live_doors: {string: boolean} = {}
+  const live_door_ids: {string: boolean} = {}
+  const live_walls: {string: boolean} = {}
+  const live_lights: {string: boolean} = {}
+  const live_switches: {string: boolean} = {}
+
+  const layers0 = edits.list(doc, "layers")
+  for li = 1, #layers0 do
+    const tiles = edits.list(t.object(layers0[li], "layers"), "tiles")
+    for ti = 1, #tiles do
+      const sid = edits.opt_text(t.object(tiles[ti], "tiles")["studioId"], "studioId")
+      if sid ~= "" then live_placements[sid] = true end
+    end
+  end
+  const doors0 = edits.list(doc, "doors")
+  for i = 1, #doors0 do
+    const d = t.object(doors0[i], "doors")
+    const sid = edits.opt_text(d["studioId"], "studioId")
+    const did = t.text(d["id"], "id", "")
+    if sid ~= "" then live_doors[sid] = true end
+    if did ~= "" then live_door_ids[did] = true end
+  end
+  const walls0 = edits.list(doc, "walls")
+  for i = 1, #walls0 do
+    const sid = edits.opt_text(t.object(walls0[i], "walls")["studioId"], "studioId")
+    if sid ~= "" then live_walls[sid] = true end
+  end
+  const lights0 = edits.list(doc, "lights")
+  for i = 1, #lights0 do
+    const sid = edits.opt_text(t.object(lights0[i], "lights")["studioId"], "studioId")
+    if sid ~= "" then live_lights[sid] = true end
+  end
+  const switches0 = edits.list(doc, "switches")
+  for i = 1, #switches0 do
+    const sw = t.object(switches0[i], "switches")
+    const sid = edits.opt_text(sw["studioId"], "studioId")
+    const swid = t.text(sw["id"], "id", "")
+    if sid ~= "" then live_switches[sid] = true end
+    if swid ~= "" then live_switches[swid] = true end
+  end
+
+  -- 2. Prune stale studio.owned and studio.toggles links, promoting orphaned children to free objects.
+  const orphan_walls: {string: boolean} = {}
+  const orphan_lights: {string: boolean} = {}
+  const orphan_switches: {string: boolean} = {}
+  local any_orphan_wall, any_orphan_light, any_orphan_sw = false, false, false
+
+  if doc["studio"] ~= nil and doc["studio"] is Obj then
+    const studio0 = t.object(doc["studio"], "studio")
+    const owned0 = edits.field(studio0, "owned")
+    const toggles0 = edits.field(studio0, "toggles")
+    local studio_dirty = false
+    const next_owned = edits.copy(owned0)
+    const next_toggles = edits.copy(toggles0)
+
+    const owned_keys = names_of(owned0)
+    for i = 1, #owned_keys do
+      const pid = owned_keys[i]
+      const rec = t.object(owned0[pid], "studio.owned")
+      const door_ref = t.text(rec["door"], "door", "")
+      const alive: boolean = (live_placements[pid] == true) or (live_doors[pid] == true) or (door_ref ~= "" and live_door_ids[door_ref] == true)
+      if not alive then
+        for _, wv in iter.ipairs(edits.list(rec, "walls")) do
+          const wid = t.text(wv, "walls")
+          if live_walls[wid] then orphan_walls[wid], any_orphan_wall = true, true end
+        end
+        for _, lv in iter.ipairs(edits.list(rec, "lights")) do
+          const lid = t.text(lv, "lights")
+          if live_lights[lid] then orphan_lights[lid], any_orphan_light = true, true end
+        end
+        next_owned[pid] = nil
+        studio_dirty = true
+        issues[#issues + 1] = t.Issue("info", "orphan_owned", "studio.owned." .. pid,
+          "Promoted orphaned geometry to free object", { ["id"] = pid })
+      else
+        const ws = edits.list(rec, "walls")
+        const ls = edits.list(rec, "lights")
+        const kept_w: List = {}
+        const kept_l: List = {}
+        for j = 1, #ws do
+          const wid = t.text(ws[j], "walls")
+          if live_walls[wid] then kept_w[#kept_w + 1] = wid end
+        end
+        for j = 1, #ls do
+          const lid = t.text(ls[j], "lights")
+          if live_lights[lid] then kept_l[#kept_l + 1] = lid end
+        end
+        if #kept_w ~= #ws or #kept_l ~= #ls then
+          const upd = edits.copy(rec)
+          upd["walls"], upd["lights"] = kept_w, kept_l
+          next_owned[pid] = upd
+          studio_dirty = true
+        end
+      end
+    end
+
+    const feats0 = edits.field(doc, "features")
+    const toggle_keys = names_of(toggles0)
+    for i = 1, #toggle_keys do
+      const tid = toggle_keys[i]
+      const rec = t.object(toggles0[tid], "studio.toggles")
+      const offp = t.text(rec["offPlacement"], "offPlacement", "")
+      const onp = t.text(rec["onPlacement"], "onPlacement", "")
+      const off_alive: boolean = offp ~= "" and live_placements[offp] == true
+      const on_alive: boolean = onp ~= "" and live_placements[onp] == true
+      if not off_alive and not on_alive then
+        for _, wk in iter.ipairs({ "offWalls", "onWalls" } as {string}) do
+          for _, wv in iter.ipairs(edits.list(rec, wk)) do
+            const wid = t.text(wv, wk)
+            if live_walls[wid] then orphan_walls[wid], any_orphan_wall = true, true end
+          end
+        end
+        for _, lk in iter.ipairs({ "offLights", "onLights" } as {string}) do
+          for _, lv in iter.ipairs(edits.list(rec, lk)) do
+            const lid = t.text(lv, lk)
+            if live_lights[lid] then orphan_lights[lid], any_orphan_light = true, true end
+          end
+        end
+        const swid = t.text(rec["switchId"], "switchId", "")
+        if swid ~= "" and live_switches[swid] then orphan_switches[swid], any_orphan_sw = true, true end
+        next_toggles[tid] = nil
+        studio_dirty = true
+        issues[#issues + 1] = t.Issue("info", "orphan_owned", "studio.toggles." .. tid,
+          "Promoted orphaned geometry to free object", { ["id"] = tid })
+      else
+        local changed = false
+        const upd = edits.copy(rec)
+        if offp ~= "" and not off_alive then upd["offPlacement"], changed = nil, true end
+        if onp ~= "" and not on_alive then upd["onPlacement"], changed = nil, true end
+        const fid = t.text(rec["feature"], "feature", "")
+        if fid ~= "" and feats0[fid] == nil then upd["feature"], changed = nil, true end
+        const swid = t.text(rec["switchId"], "switchId", "")
+        if swid ~= "" and not live_switches[swid] then upd["switchId"], changed = nil, true end
+        for _, wk in iter.ipairs({ "offWalls", "onWalls" } as {string}) do
+          const arr = edits.list(rec, wk)
+          const kept: List = {}
+          for j = 1, #arr do
+            const wid = t.text(arr[j], wk)
+            if live_walls[wid] then kept[#kept + 1] = wid end
+          end
+          if #kept ~= #arr then upd[wk], changed = kept, true end
+        end
+        for _, lk in iter.ipairs({ "offLights", "onLights" } as {string}) do
+          const arr = edits.list(rec, lk)
+          const kept: List = {}
+          for j = 1, #arr do
+            const lid = t.text(arr[j], lk)
+            if live_lights[lid] then kept[#kept + 1] = lid end
+          end
+          if #kept ~= #arr then upd[lk], changed = kept, true end
+        end
+        if changed then
+          next_toggles[tid] = upd
+          studio_dirty = true
+        end
+      end
+    end
+
+    if studio_dirty then
+      const mdoc = mutate()
+      const next_studio = edits.copy(studio0)
+      next_studio["owned"], next_studio["toggles"] = next_owned, next_toggles
+      mdoc["studio"] = next_studio
+    end
+  end
+
+  -- Strip studioId from promoted orphan children so they become clean free objects.
+  if any_orphan_wall then
+    const mdoc = mutate()
+    const ws = clone_list(edits.list(mdoc, "walls"))
+    for i = 1, #ws do
+      const w = t.object(ws[i], "walls")
+      const sid = edits.opt_text(w["studioId"], "studioId")
+      if sid ~= "" and orphan_walls[sid] then
+        const free = edits.copy(w)
+        free["studioId"] = nil
+        ws[i] = free
+      end
+    end
+    mdoc["walls"] = ws
+  end
+  if any_orphan_light then
+    const mdoc = mutate()
+    const ls = clone_list(edits.list(mdoc, "lights"))
+    for i = 1, #ls do
+      const l = t.object(ls[i], "lights")
+      const sid = edits.opt_text(l["studioId"], "studioId")
+      if sid ~= "" and orphan_lights[sid] then
+        const free = edits.copy(l)
+        free["studioId"] = nil
+        ls[i] = free
+      end
+    end
+    mdoc["lights"] = ls
+  end
+  if any_orphan_sw then
+    const mdoc = mutate()
+    const sws = clone_list(edits.list(mdoc, "switches"))
+    for i = 1, #sws do
+      const sw = t.object(sws[i], "switches")
+      const sid = edits.opt_text(sw["studioId"], "studioId")
+      if sid ~= "" and orphan_switches[sid] then
+        const free = edits.copy(sw)
+        free["studioId"] = nil
+        sws[i] = free
+      end
+    end
+    mdoc["switches"] = sws
+  end
+
+  -- 3. Deterministic 1-to-1 adoption of coincident free walls (<= 1e-4 cells, same surface & gate).
+  const cur_walls = edits.list(doc, "walls")
+  if #cur_walls == 0 then return doc end
+
+  const owned_now = edits.field(edits.field(doc, "studio"), "owned")
+  const toggle_places: {string: boolean} = {}
+  for _, raw in iter.pairs(edits.field(edits.field(doc, "studio"), "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    const offp = t.text(rec["offPlacement"], "offPlacement", "")
+    const onp = t.text(rec["onPlacement"], "onPlacement", "")
+    if offp ~= "" then toggle_places[offp] = true end
+    if onp ~= "" then toggle_places[onp] = true end
+  end
+
+  const free_wall_idx: {integer} = {}
+  for i = 1, #cur_walls do
+    const w = t.object(cur_walls[i], "walls")
+    if edits.opt_text(w["studioId"], "studioId") == "" then free_wall_idx[#free_wall_idx + 1] = i end
+  end
+  if #free_wall_idx == 0 then return doc end
+
+  const cands: {WallCand} = {}
+  const cur_layers = edits.list(doc, "layers")
+  for li = 1, #cur_layers do
+    const layer = t.object(cur_layers[li], "layers")
+    if layer["kind"] == "upright" then
+      const lsurf = edits.surface(layer)
+      const lfeat = t.text(layer["feature"], "feature", "")
+      const linv = layer["invertFeature"] == true
+      const tiles = edits.list(layer, "tiles")
+      for ti = 1, #tiles do
+        const p = t.object(tiles[ti], "tiles")
+        const sid = edits.opt_text(p["studioId"], "studioId")
+        if not ((sid ~= "" and owned_now[sid] ~= nil) or (sid ~= "" and toggle_places[sid])) then
+          const ok, ax, ay, bx, by = edits.placement_wall_edge(p)
+          if ok then
+            const psurf = p["surface"] ~= nil and t.text(p["surface"], "surface") or lsurf
+            const pfeat = p["feature"] ~= nil and t.text(p["feature"], "feature") or lfeat
+            local pinv: boolean = linv
+            if p["feature"] ~= nil then pinv = p["invertFeature"] == true end
+            cands[#cands + 1] = WallCand(li, ti, ax, ay, bx, by, psurf, pfeat, pinv, t.text(p["tile"], "tile"), sid)
+          end
+        end
+      end
+    end
+  end
+  if #cands == 0 then return doc end
+
+  const cand_match: {integer: integer} = {}
+  const wall_hits: {integer: integer} = {}
+  for ci = 1, #cands do
+    const c = cands[ci]
+    local hit_w = 0
+    local hits = 0
+    for fi = 1, #free_wall_idx do
+      const wi = free_wall_idx[fi]
+      const w = t.object(cur_walls[wi], "walls")
+      if edits.surface(w) == c.surf and t.text(w["feature"], "feature", "") == c.feat
+         and (w["invertFeature"] == true) == c.inv then
+        const a, b = edits.list(w, "a"), edits.list(w, "b")
+        if #a == 2 and #b == 2 and edits.segments_coincide(c.ax, c.ay, c.bx, c.by,
+            t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"), t.number(b[2], "b"), ADOPT_EPS) then
+          hit_w = wi
+          hits = hits + 1
+          if hits > 1 then break end
+        end
+      end
+    end
+    if hits == 1 then
+      cand_match[ci] = hit_w
+      wall_hits[hit_w] = (wall_hits[hit_w] or 0) + 1
+    end
+  end
+
+  -- Apply only strict 1-to-1 matches deterministically in scan order.
+  local adopt_count = 0
+  for ci = 1, #cands do
+    const wi? = cand_match[ci]
+    if wi ~= nil and wall_hits[wi] == 1 then adopt_count = adopt_count + 1 end
+  end
+  if adopt_count == 0 then return doc end
+
+  const mdoc = mutate()
+  const next_layers = clone_list(edits.list(mdoc, "layers"))
+  const cloned_layer: {integer: Obj} = {}
+  const cloned_tiles: {integer: List} = {}
+  const next_walls = clone_list(edits.list(mdoc, "walls"))
+  const studio = edits.copy(edits.field(mdoc, "studio"))
+  studio["version"] = 2
+  if studio["nextId"] == nil then studio["nextId"] = edits.seed_next_id(mdoc) end
+  if studio["tileDefaults"] == nil then studio["tileDefaults"] = {} as Obj end
+  const next_owned = edits.copy(edits.field(studio, "owned"))
+  if studio["toggles"] == nil then studio["toggles"] = {} as Obj end
+
+  for ci = 1, #cands do
+    const wi? = cand_match[ci]
+    if wi ~= nil and wall_hits[wi] == 1 then
+      const c = cands[ci]
+      local layer_obj? = cloned_layer[c.li]
+      local tile_list? = cloned_tiles[c.li]
+      if layer_obj == nil or tile_list == nil then
+        layer_obj = edits.copy(t.object(next_layers[c.li], "layers"))
+        tile_list = clone_list(edits.list(layer_obj, "tiles"))
+        cloned_layer[c.li], cloned_tiles[c.li] = layer_obj, tile_list
+      end
+      const pid = c.existing_sid ~= "" and c.existing_sid or edits.alloc_id(studio, "p")
+      const wid = edits.alloc_id(studio, "w")
+      const p_upd = edits.copy(t.object(tile_list[c.ti], "tiles"))
+      p_upd["studioId"] = pid
+      tile_list[c.ti] = p_upd
+      const w_upd = edits.copy(t.object(next_walls[wi], "walls"))
+      w_upd["studioId"] = wid
+      next_walls[wi] = w_upd
+      next_owned[pid] = {
+        ["tile"] = c.tile,
+        ["walls"] = { wid } as List,
+        ["lights"] = {} as List,
+        ["overrides"] = {} as Obj,
+        ["adopted"] = true
+      } as Obj
+    end
+  end
+
+  for li, layer_obj in iter.pairs(cloned_layer) do
+    layer_obj["tiles"] = cloned_tiles[li]
+    next_layers[li] = layer_obj
+  end
+  studio["owned"] = next_owned
+  mdoc["layers"], mdoc["walls"], mdoc["studio"] = next_layers, next_walls, studio
+  return mdoc
 end
 
 -- Reuse art only when logical tile order, source bytes, packing mode and
@@ -140,66 +528,71 @@ local function project(src: Obj, assets: Assets, limit: integer, last: Document?
     for i = 1, #m.tiles do
       const tile = m.tiles[i]
       if last.assets ~= assets and assets[tile.image] ~= last.assets[tile.image] then reuse = false; break end
-      tile.slot = last.map.tiles[i].slot
     end
-    if reuse then return Projection(m, last.layout, last.pawns, last.ring, issues, #json) end
-  end
-  local total = #json
-  for name, bytes in iter.pairs(assets) do
-    if name == MANIFEST then t.invalid(name, "Reserved archive name") end
-    checks.path(name)
-    total = checked_size(#bytes, total)
+    if reuse then
+      for i = 1, #m.tiles do m.tiles[i].slot = last.map.tiles[i].slot end
+      return Projection(m, last.layout, last.pawns, last.ring, issues, #json)
+    end
   end
   const layout, pawns, slot = pack(m, assets, limit)
   return Projection(m, layout, pawns, slot, issues, #json)
 end
 
-local function create(src: Obj, assets: Assets, limit: integer?, dirty: boolean): Document
-  const cap = math.imin(limit or atlas.MAX_MAP_SIDE, atlas.MAX_MAP_SIDE)
-  const p = project(src, assets, cap, nil)
-  return { source = src, assets = assets, layout = p.layout, pawns = p.pawns, ring = p.ring,
-           revision = 1, art_revision = 1, dirty = dirty, issues = p.issues, limit = cap,
-           journal = history.Journal(), state = history.State(src, assets, 1, p.size),
-           map = p.map, saved = dirty and 0 or 1 }
+local function create(source: Obj, assets: Assets, limit: integer?, dirty: boolean, extra_issues: {t.Issue}?): Document
+  require_v2(source)
+  const cap = limit or 8192
+  const p = project(source, assets, cap, nil)
+  const all_issues: {t.Issue} = {}
+  if extra_issues ~= nil then
+    for i = 1, #extra_issues do all_issues[#all_issues + 1] = extra_issues[i] end
+  end
+  for i = 1, #p.issues do all_issues[#all_issues + 1] = p.issues[i] end
+  const state = history.State(source, assets, 1, p.size)
+  return Document { source = source, assets = assets, layout = p.layout, pawns = p.pawns, ring = p.ring,
+    revision = 1, art_revision = 1, dirty = dirty, issues = all_issues, limit = cap,
+    journal = history.Journal(), state = state, map = p.map, saved = dirty and 0 or 1 }
 end
 
--- Attachment deletion is part of the same atomic batch. Resolve the final
--- references after all JSON edits, so deleting art and its last alias together
--- works in either order. Keep binary strings shared, including with history.
 local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Assets)
-  local remaining = assets
-  local edits_only: {Obj}? = nil
+  const edits_only: {Obj} = {}
+  const drop: {string: boolean} = {}
   for i = 1, #ops do
     const op = ops[i]
-    if op["collection"] == "assets" then
-      if op["op"] ~= "delete" then t.invalid("op", "Only attachment deletion is supported") end
-      const key = t.text(op["id"], "id")
-      if remaining[key] == nil then t.invalid("id", "No such attachment: " .. key) end
-      if edits_only == nil then
-        edits_only = {}
-        for j = 1, i - 1 do edits_only[j] = ops[j] end
-        remaining = {}
-        for path, data in iter.pairs(assets) do remaining[path] = data end
-      end
-      remaining[key] = nil
-    elseif edits_only ~= nil then edits_only[#edits_only + 1] = op end
+    if op["op"] == "delete" and op["collection"] == "assets" then
+      const name = t.text(op["id"], "id")
+      if assets[name] == nil then raise t.Issue("error", "missing_id", "id", "No such asset: " .. name) end
+      drop[name] = true
+    else edits_only[#edits_only + 1] = op end
   end
-  if edits_only == nil then return edits.apply(source, ops), assets end
+  local remaining = assets
+  local removed = false
+  for _, _ in iter.pairs(drop) do removed = true; break end
+  if removed then
+    const kept: Assets = {}
+    for name, bytes in iter.pairs(assets) do if not drop[name] then kept[name] = bytes end end
+    remaining = kept
+  end
   if #edits_only == 0 then return source, remaining end
   return edits.apply(source, edits_only), remaining
 end
 
 function Draft:build(ops: const? {Obj}, limit: integer?): Document
+  require_v2(self.source)
   const source, assets = stage(self.source, self.assets, ops)
-  return create(source, assets, limit, true)
+  const extra: {t.Issue} = {}
+  const reconciled = reconcile(source, extra)
+  return create(reconciled, assets, limit, true, extra)
 end
 
 function open(bytes: string, limit: integer?): Document
   const input = draft(bytes)
-  return create(input.source, input.assets, limit, false)
+  require_v2(input.source)
+  const extra: {t.Issue} = {}
+  const reconciled = reconcile(input.source, extra)
+  return create(reconciled, input.assets, limit, false, extra)
 end
 
-local function initial(options: Obj, catalog: t.Catalog?, limit: integer?): Document
+local function initial(options: Obj, catalog: mt.Catalog?, limit: integer?): Document
   const options_grid = edits.field(options, "grid")
   const cols = t.whole(options["cols"], "cols", t.whole(options_grid["cols"], "grid.cols", 24))
   const rows = t.whole(options["rows"], "rows", t.whole(options_grid["rows"], "grid.rows", 24))
@@ -218,19 +611,22 @@ local function initial(options: Obj, catalog: t.Catalog?, limit: integer?): Docu
   layers[2] = { ["kind"] = "upright", ["name"] = "Objects", ["tiles"] = {} as List } as Obj
   out["layers"], out["walls"], out["doors"], out["lights"] = layers, {} as List, {} as List, {} as List
   const settings: Obj = { ["darkness"] = 0.3, ["globalLight"] = false, ["sky"] = { 1.0, 1.0, 1.0 } as {float} }
-  const studio: Obj = { ["version"] = 1, ["gridDistance"] = 5, ["gridUnits"] = "ft", ["elevationStep"] = 0.25,
-                        ["preview"] = settings, ["palette"] = {} as Obj }
+  const studio: Obj = {
+    ["version"] = 2, ["nextId"] = 1, ["gridDistance"] = 5, ["gridUnits"] = "ft", ["elevationStep"] = 0.25,
+    ["preview"] = settings, ["palette"] = {} as Obj, ["tileDefaults"] = {} as Obj,
+    ["owned"] = {} as Obj, ["toggles"] = {} as Obj
+  }
   out["studio"] = studio
   local assets: Assets = {}
   if catalog ~= nil then
     out["tiles"], out["projection"] = catalog.tiles, catalog.projection
-    studio["palette"], assets = catalog.palette, catalog.assets
+    studio["palette"], studio["tileDefaults"], assets = catalog.palette, catalog.defaults, catalog.assets
   else
     out["projection"] = { ["tileWidth"] = t.number(options["tileWidth"], "tileWidth", 128.0),
                            ["tileHeight"] = t.number(options["tileHeight"], "tileHeight", 64.0) } as Obj
     out["tiles"] = {} as Obj
   end
-  const doc = create(out, assets, limit, true)
+  const doc = create(out, assets, limit, true, nil)
   if catalog ~= nil then
     for i = 1, #catalog.issues do doc.issues[#doc.issues + 1] = catalog.issues[i] end
   end
@@ -272,12 +668,15 @@ function Document:apply(ops: const? {Obj})
   self:commit(src, assets)
 end
 
-function Document:append(catalog: t.Catalog)
-  if self.map.version ~= 2 then t.invalid("version", "Upgrade to v2 before adding a shared tileset") end
+--- Append a new tileset or re-import an updated version of an existing tileset.
+-- Re-importing updates matching studio.tileDefaults while preserving all existing instance overrides.
+function Document:append(catalog: mt.Catalog)
   const source = edits.copy(self.source)
   const defs = edits.copy(edits.field(source, "tiles"))
   const studio = edits.copy(edits.field(source, "studio"))
+  studio["version"] = 2
   const palette = edits.copy(edits.field(studio, "palette"))
+  const tile_defaults = edits.copy(edits.field(studio, "tileDefaults"))
   const assets: Assets = {}
   for key, data in iter.pairs(self.assets) do assets[key] = data end
   const aliases: {string: string} = {}
@@ -296,19 +695,36 @@ function Document:append(catalog: t.Catalog)
     const order = t.whole(t.object(v, "palette")["order"], "order", 0)
     if order >= 0 and order < 1000000 then offset = math.imax(offset, order + 1) end
   end
-  for name, raw in iter.pairs(catalog.tiles) do
-    if defs[name] ~= nil then t.invalid("tiles." .. name, "This tile name is already in use") end
-    const tile = edits.copy(t.object(raw, "tiles"))
+  local updated_defaults = 0
+  for _, name in iter.ipairs(names_of(catalog.tiles)) do
+    const existed = defs[name] ~= nil
+    const tile = edits.copy(t.object(catalog.tiles[name], "tiles"))
     const path = t.text(tile["image"], "image")
     tile["image"] = aliases[path]
     defs[name] = tile
     const hint = edits.copy(edits.field(catalog.palette, name))
-    hint["order"] = offset + t.whole(hint["order"], "order", 0)
+    if not existed then
+      hint["order"] = offset + t.whole(hint["order"], "order", 0)
+    elseif palette[name] ~= nil then
+      hint["order"] = t.whole(t.object(palette[name], "palette")["order"], "order", offset)
+    else
+      hint["order"] = offset + t.whole(hint["order"], "order", 0)
+    end
     palette[name] = hint
+    if catalog.defaults[name] ~= nil then
+      tile_defaults[name] = catalog.defaults[name]
+      if existed then updated_defaults = updated_defaults + 1 end
+    end
   end
-  studio["palette"], source["studio"], source["tiles"] = palette, studio, defs
+  studio["palette"], studio["tileDefaults"] = palette, tile_defaults
+  source["studio"], source["tiles"] = studio, defs
   self:commit(source, assets)
   for i = 1, #catalog.issues do self.issues[#self.issues + 1] = catalog.issues[i] end
+  if updated_defaults > 0 then
+    self.issues[#self.issues + 1] = t.Issue("info", "tileset_reimport", "studio.tileDefaults",
+      "Updated defaults for " .. updated_defaults .. " tiles; existing instance overrides preserved.",
+      { ["n"] = updated_defaults })
+  end
 end
 
 local function Document:travel(count: integer?, direction: integer)
@@ -336,9 +752,8 @@ function Document:validate(query: Obj?): {t.Issue}
 end
 
 --- Reports no save acknowledgement: only the caller knows if the destination accepted the bytes.
-function Document:export(compatibility: string?): string
-  const profile = checks.compatibility(compatibility)
-  require_valid(self:validate({ ["compatibility"] = profile }))
+function Document:export(): string
+  require_valid(self:validate({}))
   const out = writer.Writer()
   const json = t.encode(self.source)
   out:add(MANIFEST, json, 8)
@@ -414,43 +829,41 @@ function Document:pick(query: Obj, live_map: model.Map?): Obj
   const requested = t.text(query["surface"], "surface", "top")
   local band = m:band_of(requested)
   if requested == "top" then band = 0 end
-  if band < 0 then t.invalid("surface", "Unknown surface") end
+  if band < 0 then t.invalid("surface", "Unknown surface: " .. requested) end
   const support? = m:surface_at(x, y, band)
-  local lift = 0.0
-  if support ~= nil then
-    lift, band = support.lift, support.band
-    if m.version == 1 then lift = m:floor_lift(x, y) end
-  elseif band == 0 then band = 1 end
+  if support ~= nil then band = support.band elseif band == 0 then band = 1 end
   const surface = m:band_name(band)
   const placements: List = {}
-  const answer: Obj = { ["x"] = x, ["y"] = y, ["surface"] = surface, ["terrain"] = picked_terrain(support),
-                        ["lift"] = lift, ["elevation"] = lift / (2.0 * m.half_h), ["placements"] = placements }
   const layers = edits.list(self.source, "layers")
-  const filter = t.whole(query["layer"], "layer", -1)
-  if filter < -1 or filter >= #layers then t.invalid("layer", "Layer index outside the map") end
-  for i = 1, #layers do
-    if filter == -1 or filter == i - 1 then
-      const layer = t.object(layers[i], "layer")
-      const items = edits.list(layer, "tiles")
-      const band_name = edits.surface(layer)
-      for j = 1, #items do
-        const p = t.object(items[j], "tiles")
-        if p["x"] == x and p["y"] == y and t.text(p["surface"], "surface", band_name) == surface then
-          const row: Obj = { ["layer"] = i - 1, ["index"] = j - 1, ["value"] = p }
-          if layer["kind"] == "upright" then
-            const px = self:height(t.text(p["tile"], "tile"))
-            row["heightPx"], row["heightTiles"] = px, px / (2.0 * m.half_h)
-          end
-          placements[#placements + 1] = row
-        end
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const lsurf = edits.surface(layer)
+    const items = edits.list(layer, "tiles")
+    for ti = 1, #items do
+      const item = t.object(items[ti], "tiles")
+      const fp = edits.list(item, "footprint")
+      const ix, iy = t.whole(item["x"], "x"), t.whole(item["y"], "y")
+      const fw, fh = t.whole(fp[1], "footprint", 1), t.whole(fp[2], "footprint", 1)
+      const isurf = item["surface"] ~= nil and t.text(item["surface"], "surface") or lsurf
+      if isurf == surface and x >= ix and x < ix + fw and y >= iy and y < iy + fh then
+        placements[#placements + 1] = {
+          ["layer"] = li - 1, ["index"] = ti - 1, ["value"] = item,
+          ["heightPx"] = self:height(t.text(item["tile"], "tile"))
+        } as Obj
       end
     end
   end
-  for _, key in iter.ipairs({ "doors", "lights", "walls", "switches", "cellOverrides", "links" } as {string}) do
-    const rows = edits.list(self.source, key)
+  const answer: Obj = {
+    ["x"] = x, ["y"] = y, ["surface"] = surface, ["terrain"] = picked_terrain(support),
+    ["elevation"] = support ~= nil and support.lift / (m.half_h * 2.0) or 0.0,
+    ["placements"] = placements
+  }
+  const keys: {string} = { "walls", "doors", "lights", "links", "cellOverrides", "switches" }
+  for _, key in iter.ipairs(keys) do
+    const items = edits.list(self.source, key)
     const hit: List = {}
-    for i = 1, #rows do
-      const item = t.object(rows[i], key)
+    for i = 1, #items do
+      const item = t.object(items[i], key)
       local matches = false
       if key == "links" then
         const link = m.links[i]
@@ -483,7 +896,9 @@ end
 
 local function keyed(doc: Document, section: string): List
   local entries = edits.field(doc.source, section)
-  if section == "palette" then entries = edits.field(edits.field(doc.source, "studio"), section) end
+  if section == "palette" or section == "tileDefaults" or section == "owned" or section == "toggles" then
+    entries = edits.field(edits.field(doc.source, "studio"), section)
+  end
   const referenced: {string: boolean} = {}
   if section == "assets" then
     entries = doc.assets
@@ -511,11 +926,16 @@ function Document:inspect(query: Obj?): Obj
   const m = self.map
   const bands = m.band_names
   if section == "summary" then
+    const studio = edits.field(self.source, "studio")
+    local owned_count, toggle_count = 0, 0
+    for _, _ in iter.pairs(edits.field(studio, "owned")) do owned_count = owned_count + 1 end
+    for _, _ in iter.pairs(edits.field(studio, "toggles")) do toggle_count = toggle_count + 1 end
     return { ["name"] = m.name, ["version"] = m.version, ["grid"] = self.source["grid"],
              ["cols"] = m.cols, ["rows"] = m.rows, ["projection"] = self.source["projection"],
              ["tiles"] = #m.tiles, ["layers"] = #edits.list(self.source, "layers"),
              ["walls"] = m:wall_count(), ["doors"] = #m.doors, ["features"] = #m.features,
              ["lights"] = #m.lights, ["links"] = #m.links, ["switches"] = #m.switches,
+             ["owned"] = owned_count, ["toggles"] = toggle_count,
              ["surfaces"] = bands, ["revision"] = self.revision, ["artRevision"] = self.art_revision,
              ["dirty"] = self.dirty, ["atlasWidth"] = self.layout.width, ["atlasHeight"] = self.layout.height }
   elseif section == "source" then return { ["source"] = self.source }
@@ -523,7 +943,8 @@ function Document:inspect(query: Obj?): Obj
     return { ["undo"] = self.journal:undo_count(), ["redo"] = self.journal:redo_count() }
   end
   local rows: List = {}
-  if section == "tiles" or section == "palette" or section == "features" or section == "assets" then
+  if section == "tiles" or section == "palette" or section == "tileDefaults" or section == "owned"
+     or section == "toggles" or section == "features" or section == "assets" then
     rows = keyed(self, section)
   elseif section == "placements" then
     const layers = edits.list(self.source, "layers")

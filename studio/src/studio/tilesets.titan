@@ -1,24 +1,34 @@
---- Import tiles from an embedded or companion catalog, keeping runtime tile fields separate
--- from palette hints. Loose PNGs are packed into sheets; shared PNGs retain their bytes.
-local types = import "studio.types"
+--- Import and export self-describing tilesets (foundry-isomap-tileset v1 and v2).
+-- Keeps runtime tile fields separate from palette hints and studio.tileDefaults.
+-- Loose PNGs bake into deterministic sheets; shared PNGs retain exact source bytes.
+local types = import "studio.core"
+local mt = import "studio.types"
 local image = import "image"
 local png = import "image.png"
 local writer = import "image.png_writer"
 local model = import "isomap.model"
 local atlas = import "isomap.atlas"
+local terrain = import "isomap.terrain"
+local iter = import "iteration"
 local strings = import "string"
 local math = import "math"
 
 type Obj = types.Obj
-local const KEY = "isomap.tileset"
+type List = {value}
+const KEY = "isomap.tileset"
 local const PAGE = 4096
 local const GAP = 2
+local const CATEGORIES: {string: boolean} = {
+  ["floor"] = true, ["wall"] = true, ["door"] = true, ["prop"] = true, ["light"] = true }
+local const ROLES: {string: boolean} = { ["openLeaf"] = true, ["toggleOn"] = true }
 local const PIECES: {string: boolean} = {
   ["prop"] = true, ["pillar"] = true, ["corner-s"] = true, ["corner-n"] = true,
   ["column-top"] = true, ["column-left"] = true, ["column-right"] = true }
 local const SIDES: {string: boolean} = {
   ["n"] = true, ["s"] = true, ["w"] = true, ["e"] = true,
   ["nw"] = true, ["ne"] = true, ["sw"] = true, ["se"] = true, ["custom"] = true }
+local const DOOR_STATES: {string: boolean} = {
+  ["closed"] = true, ["open"] = true, ["locked"] = true, ["secret"] = true }
 
 local record Inputs
   const names: {string}
@@ -44,6 +54,36 @@ local function basename(name: string): string
     pos = sep + 1
   end
   return strings.sub(name, pos)
+end
+
+local function sort_strings(items: {string})
+  local gap = #items // 2
+  while gap > 0 do
+    for i = gap + 1, #items do
+      const v = items[i]
+      local j = i
+      while j > gap and items[j - gap] > v do
+        items[j] = items[j - gap]
+        j = j - gap
+      end
+      items[j] = v
+    end
+    gap = gap // 2
+  end
+end
+
+local function copy_obj(src: Obj): Obj
+  const out: Obj = {}
+  for k, v in iter.pairs(src) do out[k] = v end
+  return out
+end
+
+--- Quick probe for whether a PNG carries an embedded `isomap.tileset` metadata chunk.
+function has_metadata(bytes: string): boolean
+  const im = png.decode(bytes)
+  return im.text[KEY] ~= nil
+catch
+  return false
 end
 
 local function read_inputs(files: const? {types.File}, options: Obj): Inputs
@@ -84,13 +124,14 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
   end
   if metadata == nil then
     if not bake then types.invalid("metadata", "Select a companion JSON or embed isomap.tileset in the PNG") end
-    const defaults: {value} = {}
+    const defaults: List = {}
     for i = 1, #names do
       const leaf = basename(names[i])
       const stem = strings.lower(strings.sub(leaf, -4)) == ".png" and strings.sub(leaf, 1, -5) or leaf
-      defaults[i] = { ["name"] = stem, ["kind"] = "ground", ["image"] = names[i] } as Obj
+      defaults[i] = { ["name"] = stem, ["category"] = "floor", ["floor"] = true, ["terrain"] = "#",
+                      ["image"] = names[i] } as Obj
     end
-    metadata = { ["format"] = "foundry-isomap-tileset", ["version"] = 1, ["tiles"] = defaults }
+    metadata = { ["format"] = "foundry-isomap-tileset", ["version"] = 2, ["tiles"] = defaults }
   end
   return Inputs(names, sources, images, metadata, bake)
 end
@@ -111,6 +152,182 @@ local function point(v: value, label: string): (float, float)
   const x, y = types.number(p[1], label), types.number(p[2], label)
   if math.abs(x) > 1.0e6 or math.abs(y) > 1.0e6 then types.invalid(label, "Coordinate out of range") end
   return x, y
+end
+
+local function validate_move(v: value, path: string, fallback: value): value
+  if v == nil then return fallback end
+  if v == true or v == false or v == "walk" then return v end
+  types.invalid(path, "Expected true, false or \"walk\"")
+  return fallback
+end
+
+local function validate_span(raw: value, path: string): List
+  const ends = types.array(raw, path)
+  if #ends ~= 2 then types.invalid(path, "Expected a two-endpoint span") end
+  const ax, ay = point(ends[1], path .. "[0]")
+  const bx, by = point(ends[2], path .. "[1]")
+  if math.abs(ax - bx) <= 1.0e-6 and math.abs(ay - by) <= 1.0e-6 then
+    types.invalid(path, "Wall endpoints coincide")
+  end
+  return { { ax, ay } as {float}, { bx, by } as {float} }
+end
+
+local function validate_light(raw: value, path: string): Obj
+  const l = types.object(raw, path)
+  const out: Obj = {}
+  if l["offset"] ~= nil then
+    const ox, oy = point(l["offset"], path .. ".offset")
+    out["offset"] = { ox, oy } as {float}
+  else
+    out["offset"] = { 0.0, 0.0 } as {float}
+  end
+  out["height"] = types.number(l["height"], path .. ".height", 0.0)
+  const radius = types.number(l["radius"], path .. ".radius")
+  if radius <= 0.0 or radius > 10000.0 then types.invalid(path .. ".radius", "Expected positive light radius") end
+  out["radius"] = radius
+  const col = types.array(l["color"], path .. ".color")
+  if #col ~= 3 then types.invalid(path .. ".color", "Expected [r, g, b]") end
+  const rgb: {float} = {}
+  for i = 1, 3 do
+    const c = types.number(col[i], path .. ".color")
+    if c < 0.0 or c > 16.0 then types.invalid(path .. ".color", "Color channel out of range") end
+    rgb[i] = c
+  end
+  out["color"] = rgb
+  out["flicker"] = types.flag(l["flicker"], path .. ".flicker", true)
+  out["halo"] = types.flag(l["halo"], path .. ".halo", true)
+  const hr = types.number(l["haloRadius"], path .. ".haloRadius", 1.0)
+  if hr <= 0.0 or hr > 100.0 then types.invalid(path .. ".haloRadius", "Expected positive haloRadius") end
+  out["haloRadius"] = hr
+  if l["optics"] ~= nil then
+    const opt = types.object(l["optics"], path .. ".optics")
+    const bright = types.number(opt["bright"], path .. ".optics.bright", 0.0)
+    if bright < 0.0 or bright > radius then types.invalid(path .. ".optics.bright", "bright must be in 0..radius") end
+    const intensity = types.number(opt["intensity"], path .. ".optics.intensity", 1.0)
+    if intensity < 0.0 or intensity > 16.0 then types.invalid(path .. ".optics.intensity", "intensity must be in 0..16") end
+    const angle = types.number(opt["angle"], path .. ".optics.angle", 360.0)
+    if angle <= 0.0 or angle > 360.0 then types.invalid(path .. ".optics.angle", "angle must be in (0, 360]") end
+    const dir = types.number(opt["direction"], path .. ".optics.direction", 0.0)
+    out["optics"] = { ["bright"] = bright, ["intensity"] = intensity, ["angle"] = angle, ["direction"] = dir } as Obj
+  end
+  return out
+end
+
+local function validate_lights(raw: value, path: string): List
+  const items = types.array(raw, path)
+  const out: List = {}
+  for i = 1, #items do out[i] = validate_light(items[i], path .. "[" .. (i - 1) .. "]") end
+  return out
+end
+
+local function validate_label(raw: value, path: string): Obj
+  const lbl = types.object(raw, path)
+  const out: Obj = {}
+  for k, v in iter.pairs(lbl) do out[k] = types.text(v, path .. "." .. k) end
+  return out
+end
+
+local function validate_tags(raw: value, path: string): List
+  const tags = types.array(raw, path)
+  const out: List = {}
+  for i = 1, #tags do out[i] = types.text(tags[i], path) end
+  return out
+end
+
+local function validate_wall(raw: value, path: string): Obj
+  const w = types.object(raw, path)
+  const side = types.text(w["side"], path .. ".side")
+  if not SIDES[side] then types.invalid(path .. ".side", "Unknown wall side: " .. side) end
+  const out: Obj = {
+    ["side"] = side,
+    ["twoSided"] = types.flag(w["twoSided"], path .. ".twoSided", false),
+    ["move"] = validate_move(w["move"], path .. ".move", true),
+    ["sight"] = types.flag(w["sight"], path .. ".sight", true),
+    ["cutaway"] = types.flag(w["cutaway"], path .. ".cutaway", true)
+  }
+  if side == "custom" then
+    out["span"] = validate_span(w["span"], path .. ".span")
+  elseif w["span"] ~= nil then
+    out["span"] = validate_span(w["span"], path .. ".span")
+  end
+  return out
+end
+
+local function validate_door(raw: value, path: string): Obj
+  const d = types.object(raw, path)
+  const pair_tile = types.text(d["pair"], path .. ".pair")
+  if #pair_tile == 0 then types.invalid(path .. ".pair", "Door pair must not be empty") end
+  const side = types.text(d["side"], path .. ".side")
+  if not SIDES[side] then types.invalid(path .. ".side", "Unknown door side: " .. side) end
+  const state = types.text(d["defaultState"], path .. ".defaultState", "closed")
+  if not DOOR_STATES[state] then types.invalid(path .. ".defaultState", "Unknown door state: " .. state) end
+  const out: Obj = {
+    ["pair"] = pair_tile,
+    ["side"] = side,
+    ["defaultState"] = state,
+    ["move"] = types.flag(d["move"], path .. ".move", true),
+    ["sight"] = types.flag(d["sight"], path .. ".sight", true),
+    ["cutaway"] = types.flag(d["cutaway"], path .. ".cutaway", true),
+    ["twoSided"] = types.flag(d["twoSided"], path .. ".twoSided", true)
+  }
+  if side == "custom" or d["span"] ~= nil then out["span"] = validate_span(d["span"], path .. ".span") end
+  return out
+end
+
+local function validate_prop(raw: value, path: string): Obj
+  const p = types.object(raw, path)
+  const piece = types.text(p["piece"], path .. ".piece", "prop")
+  if not PIECES[piece] then types.invalid(path .. ".piece", "Unknown upright kind: " .. piece) end
+  local fw, fh = 1, 1
+  if p["footprint"] ~= nil then
+    fw, fh = pair(p["footprint"], path .. ".footprint", 1)
+    if fw > 16 or fh > 16 then types.invalid(path .. ".footprint", "Footprint exceeds 16 cells") end
+  end
+  return {
+    ["piece"] = piece,
+    ["footprint"] = { fw, fh } as {integer},
+    ["cutaway"] = types.flag(p["cutaway"], path .. ".cutaway", false),
+    ["move"] = validate_move(p["move"], path .. ".move", false),
+    ["sight"] = types.flag(p["sight"], path .. ".sight", false)
+  }
+end
+
+local function validate_toggle_state(raw: value, path: string, default_geom: string): Obj
+  const st = types.object(raw, path)
+  const geom_kind = types.text(st["geometry"], path .. ".geometry", default_geom)
+  if geom_kind ~= "footprint" and geom_kind ~= "wall" then
+    types.invalid(path .. ".geometry", "Expected \"footprint\" or \"wall\"")
+  end
+  const out: Obj = {
+    ["move"] = validate_move(st["move"], path .. ".move", false),
+    ["sight"] = types.flag(st["sight"], path .. ".sight", false),
+    ["geometry"] = geom_kind
+  }
+  if st["lights"] ~= nil then out["lights"] = validate_lights(st["lights"], path .. ".lights")
+  else out["lights"] = {} as List end
+  return out
+end
+
+local function validate_toggle(raw: value, path: string, has_wall: boolean): Obj
+  const tg = types.object(raw, path)
+  const off_tile = types.text(tg["off"], path .. ".off")
+  const on_tile = types.text(tg["on"], path .. ".on")
+  if #off_tile == 0 or #on_tile == 0 then types.invalid(path, "Toggle requires non-empty off and on tile names") end
+  const def_state = types.text(tg["defaultState"], path .. ".defaultState", "off")
+  if def_state ~= "off" and def_state ~= "on" then
+    types.invalid(path .. ".defaultState", "Expected \"off\" or \"on\"")
+  end
+  const default_geom = has_wall and "wall" or "footprint"
+  const out: Obj = {
+    ["off"] = off_tile,
+    ["on"] = on_tile,
+    ["defaultState"] = def_state,
+    ["offState"] = tg["offState"] ~= nil and validate_toggle_state(tg["offState"], path .. ".offState", default_geom)
+                   or { ["move"] = false, ["sight"] = false, ["geometry"] = default_geom, ["lights"] = {} as List } as Obj,
+    ["onState"] = tg["onState"] ~= nil and validate_toggle_state(tg["onState"], path .. ".onState", default_geom)
+                  or { ["move"] = false, ["sight"] = false, ["geometry"] = default_geom, ["lights"] = {} as List } as Obj
+  }
+  return out
 end
 
 local record Grid
@@ -150,37 +367,126 @@ local function region(item: Obj, path: string, g: Grid?, im: image.Image): image
   return image.Rect(x, y, w, h)
 end
 
-local function palette_item(item: Obj, order: integer, path: string): Obj
+--- Deterministic v1 -> v2 upgrade preserving kind, cell, all 7 piece values, and side:"custom"+span.
+local function parse_v1_item(item: Obj, order: integer, path: string): (Obj, Obj)
   const kind = types.text(item["kind"], path .. ".kind", "ground")
-  const p: Obj = { ["kind"] = kind, ["order"] = order }
+  const pal: Obj = { ["kind"] = kind, ["order"] = order }
+  const def: Obj = {}
   if item["tags"] ~= nil then
-    const tags = types.array(item["tags"], path .. ".tags")
-    for i = 1, #tags do types.text(tags[i], path .. ".tags") end
-    p["tags"] = tags
+    const tags = validate_tags(item["tags"], path .. ".tags")
+    pal["tags"], def["tags"] = tags, tags
   end
   if kind == "wall" then
     const side = types.text(item["side"], path .. ".side")
     if not SIDES[side] then types.invalid(path, "Unknown wall side: " .. side) end
-    p["side"] = side
-    p["twoSided"] = types.flag(item["twoSided"], path .. ".twoSided", false)
+    const two = types.flag(item["twoSided"], path .. ".twoSided", false)
+    pal["category"], pal["side"], pal["twoSided"] = "wall", side, two
+    const wdef: Obj = { ["side"] = side, ["twoSided"] = two, ["move"] = true, ["sight"] = true, ["cutaway"] = true }
     if side == "custom" then
-      const ends = types.array(item["span"], path .. ".span")
-      if #ends ~= 2 then types.invalid(path, "Custom walls require a two-endpoint span") end
-      const ax, ay = point(ends[1], path .. ".span[0]")
-      const bx, by = point(ends[2], path .. ".span[1]")
-      if ax == bx and ay == by then types.invalid(path, "Wall endpoints coincide") end
-      p["span"] = ends
-    elseif item["span"] ~= nil then types.invalid(path, "Only custom walls have a span") end
+      const sp = validate_span(item["span"], path .. ".span")
+      pal["span"], wdef["span"] = sp, sp
+    elseif item["span"] ~= nil then
+      types.invalid(path, "Only custom walls have a span")
+    end
+    def["category"], def["wall"] = "wall", wdef
   elseif kind == "upright" then
     const piece = types.text(item["piece"], path .. ".piece", "prop")
     if not PIECES[piece] then types.invalid(path, "Unknown upright kind: " .. piece) end
-    p["piece"] = piece
-  elseif kind ~= "ground" then types.invalid(path, "Expected ground, upright or wall") end
+    pal["category"], pal["piece"] = "prop", piece
+    def["category"] = "prop"
+    def["prop"] = { ["piece"] = piece, ["footprint"] = { 1, 1 } as {integer}, ["cutaway"] = false,
+                    ["move"] = false, ["sight"] = false } as Obj
+  elseif kind == "ground" then
+    pal["category"] = "floor"
+    def["category"], def["floor"], def["terrain"] = "floor", true, "#"
+  else
+    types.invalid(path, "Expected ground, upright or wall")
+  end
   if kind ~= "upright" and item["piece"] ~= nil then types.invalid(path, "piece requires an upright tile") end
   if kind ~= "wall" and (item["span"] ~= nil or item["side"] ~= nil or item["twoSided"] ~= nil) then
     types.invalid(path, "side, span and twoSided require a wall tile")
   end
-  return p
+  return pal, def
+end
+
+local function infer_category(item: Obj): string
+  if item["door"] ~= nil then return "door" end
+  if item["wall"] ~= nil then return "wall" end
+  if item["prop"] ~= nil or item["toggle"] ~= nil then return "prop" end
+  if item["lights"] ~= nil then return "light" end
+  return "floor"
+end
+
+local function parse_v2_item(item: Obj, order: integer, path: string): (Obj, Obj)
+  const cat = types.text(item["category"], path .. ".category", infer_category(item))
+  if not CATEGORIES[cat] then types.invalid(path .. ".category", "Unknown category: " .. cat) end
+  const def: Obj = { ["category"] = cat }
+  const pal: Obj = { ["category"] = cat, ["order"] = order }
+  if item["role"] ~= nil then
+    const role = types.text(item["role"], path .. ".role")
+    if not ROLES[role] then types.invalid(path .. ".role", "Unknown role: " .. role) end
+    def["role"], pal["role"] = role, role
+  end
+  if item["label"] ~= nil then
+    const lbl = validate_label(item["label"], path .. ".label")
+    def["label"], pal["label"] = lbl, lbl
+  end
+  if item["tags"] ~= nil then
+    const tags = validate_tags(item["tags"], path .. ".tags")
+    def["tags"], pal["tags"] = tags, tags
+  end
+  if item["terrain"] ~= nil then
+    const code = types.text(item["terrain"], path .. ".terrain")
+    const _, ok = terrain.parse_terrain_string(code, true)
+    if not ok then types.invalid(path .. ".terrain", "Unsupported terrain character: " .. code) end
+    def["terrain"] = code
+  end
+  if item["floor"] ~= nil then
+    def["floor"] = types.flag(item["floor"], path .. ".floor")
+  elseif cat == "floor" and item["wall"] == nil and item["door"] == nil and item["prop"] == nil then
+    def["floor"] = true
+  end
+  if item["wall"] ~= nil then
+    const wdef = validate_wall(item["wall"], path .. ".wall")
+    def["wall"] = wdef
+    pal["side"], pal["twoSided"] = wdef["side"], wdef["twoSided"]
+    if wdef["span"] ~= nil then pal["span"] = wdef["span"] end
+  end
+  if item["door"] ~= nil then
+    const ddef = validate_door(item["door"], path .. ".door")
+    def["door"] = ddef
+    pal["isDoor"], pal["side"], pal["twoSided"] = true, ddef["side"], ddef["twoSided"]
+    if ddef["span"] ~= nil then pal["span"] = ddef["span"] end
+  end
+  if item["prop"] ~= nil then
+    const pdef = validate_prop(item["prop"], path .. ".prop")
+    def["prop"] = pdef
+    pal["piece"] = pdef["piece"]
+  end
+  if item["lights"] ~= nil then
+    const ldefs = validate_lights(item["lights"], path .. ".lights")
+    def["lights"] = ldefs
+    if #ldefs > 0 then pal["hasLights"] = true end
+  end
+  if item["toggle"] ~= nil then
+    const tdef = validate_toggle(item["toggle"], path .. ".toggle", item["wall"] ~= nil)
+    def["toggle"] = tdef
+    pal["isToggle"] = true
+    const on_st = types.object(tdef["onState"], "onState")
+    const off_st = types.object(tdef["offState"], "offState")
+    if #types.array(on_st["lights"], "lights") > 0 or #types.array(off_st["lights"], "lights") > 0 then
+      pal["hasLights"] = true
+    end
+  end
+  -- Derive legacy kind hint so existing map helpers work seamlessly alongside v2 semantics.
+  if def["wall"] ~= nil then pal["kind"] = "wall"
+  elseif def["door"] ~= nil then pal["kind"] = "wall"
+  elseif cat == "floor" and def["prop"] == nil and def["toggle"] == nil then pal["kind"] = "ground"
+  else
+    pal["kind"] = "upright"
+    if pal["piece"] == nil then pal["piece"] = "prop" end
+  end
+  return pal, def
 end
 
 local record Crop
@@ -220,8 +526,6 @@ local function set_rect(tile: Obj, name: string, x: integer, y: integer, w: inte
   tile["rect"] = { x, y, w, h } as {integer}
 end
 
--- Allocate each page at its actual bound, not at the runtime atlas limit. Tiles larger than
--- a normal page fit on a dedicated page if the source PNG itself was valid.
 local function bake(crops: {Crop}, assets: {string: string}, prefix: string)
   sort_crops(crops)
   local start, page = 1, 0
@@ -257,21 +561,46 @@ local function bake(crops: {Crop}, assets: {string: string}, prefix: string)
   end
 end
 
---- Compile one companion/embedded tileset or bake individual PNGs into a v2 catalog.
--- Supply metadata in files or options.metadata; options.grid belongs to the map, not this sheet.
-function compile(files: const? {types.File}, options: Obj?): types.Catalog
+--- Validate cross-tile references (door.pair, toggle.off, toggle.on) once all tile names are registered.
+local function check_cross_refs(catalog: mt.Catalog)
+  for name, raw in iter.pairs(catalog.defaults) do
+    const def = types.object(raw, "defaults." .. name)
+    if def["door"] ~= nil then
+      const door = types.object(def["door"], "defaults." .. name .. ".door")
+      const pair_name = types.text(door["pair"], "pair")
+      if catalog.tiles[pair_name] == nil then
+        types.invalid("tiles." .. name .. ".door.pair", "Door pair references unknown tile: " .. pair_name)
+      end
+    end
+    if def["toggle"] ~= nil then
+      const tg = types.object(def["toggle"], "defaults." .. name .. ".toggle")
+      const off_name = types.text(tg["off"], "off")
+      const on_name = types.text(tg["on"], "on")
+      if catalog.tiles[off_name] == nil then
+        types.invalid("tiles." .. name .. ".toggle.off", "Toggle off references unknown tile: " .. off_name)
+      end
+      if catalog.tiles[on_name] == nil then
+        types.invalid("tiles." .. name .. ".toggle.on", "Toggle on references unknown tile: " .. on_name)
+      end
+    end
+  end
+end
+
+--- Compile one companion/embedded tileset (v1 or v2) or bake individual PNGs into a v2 catalog.
+function compile(files: const? {types.File}, options: Obj?): mt.Catalog
   const opts: Obj = options or {}
   const input = read_inputs(files, opts)
   const meta = input.metadata
-  if meta["format"] ~= "foundry-isomap-tileset" or meta["version"] ~= 1 then
-    types.invalid("metadata", "Expected foundry-isomap-tileset version 1")
+  const ver = meta["version"]
+  if meta["format"] ~= "foundry-isomap-tileset" or (ver ~= 1 and ver ~= 2) then
+    types.invalid("metadata", "Expected foundry-isomap-tileset version 1 or 2")
   end
   const tw = types.number(opts["tileWidth"], "tileWidth", types.number(meta["tileWidth"], "tileWidth", 128.0))
   const th = types.number(opts["tileHeight"], "tileHeight", types.number(meta["tileHeight"], "tileHeight", 64.0))
   if tw < 8.0 or th < 4.0 or tw > model.MAX_TILE_SIDE or th > model.MAX_TILE_SIDE or tw * th > model.MAX_TILE_AREA then
     types.invalid("projection", "Unsupported tile projection dimensions")
   end
-  const catalog = types.Catalog({}, {}, {}, { ["tileWidth"] = tw, ["tileHeight"] = th })
+  const catalog = mt.Catalog({}, {}, {}, { ["tileWidth"] = tw, ["tileHeight"] = th }, {})
   const grid? = grid_of(meta)
   const prefix = types.text(opts["prefix"], "prefix", "sheets/studio")
   relative(prefix)
@@ -302,7 +631,13 @@ function compile(files: const? {types.File}, options: Obj?): types.Catalog
       if decoded > atlas.MAX_MAP_SIDE * atlas.MAX_MAP_SIDE then types.invalid(path, "Decoded sources exceed 256 MiB") end
     end
     const r = region(item, path, grid, im)
-    const hint = palette_item(item, i - 1, path)
+    local hint: Obj
+    local def: Obj
+    if ver == 1 then
+      hint, def = parse_v1_item(item, i - 1, path)
+    else
+      hint, def = parse_v2_item(item, i - 1, path)
+    end
     local ax, ay = 0.5 * r.w, 1.0 * r.h
     if hint["kind"] == "ground" then ay = ay * 0.5 end
     if item["anchor"] ~= nil then ax, ay = point(item["anchor"], path .. ".anchor") end
@@ -312,7 +647,7 @@ function compile(files: const? {types.File}, options: Obj?): types.Catalog
     end
     const tile: Obj = { ["anchor"] = { ax, ay } as {float} }
     if types.flag(item["flipX"], path .. ".flipX", false) then tile["flipX"] = true end
-    catalog.tiles[name], catalog.palette[name] = tile, hint
+    catalog.tiles[name], catalog.palette[name], catalog.defaults[name] = tile, hint, def
     const key = file .. "\0" .. r.x .. "," .. r.y .. "," .. r.w .. "," .. r.h
     local c? = unique[key]
     if c == nil then
@@ -332,6 +667,180 @@ function compile(files: const? {types.File}, options: Obj?): types.Catalog
       set_rect(tile, dest, r.x, r.y, r.w, r.h)
     end
   end
+  check_cross_refs(catalog)
   if input.bake then bake(crops, catalog.assets, prefix) end
   return catalog
+end
+
+--- Stripped-tEXt assisted grid slicing fallback: slices one PNG on a regular grid,
+-- skipping empty transparent cells by default and returning a ready-to-edit v2 catalog.
+function slice_grid(file: types.File, frame_w: integer, frame_h: integer, options: Obj?): mt.Catalog
+  const opts: Obj = options or {}
+  if frame_w < 1 or frame_h < 1 or frame_w > image.MAX_SIDE or frame_h > image.MAX_SIDE then
+    types.invalid("grid.frame", "Expected positive frame dimensions")
+  end
+  const mx = types.whole(opts["marginX"], "marginX", 0)
+  const my = types.whole(opts["marginY"], "marginY", 0)
+  const gx = types.whole(opts["gapX"], "gapX", 0)
+  const gy = types.whole(opts["gapY"], "gapY", 0)
+  if mx < 0 or my < 0 or gx < 0 or gy < 0 then types.invalid("grid", "Expected non-negative margin and gap") end
+  const skip_empty = types.flag(opts["skipEmpty"], "skipEmpty", true)
+  const category = types.text(opts["category"], "category", "floor")
+  if not CATEGORIES[category] then types.invalid("category", "Unknown category: " .. category) end
+  const im = png.decode(file.bytes)
+  const tiles: List = {}
+  local row = 0
+  while my + row * (frame_h + gy) + frame_h <= im.height do
+    local col = 0
+    while mx + col * (frame_w + gx) + frame_w <= im.width do
+      const rx, ry = mx + col * (frame_w + gx), my + row * (frame_h + gy)
+      local opaque = not skip_empty
+      if skip_empty then
+        for py = ry, ry + frame_h - 1 do
+          const base = (py * im.width + rx) * 4
+          for px = 0, frame_w - 1 do
+            if strings.byte(im.pixels, base + px * 4 + 4) ~= 0 then opaque = true; break end
+          end
+          if opaque then break end
+        end
+      end
+      if opaque then
+        const entry: Obj = {
+          ["name"] = strings.format("tile_%02d_%02d", row, col),
+          ["category"] = category,
+          ["rect"] = { rx, ry, frame_w, frame_h } as {integer}
+        }
+        if category == "floor" then entry["floor"], entry["terrain"] = true, "#" end
+        tiles[#tiles + 1] = entry
+      end
+      col = col + 1
+    end
+    row = row + 1
+  end
+  if #tiles == 0 then types.invalid("grid", "Grid slice produced no non-empty tiles") end
+  const meta: Obj = {
+    ["format"] = "foundry-isomap-tileset", ["version"] = 2,
+    ["tileWidth"] = types.number(opts["tileWidth"], "tileWidth", 128.0),
+    ["tileHeight"] = types.number(opts["tileHeight"], "tileHeight", 64.0),
+    ["tiles"] = tiles
+  }
+  const c_opts = copy_obj(opts)
+  c_opts["metadata"], c_opts["bake"] = meta, false
+  return compile({ file }, c_opts)
+end
+
+local function ordered_names(tiles: Obj, palette: Obj): {string}
+  const names: {string} = {}
+  for k, _ in iter.pairs(tiles) do names[#names + 1] = k end
+  sort_strings(names)
+  local gap = #names // 2
+  while gap > 0 do
+    for i = gap + 1, #names do
+      const v = names[i]
+      const vo = palette[v] ~= nil and types.whole(types.object(palette[v], "palette")["order"], "order", 1000000) or 1000000
+      local j = i
+      while j > gap do
+        const prev = names[j - gap]
+        const po = palette[prev] ~= nil and types.whole(types.object(palette[prev], "palette")["order"], "order", 1000000) or 1000000
+        if po < vo or (po == vo and prev <= v) then break end
+        names[j] = prev
+        j = j - gap
+      end
+      names[j] = v
+    end
+    gap = gap // 2
+  end
+  return names
+end
+
+--- Build a canonical foundry-isomap-tileset v2 manifest object for tiles backed by `asset_path` (or all tiles if nil).
+function build_manifest(tiles: Obj, palette: Obj, defaults: Obj, projection: Obj, asset_path: string?): Obj
+  const names = ordered_names(tiles, palette)
+  const list: List = {}
+  for i = 1, #names do
+    const name = names[i]
+    const tile = types.object(tiles[name], "tiles." .. name)
+    if asset_path == nil or tile["image"] == asset_path then
+      const item: Obj = { ["name"] = name }
+      if tile["rect"] ~= nil then item["rect"] = tile["rect"] end
+      if tile["anchor"] ~= nil then item["anchor"] = tile["anchor"] end
+      if tile["flipX"] == true then item["flipX"] = true end
+      if defaults[name] ~= nil then
+        for k, v in iter.pairs(types.object(defaults[name], "defaults." .. name)) do item[k] = v end
+      elseif palette[name] ~= nil then
+        const p = types.object(palette[name], "palette." .. name)
+        if p["category"] ~= nil then item["category"] = p["category"] end
+        if p["label"] ~= nil then item["label"] = p["label"] end
+        if p["tags"] ~= nil then item["tags"] = p["tags"] end
+        if p["kind"] == "wall" and p["side"] ~= nil then
+          const wdef: Obj = { ["side"] = p["side"], ["twoSided"] = p["twoSided"] == true, ["move"] = true, ["sight"] = true, ["cutaway"] = true }
+          if p["span"] ~= nil then wdef["span"] = p["span"] end
+          item["category"], item["wall"] = "wall", wdef
+        elseif p["kind"] == "upright" then
+          item["category"] = "prop"
+          item["prop"] = { ["piece"] = p["piece"] or "prop", ["footprint"] = { 1, 1 } as {integer}, ["cutaway"] = false,
+                           ["move"] = false, ["sight"] = false } as Obj
+        else
+          item["category"], item["floor"], item["terrain"] = "floor", true, "#"
+        end
+      end
+      list[#list + 1] = item
+    end
+  end
+  if #list == 0 then types.invalid("tiles", "No tiles found for tileset export") end
+  return {
+    ["format"] = "foundry-isomap-tileset",
+    ["version"] = 2,
+    ["tileWidth"] = types.number(projection["tileWidth"], "tileWidth", 128.0),
+    ["tileHeight"] = types.number(projection["tileHeight"], "tileHeight", 64.0),
+    ["tiles"] = list
+  }
+end
+
+--- Losslessly embed `isomap.tileset` v2 `tEXt` metadata into a single tilesheet PNG without re-encoding pixels.
+function export_tileset_png(catalog: mt.Catalog, source_png: string?, asset_path: string?): string
+  local target: string? = asset_path
+  local raw: string? = source_png
+  if target == nil then
+    const keys: {string} = {}
+    for k, _ in iter.pairs(catalog.assets) do keys[#keys + 1] = k end
+    sort_strings(keys)
+    if #keys == 0 and raw == nil then types.invalid("assets", "No PNG asset available to export") end
+    if #keys > 1 and raw == nil then types.invalid("assets", "Specify asset_path when a catalog spans multiple PNGs") end
+    if #keys > 0 then target = keys[1] end
+  end
+  if raw == nil and target ~= nil then raw = catalog.assets[target] end
+  if raw == nil then types.invalid("assets", "Missing source PNG bytes for tileset export") end
+  const manifest = build_manifest(catalog.tiles, catalog.palette, catalog.defaults, catalog.projection, target)
+  return writer.replace_text(raw, KEY, types.encode(manifest))
+end
+
+--- Export a reusable self-describing tileset PNG directly from an open map's source and assets.
+function export_from_map(source: Obj, assets: {string: string}, asset_path: string?): types.File
+  const tiles = types.object(source["tiles"], "tiles")
+  const studio = source["studio"] ~= nil and types.object(source["studio"], "studio") or {} as Obj
+  const palette = studio["palette"] ~= nil and types.object(studio["palette"], "studio.palette") or {} as Obj
+  const defaults = studio["tileDefaults"] ~= nil and types.object(studio["tileDefaults"], "studio.tileDefaults") or {} as Obj
+  const proj = source["projection"] ~= nil and types.object(source["projection"], "projection") or {} as Obj
+  local resolved: string = ""
+  if asset_path ~= nil then
+    resolved = asset_path
+  else
+    const used: {string: boolean} = {}
+    const list: {string} = {}
+    for _, v in iter.pairs(tiles) do
+      const img_path = types.text(types.object(v, "tiles")["image"], "image")
+      if not used[img_path] then used[img_path] = true; list[#list + 1] = img_path end
+    end
+    sort_strings(list)
+    if #list == 0 then types.invalid("tiles", "Map has no tile images to export") end
+    if #list > 1 then types.invalid("asset", "Specify asset path when the map uses multiple tilesheet PNGs") end
+    resolved = list[1]
+  end
+  const target = resolved
+  const raw? = assets[target]
+  if raw == nil then types.invalid("asset", "No such asset in map: " .. target) end
+  const manifest = build_manifest(tiles, palette, defaults, proj, target)
+  const out_bytes = writer.replace_text(raw, KEY, types.encode(manifest))
+  return types.File(basename(target), out_bytes)
 end

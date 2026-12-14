@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { diamond, panelPng, png, v2Bundle } from "../../tests/lib/bundle.mjs";
+import { diamond, mapBundle, panelPng, png, v2Bundle } from "../../tests/lib/bundle.mjs";
 import { at, count, decode, difference, luma, mean } from "../../tests/lib/png.mjs";
 import { stackedDungeonFixture, switchFixture } from "../../tests/lib/v2-fixtures.mjs";
 
@@ -19,12 +19,12 @@ const init = version => ({ protocolVersion: version, clientInfo: { name: "Studio
 const notification = (method, params) => JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n";
 const packet = (id, method, params) => JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
 
-export async function connect(root, { software = false, version = "2025-11-25" } = {}) {
+export async function connect(root, { software = false, version = "2025-11-25", subcommand = "--mcp" } = {}) {
   const env = { ...process.env };
   for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "CUI_BACKEND", "CUI_SCREENSHOT", "CUI_SCREENSHOT_FRAMES"]) delete env[key];
   if (software) env.LIBGL_ALWAYS_SOFTWARE = "1";
   const bin = process.env.STUDIO_BIN || "build/studio/native/isomap-editor";
-  const child = spawn(path.resolve(bin), ["--mcp", "--root", root], { env, stdio: "pipe" });
+  const child = spawn(path.resolve(bin), [subcommand, "--root", root], { env, stdio: "pipe" });
   const exited = once(child, "close");
   let log = "", counter = 0;
   const ids = new Set();
@@ -78,7 +78,8 @@ export async function connect(root, { software = false, version = "2025-11-25" }
     const negotiated = ["2025-06-18", "2025-03-26"].includes(version) ? version : "2025-11-25";
     assert.equal(result.protocolVersion, negotiated);
     assert.equal(result.capabilities.tools.listChanged, false);
-    assert(result.serverInfo.name && result.serverInfo.version);
+    assert.equal(result.serverInfo.name, "isomap-editor");
+    assert.equal(result.serverInfo.version, "0.5.0");
   } catch (error) { child.kill(); throw error; }
   return { write, read, request, tool, call, close, ids, pid: child.pid };
 }
@@ -99,7 +100,14 @@ async function wire(c) {
     for (const key of schema.required) assert(key in schema.properties, `${name}.${key}`);
   }
   const edits = tools.find(t => t.name === "map_edit").inputSchema.properties.ops.items.oneOf;
-  assert(edits.some(op => op.properties.op.enum.includes("upgrade")) && !JSON.stringify(edits).includes("wallHeight"));
+  const opNames = new Set(edits.flatMap(op => op.properties.op.enum));
+  for (const requiredOp of ["paint_semantic", "toggle_place", "toggle_update", "move_selection",
+    "clone_selection", "flip_selection", "set_surface_elevation", "delete_selection",
+    "override_owned", "reset_owned", "detach_light", "feature_crud", "normalize_layer_order"]) {
+    assert(opNames.has(requiredOp), `missing semantic map_edit op: ${requiredOp}`);
+  }
+  assert(!opNames.has("upgrade"), "legacy v1 upgrade op removed from map_edit");
+  assert(!JSON.stringify(edits).includes("wallHeight"));
   await c.write("\n\r\n \t \r\n" + packet("after-blank", "ping"));
   assert.deepEqual((await c.read("after-blank")).result, {}, "empty and whitespace-only lines have no response");
   await c.write("{oops}\n{}\n" + packet(40, "no/method") + packet("unknown", "tools/call", { name: "unknown" }));
@@ -132,6 +140,40 @@ function fixtures(root) {
   copy("mine.zip", "examples/scifi-dungeon/map/build/scifi-dungeon.zip");
   put("switch.zip", switchFixture());
   put("stack.zip", stackedDungeonFixture());
+  // Legacy v1 bundle (with an unsafe door id) for v1_unsupported + --upgrade-v1 CLI verification.
+  put("legacy_v1.zip", mapBundle({
+    name: "Legacy V1", cols: 4, rows: 4,
+    tiles: { stone: diamond([120, 120, 120, 255]) },
+    floor: [{ tile: "stone", x: 1, y: 1 }, { tile: "stone", x: 2, y: 1 }],
+    doors: [{ id: "old/door", x: 2, y: 1, a: [1.5, 0.5], b: [2.5, 0.5], kind: "wall-s",
+      state: "closed", tiles: { open: "stone", closed: "stone" } }]
+  }));
+  // Self-describing v2 tileset PNG for semantic paint/toggle/switch/light MCP ops.
+  const semMeta = {
+    format: "foundry-isomap-tileset", version: 2, tileWidth: 128, tileHeight: 64,
+    tiles: [
+      { name: "floor_stone", category: "floor", rect: [0, 0, 128, 64], anchor: [64, 32], terrain: "#", floor: true },
+      { name: "wall_s", category: "wall", rect: [0, 0, 128, 64], anchor: [64, 32],
+        wall: { side: "s", move: true, sight: true, cutaway: true, twoSided: false } },
+      { name: "win_s", category: "wall", rect: [0, 0, 128, 64], anchor: [64, 32],
+        wall: { side: "s", move: true, sight: false, cutaway: true, twoSided: false } },
+      { name: "door_closed", category: "door", rect: [0, 0, 128, 64], anchor: [64, 32],
+        door: { pair: "door_open", side: "s", defaultState: "closed", move: true, sight: true, cutaway: true } },
+      { name: "door_open", category: "door", role: "openLeaf", rect: [0, 0, 128, 64], anchor: [64, 32] },
+      { name: "candle", category: "prop", rect: [0, 0, 128, 64], anchor: [64, 32],
+        prop: { piece: "prop", footprint: [1, 1], cutaway: false },
+        lights: [{ offset: [0, 0], height: 32, radius: 4.5, color: [1, 0.7, 0.3], flicker: true, halo: true, haloRadius: 0.9 }] },
+      { name: "lever_off", category: "prop", rect: [0, 0, 128, 64], anchor: [64, 32],
+        wall: { side: "s", move: false, sight: false, cutaway: false },
+        toggle: {
+          off: "lever_off", on: "lever_on", defaultState: "off",
+          offState: { move: true, sight: false, geometry: "wall" },
+          onState: { move: false, sight: false }
+        } },
+      { name: "lever_on", category: "prop", role: "toggleOn", rect: [0, 0, 128, 64], anchor: [64, 32] }
+    ]
+  };
+  put("semset.png", png(128, 64, () => [110, 115, 125, 255], { "isomap.tileset": JSON.stringify(semMeta) }));
   const tiles = { format: "foundry-isomap-tileset", version: 1, tileWidth: 128, tileHeight: 64,
     grid: { frame: [128, 64] }, tiles: [{ name: "stone", cell: [0, 0], kind: "ground", anchor: [64,32] }] };
   put("sheet.png", png(128, 64, () => [120,100,90,255], { "isomap.tileset": JSON.stringify(tiles) }));
@@ -190,6 +232,7 @@ async function negative(c, root, outer) {
   await refuse(c,"map_capture",{view:{width:4096,height:4096},out:"huge.png",inline:false});
   await refuse(c,"map_capture",{view:{width:63,height:76}});
   await refuse(c,"map_edit",{ops:[{op:"wallHeight",id:"x"}]});
+  await refuse(c,"map_edit",{ops:[{op:"upgrade"}]});
   await refuse(c,"map_edit",{ops:[{op:"erase",layer:0,at:[1,1],typo:true}]});
   await refuse(c,"map_new",{cols:2,rows:2,discardDirty:1});
   assert.equal((await c.call("map_inspect")).name,"Unsaved");
@@ -217,11 +260,65 @@ async function capture(c, name, args, root) {
 
 async function editAndBake(c, root) {
   const {call} = c;
+  // Upgraded v2 Arcane Library opens cleanly with studio.owned parents.
   await refuse(c,"map_open",{path:"library.zip"});
-  assert.equal((await call("map_open",{path:"library.zip",discardDirty:true})).version,1);
+  const lib = await call("map_open",{path:"library.zip",discardDirty:true});
+  assert.deepEqual([lib.version,lib.walls,lib.doors,lib.lights,lib.dirty],[2,101,4,8,false]);
+  assert(lib.owned > 0, `expected v2 arcane-library studio.owned > 0, got ${lib.owned}`);
+
+  // Legacy v1 bundle rejected with v1_unsupported; --upgrade-v1 CLI upgrades cleanly to v2.
+  const v1Err = await refuse(c,"map_open",{path:"legacy_v1.zip",discardDirty:true});
+  assert(v1Err.issues.some(i => i.code === "v1_unsupported"), `expected v1_unsupported, got ${JSON.stringify(v1Err.issues)}`);
+  const bin = path.resolve(process.env.STUDIO_BIN || "build/studio/native/isomap-editor");
+  execFileSync(bin, ["--upgrade-v1", "--rename", "old/door=main_door",
+    path.join(root, "legacy_v1.zip"), path.join(root, "exports/upgraded_v2.zip")], { encoding: "utf8" });
+  const up = await call("map_open",{path:"exports/upgraded_v2.zip",discardDirty:true});
+  assert.deepEqual([up.version,up.doors,up.dirty],[2,1,false]);
+
+  // Sci-Fi Dungeon v2: 13 in-world GM switches + open-time free-wall adoption (not dirty).
   const mine = await call("map_open",{path:"mine.zip"});
-  assert.deepEqual([mine.cols,mine.rows,mine.tiles,mine.lights],[76,54,110,29]);
+  assert.deepEqual([mine.cols,mine.rows,mine.tiles,mine.lights,mine.switches,mine.dirty],[76,54,110,29,13,false]);
+  assert(mine.owned > 0, `expected open-time free-wall adoption on mine.zip, got owned=${mine.owned}`);
   assert.equal((await call("map_inspect",{section:"assets"})).total,2);
+  const mineSwitch = await call("map_preview",{switch:"lever_harvester_a"});
+  assert.equal(mineSwitch.features.harvester_bank_a, false, "mine.zip switch toggles harvester_bank_a");
+  assert.equal((await call("map_preview",{reset:true})).features.harvester_bank_a, true);
+
+  // Semantic authoring ops: paint_semantic, toggle_place/update, feature_crud, delete_selection, normalize_layer_order.
+  const sem = await call("map_tileset",{png:"semset.png",grid:{cols:6,rows:5},discardDirty:true});
+  assert(sem.tiles >= 7);
+  await call("map_edit",{ops:[
+    {op:"paint_semantic",tile:"floor_stone",rect:[0,0,6,5]},
+    {op:"paint_semantic",tile:"wall_s",at:[2,2]},
+    {op:"paint_semantic",tile:"win_s",at:[2,2]},
+    {op:"paint_semantic",tile:"candle",at:[1,1]},
+    {op:"feature_crud",action:"create",id:"gate_power",label:"Gate Power",active:false},
+    {op:"toggle_place",tile:"lever_off",at:[3,2],feature:"gate_power",switch:true}
+  ]});
+  const ownedPage = await call("map_inspect",{section:"owned"});
+  const togglesPage = await call("map_inspect",{section:"toggles"});
+  assert.equal(togglesPage.total, 1);
+  const tid = togglesPage.items[0].id;
+  const winEntry = ownedPage.items.find(item => item.tile === "win_s");
+  assert(winEntry, "overpainting wall_s with win_s replaces cleanly with one owned parent");
+  const midSummary = await call("map_inspect");
+  assert.deepEqual([midSummary.walls, midSummary.lights, midSummary.switches], [2, 1, 1]);
+  await call("map_edit",{ops:[
+    {op:"toggle_update",id:tid,active:true},
+    {op:"delete_selection",ids:[winEntry.id]}
+  ]});
+  const featsPage = await call("map_inspect",{section:"features"});
+  assert.equal(featsPage.items.find(f => f.id === "gate_power").active, true, "toggle_update edits features[id].active");
+  assert.equal((await call("map_inspect")).walls, 1, "delete_selection cascaded owned window wall");
+  // Deliberately prepend (5,4) at index 0 ahead of (0,0), confirm painter_order warning, and repair via normalize_layer_order.
+  await call("map_edit",{ops:[{op:"add",collection:"placements",layer:0,index:0,value:{x:5,y:4,tile:"floor_stone"}}]});
+  const preNorm = await call("map_validate",{});
+  assert(preNorm.issues.some(i => i.code === "painter_order"), "expected painter_order warning on inverted ground layer");
+  await call("map_edit",{ops:[{op:"normalize_layer_order",layer:0}]});
+  const postNorm = await call("map_validate",{});
+  assert(!(postNorm.issues || []).some(i => i.code === "painter_order"), "normalize_layer_order clears painter_order");
+
+  await call("map_open",{path:"mine.zip",discardDirty:true});
   await refuse(c,"map_open",{path:"repair.zip"});
   assert.equal((await call("map_inspect")).name,mine.name);
   const repaired = await call("map_open",{path:"repair.zip",repair:[{op:"update",collection:"placements",layer:0,index:0,set:{tile:"stone"}}]});
@@ -292,13 +389,14 @@ async function sheets(c, root) {
   assert.equal(changed.raw,false);
   await refuse(c,"sheet_edit",{patch:{frame:[100,500]}});
   assert.deepEqual((await call("sheet_inspect",{section:"metadata"})).anchor,[16,42]);
-  await refuse(c,"sheet_validate",{compatibility:"0.3.4"});
-  await call("sheet_validate",{compatibility:"current",tileWidth:128});
+  await call("sheet_validate",{tileWidth:128});
   const view={width:384,height:240,guides:false,background:"black",zoom:2,facing:"se",frame:0};
   const preview = await call("sheet_preview",{view});
   assert.deepEqual(preview.anchor,[16,42]);
   const pose = opts=>capture(c,"sheet_capture",{view:opts},root);
   const a=await pose({}), b=await pose({frame:1}), contact=await pose({contact:true,zoom:1});
+  const splat=await pose({condition:"splat",frame:0});
+  assert(difference(a,splat)>1,"procedural bloodsplat condition renders distinct art");
   assert(at(a,192,115)[0]>210 && at(b,192,115)[1]>210,"scrubbing swaps the real sprite");
   const red=([r,g,b])=>r>200&&g<40&&b<60;
   const blue=([r,g,b])=>b>200&&g<140&&r<90;
@@ -370,7 +468,7 @@ async function main() {
       await sheets(c,root);
       await pixels(c,root);
       assert.deepEqual([...c.ids].sort(),names.slice().sort());
-      console.log("MCP all 23 tools passed; authored and transient scenes, IO confinement, captures and pixel-preserving PNG verified");
+      console.log("MCP all 23 tools passed; v2 arcane-library, v1 rejection + --upgrade-v1, semantic ops, switches, IO confinement, captures and pixel-preserving PNG verified");
     } finally { await c.close(); }
     fs.unlinkSync(path.join(root,"exports/shot.png"));
     fs.unlinkSync(path.join(root,"exports/large.png"));
@@ -385,6 +483,10 @@ async function main() {
       const negotiated=await connect(root,{version});
       await negotiated.close();
     }
+    const bare=await connect(root,{subcommand:"mcp"});
+    try {
+      assert.deepEqual(await bare.request("ping",{}),{});
+    } finally { await bare.close(); }
   } finally { fs.rmSync(outer,{recursive:true,force:true}); }
 }
 

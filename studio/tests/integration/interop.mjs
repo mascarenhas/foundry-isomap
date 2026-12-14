@@ -1,5 +1,5 @@
 // Runtime interoperability, not a source-level codec test. The native process
-// and the browser page each author their own output and Foundry loads both pairs.
+// and the browser pages each author their own output and Foundry loads both pairs.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -28,13 +28,13 @@ async function roundTrip(root, from, to) {
     assert.equal(source.version, 2);
     assert.equal(source.lights[0].optics.angle, 60);
     assert.equal(source.lights[1].optics.intensity, 0);
-    await client.call("map_validate", { compatibility: "current" });
+    await client.call("map_validate", {});
     await client.call("map_export", { out: `${to}/optics.zip` });
     await client.call("sheet_open", { path: `${from}/grid.png` });
     const metadata = await client.call("sheet_inspect", { section: "metadata" });
     assert.deepEqual(metadata.frameGrid, { cols: 2, rows: 2, margin: [13, 13], gap: [17, 17] });
     assert.deepEqual(metadata.anchor, [16, 48]);
-    await client.call("sheet_validate", { compatibility: "current" });
+    await client.call("sheet_validate", {});
     await client.call("sheet_export", { out: `${to}/grid.png` });
   } finally {
     await client.close();

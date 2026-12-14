@@ -5,7 +5,7 @@ local png = import "image.png"
 local writer = import "image.png_writer"
 local sheets = import "isomap.sheet"
 local tuner = import "studio.tuner"
-local types = import "studio.types"
+local types = import "studio.core"
 local type Obj = types.Obj
 local const BLUE = "\0\0\xff\xff"
 local const RED = "\xff\0\0\xff"
@@ -52,31 +52,55 @@ function test_runtime_frame_grid(_: test.Context)
   test.assert(legacy.columns == 1 and legacy.frame_w == 7 and legacy.frame_h == 7)
 end
 
-function test_metadata_history_and_compatibility(_: test.Context)
+function test_metadata_history_scale_and_reset(_: test.Context)
   const f = padded()
   const doc = tuner.open(f)
   test.assert(not doc.raw and not doc.dirty and #doc:validate() == 0)
-  const legacy = obj('{"compatibility":"0.3.4"}')
-  test.assert(doc:validate(legacy)[1].code == "incompatible" and rejected(function () doc:export(legacy) end))
+  test.assert(doc:has_file_metadata() and doc:at_file_metadata())
+  test.assert(doc:opaque_height() == 2.0 and doc:scale_of() == 2.0 / 64.0)
+  test.assert(doc:tile_size_for_scale(1.0) == 2.0 and doc:tile_size_for_scale(0.5) == 4.0)
+  -- frameGrid validates and exports cleanly without legacy 0.3.4 compatibility blocks.
+  const summary = doc:inspect()
+  test.assert(summary["opaqueHeight"] == 2.0 and summary["hasFileMetadata"] == true and summary["atFileMetadata"] == true)
+
   doc:apply(obj('{"scale":2,"offset":[0.25,-0.5],"patch":{"animations":{"run":{"fps":15}}}}'))
   const rev = doc.revision
   const data = doc:export()
   const art = png.decode(data)
-  test.assert(doc.dirty and data == doc:export() and art.pixels == doc.image.pixels and art.text["credit"] == "preserve")
+  test.assert(doc.dirty and not doc:at_file_metadata() and data == doc:export() and art.pixels == doc.image.pixels and art.text["credit"] == "preserve")
   const s = sheets.Sheet(art)
   test.assert(s.anchor_x == 0.75 and s.anchor_y == 2.5 and s.tile_size == 32.0)
   test.assert(s:fps_of("run") == 15.0 and s:count_of("run") == 2 and not s:loops("stun"))
   const meta = obj(art.text["isomap"])
   test.assert(meta["credit"] == "María" and types.array(meta["extra"], "extra")[2] == types.NULL)
+
+  -- Reset scale only restores tile_size from file as an undoable edit while keeping anchor/run changes.
+  doc:apply(obj('{"resetScaleToFile":true}'))
+  test.assert(doc.meta["tile_size"] == 64 and doc:scale_of() == 2.0 / 64.0)
+  test.assert(doc:undo() and doc.meta["tile_size"] == 32.0)
+
+  -- Full Reset to file restores initial PNG metadata cleanly as an undoable op and clears dirty (saved == 0).
+  doc:apply(obj('{"resetToFile":true}'))
+  test.assert(doc:at_file_metadata() and not doc.dirty and doc.meta["tile_size"] == 64)
+  test.assert(doc:undo() and doc.dirty and doc.meta["tile_size"] == 32.0)
+
+  -- Save receipt semantics.
   doc:mark_saved(rev - 1)
   test.assert(doc.dirty)
-  doc:mark_saved(rev)
+  doc:mark_saved(doc.revision)
   test.assert(not doc.dirty and doc:undo() and doc.dirty)
   test.assert(doc:redo() and not doc.dirty and doc:export() == data)
-  test.assert(doc:undo())
-  doc:apply(obj('{"heightTiles":0.5,"remove":["animations.stun"]}'))
-  test.assert(not doc:redo() and doc.meta["tile_size"] == 4.0)
+
+  -- Live absolute scale round-trip + auto_feet / center_feet.
+  doc:apply(obj('{"heightTiles":1.25,"remove":["animations.stun"]}'))
+  test.assert(not doc:redo() and doc.meta["tile_size"] == 1.6 and doc:scale_of() == 1.25)
   test.assert(not sheets.Sheet(png.decode(doc:export())):has("stun"))
+  doc:apply(obj('{"centerFeet":true}'))
+  const centered = sheets.Sheet(png.decode(doc:export()))
+  test.assert(centered.anchor_x == 1.0 and centered.anchor_y == 2.0)
+  doc:apply(obj('{"autoFeet":true}'))
+  const auto = sheets.Sheet(png.decode(doc:export()))
+  test.assert(auto.anchor_x == 1.0 and auto.anchor_y == 2.0)
 end
 
 function test_raw_grid_and_confirmation(_: test.Context)
@@ -93,7 +117,8 @@ function test_raw_grid_and_confirmation(_: test.Context)
   doc:apply(obj('{"candidate":0}'))
   test.assert(not doc.raw and doc.dirty and doc:undo() and doc.raw and rejected(function () doc:export() end))
   test.assert(doc:redo())
-  const im = png.decode(doc:export(obj('{"compatibility":"0.3.4"}')))
+  test.assert(not doc:has_file_metadata() and rejected(function () doc:reset_to_file() end))
+  const im = png.decode(doc:export())
   const s = sheets.Sheet(im)
   test.assert(im.pixels == source:finish().pixels and s.anchor_x == 4.0 and s.anchor_y == 7.0)
   const diag = doc:inspect(obj('{"section":"bounds","row":3,"column":1}'))
@@ -111,7 +136,8 @@ function test_invalid_edit_is_atomic(_: test.Context)
     '{"patch":{"frameGrid":{"cols":3,"rows":2,"gap":[1,0]}}}',
     '{"patch":{"animations":{"run":{"count":3}}}}',
     '{"patch":{"facings":["sw","sw"]}}', '{"patch":{"animations":{"stun":{"loop":1}}}}',
-    '{"offset":[1,0],"patch":{"anchor":[1,2]}}', '{"scale":0}', '{"ifRevision":99}' }
+    '{"offset":[1,0],"patch":{"anchor":[1,2]}}', '{"scale":0}', '{"ifRevision":99}',
+    '{"resetToFile":true,"scale":2}', '{"autoFeet":true,"centerFeet":true}' }
   for i = 1, #bad do test.assert(rejected(function () doc:apply(obj(bad[i])) end), bad[i]) end
   test.assert(doc.revision == 0 and not doc.dirty and not doc:undo() and doc:export() == original)
 end

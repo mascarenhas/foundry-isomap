@@ -1,6 +1,6 @@
 --- A sheet keeps immutable source bytes. Edits, including confirming a guessed layout,
 -- journal just the changed metadata branches. A successful export is not a save receipt.
-local types = import "studio.types"
+local types = import "studio.core"
 local history = import "studio.history"
 local analysis = import "studio.analysis"
 local png = import "image.png"
@@ -30,8 +30,12 @@ record Document
   local const journal: history.Journal
   local const unconfirmed: boolean
   local const initial_issues: {types.Issue}
+  local const file_meta: Obj?
+  local const file_json: string
   local current: history.State
   local saved: integer
+  local saved_json: string
+  local ref_height: float
   local candidates: {Obj}?
   local threshold: integer
   local packed: types.SheetPreview?
@@ -136,12 +140,54 @@ function open(file: types.File): Document
     meta = types.object(guesses[1]["metadata"], "candidate")
     issues[#issues + 1] = failure("frame", "Review the suggested grid and confirm a layout before export")
   end
+  const encoded = types.encode(meta)
+  local file_meta: Obj? = nil
+  if not raw then file_meta = meta end
+  const file_json = raw and "" or encoded
   document_id = document_id + 1
   return Document { file = file, image = im, meta = meta, revision = 0, dirty = false,
                     raw = raw, issues = issues, id = document_id, journal = history.Journal(),
                     unconfirmed = raw, initial_issues = issues,
-                    current = history.State(meta, EMPTY_ASSETS, 0, #types.encode(meta)), saved = 0,
+                    file_meta = file_meta, file_json = file_json,
+                    current = history.State(meta, EMPTY_ASSETS, 0, #encoded), saved = 0,
+                    saved_json = file_json, ref_height = -1.0,
                     candidates = guesses, threshold = 16, packed = nil }
+end
+
+--- Opaque height (pixels) of the reference idle frame (or first non-empty frame), cached per revision.
+function Document:opaque_height(): float
+  if self.ref_height < 0.0 then
+    const s = checked(self.image, self.meta)
+    self.ref_height = analysis.reference_height(self.image, s)
+  end
+  return self.ref_height
+end
+
+--- Live absolute scale factor (`1.00` = sprite opaque height equals 1 tile width).
+function Document:scale_of(): float
+  const h = self:opaque_height()
+  if h <= 0.0 then return 1.0 end
+  const s = checked(self.image, self.meta)
+  const ts = s.tile_size > 0.0 and s.tile_size or 128.0
+  return h / ts
+end
+
+--- Compute `tile_size` corresponding to an absolute `scale` (`1.00` = sprite opaque height equals tile width).
+function Document:tile_size_for_scale(scale: float): float
+  if not (scale > 0.0 and scale - scale == 0.0) then types.invalid("scale", "Expected a positive scale") end
+  const h = self:opaque_height()
+  if h <= 0.0 then types.invalid("scale", "Reference frame is empty") end
+  const ts = h / scale
+  if ts <= 0.0 or ts >= 1.0e9 then types.invalid("scale", "Resulting tile_size out of range") end
+  return ts
+end
+
+function Document:has_file_metadata(): boolean
+  return self.file_meta ~= nil
+end
+
+function Document:at_file_metadata(): boolean
+  return self.file_meta ~= nil and types.encode(self.meta) == self.file_json
 end
 
 --- Suggestions never mutate the document. candidate is a zero-based index into these results.
@@ -194,14 +240,38 @@ local function patch_meta(meta: Obj, patch: Obj)
   end
 end
 
-local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj)
-  if args["offset"] ~= nil then
+local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj, file_meta: Obj?)
+  const auto_feet = types.flag(args["autoFeet"], "autoFeet", false)
+  const center_feet = types.flag(args["centerFeet"], "centerFeet", false)
+  const reset_scale = types.flag(args["resetScaleToFile"], "resetScaleToFile", false)
+  if (auto_feet and center_feet) or ((auto_feet or center_feet) and (args["offset"] ~= nil or patch["anchor"] ~= nil)) then
+    types.invalid("anchor", "Choose only one anchor adjustment")
+  end
+  if auto_feet then
+    const s = checked(im, meta)
+    const ok, fx, fy = analysis.detect_feet(im, s)
+    if not ok then types.invalid("autoFeet", "Reference frame is empty") end
+    meta["anchor"] = { fx, fy } as {float}
+  elseif center_feet then
+    const s = checked(im, meta)
+    local ay = s.anchor_y
+    if ay < 0.0 or ay > s.frame_h then ay = s.frame_h * 1.0 end
+    meta["anchor"] = { s.frame_w * 0.5, ay } as {float}
+  elseif args["offset"] ~= nil then
     if patch["anchor"] ~= nil then types.invalid("offset", "Use offset or anchor, not both") end
     const dx, dy = pair(args["offset"], "offset")
     const s = checked(im, meta)
     meta["anchor"] = { s.anchor_x - dx, s.anchor_y - dy } as {float}
   end
-  if args["heightTiles"] ~= nil or args["scale"] ~= nil then
+  if reset_scale then
+    if patch["tile_size"] ~= nil or patch["tileSize"] ~= nil or args["heightTiles"] ~= nil or args["scale"] ~= nil then
+      types.invalid("resetScaleToFile", "Use only one of resetScaleToFile, heightTiles, scale and tile_size")
+    end
+    if file_meta == nil then types.invalid("resetScaleToFile", "Original PNG has no embedded isomap metadata") end
+    meta["tileSize"] = nil
+    if file_meta["tile_size"] ~= nil then meta["tile_size"] = file_meta["tile_size"]
+    else meta["tile_size"] = file_meta["tileSize"] end
+  elseif args["heightTiles"] ~= nil or args["scale"] ~= nil then
     if patch["tile_size"] ~= nil or patch["tileSize"] ~= nil or (args["heightTiles"] ~= nil and args["scale"] ~= nil) then
       types.invalid("scale", "Use only one of heightTiles, scale and tile_size")
     end
@@ -213,11 +283,17 @@ local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj)
     else
       const height = types.number(args["heightTiles"], "heightTiles")
       if height <= 0.0 then types.invalid("heightTiles", "Expected a positive height") end
-      const col, row = types.whole(args["column"], "column", 0), types.whole(args["row"], "row", 0)
-      if col < 0 or col >= s.columns or row < 0 or row >= s.lines then types.invalid("heightTiles", "Invalid frame") end
-      const b? = analysis.bounds(im, s, col, row)
-      if b == nil then types.invalid("heightTiles", "Reference frame is empty") end
-      meta["tile_size"] = b.h / height
+      local h = 0.0
+      if args["column"] ~= nil or args["row"] ~= nil then
+        const col, row = types.whole(args["column"], "column", 0), types.whole(args["row"], "row", 0)
+        if col < 0 or col >= s.columns or row < 0 or row >= s.lines then types.invalid("heightTiles", "Invalid frame") end
+        const b? = analysis.bounds(im, s, col, row)
+        if b ~= nil then h = b.h * 1.0 end
+      else
+        h = analysis.reference_height(im, s)
+      end
+      if h <= 0.0 then types.invalid("heightTiles", "Reference frame is empty") end
+      meta["tile_size"] = h / height
     end
     meta["tileSize"] = nil
   end
@@ -226,16 +302,75 @@ end
 local function Document:install(state: history.State)
   self.current, self.meta = state, state.source
   self.revision = self.revision + 1
-  self.dirty = state.serial ~= self.saved
   self.raw = self.unconfirmed and state.serial == 0
+  self.dirty = (state.serial ~= self.saved)
+               and (self.raw or self.saved_json == "" or types.encode(state.source) ~= self.saved_json)
   self.issues = self.raw and self.initial_issues or {}
   self.packed = nil
+  self.ref_height = -1.0
+end
+
+local function Document:commit(meta: Obj): boolean
+  const s = checked(self.image, meta)
+  normalize_grid(meta, s)
+  const serialized = types.encode(meta)
+  if not self.raw and serialized == types.encode(self.meta) then return false end
+  const next_state = history.State(meta, EMPTY_ASSETS, self.revision + 1, #serialized)
+  self.journal:push(self.current, next_state)
+  self:install(next_state)
+  return true
+end
+
+--- Restore the initial embedded metadata from the opened PNG as an undoable edit.
+-- When `scale_only` is true, restores only `tile_size`. Returns false if already equal.
+function Document:reset_to_file(scale_only: boolean?): boolean
+  const base? = self.file_meta
+  if base == nil then
+    types.invalid("resetToFile", "Original PNG has no embedded isomap metadata")
+  end
+  if scale_only == true then
+    const meta = clone(self.meta)
+    meta["tileSize"] = nil
+    if base["tile_size"] ~= nil then meta["tile_size"] = base["tile_size"]
+    else meta["tile_size"] = base["tileSize"] end
+    return self:commit(meta)
+  end
+  return self:commit(clone(base))
+end
+
+--- Auto-detect median feet across rows and commit as an undoable edit.
+function Document:auto_feet(threshold: integer?): boolean
+  const s = checked(self.image, self.meta)
+  const ok, fx, fy = analysis.detect_feet(self.image, s, threshold)
+  if not ok then types.invalid("autoFeet", "Reference frame is empty") end
+  const meta = clone(self.meta)
+  meta["anchor"] = { fx, fy } as {float}
+  return self:commit(meta)
+end
+
+--- Horizontally center the foot anchor on the tile diamond as an undoable edit.
+function Document:center_feet(): boolean
+  const s = checked(self.image, self.meta)
+  local ay = s.anchor_y
+  if ay < 0.0 or ay > s.frame_h then ay = s.frame_h * 1.0 end
+  const meta = clone(self.meta)
+  meta["anchor"] = { s.frame_w * 0.5, ay } as {float}
+  return self:commit(meta)
 end
 
 --- Apply an atomic sheet_edit envelope. Candidate choice is explicit, including for raw PNGs.
 function Document:apply(args: Obj)
   if args["ifRevision"] ~= nil and types.whole(args["ifRevision"], "ifRevision") ~= self.revision then
     raise types.Issue("error", "revision_conflict", "ifRevision", "Sheet changed; inspect the latest revision")
+  end
+  if types.flag(args["resetToFile"], "resetToFile", false) then
+    if args["patch"] ~= nil or args["remove"] ~= nil or args["offset"] ~= nil or args["scale"] ~= nil
+       or args["heightTiles"] ~= nil or args["candidate"] ~= nil or args["autoFeet"] ~= nil
+       or args["centerFeet"] ~= nil or args["resetScaleToFile"] ~= nil then
+      types.invalid("resetToFile", "resetToFile cannot be combined with other edits")
+    end
+    self:reset_to_file(false)
+    return
   end
   const meta = clone(self.meta)
   if args["candidate"] ~= nil then
@@ -273,18 +408,16 @@ function Document:apply(args: Obj)
     end
     patch_meta(meta, patch)
   end
-  set_scale(self.image, meta, args, patch)
-  const s = checked(self.image, meta)
-  normalize_grid(meta, s)
-  const serialized = types.encode(meta)
-  if not self.raw and serialized == types.encode(self.meta) then return end
-  const next_state = history.State(meta, EMPTY_ASSETS, self.revision + 1, #serialized)
-  self.journal:push(self.current, next_state)
-  self:install(next_state)
+  set_scale(self.image, meta, args, patch, self.file_meta)
+  self:commit(meta)
 end
 
 function Document:mark_saved(revision: integer)
-  if revision == self.revision then self.saved, self.dirty = self.current.serial, false end
+  if revision == self.revision then
+    self.saved = self.current.serial
+    self.saved_json = types.encode(self.meta)
+    self.dirty = false
+  end
 end
 
 local function Document:travel(n: integer, redo: boolean): boolean
@@ -299,6 +432,8 @@ end
 
 function Document:undo(count: integer?): boolean return self:travel(count or 1, false) end
 function Document:redo(count: integer?): boolean return self:travel(count or 1, true) end
+function Document:undo_count(): integer return self.journal:undo_count() end
+function Document:redo_count(): integer return self.journal:redo_count() end
 
 local function preflight(s: sheets.Sheet, width: float, limit: integer): (integer, integer, float, boolean)
   local w, h, eff = s.frame_w, s.frame_h, 1.0
@@ -324,13 +459,8 @@ end
 
 function Document:validate(options: Obj?): {types.Issue}
   const opts: Obj = options or {}
-  const compat = types.text(opts["compatibility"], "compatibility", "current")
-  if compat ~= "current" and compat ~= "0.3.4" then types.invalid("compatibility", "Unknown format version") end
   const issues: {types.Issue} = {}
   for i = 1, #self.issues do issues[i] = self.issues[i] end
-  if compat == "0.3.4" and self.meta["frameGrid"] ~= nil then
-    issues[#issues + 1] = types.Issue("error", "incompatible", "frameGrid", "Margins and gutters need module 0.4.0+")
-  end
   const width, limit = projection(opts)
   const s = checked(self.image, self.meta)
   if s.anchor_x < 0 or s.anchor_x > s.frame_w or s.anchor_y < 0 or s.anchor_y > s.frame_h then
@@ -416,6 +546,8 @@ function Document:inspect(query: Obj?): Obj
     ["revision"] = self.revision, ["dirty"] = self.dirty, ["raw"] = self.raw, ["cols"] = s.columns, ["rows"] = s.lines,
     ["frame"] = { s.frame_w, s.frame_h } as {integer}, ["anchor"] = { s.anchor_x, s.anchor_y } as {float},
     ["gap"] = { s.gap_x, s.gap_y } as {integer}, ["margin"] = { s.margin_x, s.margin_y } as {integer},
-    ["tile_size"] = s.tile_size, ["facingRows"] = rows, ["packedFrame"] = { w, h } as {integer},
+    ["tile_size"] = s.tile_size, ["scaleFactor"] = self:scale_of(), ["opaqueHeight"] = self:opaque_height(),
+    ["hasFileMetadata"] = self:has_file_metadata(), ["atFileMetadata"] = self:at_file_metadata(),
+    ["facingRows"] = rows, ["packedFrame"] = { w, h } as {integer},
     ["effectiveScale"] = eff, ["clamped"] = clamped }
 end

@@ -1,0 +1,1889 @@
+--- Standalone 100% pure-titan-cui Token Editor (desktop >= 860 pt <-> compact/mobile < 860 pt).
+-- Uses studio.platform_cui exclusively for icons and 0.3.3 -> 0.4.0 touch/lifecycle hooks.
+-- Strictly free of cui.icons, map-model, visibility, zip, MCP and Foundry imports.
+local cui = import "cui"
+local cui_app = import "cui.app"
+local controls = import "cui.controls"
+local draw = import "cui.draw"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local overlay = import "cui.overlay"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local timer = import "timer"
+local bloodsplat = import "isomap.bloodsplat"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local pcui = import "studio.platform_cui"
+local sv = import "studio.sheet_view"
+local sp = import "studio.sheet_preview"
+local type Obj = t.Obj
+
+const COMPACT_WIDTH: float = 860.0
+const LANDSCAPE_MAX_H: float = 520.0
+const DRAG_DEAD_ZONE: float = 8.0
+const TOP_BAR_DESKTOP: float = 48.0
+const TOP_BAR_COMPACT: float = 52.0
+
+local const BG_APP: cui.Color = cui.rgb(0x111722)
+local const BG_PANEL: cui.Color = cui.rgb(0x181f2b)
+local const BG_PILL: cui.Color = cui.rgba(0x0c121cd8)
+local const BG_DIR_IDLE: cui.Color = cui.rgb(0x232b38)
+local const BG_DIR_BORROWED: cui.Color = cui.rgb(0x1b212c)
+local const BG_DIR_ACTIVE: cui.Color = cui.rgb(0x264852)
+local const BG_DIR_HOVER: cui.Color = cui.rgb(0x2e394a)
+local const BORDER_SUBTLE: cui.Color = cui.rgb(0x2f3b4d)
+local const BORDER_ACTIVE: cui.Color = cui.rgb(0x62e3db)
+local const FG_PLAIN: cui.Color = cui.rgb(0xe7edf6)
+local const FG_MUTED: cui.Color = cui.rgb(0x9aa8bc)
+local const FG_DIM: cui.Color = cui.rgb(0x69788d)
+local const FG_AMBER: cui.Color = cui.rgb(0xf5bf68)
+local const FG_CYAN: cui.Color = cui.rgb(0x7ee7df)
+local const FG_DANGER: cui.Color = cui.rgb(0xff9482)
+
+local const SAMPLE_IDS: const {string} = {
+  "kenney", "duster", "doc", "wraith", "sparky", "smoca", "preserved", "preserved_mercenary"
+}
+local const SAMPLE_NAMES: const {string} = {
+  "Kenney Adventurer", "Duster", "Doc", "Wraith", "Sparky", "Smoca", "Preserved", "Preserved Mercenary"
+}
+local const SCALE_PRESETS: const {float} = { 0.75, 1.0, 1.25, 1.5 }
+local const SCALE_LABELS: const {string} = { "0.75x", "1.00x", "1.25x", "1.50x" }
+local const FOOTPRINTS: {string} = { "1x1", "2x2", "3x3" }
+local const BACKGROUNDS: const {string} = { "dark", "light", "checker", "black", "white" }
+local const SPEEDS: const {float} = { 0.5, 1.0, 1.5, 2.0 }
+local const SPEED_LABELS: const {string} = { "0.5x", "1.0x", "1.5x", "2.0x" }
+local const DIR_STRIP: {string} = { "nw", "n", "ne", "e", "se", "s", "sw", "w" }
+local const COMPASS_ROWS: const {{string}} = {
+  { "nw", "n", "ne" },
+  { "w", "", "e" },
+  { "sw", "s", "se" }
+}
+local const PRESET_4_DIR: const {string} = { "sw", "se", "nw", "ne" }
+local const PRESET_8_DIR: const {string} = { "ne", "e", "se", "s", "sw", "w", "nw", "n" }
+
+record StageArea
+  const x: float
+  const y: float
+  const w: float
+  const h: float
+end
+
+local record KeyQueue
+  local const items: {string}
+  count: integer
+  modal: boolean
+end
+
+local function KeyQueue.new(): KeyQueue
+  return { items = {}, count = 0, modal = false }
+end
+
+local function KeyQueue:push(action: string)
+  if action == "" or self.count >= 16 then return end
+  self.count = self.count + 1
+  self.items[self.count] = action
+end
+
+local function KeyQueue:bind(ui: cui.Context, native: boolean)
+  const enqueue = function (action: string): boolean
+    self:push(action)
+    ui:request_redraw()
+    return true
+  end
+  ui:set_input_hook(function (e: cui.InputEvent): boolean
+    if e.kind ~= cui.INPUT_KEY or not e.down or e.key == cui.KEY_NONE then return false end
+    if e.key == cui.KEY_ESCAPE then
+      self:push("cancel")
+      ui:request_redraw()
+      return false
+    end
+    if self.modal or ui:wants_keyboard() then return false end
+    const primary = (e.mods & (cui.MOD_CTRL | cui.MOD_SUPER)) ~= 0
+    const shift = (e.mods & cui.MOD_SHIFT) ~= 0
+    const alt = (e.mods & cui.MOD_ALT) ~= 0
+    if alt then return false end
+    if primary then
+      if not shift then
+        if e.key == cui.KEY_Z then return enqueue("undo") end
+        if e.key == cui.KEY_Y then return enqueue("redo") end
+        if e.key == cui.KEY_O then return enqueue("open") end
+        if e.key == cui.KEY_S then return enqueue("export") end
+        if native and e.key == cui.KEY_Q then return enqueue("quit") end
+      else
+        if e.key == cui.KEY_Z then return enqueue("redo") end
+        if native and e.key == cui.KEY_O then return enqueue("path_open") end
+        if native and e.key == cui.KEY_S then return enqueue("path_save") end
+      end
+      return false
+    end
+    if shift then
+      if e.key == cui.KEY_EQUAL then return enqueue("zoom_in") end
+      return false
+    end
+    if e.key == cui.KEY_SPACE then return enqueue("play_toggle") end
+    if e.key == cui.KEY_LEFT or e.key == cui.KEY_LEFT_BRACKET then return enqueue("turn_ccw") end
+    if e.key == cui.KEY_RIGHT or e.key == cui.KEY_RIGHT_BRACKET then return enqueue("turn_cw") end
+    if e.key == cui.KEY_F then return enqueue("fit") end
+    if e.key == cui.KEY_EQUAL then return enqueue("zoom_in") end
+    if e.key == cui.KEY_MINUS then return enqueue("zoom_out") end
+    return false
+  end)
+end
+
+local function clampf(v: float, lo: float, hi: float): float
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local function round_int(v: float): integer
+  return math.tointeger(math.floor(v + 0.5)) or 0
+end
+
+local function index_of(items: const? {string}, target: string): integer
+  for i = 1, #items do
+    if items[i] == target then return i end
+  end
+  return 0
+end
+
+local function sorted_keys(obj: Obj): {string}
+  const out: {string} = {}
+  for k, _ in iter.pairs(obj) do
+    local i = #out + 1
+    while i > 1 and out[i - 1] > k do out[i] = out[i - 1]; i = i - 1 end
+    out[i] = k
+  end
+  return out
+end
+
+local function is_gpu_loss(e: value): boolean
+  if e is gpu.Error then return (e as gpu.Error).operation == "gpu.lost" end
+  if e is cui.Error then
+    const op = (e as cui.Error).operation
+    return op == "gl.unavailable" or op == "image.lost"
+  end
+  return false
+end
+
+local function bg_label(bg: string): string
+  if bg == "light" then return i18n.t("token.bg.light") end
+  if bg == "black" then return i18n.t("token.bg.black") end
+  if bg == "white" then return i18n.t("token.bg.white") end
+  if bg == "checker" then return "Checker" end
+  return i18n.t("token.bg.dark")
+end
+
+local function next_bg(bg: string): string
+  const idx = index_of(BACKGROUNDS, bg)
+  if idx < 1 or idx >= #BACKGROUNDS then return BACKGROUNDS[1] end
+  return BACKGROUNDS[idx + 1]
+end
+
+local function dir_label(code: string): string
+  return i18n.t("dir." .. code)
+end
+
+local function authored_facing_set(doc: t.Obj): {string: boolean}
+  const set: {string: boolean} = {}
+  const raw = doc["facings"]
+  if raw ~= nil and raw is {value} then
+    const arr = raw as {value}
+    for i = 1, #arr do
+      if arr[i] ~= nil and arr[i] is string then set[arr[i] as string] = true end
+    end
+  end
+  return set
+end
+
+--- Custom sized button via draw.canvas so compact 44x44 targets and direction strips never clip.
+local function tactile_button(ui: cui.Context, id: string, label: string, active: boolean,
+                              muted: boolean, w: float, h: float, tooltip: string?): boolean
+  local hovered = false
+  const res = draw.canvas {
+    ui = ui, id = id, width = cui.px(w), height = cui.px(h),
+    focusable = true, component_input = false,
+    paint = function (dl: draw.DrawList, cw: float, ch: float)
+      const bg = active and BG_DIR_ACTIVE or (hovered and BG_DIR_HOVER or (muted and BG_DIR_BORROWED or BG_DIR_IDLE))
+      const border = active and BORDER_ACTIVE or BORDER_SUBTLE
+      const fg = active and FG_CYAN or (muted and FG_DIM or FG_PLAIN)
+      dl:rect_border(0.0, 0.0, cw, ch, bg, border, active and 1.5 or 1.0, 6.0)
+      const fs = ch >= 40.0 and 12.5 or 11.5
+      const tw = #label * fs * 0.56
+      dl:text(math.max(3.0, (cw - tw) * 0.5), math.max(2.0, (ch - fs) * 0.5 - 1.0), label, fg, fs, cui.FONT_MONO)
+    end
+  }
+  hovered = res.hovered
+  if tooltip ~= nil and tooltip ~= "" then overlay.tooltip(ui, tooltip) end
+  return res.clicked
+end
+
+--- Safe neutral display telemetry published to host DOM (never leaks user strings or paths).
+function selection_facts(s: sv.SheetSession, area: StageArea, compact: boolean,
+                         hx: float, hy: float, has_handle: boolean): Obj
+  const d: Obj = {
+    ["mode"] = "token",
+    ["revision"] = s:revision(),
+    ["dirty"] = s:dirty(),
+    ["compact"] = compact,
+    ["lang"] = i18n.lang(),
+    ["facing"] = s.view.facing,
+    ["viewport"] = { area.x, area.y, area.w, area.h } as {float}
+  }
+  const doc? = s.sheet
+  if doc ~= nil then
+    d["raw"] = doc.raw
+    d["frame"] = s.view.frame
+    d["tileWidth"] = s.view.tile_width
+    d["scale"] = doc:scale_of()
+    const sh = s:packed().sheet
+    d["anchor"] = { sh.anchor_x, sh.anchor_y } as {float}
+    if has_handle then
+      d["handle"] = { area.x + hx, area.y + hy } as {float}
+    end
+  end
+  return d
+end
+
+record AppState
+  const session: sv.SheetSession
+  const port: t.Port
+  const native: boolean
+  window: cui_app.App?
+  stage_area: StageArea
+  handle_x: float
+  handle_y: float
+  has_handle: boolean
+  compact: boolean
+  notice: string
+  failed: boolean
+  adv_open: boolean
+  adv_tab: integer
+  raw_candidate: integer
+  raw_preset: integer
+  raw_manual: boolean
+  adjust_feet: boolean
+  local const host: gcui.Host
+  local const viewport: gcui.Viewport
+  local const keys: KeyQueue
+  local scene: sp.SheetScene?
+  local texture: gpu.Texture?
+  local target: gpu.Target?
+  local bitmap: draw.Image?
+  local fallback: boolean
+  local gpu_ready: boolean
+  local epoch: integer
+  local unavailable_epoch: integer
+  local wheel_id: integer
+  local dragging: boolean
+  local drag_moved: boolean
+  local handle_hovered: boolean
+  local drag_sx: float
+  local drag_sy: float
+  local source_x: float
+  local source_y: float
+  local grip_dx: float
+  local grip_dy: float
+  local pinch_active: boolean
+  local pinch_start_zoom: float
+  local scale_armed: boolean
+  -- Advanced desktop form caches synced to document revision.
+  local form_rev: integer
+  local f_ax: float
+  local f_ay: float
+  local f_ts: float
+  local f_fw: integer
+  local f_fh: integer
+  local f_cols: integer
+  local f_rows: integer
+  local f_mx: integer
+  local f_my: integer
+  local f_gx: integer
+  local f_gy: integer
+  local f_facings: {string}
+  local f_anim_names: {string}
+  local f_anim_idx: integer
+  local f_astart: integer
+  local f_acount: integer
+  local f_afps: float
+  local f_aloop: boolean
+  local const new_anim_buf: cui.TextBuffer
+  local const json_buf: cui.TextBuffer
+  -- Modals & popovers.
+  local confirm_kind: string
+  local pending_batch: t.Batch?
+  local pending_sample: string
+  local path_mode: string
+  local path_focus: boolean
+  local const path_buf: cui.TextBuffer
+  -- Telemetry state.
+  local ready: boolean
+  local rendered: boolean
+  local last_dirty: boolean
+  local last_selection: string
+  local last_notice: string
+  local last_failed: boolean
+end
+
+function AppState.new(ui: cui.Context, s: sv.SheetSession, port: t.Port, native: boolean,
+                      window: cui_app.App?): AppState
+  const host = gcui.attach(ui)
+  const keys = KeyQueue()
+  keys:bind(ui, native)
+  return {
+    session = s, port = port, native = native, window = window,
+    stage_area = StageArea(0.0, 0.0, 0.0, 0.0),
+    handle_x = 0.0, handle_y = 0.0, has_handle = false, compact = false,
+    notice = "", failed = false, adv_open = false, adv_tab = 1,
+    raw_candidate = 0, raw_preset = 0, raw_manual = false, adjust_feet = false,
+    host = host, viewport = host:viewport(false), keys = keys,
+    scene = nil, texture = nil, target = nil, bitmap = nil,
+    fallback = false, gpu_ready = false, epoch = -1, unavailable_epoch = -1,
+    wheel_id = 0, dragging = false, drag_moved = false, handle_hovered = false,
+    drag_sx = 0.0, drag_sy = 0.0, source_x = 1.0, source_y = 1.0, grip_dx = 0.0, grip_dy = 0.0,
+    pinch_active = false, pinch_start_zoom = 1.0, scale_armed = false,
+    form_rev = -1, f_ax = 0.0, f_ay = 0.0, f_ts = 128.0,
+    f_fw = 64, f_fh = 64, f_cols = 1, f_rows = 1, f_mx = 0, f_my = 0, f_gx = 0, f_gy = 0,
+    f_facings = {}, f_anim_names = {}, f_anim_idx = 1,
+    f_astart = 0, f_acount = 1, f_afps = 6.0, f_aloop = true,
+    new_anim_buf = cui.TextBuffer("", 64, 128),
+    json_buf = cui.TextBuffer("", 256, 262144),
+    confirm_kind = "", pending_batch = nil, pending_sample = "",
+    path_mode = "", path_focus = false, path_buf = cui.TextBuffer("", 256, 4096),
+    ready = false, rendered = false, last_dirty = false,
+    last_selection = "", last_notice = "", last_failed = false
+  }
+end
+
+local function AppState:release_gpu()
+  if self.scene ~= nil then self.scene:close(); self.scene = nil end
+  if self.target ~= nil then self.target:close(); self.target = nil end
+  if self.texture ~= nil then self.texture:close(); self.texture = nil end
+  if self.bitmap ~= nil then self.bitmap:close(); self.bitmap = nil end
+  self.gpu_ready = false
+end
+
+function AppState:close(ui: cui.Context?)
+  if ui ~= nil then ui:set_input_hook(nil) end
+  self:release_gpu()
+  self.viewport:close()
+  self.host:close()
+end
+
+function AppState:cancel_drag()
+  self.dragging = false
+  self.drag_moved = false
+  self.grip_dx = 0.0
+  self.grip_dy = 0.0
+end
+
+local function AppState:feedback(reply: t.Reply, ok_msg: string?)
+  self.failed = not reply:ok()
+  if #reply.issues > 0 then
+    local first = reply.issues[1]
+    for i = 1, #reply.issues do
+      if reply.issues[i].severity == "error" then first = reply.issues[i]; break end
+    end
+    self.notice = i18n.issue(first)
+  elseif ok_msg ~= nil then
+    self.notice = ok_msg
+  else
+    self.notice = ""
+  end
+end
+
+function AppState:toggle_lang(ui: cui.Context)
+  const next_lang = i18n.lang() == "pt-BR" and "en" or "pt-BR"
+  i18n.set_lang(next_lang)
+  const setter? = self.port.set_locale
+  if setter ~= nil then setter(next_lang) end
+  self.last_selection = ""
+  ui:request_redraw()
+end
+
+local function AppState:sync_forms()
+  const doc? = self.session.sheet
+  if doc == nil then self.form_rev = -1; return end
+  if self.form_rev == doc.revision then return end
+  self.form_rev = doc.revision
+  const sh = self.session:packed().sheet
+  self.f_ax, self.f_ay = sh.anchor_x, sh.anchor_y
+  self.f_ts = sh.tile_size > 0.0 and sh.tile_size or 128.0
+  self.f_fw, self.f_fh = sh.frame_w, sh.frame_h
+  self.f_cols, self.f_rows = sh.columns, sh.lines
+  self.f_mx, self.f_my = sh.margin_x, sh.margin_y
+  self.f_gx, self.f_gy = sh.gap_x, sh.gap_y
+  self.f_facings = {}
+  const raw_f = doc.meta["facings"]
+  if raw_f ~= nil and raw_f is {value} then
+    const arr = raw_f as {value}
+    for i = 1, #arr do
+      if arr[i] ~= nil and arr[i] is string then self.f_facings[i] = arr[i] as string end
+    end
+  end
+  while #self.f_facings < sh.lines do self.f_facings[#self.f_facings + 1] = "se" end
+  self.f_anim_names = {}
+  if doc.meta["animations"] ~= nil and doc.meta["animations"] is Obj then
+    self.f_anim_names = sorted_keys(doc.meta["animations"] as Obj)
+  end
+  if #self.f_anim_names == 0 then self.f_anim_names = { "idle" } end
+  if self.f_anim_idx < 1 or self.f_anim_idx > #self.f_anim_names then self.f_anim_idx = 1 end
+  const sel_name = self.f_anim_names[self.f_anim_idx]
+  const anim? = sh:anim(sel_name)
+  if anim ~= nil then
+    self.f_astart, self.f_acount, self.f_afps, self.f_aloop = anim.start, anim.count, anim.fps, anim.loop
+  else
+    self.f_astart, self.f_acount, self.f_afps, self.f_aloop = 0, 1, 6.0, true
+  end
+  self.json_buf:set(t.encode(doc.meta))
+end
+
+local function AppState:sync_anim_fields(name: string)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const sh = self.session:packed().sheet
+  const anim? = sh:anim(name)
+  if anim ~= nil then
+    self.f_astart, self.f_acount, self.f_afps, self.f_aloop = anim.start, anim.count, anim.fps, anim.loop
+  end
+end
+
+local function AppState:perform(op: t.Op, ok_msg: string?): t.Reply
+  const r = self.session:perform(op)
+  self:feedback(r, ok_msg)
+  return r
+end
+
+local function AppState:open_batch_now(batch: t.Batch, discard: boolean)
+  const args: Obj = {}
+  if discard then args["discardDirty"] = true end
+  const r = self:perform(t.Op("sheet_open", args, batch.files), "")
+  if r:ok() then
+    self:cancel_drag()
+    self.raw_candidate, self.raw_preset, self.raw_manual = 0, 0, false
+    self.adjust_feet = false
+    self.form_rev = -1
+    self:sync_forms()
+  end
+end
+
+function AppState:receive_batch(batch: t.Batch)
+  if self.session:dirty() then
+    self.confirm_kind = "batch"
+    self.pending_batch = batch
+    return
+  end
+  self:open_batch_now(batch, false)
+end
+
+local function AppState:request_sample(id: string)
+  const loader? = self.port.load_sample
+  if loader == nil then return end
+  if self.session:dirty() then
+    self.confirm_kind = "sample"
+    self.pending_sample = id
+    return
+  end
+  loader(id)
+end
+
+function AppState:export_png(ui: cui.Context)
+  const doc? = self.session.sheet
+  if doc == nil or doc.raw then return end
+  const r = self:perform(t.Op("sheet_export", {}, {}), nil)
+  if not r:ok() or #r.files == 0 then return end
+  const file = r.files[1]
+  const rev = t.whole(r.data["revision"], "revision", doc.revision)
+  const saved = self.port.save(file, "image/png")
+  if saved then
+    self.session:mark_saved(rev)
+    self.notice = i18n.t("token.saved_notice")
+    self.failed = false
+    ui:request_redraw()
+  end
+end
+
+local function AppState:request_quit()
+  if not self.native then return end
+  if self.session:dirty() then
+    self.confirm_kind = "quit"
+  elseif self.window ~= nil then
+    self.window:quit()
+  end
+end
+
+local function AppState:step_facing(delta: integer)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const sh = self.session:packed().sheet
+  const next_idx = sh:turn(t.facing(self.session.view.facing), delta)
+  self.session.view.facing = t.FACINGS[next_idx]
+end
+
+local function AppState:magnify(factor: float)
+  const v = self.session.view
+  if factor == 0.0 then v.zoom = 1.0
+  else v.zoom = clampf(v.zoom * factor, 0.25, 8.0) end
+end
+
+function AppState:handle_action(ui: cui.Context, action: string)
+  const s = self.session
+  if action == "cancel" then
+    if self.dragging then self:cancel_drag()
+    elseif self.confirm_kind ~= "" then self.confirm_kind, self.pending_batch, self.pending_sample = "", nil, ""
+    elseif self.path_mode ~= "" then self.path_mode = ""
+    elseif self.adjust_feet then self.adjust_feet = false end
+  elseif action == "undo" then
+    if s.sheet ~= nil and s.sheet:undo_count() > 0 then
+      self:perform(t.Op("history", { ["target"] = "sheet", ["op"] = "undo" }, {}), "")
+    end
+  elseif action == "redo" then
+    if s.sheet ~= nil and s.sheet:redo_count() > 0 then
+      self:perform(t.Op("history", { ["target"] = "sheet", ["op"] = "redo" }, {}), "")
+    end
+  elseif action == "open" then
+    self.port.choose("sheet")
+  elseif action == "export" then
+    self:export_png(ui)
+  elseif action == "quit" then
+    self:request_quit()
+  elseif action == "path_open" and self.native then
+    self.path_mode, self.path_focus = "open", true
+    self.path_buf:clear()
+  elseif action == "path_save" and self.native then
+    if s.sheet ~= nil and not s.sheet.raw then
+      self.path_mode, self.path_focus = "save", true
+      self.path_buf:set(s.sheet.file.name)
+    end
+  elseif action == "play_toggle" then
+    if s.sheet ~= nil then
+      s.view.play = not s.view.play
+      if s.view.play and s.view.condition == "splat" and s.view.frame >= bloodsplat.FRAMES - 1 then
+        s.view.frame = 0
+      end
+    end
+  elseif action == "turn_ccw" then
+    self:step_facing(-1)
+  elseif action == "turn_cw" then
+    self:step_facing(1)
+  elseif action == "fit" then
+    self:magnify(0.0)
+  elseif action == "zoom_in" then
+    self:magnify(1.2)
+  elseif action == "zoom_out" then
+    self:magnify(1.0 / 1.2)
+  end
+  ui:request_redraw()
+end
+
+-- Stage canvas painting (GPU viewport + stage pill + height ruler ticks + drag hint).
+local function AppState:paint_stage(d: draw.DrawList, w: float, h: float)
+  d:wheel_region(self.wheel_id, 0.0, 0.0, w, h)
+  -- Phase B (titan-cui 0.4.0): 1-finger yields to parent scroll unless claim_touch() fires on foot handle.
+  pcui.touch_region(d, 0.0, 0.0, w, h, true)
+  const s = self.session
+  const doc? = s.sheet
+  if doc == nil then
+    d:rect_gradient(0.0, 0.0, w, h, cui.rgb(0x141f2c), cui.rgb(0x0c121c))
+    const mx, my = w * 0.5, h * 0.46
+    const bw = math.min(w - 24.0, 320.0)
+    const bh = 96.0
+    d:rect_border(mx - bw * 0.5, my - bh * 0.5, bw, bh, BG_PANEL, BORDER_SUBTLE, 1.0, 10.0)
+    d:text(mx - bw * 0.5 + 16.0, my - bh * 0.5 + 18.0, i18n.t("token.empty.title"), FG_CYAN, 15.0)
+    d:text(mx - bw * 0.5 + 16.0, my - bh * 0.5 + 46.0, i18n.t("token.empty.body"), FG_MUTED, 12.0)
+    return
+  end
+  if self.gpu_ready then
+    if self.fallback then
+      if self.bitmap ~= nil then d:image(self.bitmap, 0.0, 0.0, w, h) end
+    else
+      self.viewport:paint(d, 0.0, 0.0, w, h)
+    end
+  else
+    d:rect(0.0, 0.0, w, h, BG_APP)
+    if self.unavailable_epoch >= 0 then
+      d:text(16.0, 48.0, i18n.t("boot.webgl_required"), FG_AMBER, 13.0)
+    end
+  end
+
+  -- Active localized Animation · Condition stage pill.
+  const packed = s:packed()
+  const pill_text = sv.stage_label(packed.sheet, s.view, i18n.lang())
+  const pill_fs = self.compact and 11.5 or 12.5
+  const pill_w = math.min(w - 24.0, #pill_text * pill_fs * 0.58 + 22.0)
+  const pill_h = 24.0
+  const pill_y = self.compact and 54.0 or 10.0
+  const pill_x = math.max(8.0, (w - pill_w) * 0.5)
+  d:rect_border(pill_x, pill_y, pill_w, pill_h, BG_PILL, BORDER_ACTIVE, 1.0, 12.0)
+  d:text(pill_x + 11.0, pill_y + 5.0, pill_text, FG_PLAIN, pill_fs)
+
+  -- Crisp 0.0..2.0x height ruler labels beside the GPU ruler ticks.
+  if s.view.guides and not s.view.contact then
+    const pos = sv.sheet_layout(packed, s.view)
+    const ticks = sp.ruler_ticks(pos, s.view)
+    for i = 1, #ticks do
+      const tk = ticks[i]
+      if tk.value == 0.0 or tk.value == 1.0 or tk.value == 1.5 or tk.value == 2.0 then
+        const lbl = tk.value == 0.0 and "0.0" or str.format("%.1fx", tk.value)
+        const lx = math.max(4.0, tk.x - 30.0)
+        d:text(lx, tk.y - 6.0, lbl, FG_MUTED, 10.5, cui.FONT_MONO)
+      end
+    end
+    -- Subtle non-interactive drag hint under the tile diamond.
+    if not doc.raw and s.view.condition ~= "splat" and h >= 210.0 then
+      const hint = i18n.t("token.ground.drag_hint")
+      const hw = #hint * 6.0
+      const hy = math.min(h - 18.0, pos.y + pos.tile * 0.25 + 14.0)
+      d:text(math.max(8.0, (w - hw) * 0.5), hy, hint, FG_DIM, 11.0)
+    end
+  end
+end
+
+-- Stage input: wheel zoom, 2-finger pinch cancel+zoom, explicit >=44x44 foot handle + 8 pt dead-zone.
+local function AppState:stage_input(ui: cui.Context, r: draw.CanvasResult, wheel_y: float)
+  const s = self.session
+  const doc? = s.sheet
+  const v = s.view
+  if doc == nil or r.w < 1.0 or r.h < 1.0 then
+    self:cancel_drag()
+    self.has_handle = false
+    return
+  end
+  v.width = math.imax(64, round_int(r.w))
+  v.height = math.imax(64, round_int(r.h))
+  const pos = s:layout()
+  const can_handle = not doc.raw and not v.contact and v.condition ~= "splat"
+  self.has_handle = can_handle
+  if can_handle then
+    self.handle_x, self.handle_y = sv.foot_handle_pos(pos, self.grip_dx, self.grip_dy)
+  else
+    self.handle_x, self.handle_y = 0.0, 0.0
+    self:cancel_drag()
+  end
+
+  -- 2-finger pinch (Phase B titan-cui 0.4.0): immediately cancels any in-flight foot drag!
+  const pinch = pcui.poll_pinch(ui, cui.Rect(r.x, r.y, r.w, r.h))
+  if pinch.active then
+    if self.dragging then self:cancel_drag() end
+    if not self.pinch_active then
+      self.pinch_active = true
+      self.pinch_start_zoom = v.zoom
+    end
+    v.zoom = clampf(self.pinch_start_zoom * pinch.scale, 0.25, 8.0)
+    ui:request_redraw()
+    return
+  else
+    self.pinch_active = false
+  end
+
+  const mx, my = r.mouse_x, r.mouse_y
+  if not self.dragging and wheel_y ~= 0.0 and r.hovered then
+    self:magnify(1.14 ^ clampf(wheel_y, -8.0, 8.0))
+    ui:request_redraw()
+  end
+
+  self.handle_hovered = can_handle and r.hovered and sv.hit_foot_handle(pos, mx, my, sv.FOOT_HANDLE_RADIUS, self.grip_dx, self.grip_dy)
+  if self.handle_hovered or self.dragging then ui:set_cursor(cui.CURSOR_MOVE) end
+
+  const pressed_now = r.hovered and (ui:mouse_clicked(cui.MOUSE_LEFT) or r.clicked)
+  if not self.dragging and pressed_now and can_handle then
+    const on_handle = sv.hit_foot_handle(pos, mx, my, sv.FOOT_HANDLE_RADIUS, 0.0, 0.0)
+    const on_tile = self.adjust_feet and math.abs(mx - pos.x) <= pos.tile * 0.55 and math.abs(my - pos.y) <= pos.tile * 0.35
+    if on_handle or on_tile then
+      -- Claim touch so parent begin_scroll in titan-cui 0.4.0 yields this foot drag.
+      pcui.claim_touch(ui)
+      self.dragging = true
+      self.drag_moved = false
+      self.drag_sx, self.drag_sy = mx, my
+      self.source_x = math.max(pos.source_x, 0.001)
+      self.source_y = math.max(pos.source_y, 0.001)
+      self.grip_dx, self.grip_dy = 0.0, 0.0
+    end
+  end
+
+  if self.dragging then
+    const held = ui:mouse_down(cui.MOUSE_LEFT) or r.pressed
+    local raw_dx, raw_dy = mx - self.drag_sx, my - self.drag_sy
+    if not self.drag_moved and math.sqrt(raw_dx * raw_dx + raw_dy * raw_dy) >= DRAG_DEAD_ZONE then
+      self.drag_moved = true
+    end
+    if self.drag_moved then
+      if (ui:key_mods() & cui.MOD_SHIFT) ~= 0 then
+        if math.abs(raw_dx) >= math.abs(raw_dy) then raw_dy = 0.0 else raw_dx = 0.0 end
+      end
+      self.grip_dx = raw_dx / self.source_x
+      self.grip_dy = raw_dy / self.source_y
+      ui:request_redraw()
+    end
+    if not held then
+      const commit = self.drag_moved and (math.abs(self.grip_dx) > 0.001 or math.abs(self.grip_dy) > 0.001)
+      const dx, dy = self.grip_dx, self.grip_dy
+      self:cancel_drag()
+      if commit then
+        self:perform(t.Op("sheet_edit", { ["offset"] = { dx, dy } as {float} }, {}), "")
+        ui:request_redraw()
+      end
+    end
+  end
+end
+
+local function AppState:draw_top_bar(ui: cui.Context, vw: float, compact: boolean, touch: boolean)
+  const s = self.session
+  const doc? = s.sheet
+  const bar_h = compact and TOP_BAR_COMPACT or TOP_BAR_DESKTOP
+  const btn_sz = pcui.min_target(touch)
+  const narrow = vw < 660.0
+  const home_url = i18n.lang() == "pt-BR" and "/pt-br/" or "/"
+  const docs_url = i18n.lang() == "pt-BR" and "/pt-br/docs/spritesheets/" or "/docs/spritesheets/"
+
+  layout.begin_row {
+    ui = ui, id = "token.topbar", width = cui.FILL, height = cui.px(bar_h),
+    bg = BG_APP, border_color = BORDER_SUBTLE, border = 1.0,
+    pad_x = narrow and 6.0 or 10.0, gap = narrow and 4.0 or 6.0, align = cui.ALIGN_CENTER
+  }
+  defer layout.end_row(ui)
+
+  -- Back/Home on wide web bar.
+  if not narrow and self.port.open_url ~= nil then
+    if pcui.icon_button(ui, "bar.home", "nav.chevron_left", i18n.t("app.site.home"), false, false, btn_sz, btn_sz) then
+      self.port.open_url(home_url)
+    end
+  end
+
+  controls.text {
+    ui = ui, text = i18n.t("app.token.title"),
+    size = narrow and 14.0 or 15.0, color = FG_PLAIN, nowrap = true,
+    width = narrow and cui.FILL or cui.FIT
+  }
+
+  if not narrow then
+    ui:push_id("bar.open")
+    if controls.button { ui = ui, label = i18n.t("token.open_png"), variant = cui.BUTTON_SECONDARY,
+                         size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.FIT } then
+      self.port.choose("sheet")
+    end
+    ui:pop_id()
+
+    if self.port.load_sample ~= nil then
+      ui:push_id("bar.samples")
+      if controls.button { ui = ui, label = i18n.t("token.samples"), variant = cui.BUTTON_GHOST,
+                           size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.FIT } then
+        overlay.popover_toggle(ui, "samples.pop")
+      end
+      if overlay.begin_popover { ui = ui, id = "samples.pop", placement = cui.PLACE_BOTTOM_START, width = 210.0, pad = 8.0, gap = 4.0 } then
+        for i = 1, #SAMPLE_IDS do
+          ui:push_id("sample." .. SAMPLE_IDS[i])
+          if controls.button { ui = ui, label = SAMPLE_NAMES[i], variant = cui.BUTTON_GHOST, full_width = true } then
+            overlay.popover_close(ui, "samples.pop")
+            self:request_sample(SAMPLE_IDS[i])
+          end
+          ui:pop_id()
+        end
+        overlay.end_popover(ui)
+      end
+      ui:pop_id()
+    end
+
+    layout.spacer(ui)
+
+    const can_undo = doc ~= nil and doc:undo_count() > 0
+    const can_redo = doc ~= nil and doc:redo_count() > 0
+    if pcui.icon_button(ui, "bar.undo", "action.undo", i18n.t("app.action.undo"), false, not can_undo, btn_sz, btn_sz) then
+      self:handle_action(ui, "undo")
+    end
+    if pcui.icon_button(ui, "bar.redo", "action.redo", i18n.t("app.action.redo"), false, not can_redo, btn_sz, btn_sz) then
+      self:handle_action(ui, "redo")
+    end
+
+    const lang_lbl = i18n.lang() == "pt-BR" and i18n.t("app.lang.pt") or i18n.t("app.lang.en")
+    if tactile_button(ui, "bar.lang", lang_lbl, false, false, touch and 52.0 or 46.0, btn_sz, i18n.t("app.lang.label")) then
+      self:toggle_lang(ui)
+    end
+
+    if self.port.open_url ~= nil then
+      if pcui.icon_button(ui, "bar.docs", "action.help", i18n.t("app.docs"), false, false, btn_sz, btn_sz) then
+        self.port.open_url(docs_url)
+      end
+    end
+
+    ui:push_id("bar.export")
+    const exp_lbl = (s:dirty() and "* " or "") .. i18n.t("token.export_png")
+    if controls.button { ui = ui, label = exp_lbl, variant = cui.BUTTON_PRIMARY,
+                         size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.px(140.0),
+                         disabled = doc == nil or doc.raw } then
+      self:export_png(ui)
+    end
+    ui:pop_id()
+  else
+    -- Compact phone bar: Title + 44x44 Open + 44x44 More + rightmost primary 78x44 Export.
+    if pcui.icon_button(ui, "bar.open", "action.open", i18n.t("token.open_png"), false, false, 44.0, 44.0) then
+      self.port.choose("sheet")
+    end
+    if pcui.icon_button(ui, "bar.more", "action.more", i18n.t("app.action.more"), false, false, 44.0, 44.0) then
+      overlay.popover_toggle(ui, "more.pop")
+    end
+    if overlay.begin_popover { ui = ui, id = "more.pop", placement = cui.PLACE_BOTTOM_END, width = 236.0, pad = 8.0, gap = 6.0 } then
+      const lang_next = i18n.lang() == "pt-BR" and "English (EN)" or "Português (PT-BR)"
+      if tactile_button(ui, "more.lang", lang_next, false, false, 220.0, 44.0, i18n.t("app.lang.label")) then
+        overlay.popover_close(ui, "more.pop")
+        self:toggle_lang(ui)
+      end
+      if doc ~= nil then
+        const bg_txt = bg_label(s.view.background)
+        if tactile_button(ui, "more.bg", bg_txt, false, false, 220.0, 44.0) then
+          s.view.background = next_bg(s.view.background)
+          ui:request_redraw()
+        end
+        if tactile_button(ui, "more.compare", i18n.t("token.play.compare"), s.view.compare, false, 220.0, 44.0) then
+          s.view.compare = not s.view.compare
+          ui:request_redraw()
+        end
+      end
+      if self.port.load_sample ~= nil then
+        layout.separator(ui)
+        controls.text { ui = ui, text = i18n.t("token.samples"), size = 12.0, color = FG_AMBER }
+        for i = 1, #SAMPLE_IDS do
+          if tactile_button(ui, "more.sample." .. SAMPLE_IDS[i], SAMPLE_NAMES[i], false, false, 220.0, 44.0) then
+            overlay.popover_close(ui, "more.pop")
+            self:request_sample(SAMPLE_IDS[i])
+          end
+        end
+      end
+      if self.port.open_url ~= nil then
+        layout.separator(ui)
+        if tactile_button(ui, "more.docs", i18n.t("app.docs"), false, false, 220.0, 44.0) then
+          overlay.popover_close(ui, "more.pop")
+          self.port.open_url(docs_url)
+        end
+        if tactile_button(ui, "more.home", i18n.t("app.site.home"), false, false, 220.0, 44.0) then
+          overlay.popover_close(ui, "more.pop")
+          self.port.open_url(home_url)
+        end
+      end
+      overlay.end_popover(ui)
+    end
+    const exp_short = (s:dirty() and "* " or "") .. i18n.t("map.export_short")
+    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw, doc == nil or doc.raw, 78.0, 44.0, i18n.t("token.export_png")) then
+      if doc ~= nil and not doc.raw then self:export_png(ui) end
+    end
+  end
+end
+
+local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, touch: boolean)
+  const s = self.session
+  const doc? = s.sheet
+  const v = s.view
+  const sz = pcui.min_target(touch)
+  if compact then
+    -- Compact top overlay row: 1x1 footprint cycle, Undo, Fit (all >= 44x44 pt).
+    layout.begin_row {
+      ui = ui, id = "stage.overlay.top", width = cui.FILL, height = cui.FIT,
+      pad = 4.0, gap = 4.0, align = cui.ALIGN_CENTER
+    }
+    defer layout.end_row(ui)
+    const fp_txt = FOOTPRINTS[v.footprint]
+    if tactile_button(ui, "stage.fp", fp_txt, false, doc == nil, 48.0, 44.0) and doc ~= nil then
+      v.footprint = v.footprint >= 3 and 1 or (v.footprint + 1)
+      ui:request_redraw()
+    end
+    layout.spacer(ui)
+    const can_undo = doc ~= nil and doc:undo_count() > 0
+    if pcui.icon_button(ui, "stage.undo", "action.undo", i18n.t("app.action.undo"), false, not can_undo, 44.0, 44.0) then
+      self:handle_action(ui, "undo")
+    end
+    if pcui.icon_button(ui, "stage.fit", "action.fit", i18n.t("app.action.fit"), false, doc == nil, 44.0, 44.0) then
+      self:handle_action(ui, "fit")
+    end
+  else
+    -- Desktop stage header bar: footprint segmented, Compare, Background, Zoom -/Fit/+.
+    layout.begin_row {
+      ui = ui, id = "stage.bar.top", width = cui.FILL, height = cui.px(36.0),
+      bg = BG_PANEL, border_color = BORDER_SUBTLE, border = 1.0,
+      pad_x = 8.0, gap = 6.0, align = cui.ALIGN_CENTER
+    }
+    defer layout.end_row(ui)
+    ui:push_id("stage.footprint")
+    const fp_changed, next_fp = controls.segmented {
+      ui = ui, id = "fp", items = FOOTPRINTS, index = v.footprint, size = cui.SIZE_SM
+    }
+    ui:pop_id()
+    if fp_changed and next_fp >= 1 and next_fp <= 3 then
+      v.footprint = next_fp
+      ui:request_redraw()
+    end
+    if pcui.icon_button(ui, "stage.compare", "play.compare", i18n.t("token.play.compare"),
+                        v.compare, doc == nil or doc.raw, sz, 28.0) then
+      v.compare = not v.compare
+      ui:request_redraw()
+    end
+    if tactile_button(ui, "stage.bg", bg_label(v.background), false, false, 68.0, 28.0) then
+      v.background = next_bg(v.background)
+      ui:request_redraw()
+    end
+    layout.spacer(ui)
+    if pcui.icon_button(ui, "stage.zoom_out", "action.zoom_out", i18n.t("app.action.zoom_out"), false, doc == nil, 28.0, 28.0) then
+      self:handle_action(ui, "zoom_out")
+    end
+    if pcui.icon_button(ui, "stage.fit", "action.fit", i18n.t("app.action.fit"), false, doc == nil, 28.0, 28.0) then
+      self:handle_action(ui, "fit")
+    end
+    if pcui.icon_button(ui, "stage.zoom_in", "action.zoom_in", i18n.t("app.action.zoom_in"), false, doc == nil, 28.0, 28.0) then
+      self:handle_action(ui, "zoom_in")
+    end
+  end
+end
+
+local function AppState:draw_play_bar(ui: cui.Context, compact: boolean, touch: boolean)
+  const s = self.session
+  const doc? = s.sheet
+  const v = s.view
+  const sz = pcui.min_target(touch)
+  const bar_h = compact and 52.0 or 44.0
+
+  layout.begin_row {
+    ui = ui, id = "stage.playbar", width = cui.FILL, height = cui.px(bar_h),
+    bg = BG_PANEL, border_color = BORDER_SUBTLE, border = 1.0,
+    pad_x = 8.0, gap = 6.0, align = cui.ALIGN_CENTER
+  }
+  defer layout.end_row(ui)
+
+  local total = 1
+  local fps = 6.0
+  local clip_label = sv.label_anim(v.animation)
+  if doc ~= nil then
+    const sh = s:packed().sheet
+    const st = sv.resolve_clip(sh, v)
+    if st.bloodsplat then
+      total = bloodsplat.FRAMES
+      fps = bloodsplat.FPS
+      clip_label = sv.label_cond("splat")
+    else
+      total = math.imax(1, sh:count_of(st.clip))
+      fps = sh:fps_of(st.clip)
+      clip_label = sv.label_anim(st.animation)
+    end
+  end
+  const disabled = doc == nil
+
+  if pcui.icon_button(ui, "play.prev", "play.prev", nil, false, disabled, sz, sz) and doc ~= nil then
+    v.play = false
+    v.frame = (v.frame - 1 + total) % total
+    ui:request_redraw()
+  end
+  if pcui.icon_button(ui, "play.toggle", v.play and "play.pause" or "play.play", nil, v.play, disabled, sz, sz) and doc ~= nil then
+    self:handle_action(ui, "play_toggle")
+  end
+  if pcui.icon_button(ui, "play.next", "play.next", nil, false, disabled, sz, sz) and doc ~= nil then
+    v.play = false
+    v.frame = (v.frame + 1) % total
+    ui:request_redraw()
+  end
+
+  if compact then
+    const info = str.format("%s · %d/%d", clip_label, v.frame + 1, total)
+    controls.text { ui = ui, text = info, size = 12.0, color = FG_MUTED, nowrap = true, width = cui.FILL }
+    if pcui.icon_button(ui, "play.turntable", "play.turntable", i18n.t("token.play.turntable"),
+                        v.turntable, disabled, 44.0, 44.0) and doc ~= nil then
+      v.turntable = not v.turntable
+      ui:request_redraw()
+    end
+  else
+    const info = i18n.fmt("token.play.frame", {
+      ["anim"] = clip_label, ["cur"] = v.frame + 1, ["total"] = total, ["fps"] = round_int(fps)
+    })
+    controls.text { ui = ui, text = info, size = 12.0, color = FG_MUTED, nowrap = true, width = cui.FILL }
+    if pcui.icon_button(ui, "play.turntable", "play.turntable", i18n.t("token.play.turntable"),
+                        v.turntable, disabled, sz, sz) and doc ~= nil then
+      v.turntable = not v.turntable
+      ui:request_redraw()
+    end
+    local sp_idx = 2
+    for i = 1, #SPEEDS do
+      if math.abs(v.speed - SPEEDS[i]) < 0.05 then sp_idx = i; break end
+    end
+    if tactile_button(ui, "play.speed", SPEED_LABELS[sp_idx], false, disabled, 44.0, sz) and doc ~= nil then
+      const nxt = sp_idx >= #SPEEDS and 1 or (sp_idx + 1)
+      v.speed = SPEEDS[nxt]
+      ui:request_redraw()
+    end
+  end
+end
+
+local function AppState:draw_stage_pane(ui: cui.Context, compact: boolean, touch: boolean, stage_h: cui.Size)
+  layout.begin_column { ui = ui, id = "stage.pane", width = cui.FILL, height = stage_h, gap = 0.0 }
+  defer layout.end_column(ui)
+
+  if not compact then
+    self:draw_stage_controls(ui, false, touch)
+  end
+
+  layout.begin_box { ui = ui, id = "stage.stack", dir = cui.STACK, width = cui.FILL, height = cui.FILL }
+  self.wheel_id = ui:make_id("token.stage.wheel")
+  const r = draw.canvas {
+    ui = ui, id = "token.stage.canvas", width = cui.FILL, height = cui.FILL,
+    focusable = true, component_input = true,
+    paint = function (d: draw.DrawList, w: float, h: float)
+      self:paint_stage(d, w, h)
+    end
+  }
+  if r.w ~= self.stage_area.w or r.h ~= self.stage_area.h or r.x ~= self.stage_area.x or r.y ~= self.stage_area.y then
+    self.stage_area = StageArea(r.x, r.y, r.w, r.h)
+  end
+  const wheel? = draw.wheel_take(ui, self.wheel_id)
+  self:stage_input(ui, r, wheel ~= nil and wheel.y or 0.0)
+  if compact then
+    self:draw_stage_controls(ui, true, touch)
+  end
+  layout.end_box(ui)
+
+  self:draw_play_bar(ui, compact, touch)
+end
+
+-- 3-step Raw PNG Onboarding when opened PNG has no `isomap` metadata.
+local function AppState:draw_raw_onboarding(ui: cui.Context, compact: boolean, touch: boolean)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const candidates = doc:detect()
+  if self.raw_candidate < 0 or self.raw_candidate >= #candidates then self.raw_candidate = 0 end
+  const btn_h = pcui.min_target(touch)
+
+  controls.text { ui = ui, text = i18n.t("token.raw.title"), size = 15.0, color = FG_CYAN }
+  controls.text { ui = ui, text = i18n.t("token.raw.step1"), size = 12.5, color = FG_AMBER }
+
+  for i = 1, #candidates do
+    const c = candidates[i]
+    const cols = t.whole(c["cols"], "cols", 1)
+    const rows = t.whole(c["rows"], "rows", 1)
+    const conf = round_int(t.number(c["confidence"], "confidence", 0.0) * 100.0)
+    const meta = t.object(c["metadata"], "metadata")
+    const fr = t.array(meta["frame"], "frame")
+    const fw, fh = t.whole(fr[1], "fw", 1), t.whole(fr[2], "fh", 1)
+    const lbl = str.format("%dx%d · %dx%d px (%d%%)", cols, rows, fw, fh, conf)
+    ui:push_id("raw.cand." .. i)
+    if controls.button {
+      ui = ui, label = lbl, full_width = true,
+      variant = (self.raw_candidate == i - 1) and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY,
+      size = touch and cui.SIZE_LG or cui.SIZE_SM
+    } then
+      self.raw_candidate = i - 1
+      self.raw_preset = 0
+      ui:request_redraw()
+    end
+    ui:pop_id()
+  end
+
+  const picked = candidates[self.raw_candidate + 1]
+  const picked_rows = t.whole(picked["rows"], "rows", 1)
+
+  controls.text { ui = ui, text = i18n.t("token.raw.step2"), size = 12.5, color = FG_AMBER }
+  layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+  if tactile_button(ui, "raw.dir.auto", "Auto", self.raw_preset == 0, false, 72.0, btn_h) then
+    self.raw_preset = 0
+  end
+  if picked_rows >= 4 then
+    if tactile_button(ui, "raw.dir.4", "4-dir", self.raw_preset == 4, false, 72.0, btn_h) then
+      self.raw_preset = 4
+    end
+  end
+  if picked_rows >= 8 then
+    if tactile_button(ui, "raw.dir.8", "8-dir", self.raw_preset == 8, false, 72.0, btn_h) then
+      self.raw_preset = 8
+    end
+  end
+  layout.end_row(ui)
+
+  if not compact then
+    ui:push_id("raw.manual.toggle")
+    if controls.button { ui = ui, label = i18n.t("token.raw.manual"), variant = cui.BUTTON_GHOST, size = cui.SIZE_SM } then
+      self.raw_manual = not self.raw_manual
+    end
+    ui:pop_id()
+    if self.raw_manual then
+      layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+      const _, nfw = inputs.number { ui = ui, id = "raw.fw", label = "Frame W", value = self.f_fw * 1.0, min = 1.0, max = doc.image.width * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
+      const _, nfh = inputs.number { ui = ui, id = "raw.fh", label = "Frame H", value = self.f_fh * 1.0, min = 1.0, max = doc.image.height * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
+      self.f_fw, self.f_fh = math.imax(1, round_int(nfw)), math.imax(1, round_int(nfh))
+      layout.end_row(ui)
+    end
+  else
+    controls.text { ui = ui, text = i18n.t("token.raw.compact_note"), size = 12.0, color = FG_MUTED, width = cui.FILL }
+  end
+
+  ui:push_id("raw.confirm")
+  if controls.button { ui = ui, label = i18n.t("token.raw.step3"), variant = cui.BUTTON_PRIMARY,
+                       full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
+    const args: Obj = {}
+    if self.raw_manual and not compact then
+      const p: Obj = { ["frame"] = { self.f_fw, self.f_fh } as {integer} }
+      if self.raw_preset == 4 then p["facings"] = PRESET_4_DIR
+      elseif self.raw_preset == 8 then p["facings"] = PRESET_8_DIR end
+      args["patch"] = p
+    else
+      args["candidate"] = self.raw_candidate
+      if self.raw_preset == 4 then args["patch"] = { ["facings"] = PRESET_4_DIR } as Obj
+      elseif self.raw_preset == 8 then args["patch"] = { ["facings"] = PRESET_8_DIR } as Obj end
+    end
+    self:perform(t.Op("sheet_edit", args, {}), "")
+    self:sync_forms()
+    ui:request_redraw()
+  end
+  ui:pop_id()
+end
+
+-- Essential controls shared by desktop rail and compact/mobile scrollable sheet.
+local function AppState:draw_scale_section(ui: cui.Context, touch: boolean)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const cur = clampf(doc:scale_of(), 0.25, 2.50)
+  const btn_h = pcui.min_target(touch)
+
+  layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, align = cui.ALIGN_CENTER, gap = 6.0 }
+  controls.text { ui = ui, text = i18n.t("token.section.scale"), size = 12.5, color = FG_AMBER, width = cui.FILL }
+  if doc:has_file_metadata() and not doc:at_file_metadata() then
+    ui:push_id("scale.reset")
+    if controls.button { ui = ui, label = i18n.t("token.scale.reset_file"), variant = cui.BUTTON_GHOST,
+                         size = touch and cui.SIZE_MD or cui.SIZE_SM } then
+      self:perform(t.Op("sheet_edit", { ["resetToFile"] = true }, {}), "")
+      ui:request_redraw()
+    end
+    ui:pop_id()
+  end
+  layout.end_row(ui)
+
+  -- Continuous slider (step = 0.0) gated on real pointer/keyboard input so non-0.05-multiple
+  -- authored scales (e.g. kenney-adventurer.png) never quantize or mark dirty on open.
+  const slider_input = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
+    or ui:key_pressed(cui.KEY_LEFT) or ui:key_pressed(cui.KEY_RIGHT)
+    or ui:key_pressed(cui.KEY_UP) or ui:key_pressed(cui.KEY_DOWN)
+    or ui:key_pressed(cui.KEY_HOME) or ui:key_pressed(cui.KEY_END)
+  const interacted = slider_input or self.scale_armed
+  self.scale_armed = slider_input
+  const changed, next_scale = pcui.slider(ui, "token.scale.slider", "", 0.25, 2.50, cur, 0.0, touch, "%.2fx")
+  if changed and interacted and doc:opaque_height() > 0.0 and math.abs(next_scale - cur) > 0.004 then
+    self:perform(t.Op("sheet_edit", { ["heightTiles"] = next_scale }, {}), "")
+    ui:request_redraw()
+  end
+
+  layout.begin_row { ui = ui, id = "scale.presets", width = cui.FILL, height = cui.FIT, wrap = true, gap = 4.0 }
+  for i = 1, #SCALE_PRESETS do
+    const val = SCALE_PRESETS[i]
+    const active = math.abs(doc:scale_of() - val) < 0.03
+    if tactile_button(ui, "scale.preset." .. i, SCALE_LABELS[i], active, false, touch and 82.0 or 68.0, btn_h) then
+      if doc:opaque_height() > 0.0 then
+        self:perform(t.Op("sheet_edit", { ["heightTiles"] = val }, {}), "")
+        ui:request_redraw()
+      end
+    end
+  end
+  layout.end_row(ui)
+end
+
+local function AppState:draw_anim_cond_sections(ui: cui.Context, touch: boolean)
+  const s = self.session
+  const doc? = s.sheet
+  if doc == nil then return end
+  const sh = s:packed().sheet
+  const v = s.view
+  const chip_sz = touch and 44.0 or 34.0
+
+  -- Icon-based Animation chips (1-click, wrapped cleanly).
+  controls.text { ui = ui, text = i18n.t("token.section.animation"), size = 12.5, color = FG_AMBER }
+  const anims = sv.available_animations(sh, doc.meta)
+  layout.begin_row { ui = ui, id = "anim.chips", width = cui.FILL, height = cui.FIT, wrap = true, gap = 4.0 }
+  for i = 1, #anims do
+    const name = anims[i]
+    const active = v.animation == name and v.condition ~= "splat"
+    const authored = sh:has(name) or (name == "fly" and sh:has("fly_idle"))
+    local tip = sv.label_anim(name, i18n.lang())
+    if not authored then
+      tip = i18n.fmt("token.stage.fallback", { ["anim"] = tip })
+    end
+    if pcui.icon_button(ui, "anim." .. name, sv.anim_glyph(name), tip, active, false, chip_sz, chip_sz) then
+      v.animation = name
+      if v.condition == "splat" then v.condition = "normal" end
+      v.frame = 0
+      v.play = true
+      s.clock:reset()
+      ui:request_redraw()
+    end
+  end
+  layout.end_row(ui)
+
+  -- Icon-based Foundry Condition chips (normal, prone, unconscious, stunned, splat).
+  controls.text { ui = ui, text = i18n.t("token.section.condition"), size = 12.5, color = FG_AMBER }
+  const conds = sv.available_conditions()
+  layout.begin_row { ui = ui, id = "cond.chips", width = cui.FILL, height = cui.FIT, wrap = true, gap = 4.0 }
+  for i = 1, #conds do
+    const cname = conds[i]
+    const active = v.condition == cname
+    const has_clip = sv.has_condition_clip(sh, cname)
+    local tip = sv.label_cond(cname, i18n.lang())
+    if not has_clip then
+      tip = i18n.fmt("token.stage.fallback", { ["anim"] = tip })
+    end
+    if pcui.icon_button(ui, "cond." .. cname, sv.cond_glyph(cname), tip, active, false, chip_sz, chip_sz) then
+      v.condition = cname
+      v.frame = 0
+      s.clock:reset()
+      if cname == "splat" then v.play = true end
+      ui:request_redraw()
+    end
+  end
+  layout.end_row(ui)
+end
+
+local function AppState:draw_direction_section(ui: cui.Context, compact: boolean, touch: boolean)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const v = self.session.view
+  const authored = authored_facing_set(doc.meta)
+
+  controls.text { ui = ui, text = i18n.t("token.section.direction"), size = 12.5, color = FG_AMBER }
+  if compact then
+    -- 8-button horizontal strip: 8 x 44 + 7 x 1 = 359 pt (fits 390 pt portrait and 430 pt landscape!).
+    layout.begin_row { ui = ui, id = "dir.strip", width = cui.FILL, height = cui.FIT, gap = 1.0, justify = cui.JUSTIFY_CENTER }
+    for i = 1, #DIR_STRIP do
+      const code = DIR_STRIP[i]
+      const is_auth = authored[code] == true
+      if tactile_button(ui, "dir." .. code, dir_label(code), v.facing == code, not is_auth, 44.0, 44.0) then
+        v.facing = code
+        v.turntable = false
+        ui:request_redraw()
+      end
+    end
+    layout.end_row(ui)
+  else
+    -- Desktop tactile 3x3 compass with neutral non-interactive center cell + Turntable chip beside it.
+    const cell_sz = touch and 44.0 or 34.0
+    layout.begin_row { ui = ui, id = "dir.compass.row", width = cui.FILL, height = cui.FIT, gap = 12.0, align = cui.ALIGN_CENTER }
+    layout.begin_column { ui = ui, id = "dir.compass", width = cui.FIT, height = cui.FIT, gap = 3.0 }
+    for r = 1, 3 do
+      layout.begin_row { ui = ui, width = cui.FIT, height = cui.FIT, gap = 3.0 }
+      for c = 1, 3 do
+        const code = COMPASS_ROWS[r][c]
+        if code == "" then
+          draw.canvas {
+            ui = ui, id = "dir.center", width = cui.px(cell_sz), height = cui.px(cell_sz),
+            focusable = false, component_input = false,
+            paint = function (dl: draw.DrawList, cw: float, ch: float)
+              dl:rect_border(0.0, 0.0, cw, ch, BG_APP, BORDER_SUBTLE, 1.0, 6.0)
+              pcui.draw_glyph(dl, "nav.compass", cw * 0.25, ch * 0.25, cw * 0.5, FG_DIM)
+            end
+          }
+        else
+          const is_auth = authored[code] == true
+          if tactile_button(ui, "dir." .. code, dir_label(code), v.facing == code, not is_auth, cell_sz, cell_sz) then
+            v.facing = code
+            v.turntable = false
+            ui:request_redraw()
+          end
+        end
+      end
+      layout.end_row(ui)
+    end
+    layout.end_column(ui)
+
+    layout.begin_column { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    ui:push_id("dir.turntable")
+    if controls.button { ui = ui, label = i18n.t("token.play.turntable"), full_width = true,
+                         variant = v.turntable and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY, size = cui.SIZE_SM } then
+      v.turntable = not v.turntable
+      ui:request_redraw()
+    end
+    ui:pop_id()
+    ui:push_id("dir.contact")
+    if controls.button { ui = ui, label = "Contact", full_width = true,
+                         variant = v.contact and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY, size = cui.SIZE_SM } then
+      v.contact = not v.contact
+      ui:request_redraw()
+    end
+    ui:pop_id()
+    layout.end_column(ui)
+    layout.end_row(ui)
+  end
+end
+
+local function AppState:draw_grounding_section(ui: cui.Context, compact: boolean, touch: boolean)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const btn_sz = touch and cui.SIZE_LG or cui.SIZE_SM
+  controls.text { ui = ui, text = i18n.t("token.section.grounding"), size = 12.5, color = FG_AMBER }
+  layout.begin_column { ui = ui, id = "ground.actions", width = cui.FILL, height = cui.FIT, gap = 6.0 }
+  ui:push_id("ground.auto")
+  if controls.button { ui = ui, label = i18n.t("token.ground.auto_feet"), variant = cui.BUTTON_SECONDARY,
+                       size = btn_sz, full_width = true } then
+    self:perform(t.Op("sheet_edit", { ["autoFeet"] = true }, {}), "")
+    ui:request_redraw()
+  end
+  ui:pop_id()
+  ui:push_id("ground.center")
+  if controls.button { ui = ui, label = i18n.t("token.ground.center"), variant = cui.BUTTON_SECONDARY,
+                       size = btn_sz, full_width = true } then
+    self:perform(t.Op("sheet_edit", { ["centerFeet"] = true }, {}), "")
+    ui:request_redraw()
+  end
+  ui:pop_id()
+  if compact then
+    ui:push_id("ground.adjust")
+    if controls.button { ui = ui, label = i18n.t("token.ground.adjust_feet"),
+                         variant = self.adjust_feet and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY,
+                         size = cui.SIZE_LG, full_width = true } then
+      self.adjust_feet = not self.adjust_feet
+      ui:request_redraw()
+    end
+    ui:pop_id()
+  end
+  layout.end_column(ui)
+end
+
+-- Desktop-only collapsed Advanced accordion (OMITTED completely in compact/mobile mode).
+local function AppState:draw_advanced_section(ui: cui.Context)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  self:sync_forms()
+  layout.separator(ui)
+
+  layout.begin_row { ui = ui, id = "adv.header", width = cui.FILL, height = cui.FIT, gap = 6.0, align = cui.ALIGN_CENTER }
+  if pcui.icon_button(ui, "adv.toggle.icon", self.adv_open and "nav.chevron_down" or "nav.chevron_right",
+                      nil, self.adv_open, false, 24.0, 24.0) then
+    self.adv_open = not self.adv_open
+  end
+  ui:push_id("adv.toggle")
+  if controls.button { ui = ui, label = i18n.t("token.advanced.title"), variant = cui.BUTTON_GHOST,
+                       size = cui.SIZE_SM, width = cui.FILL } then
+    self.adv_open = not self.adv_open
+  end
+  ui:pop_id()
+  layout.end_row(ui)
+
+  if not self.adv_open then return end
+
+  const tabs: {string} = {
+    i18n.t("token.advanced.anchor"),
+    i18n.t("token.advanced.grid"),
+    i18n.t("token.advanced.rows"),
+    i18n.t("token.advanced.json")
+  }
+  ui:push_id("adv.tabs")
+  const tab_ch, tab_idx = controls.segmented { ui = ui, id = "seg", items = tabs, index = self.adv_tab, size = cui.SIZE_SM, full_width = true }
+  ui:pop_id()
+  if tab_ch and tab_idx >= 1 and tab_idx <= 4 then self.adv_tab = tab_idx end
+
+  if self.adv_tab == 1 then
+    -- Anchor & Scale precision fields + 1px/5px nudge.
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    const _, ax = inputs.number { ui = ui, id = "adv.ax", label = "Anchor X", value = self.f_ax, min = -4096.0, max = 4096.0, step = 0.5, decimals = 2, width = cui.FILL }
+    const _, ay = inputs.number { ui = ui, id = "adv.ay", label = "Anchor Y", value = self.f_ay, min = -4096.0, max = 4096.0, step = 0.5, decimals = 2, width = cui.FILL }
+    self.f_ax, self.f_ay = ax, ay
+    layout.end_row(ui)
+    const _, ts = inputs.number { ui = ui, id = "adv.ts", label = "tile_size (px)", value = self.f_ts, min = 1.0, max = 16384.0, step = 1.0, decimals = 2, width = cui.FILL }
+    self.f_ts = ts
+    const step = (ui:key_mods() & cui.MOD_SHIFT) ~= 0 and 5.0 or 1.0
+    layout.begin_row { ui = ui, id = "adv.nudge", width = cui.FILL, height = cui.FIT, gap = 4.0 }
+    if tactile_button(ui, "adv.left", "-X", false, false, 44.0, 28.0) then
+      self:perform(t.Op("sheet_edit", { ["offset"] = { -step, 0.0 } as {float} }, {}), "")
+    end
+    if tactile_button(ui, "adv.right", "+X", false, false, 44.0, 28.0) then
+      self:perform(t.Op("sheet_edit", { ["offset"] = { step, 0.0 } as {float} }, {}), "")
+    end
+    if tactile_button(ui, "adv.up", "-Y", false, false, 44.0, 28.0) then
+      self:perform(t.Op("sheet_edit", { ["offset"] = { 0.0, -step } as {float} }, {}), "")
+    end
+    if tactile_button(ui, "adv.down", "+Y", false, false, 44.0, 28.0) then
+      self:perform(t.Op("sheet_edit", { ["offset"] = { 0.0, step } as {float} }, {}), "")
+    end
+    layout.end_row(ui)
+    ui:push_id("adv.anchor.apply")
+    if controls.button { ui = ui, label = i18n.t("app.action.apply"), variant = cui.BUTTON_PRIMARY, full_width = true, size = cui.SIZE_SM } then
+      self:perform(t.Op("sheet_edit", {
+        ["patch"] = { ["anchor"] = { self.f_ax, self.f_ay } as {float}, ["tile_size"] = self.f_ts } as Obj
+      }, {}), "")
+    end
+    ui:pop_id()
+  elseif self.adv_tab == 2 then
+    -- Frame Grid precision fields (frame + frameGrid margin/gap/cols/rows).
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    const _, fw = inputs.number { ui = ui, id = "adv.fw", label = "Frame W", value = self.f_fw * 1.0, min = 1.0, max = doc.image.width * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
+    const _, fh = inputs.number { ui = ui, id = "adv.fh", label = "Frame H", value = self.f_fh * 1.0, min = 1.0, max = doc.image.height * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
+    self.f_fw, self.f_fh = math.imax(1, round_int(fw)), math.imax(1, round_int(fh))
+    layout.end_row(ui)
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    const _, cols = inputs.number { ui = ui, id = "adv.cols", label = "Cols", value = self.f_cols * 1.0, min = 1.0, max = 4096.0, step = 1.0, decimals = 0, width = cui.FILL }
+    const _, rows = inputs.number { ui = ui, id = "adv.rows", label = "Rows", value = self.f_rows * 1.0, min = 1.0, max = 4096.0, step = 1.0, decimals = 0, width = cui.FILL }
+    self.f_cols, self.f_rows = math.imax(1, round_int(cols)), math.imax(1, round_int(rows))
+    layout.end_row(ui)
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    const _, mx = inputs.number { ui = ui, id = "adv.mx", label = "Margin X", value = self.f_mx * 1.0, min = 0.0, max = 4096.0, step = 1.0, decimals = 0, width = cui.FILL }
+    const _, my = inputs.number { ui = ui, id = "adv.my", label = "Margin Y", value = self.f_my * 1.0, min = 0.0, max = 4096.0, step = 1.0, decimals = 0, width = cui.FILL }
+    self.f_mx, self.f_my = math.imax(0, round_int(mx)), math.imax(0, round_int(my))
+    layout.end_row(ui)
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    const _, gx = inputs.number { ui = ui, id = "adv.gx", label = "Gap X", value = self.f_gx * 1.0, min = 0.0, max = 4096.0, step = 1.0, decimals = 0, width = cui.FILL }
+    const _, gy = inputs.number { ui = ui, id = "adv.gy", label = "Gap Y", value = self.f_gy * 1.0, min = 0.0, max = 4096.0, step = 1.0, decimals = 0, width = cui.FILL }
+    self.f_gx, self.f_gy = math.imax(0, round_int(gx)), math.imax(0, round_int(gy))
+    layout.end_row(ui)
+    ui:push_id("adv.grid.apply")
+    if controls.button { ui = ui, label = i18n.t("app.action.apply"), variant = cui.BUTTON_PRIMARY, full_width = true, size = cui.SIZE_SM } then
+      self:perform(t.Op("sheet_edit", {
+        ["patch"] = {
+          ["frame"] = { self.f_fw, self.f_fh } as {integer},
+          ["frameGrid"] = {
+            ["cols"] = self.f_cols, ["rows"] = self.f_rows,
+            ["margin"] = { self.f_mx, self.f_my } as {integer},
+            ["gap"] = { self.f_gx, self.f_gy } as {integer}
+          } as Obj
+        } as Obj
+      }, {}), "")
+    end
+    ui:pop_id()
+  elseif self.adv_tab == 3 then
+    -- Facing rows + animation clips editor.
+    const sh = self.session:packed().sheet
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    if sh.lines >= 4 then
+      if tactile_button(ui, "adv.dir4", "4-dir", false, false, 70.0, 28.0) then
+        self:perform(t.Op("sheet_edit", { ["patch"] = { ["facings"] = PRESET_4_DIR } as Obj }, {}), "")
+      end
+    end
+    if sh.lines == 8 then
+      if tactile_button(ui, "adv.dir8", "8-dir", false, false, 70.0, 28.0) then
+        self:perform(t.Op("sheet_edit", { ["patch"] = { ["facings"] = PRESET_8_DIR } as Obj }, {}), "")
+      end
+    end
+    layout.end_row(ui)
+    for row = 1, math.imin(sh.lines, 8) do
+      const cur_f = self.f_facings[row] or "se"
+      const ch, idx = inputs.select {
+        ui = ui, id = "adv.row." .. row, label = "Row " .. (row - 1),
+        items = DIR_STRIP, index = index_of(DIR_STRIP, cur_f), width = cui.FILL
+      }
+      if ch and idx >= 1 and idx <= #DIR_STRIP then
+        self.f_facings[row] = DIR_STRIP[idx]
+        const next_f: {string} = {}
+        for k = 1, sh.lines do next_f[k] = self.f_facings[k] or "se" end
+        self:perform(t.Op("sheet_edit", { ["patch"] = { ["facings"] = next_f } as Obj }, {}), "")
+      end
+    end
+    layout.separator(ui)
+    const ach, aidx = inputs.select {
+      ui = ui, id = "adv.anim.sel", label = i18n.t("token.section.animation"),
+      items = self.f_anim_names, index = self.f_anim_idx, width = cui.FILL
+    }
+    if ach and aidx >= 1 and aidx <= #self.f_anim_names then
+      self.f_anim_idx = aidx
+      self:sync_anim_fields(self.f_anim_names[aidx])
+    end
+    const cur_name = self.f_anim_names[self.f_anim_idx] or "idle"
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    const _, ast = inputs.number { ui = ui, id = "adv.astart", label = "Start", value = self.f_astart * 1.0, min = 0.0, max = math.imax(0, sh.columns - 1) * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
+    const _, acn = inputs.number { ui = ui, id = "adv.acount", label = "Count", value = self.f_acount * 1.0, min = 1.0, max = math.imax(1, sh.columns) * 1.0, step = 1.0, decimals = 0, width = cui.FILL }
+    self.f_astart, self.f_acount = math.imax(0, round_int(ast)), math.imax(1, round_int(acn))
+    layout.end_row(ui)
+    const _, afps = inputs.number { ui = ui, id = "adv.afps", label = "FPS", value = self.f_afps, min = 0.5, max = 120.0, step = 1.0, decimals = 1, width = cui.FILL }
+    self.f_afps = afps
+    ui:push_id("adv.aloop")
+    const _, aloop = controls.checkbox(ui, "Loop", self.f_aloop)
+    ui:pop_id()
+    self.f_aloop = aloop
+    layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, gap = 6.0 }
+    ui:push_id("adv.anim.apply")
+    if controls.button { ui = ui, label = i18n.t("app.action.apply"), variant = cui.BUTTON_PRIMARY, size = cui.SIZE_SM, width = cui.FILL } then
+      self:perform(t.Op("sheet_edit", {
+        ["patch"] = {
+          ["animations"] = {
+            [cur_name] = { ["start"] = self.f_astart, ["count"] = self.f_acount, ["fps"] = self.f_afps, ["loop"] = self.f_aloop } as Obj
+          } as Obj
+        } as Obj
+      }, {}), "")
+    end
+    ui:pop_id()
+    if cur_name ~= "idle" and cur_name ~= "run" then
+      ui:push_id("adv.anim.del")
+      if controls.button { ui = ui, label = i18n.t("app.action.delete"), variant = cui.BUTTON_DANGER, size = cui.SIZE_SM } then
+        self:perform(t.Op("sheet_edit", { ["remove"] = { "animations." .. cur_name } as {string} }, {}), "")
+      end
+      ui:pop_id()
+    end
+    layout.end_row(ui)
+    inputs.input { ui = ui, id = "adv.anim.new", buffer = self.new_anim_buf, placeholder = "jump / stun / ...", width = cui.FILL }
+    ui:push_id("adv.anim.add")
+    if controls.button { ui = ui, label = "+ Clip", variant = cui.BUTTON_SECONDARY, size = cui.SIZE_SM,
+                         disabled = self.new_anim_buf:is_empty(), full_width = true } then
+      const nm = self.new_anim_buf:text()
+      self.new_anim_buf:clear()
+      self:perform(t.Op("sheet_edit", {
+        ["patch"] = { ["animations"] = { [nm] = { ["start"] = 0, ["count"] = 1, ["fps"] = 6.0, ["loop"] = true } as Obj } as Obj } as Obj
+      }, {}), "")
+    end
+    ui:pop_id()
+  else
+    -- Read-only validation issues & JSON preview (zero legacy 0.3.4 compatibility dropdown).
+    const issues = doc:validate({ ["tileWidth"] = self.session.view.tile_width, ["limit"] = self.session.limit })
+    controls.text { ui = ui, text = i18n.plural("issues.count", #issues), size = 12.5, color = #issues > 0 and FG_AMBER or FG_CYAN }
+    for i = 1, #issues do
+      controls.text { ui = ui, text = i18n.issue(issues[i]), size = 11.5, color = issues[i].severity == "error" and FG_DANGER or FG_AMBER, width = cui.FILL }
+    end
+    inputs.textarea { ui = ui, id = "adv.json.view", buffer = self.json_buf, read_only = true, height = 130.0, width = cui.FILL }
+  end
+end
+
+local function AppState:draw_controls_panel(ui: cui.Context, compact: boolean, touch: boolean,
+                                            panel_w: cui.Size, panel_h: cui.Size)
+  const doc? = self.session.sheet
+  layout.begin_column {
+    ui = ui, id = "token.controls.outer", width = panel_w, height = panel_h,
+    bg = BG_PANEL, border_color = BORDER_SUBTLE, border = 1.0, gap = 0.0
+  }
+  defer layout.end_column(ui)
+
+  pcui.begin_scroll(ui, "token.controls.scroll", cui.FILL, cui.FILL, compact and 6.0 or 12.0, compact and 10.0 or 8.0)
+  defer pcui.end_scroll(ui)
+
+  if doc == nil then
+    controls.text { ui = ui, text = i18n.t("token.empty.title"), size = 14.0, color = FG_CYAN, width = cui.FILL }
+    controls.text { ui = ui, text = i18n.t("token.empty.body"), size = 12.5, color = FG_MUTED, width = cui.FILL }
+    ui:push_id("empty.open")
+    if controls.button { ui = ui, label = i18n.t("token.open_png"), variant = cui.BUTTON_PRIMARY,
+                         full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
+      self.port.choose("sheet")
+    end
+    ui:pop_id()
+    if self.port.load_sample ~= nil then
+      layout.separator(ui)
+      controls.text { ui = ui, text = i18n.t("token.samples"), size = 12.5, color = FG_AMBER }
+      layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, wrap = true, gap = 6.0 }
+      for i = 1, 4 do
+        if tactile_button(ui, "empty.sample." .. SAMPLE_IDS[i], SAMPLE_NAMES[i], false, false, touch and 160.0 or 140.0, pcui.min_target(touch)) then
+          self:request_sample(SAMPLE_IDS[i])
+        end
+      end
+      layout.end_row(ui)
+    end
+    return
+  end
+
+  if doc.raw then
+    self:draw_raw_onboarding(ui, compact, touch)
+    return
+  end
+
+  -- Compact puts Scale + Animation first (above the fold on 390x664!), Desktop puts Animation + Condition + Direction + Scale + Grounding + Advanced.
+  if compact then
+    self:draw_scale_section(ui, touch)
+    self:draw_anim_cond_sections(ui, touch)
+    self:draw_direction_section(ui, true, touch)
+    self:draw_grounding_section(ui, true, touch)
+  else
+    self:draw_anim_cond_sections(ui, touch)
+    self:draw_direction_section(ui, false, touch)
+    self:draw_scale_section(ui, touch)
+    self:draw_grounding_section(ui, false, touch)
+    self:draw_advanced_section(ui)
+  end
+end
+
+local function AppState:draw_status_bar(ui: cui.Context)
+  const doc? = self.session.sheet
+  layout.begin_row {
+    ui = ui, id = "token.statusbar", width = cui.FILL, height = cui.px(24.0),
+    bg = BG_APP, border_color = BORDER_SUBTLE, border = 1.0,
+    pad_x = 10.0, gap = 8.0, align = cui.ALIGN_CENTER
+  }
+  defer layout.end_row(ui)
+
+  if doc ~= nil then
+    const sh = self.session:packed().sheet
+    const anims = sv.available_animations(sh, doc.meta)
+    const state_txt = self.session:dirty() and i18n.t("app.status.unsaved") or i18n.t("app.status.saved")
+    const summary = str.format("%s · %s · %s · %s",
+      doc.file.name,
+      i18n.plural("token.facings.count", sh.lines),
+      i18n.plural("token.anims.count", #anims),
+      state_txt)
+    controls.text { ui = ui, text = summary, size = 11.5, color = FG_MUTED, nowrap = true, width = cui.FILL }
+  else
+    controls.text { ui = ui, text = i18n.t("app.token.title"), size = 11.5, color = FG_DIM, nowrap = true, width = cui.FILL }
+  end
+  if self.notice ~= "" then
+    controls.text { ui = ui, text = self.notice, size = 11.5, color = self.failed and FG_DANGER or FG_CYAN, nowrap = true }
+  end
+end
+
+local function AppState:draw_modals(ui: cui.Context, touch: boolean)
+  if self.confirm_kind ~= "" then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("app.unsaved.title"), open = true,
+      description = i18n.t("app.unsaved.prompt"), width = 360.0, persistent = false
+    }
+    if open then
+      overlay.begin_dialog_footer(ui)
+      ui:push_id("confirm.cancel")
+      if controls.button { ui = ui, label = i18n.t("app.action.cancel"), variant = cui.BUTTON_SECONDARY,
+                           size = touch and cui.SIZE_LG or cui.SIZE_MD } then
+        self.confirm_kind, self.pending_batch, self.pending_sample = "", nil, ""
+      end
+      ui:pop_id()
+      ui:push_id("confirm.discard")
+      if controls.button { ui = ui, label = i18n.t("app.action.discard"), variant = cui.BUTTON_DANGER,
+                           size = touch and cui.SIZE_LG or cui.SIZE_MD } then
+        const kind = self.confirm_kind
+        const b? = self.pending_batch
+        const sid = self.pending_sample
+        self.confirm_kind, self.pending_batch, self.pending_sample = "", nil, ""
+        if kind == "quit" then
+          if self.window ~= nil then self.window:quit() end
+        elseif kind == "batch" and b ~= nil then
+          self:open_batch_now(b, true)
+        elseif kind == "sample" and sid ~= "" and self.port.load_sample ~= nil then
+          self.port.load_sample(sid)
+        end
+      end
+      ui:pop_id()
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then
+      self.confirm_kind, self.pending_batch, self.pending_sample = "", nil, ""
+    end
+  end
+
+  if self.path_mode ~= "" then
+    const saving = self.path_mode == "save"
+    const title = saving and i18n.t("map.menu.save_path") or i18n.t("map.menu.open_path")
+    const open, still_open = overlay.begin_dialog { ui = ui, title = title, open = true, width = 420.0, persistent = false }
+    if open then
+      if self.path_focus then
+        self.path_focus = false
+        ui:focus_id(ui:make_id("token.path.input"))
+      end
+      const flags = inputs.input { ui = ui, id = "token.path.input", buffer = self.path_buf,
+                                   placeholder = "/path/to/token.png", width = cui.FILL }
+      overlay.begin_dialog_footer(ui)
+      ui:push_id("path.cancel")
+      if controls.button { ui = ui, label = i18n.t("app.action.cancel"), variant = cui.BUTTON_SECONDARY } then
+        self.path_mode = ""
+      end
+      ui:pop_id()
+      ui:push_id("path.ok")
+      const submit = controls.button { ui = ui, label = i18n.t("app.action.confirm"), variant = cui.BUTTON_PRIMARY,
+                                       disabled = self.path_buf:is_empty() }
+                     or ((flags & cui.SUBMITTED) ~= 0 and not self.path_buf:is_empty())
+      ui:pop_id()
+      if submit then
+        const p = self.path_buf:text()
+        self.path_mode = ""
+        if saving then
+          self.port.choose("save:" .. p)
+          self:export_png(ui)
+        else
+          self.port.choose("path:" .. p)
+        end
+      end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then self.path_mode = "" end
+  end
+end
+
+local function AppState:software_target(dev: gpu.Device, w: integer, h: integer): gpu.Target
+  if self.target ~= nil and self.target.width == w and self.target.height == h then return self.target end
+  if self.target ~= nil then self.target:close(); self.target = nil end
+  if self.texture ~= nil then self.texture:close(); self.texture = nil end
+  self.texture = dev:create_texture(w, h, nil, gpu.FORMAT_RGBA8)
+  self.target = dev:create_target(self.texture, false, true)
+  if self.bitmap ~= nil then self.bitmap:close(); self.bitmap = nil end
+  return self.target
+end
+
+local function AppState:no_device(ui: cui.Context, msg: string): boolean
+  self:release_gpu()
+  self.unavailable_epoch = ui:gl_epoch()
+  self.port.status("error", { ["message"] = msg })
+  return false
+end
+
+local function AppState:render_gpu_inner(ui: cui.Context): boolean
+  const shared? = self.host:device()
+  self.fallback = shared == nil
+  local device? = shared
+  if device == nil then device = self.port.fallback() end
+  if device == nil then return self:no_device(ui, i18n.t("boot.webgl_required")) end
+  const dev: gpu.Device = device
+  const limit = dev:limits().max_texture_size
+  self.session.limit = math.imin(limit, 8192)
+  if self.scene == nil or self.scene:device() ~= dev or self.epoch ~= ui:gl_epoch() then
+    self:release_gpu()
+    self.scene = sp.SheetScene(dev)
+    self.epoch = ui:gl_epoch()
+  end
+  const dpi = ui:dpi_scale()
+  const pw = math.imin(limit, round_int(self.stage_area.w * dpi))
+  const ph = math.imin(limit, round_int(self.stage_area.h * dpi))
+  if pw < 1 or ph < 1 then return false end
+  local target: gpu.Target? = nil
+  if self.fallback then target = self:software_target(dev, pw, ph)
+  else target = self.viewport:target_for(pw, ph) end
+  if target == nil then return false end
+  const scene: sp.SheetScene = self.scene
+  scene:reference(self.session:reference())
+  scene:render(target, self.session:packed(), self.session.view,
+               self.grip_dx, self.grip_dy, self.session.clock.effect,
+               self.dragging or self.handle_hovered)
+  if self.fallback then
+    const rgba = dev:read_pixels(target)
+    if self.bitmap == nil then self.bitmap = draw.create_image(ui, pw, ph, rgba)
+    else self.bitmap:update(0, 0, pw, ph, rgba) end
+  end
+  return true
+end
+
+local function AppState:render_gpu(ui: cui.Context): boolean
+  if self.unavailable_epoch >= 0 and self.unavailable_epoch ~= ui:gl_epoch() then
+    self.unavailable_epoch = -1
+    self.port.status("error", { ["message"] = "" })
+  end
+  if self.session.sheet == nil then self.gpu_ready = true; return true end
+  if self.unavailable_epoch == ui:gl_epoch() then self.gpu_ready = false; return false end
+  self.gpu_ready = self:render_gpu_inner(ui)
+  if not self.gpu_ready and self.unavailable_epoch ~= ui:gl_epoch() then ui:request_wakeup(0.12) end
+  return self.gpu_ready
+catch
+  if error is t.Issue and (error as t.Issue).code == "egl_unavailable" then
+    return self:no_device(ui, (error as t.Issue).message)
+  end
+  if not is_gpu_loss(error) then raise end
+  self:release_gpu()
+  ui:request_wakeup(0.12)
+  return false
+end
+
+local function AppState:report_status(ui: cui.Context, good: boolean)
+  const s = self.session
+  if not self.ready and good and self.rendered then
+    self.port.status("ready", { ["mode"] = "token" })
+    self.ready = true
+  end
+  if not self.ready then
+    self.rendered = good
+    if good then ui:request_redraw() end
+    return
+  end
+  if s:dirty() ~= self.last_dirty then
+    self.last_dirty = s:dirty()
+    self.port.status("dirty", { ["dirty"] = self.last_dirty })
+  end
+  if self.notice ~= self.last_notice or self.failed ~= self.last_failed then
+    if self.last_failed and not self.failed then self.port.status("error", { ["message"] = "" }) end
+    self.last_notice, self.last_failed = self.notice, self.failed
+    if self.failed then self.port.status("error", { ["message"] = self.notice })
+    elseif self.notice ~= "" then self.port.status("issues", { ["message"] = self.notice }) end
+  end
+  if good then
+    const facts = selection_facts(s, self.stage_area, self.compact, self.handle_x, self.handle_y, self.has_handle)
+    const encoded = t.encode(facts)
+    if encoded ~= self.last_selection then
+      self.last_selection = encoded
+      self.port.status("selection", facts)
+    end
+  end
+end
+
+--- Build one complete frame (callable from both live App loop and offscreen CUI tests).
+function AppState:frame(ui: cui.Context, dt: float)
+  const batch? = self.port.take()
+  if batch ~= nil then self:receive_batch(batch) end
+
+  const s = self.session
+  pcui.set_intercept_close(self.window, s:dirty())
+  if pcui.close_requested(self.window) then self:request_quit() end
+
+  const count = self.keys.count
+  self.keys.count = 0
+  for i = 1, count do self:handle_action(ui, self.keys.items[i]) end
+
+  if self.unavailable_epoch ~= ui:gl_epoch() and s:advance(dt) then ui:request_redraw() end
+
+  const vp = ui:viewport_size()
+  const vw, vh = vp.x, vp.y
+  const coarse = pcui.has_coarse_pointer(self.window)
+  const compact = vw < COMPACT_WIDTH
+  const touch = compact or coarse
+  self.compact = compact
+  pcui.set_density(ui, touch)
+  const insets = pcui.safe_area(self.window)
+
+  layout.begin_column {
+    ui = ui, id = "token.root", width = cui.FILL, height = cui.FILL, bg = BG_APP, gap = 0.0,
+    pad_top = insets.top, pad_right = insets.right, pad_bottom = insets.bottom, pad_left = insets.left
+  }
+  self:draw_top_bar(ui, vw, compact, touch)
+
+  const landscape_compact = compact and vh <= LANDSCAPE_MAX_H and vw > vh
+  if not compact then
+    -- Desktop (>= 860 pt): side-by-side Stage + right rail + calm status strip.
+    const rail_w = vw >= 1000.0 and 360.0 or 320.0
+    layout.begin_row { ui = ui, id = "token.desktop.body", width = cui.FILL, height = cui.FILL, gap = 0.0 }
+    self:draw_stage_pane(ui, false, touch, cui.FILL)
+    self:draw_controls_panel(ui, false, touch, cui.px(rail_w), cui.FILL)
+    layout.end_row(ui)
+    self:draw_status_bar(ui)
+  elseif landscape_compact then
+    -- Compact landscape (e.g. 844x390): left 48% Stage, right 52% scrollable controls.
+    const usable_w = math.max(200.0, vw - insets.left - insets.right)
+    const stage_w = math.floor(usable_w * 0.48)
+    layout.begin_row { ui = ui, id = "token.landscape.body", width = cui.FILL, height = cui.FILL, gap = 0.0 }
+    layout.begin_column { ui = ui, width = cui.px(stage_w), height = cui.FILL, gap = 0.0 }
+    self:draw_stage_pane(ui, true, touch, cui.FILL)
+    layout.end_column(ui)
+    self:draw_controls_panel(ui, true, touch, cui.FILL, cui.FILL)
+    layout.end_row(ui)
+  else
+    -- Compact portrait (e.g. 390x844, 390x664): Stage on top + scrollable controls below.
+    const stage_h = clampf(vh * 0.35, 220.0, 295.0) + 52.0
+    self:draw_stage_pane(ui, true, touch, cui.px(stage_h))
+    self:draw_controls_panel(ui, true, touch, cui.FILL, cui.FILL)
+  end
+
+  layout.end_column(ui)
+  self:draw_modals(ui, touch)
+  self.keys.modal = self.confirm_kind ~= "" or self.path_mode ~= ""
+
+  const good = self:render_gpu(ui)
+  if self.stage_area.w <= 0.0 or self.stage_area.h <= 0.0 then ui:request_redraw(); return end
+  self:report_status(ui, good)
+catch
+  if is_gpu_loss(error) then ui:request_wakeup(0.12)
+  elseif error is t.Issue then
+    const iss: t.Issue = error
+    self.failed = true
+    self.notice = i18n.issue(iss)
+    self.port.status("error", { ["message"] = self.notice })
+    ui:request_redraw()
+  else raise end
+end
+
+--- Run the Token Editor interactive window loop (shared by native and browser entrypoints).
+function run(s: sv.SheetSession, port: t.Port, native: boolean): integer
+  const window = cui_app.create {
+    title = i18n.t("app.token.title"),
+    width = 1440, height = 900, min_width = 320, min_height = 360,
+    renderer = cui_app.RENDERER_OPENGL, theme = cui.THEME_DARK, accent = cui.ACCENT_AMBER
+  }
+  defer window:close()
+  defer port.close()
+  port.attach(window)
+  const app_state = AppState(window:ui(), s, port, native, window)
+  defer app_state:close(window:ui())
+  local last = timer.monotonic_ns()
+  while window:frame() do
+    const now = timer.monotonic_ns()
+    app_state:frame(window:ui(), math.min(0.12, (now - last) / 1.0e9))
+    last = now
+  end
+  return 0
+end

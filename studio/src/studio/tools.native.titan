@@ -1,16 +1,27 @@
---- MCP catalog and path-to-bytes adapter. The same schemas advertised by
--- tools/list guard the wire before any file or workspace operation.
-local t = import "studio.types"
+--- MCP catalog and path-to-bytes adapter. Composes the map-only studio.session
+-- and sheet-only studio.sheet_view.SheetSession behind all 23 MCP tools.
+-- The same schemas advertised by tools/list guard the wire before any file or workspace operation.
+local t = import "studio.core"
+local mt = import "studio.types"
 local session = import "studio.session"
+local sv = import "studio.sheet_view"
 local io = import "studio.nativeio"
 local mcp = import "studio.mcp"
 local headless = import "studio.headless"
 local preview = import "studio.preview"
+local sp = import "studio.sheet_preview"
 local gpu = import "gpu"
 local path = import "path"
 local iter = import "iteration"
 local str = import "string"
 local type Obj = t.Obj
+
+const MCP_COMMANDS: const {string} = {
+  "map_open", "map_new", "map_tileset", "map_bake", "map_inspect", "map_edit", "map_pick",
+  "map_validate", "map_export", "token_import", "token_edit", "map_preview", "map_capture",
+  "sheet_open", "sheet_detect", "sheet_inspect", "sheet_edit", "sheet_validate", "sheet_preview",
+  "sheet_capture", "sheet_export", "history", "session"
+}
 
 local const text: Obj = { ["type"] = "string" }
 local const id: Obj = { ["type"] = "string", ["minLength"] = 1 }
@@ -18,6 +29,8 @@ local const flag: Obj = { ["type"] = "boolean" }
 local const number: Obj = { ["type"] = "number" }
 local const index: Obj = { ["type"] = "integer", ["minimum"] = 0 }
 local const positive: Obj = { ["type"] = "number", ["exclusiveMinimum"] = 0 }
+local const null_type: Obj = { ["type"] = "null" }
+local const nullable_text: Obj = { ["oneOf"] = { text, null_type } as {Obj} }
 local const raw: Obj = { ["type"] = "object", ["description"] = "Authored map fields; validated by the document parser, extension fields preserved." }
 
 local function range(lo: float, hi: float, whole: boolean?): Obj
@@ -48,17 +61,20 @@ local function variant(op: string, fields: Obj, required: {string}?): Obj
 end
 
 --- Distinct operation discriminants avoid ambiguous fall-through between
--- collection selectors, surface brushes and authored properties.
+-- collection selectors, surface brushes, semantic authoring ops, and authored properties.
 local function edits(): Obj
   const grid = range(1, 200, true)
+  const delta = range(-200, 200, true)
   const point = list(index, 2, 2)
   const rect = list(index, 4, 4)
+  const id_list = list(id, 1, 4096)
   const terrain = choice({"#", ".", "x", "~", "_"})
+  const move_rule: Obj = { ["oneOf"] = { flag, choice({"walk"}) } as {Obj} }
   const unset = list(id, 1, 1024)
   const ops: {Obj} = {
     variant("properties", { ["set"] = raw, ["unset"] = unset }),
     variant("resize", { ["cols"] = grid, ["rows"] = grid, ["crop"] = flag }, {"cols", "rows"}),
-    variant("upgrade", { ["renames"] = dictionary(id) })
+    variant("normalize_layer_order", { ["layer"] = index })
   }
   const brushes = {"terrain", "elevation", "paint", "erase", "rect", "fill"}
   for i = 1, #brushes do
@@ -82,6 +98,45 @@ local function edits(): Obj
                              { ["required"] = {"points"} as {string} } } as {Obj} end
     ops[#ops + 1] = schema
   end
+
+  -- Semantic authoring operations (v0.5.0 studio.owned / studio.toggles).
+  const paint_sem = variant("paint_semantic", {
+    ["tile"] = id, ["at"] = point, ["points"] = list(point, 1, 40000), ["rect"] = rect,
+    ["fill"] = flag, ["surface"] = id, ["elevation"] = number, ["flipX"] = flag, ["layer"] = index,
+    ["replace"] = flag, ["emitLights"] = flag, ["feature"] = nullable_text,
+    ["invertFeature"] = flag, ["placement"] = raw
+  }, {"tile"})
+  paint_sem["oneOf"] = { { ["required"] = { "at" } as {string} }, { ["required"] = { "rect" } as {string} },
+                         { ["required"] = { "points" } as {string} } } as {Obj}
+  ops[#ops + 1] = paint_sem
+  ops[#ops + 1] = variant("toggle_place", {
+    ["tile"] = id, ["at"] = point, ["surface"] = id, ["elevation"] = number, ["flipX"] = flag,
+    ["layer"] = index, ["feature"] = nullable_text, ["inverted"] = flag,
+    ["switch"] = flag, ["emitLights"] = flag
+  }, {"tile", "at"})
+  ops[#ops + 1] = variant("toggle_update", {
+    ["id"] = id, ["active"] = flag, ["feature"] = nullable_text,
+    ["inverted"] = flag, ["switch"] = flag, ["emitLights"] = flag
+  }, {"id"})
+  ops[#ops + 1] = variant("move_selection", { ["ids"] = id_list, ["dx"] = delta, ["dy"] = delta }, {"ids", "dx", "dy"})
+  ops[#ops + 1] = variant("clone_selection", { ["ids"] = id_list, ["dx"] = delta, ["dy"] = delta }, {"ids"})
+  ops[#ops + 1] = variant("flip_selection", { ["ids"] = id_list }, {"ids"})
+  ops[#ops + 1] = variant("set_surface_elevation", { ["ids"] = id_list, ["surface"] = id, ["elevation"] = number }, {"ids"})
+  ops[#ops + 1] = variant("delete_selection", { ["ids"] = id_list }, {"ids"})
+  ops[#ops + 1] = variant("override_owned", {
+    ["id"] = id,
+    ["wall"] = obj({ ["move"] = move_rule, ["sight"] = flag }),
+    ["light"] = raw,
+    ["feature"] = nullable_text,
+    ["invertFeature"] = flag
+  }, {"id"})
+  ops[#ops + 1] = variant("reset_owned", { ["id"] = id }, {"id"})
+  ops[#ops + 1] = variant("detach_light", { ["id"] = id, ["slot"] = index, ["lightId"] = id }, {"id"})
+  ops[#ops + 1] = variant("feature_crud", {
+    ["action"] = choice({"create", "rename", "toggle", "delete"}),
+    ["id"] = id, ["label"] = text, ["to"] = id, ["active"] = flag, ["gmOnly"] = flag
+  }, {"action"})
+
   const kinds = {"add", "update", "delete", "reorder", "rename", "duplicate"}
   for i = 1, #kinds do
     const op = kinds[i]
@@ -141,13 +196,13 @@ local function view_schema(map: boolean): Obj
     fields["mode"], fields["viewer"] = choice({"gm", "sight"}), text
     fields["darkness"], fields["sky"] = range(0, 1), list(range(0, 16), 3, 3)
     fields["globalLight"], fields["flicker"], fields["time"] = flag, flag, range(0, 1e9)
-    fields["overlays"] = list(choice({"grid", "walls", "doors", "lights", "links", "switches", "terrain", "sight", "selection"}), 0, 9)
+    fields["overlays"] = list(choice({"grid", "walls", "doors", "lights", "links", "switches", "toggles", "terrain", "sight", "selection"}), 0, 10)
     fields["hiddenLayers"] = list(index, 0, 4096)
   else
     fields["tileWidth"], fields["footprint"] = range(8,4096,true), range(1,3,true)
     fields["zoom"], fields["speed"] = range(0.001,64), range(0.01,64)
-    fields["background"] = choice({"dark","light","black","white"})
-    fields["animation"], fields["frame"] = id, index
+    fields["background"] = choice({"dark","light","black","white","checker"})
+    fields["animation"], fields["condition"], fields["frame"] = id, id, index
     fields["facing"] = choice({"n","ne","e","se","s","sw","w","nw"})
     fields["play"], fields["turntable"], fields["contact"] = flag, flag, flag
     fields["guides"], fields["compare"] = flag, flag
@@ -171,7 +226,7 @@ local function catalog(): {Obj}
   const entries: {Obj} = {}
   const tool = function (name: string, description: string, schema: Obj)
     const i = #entries + 1
-    if session.COMMANDS[i] ~= name then raise "MCP tool order differs from Studio: " .. name end
+    if MCP_COMMANDS[i] ~= name then raise "MCP tool order differs from catalog: " .. name end
     entries[i] = { ["name"] = name, ["description"] = description, ["inputSchema"] = schema }
   end
   const revision = index
@@ -182,10 +237,9 @@ local function catalog(): {Obj}
   const terrain = choice({".","#","x","~","_"})
   const files = list(id, 1, 256)
   const page = range(1,1000,true)
-  const compat = choice({"current","0.3.4"})
   const map, sheet = view_schema(true), view_schema(false)
   const seconds = range(0,86400)
-  tool("map_open", "Open a ZIP under root. Optional repair applies a single atomic corrective transaction.",
+  tool("map_open", "Open a v2 ZIP under root (legacy v1 bundles convert via --upgrade-v1). Optional repair applies one atomic transaction.",
        obj({ ["path"] = id, ["discardDirty"] = flag, ["repair"] = edit_list }, {"path"}))
   tool("map_new", "Create a blank v2 map with Ground and Objects layers.",
        obj({ ["cols"] = dim, ["rows"] = dim, ["name"] = text, ["terrain"] = terrain, ["tileWidth"] = side,
@@ -195,21 +249,22 @@ local function catalog(): {Obj}
       ["tileWidth"] = side, ["tileHeight"] = side, ["target"] = choice({"new","append"}),
       ["prefix"] = id, ["discardDirty"] = flag }, {source})
   end
-  tool("map_tileset", "Import a grid or cropped sheet with embedded or companion JSON into a new or existing map.", tiles("png", id))
+  tool("map_tileset", "Import a self-describing v2/v1 tileset PNG or companion JSON into a new or existing map.", tiles("png", id))
   tool("map_bake", "Pack individual PNGs and optional metadata into shared v2 tilesheets.", tiles("files", files))
-  const sections = choice({"summary","source","cells","tiles","palette","layers","placements","surfaces","walls","doors",
-                            "lights","features","switches","cellOverrides","links","tokens","preview","assets","history"})
-  tool("map_inspect", "Inspect authored map, assets, history or runtime state. Placement pages require layer.",
+  const sections = choice({"summary","source","cells","tiles","palette","tileDefaults","owned","toggles",
+                            "layers","placements","surfaces","walls","doors","lights","features",
+                            "switches","cellOverrides","links","tokens","preview","assets","history"})
+  tool("map_inspect", "Inspect authored map, studio metadata, assets, history or runtime state. Placement pages require layer.",
        obj({ ["section"] = sections, ["id"] = id, ["index"] = index, ["layer"] = index, ["offset"] = index,
              ["limit"] = page, ["rect"] = list(index,4,4) }))
-  tool("map_edit", "Apply edits atomically. Layer and item indices are zero-based. Rectangles are [x,y,width,height].",
+  tool("map_edit", "Apply semantic, brush, or collection edits atomically. Layer and item indices are zero-based. Rectangles are [x,y,width,height].",
        obj({ ["ops"] = edit_list, ["ifRevision"] = revision }, {"ops"}))
   tool("map_pick", "Pick a cell and inspect effective support, art and geometry.",
        obj({ ["x"] = index, ["y"] = index, ["surface"] = id, ["layer"] = index }, {"x","y"}))
-  tool("map_validate", "Check map compatibility and optionally flood from a named walkable cell.",
-       obj({ ["compatibility"] = compat, ["from"] = obj({ ["x"] = index, ["y"] = index, ["surface"] = id }, {"x","y"}) }))
-  tool("map_export", "Validate then atomically save a map bundle under root.",
-       obj({ ["out"] = id, ["overwrite"] = flag, ["compatibility"] = compat }, {"out"}))
+  tool("map_validate", "Validate v2 map diagnostics and optionally flood from a named walkable cell.",
+       obj({ ["from"] = obj({ ["x"] = index, ["y"] = index, ["surface"] = id }, {"x","y"}) }))
+  tool("map_export", "Validate then atomically save a v2 map bundle under root.",
+       obj({ ["out"] = id, ["overwrite"] = flag }, {"out"}))
   tool("token_import", "Register tagged sheets as reusable test-token art by stem or explicit name.",
        obj({ ["files"] = files, ["names"] = files, ["replace"] = flag }, {"files"}))
   tool("token_edit", "Add, update, remove, route, turn, step or traverse test tokens. Coordinates describe top-left cells.",
@@ -220,7 +275,7 @@ local function catalog(): {Obj}
              ["features"] = dictionary(flag), ["advanceSeconds"] = seconds }))
   const capture = function (view: Obj, region: boolean): Obj
     const fields: Obj = { ["view"] = view, ["out"] = id, ["inline"] = flag, ["overwrite"] = flag }
-    if region then fields["region"] = list(index, 4, 4) end
+    if region then fields["region"] = list(index, 4, 4) else fields["advanceSeconds"] = seconds end
     const schema = obj(fields)
     schema["anyOf"] = { { ["required"] = {"out"} as {string} },
       { ["properties"] = { ["inline"] = { ["enum"] = {true} as {boolean} } as Obj } as Obj } } as {Obj}
@@ -236,22 +291,24 @@ local function catalog(): {Obj}
        obj({ ["section"] = choice({"summary","metadata","grid","bounds","animations","history"}), ["row"] = index,
              ["column"] = index, ["offset"] = index, ["limit"] = page, ["tileWidth"] = range(8,4096),
              ["footprint"] = range(1,3,true) }))
-  tool("sheet_edit", "Confirm a candidate or patch metadata. Offset moves art in source pixels. Scale and heightTiles are alternatives.",
+  tool("sheet_edit", "Confirm a candidate, patch metadata, adjust scale/feet, or reset to file metadata.",
        obj({ ["patch"] = sheet_patch(), ["remove"] = list(id,1,4096), ["offset"] = list(number,2,2), ["scale"] = positive,
              ["heightTiles"] = positive, ["candidate"] = range(0,2,true), ["row"] = index,
-             ["column"] = index, ["ifRevision"] = revision }))
-  tool("sheet_validate", "Check metadata, target packing and optional 0.3.4 compatibility.",
-       obj({ ["compatibility"] = compat, ["tileWidth"] = range(8,4096), ["footprint"] = range(1,3,true) }))
-  tool("sheet_preview", "Set animation, facing, grounding, comparison and playback. Frame is relative to the clip.",
+             ["column"] = index, ["resetToFile"] = flag, ["resetScaleToFile"] = flag,
+             ["autoFeet"] = flag, ["centerFeet"] = flag, ["threshold"] = range(1,255,true),
+             ["ifRevision"] = revision }))
+  tool("sheet_validate", "Check sheet metadata and target atlas packing.",
+       obj({ ["tileWidth"] = range(8,4096), ["footprint"] = range(1,3,true) }))
+  tool("sheet_preview", "Set animation, condition, facing, grounding, comparison and playback. Frame is relative to the clip.",
        obj({ ["view"] = sheet, ["advanceSeconds"] = seconds }))
-  tool("sheet_capture", "Render the current or temporary sprite pose/contact strip as a PNG. Above 2 Mi pixels set out and inline:false.", capture(sheet, false))
-  tool("sheet_export", "Save a pixel-preserving PNG, optionally registering it for the Editor after a successful save.",
-       obj({ ["out"] = id, ["overwrite"] = flag, ["compatibility"] = compat, ["registerAs"] = id }, {"out"}))
-  tool("history", "Undo or redo committed transactions for one document or sandbox.", obj({ ["target"] = choice({"map","sheet","sandbox"}),
+  tool("sheet_capture", "Render the current or temporary sprite pose, condition or contact strip as a PNG. Above 2 Mi pixels set out and inline:false.", capture(sheet, false))
+  tool("sheet_export", "Save a pixel-preserving PNG, optionally registering it into the Map Editor sandbox library after save.",
+       obj({ ["out"] = id, ["overwrite"] = flag, ["registerAs"] = id }, {"out"}))
+  tool("history", "Undo or redo committed transactions for map, sheet, or sandbox.", obj({ ["target"] = choice({"map","sheet","sandbox"}),
        ["op"] = choice({"undo","redo"}), ["count"] = range(1,100,true) }, {"op","target"}))
-  tool("session", "Inspect the workspace, select an editor or reset an explicitly named document.",
-       obj({ ["mode"] = choice({"editor","tuner"}), ["reset"] = choice({"map","sheet","sandbox","all"}), ["discardDirty"] = flag }))
-  if #entries ~= #session.COMMANDS then raise "Missing Studio tool" end
+  tool("session", "Inspect the workspace, select an editor mode or reset an explicitly named document.",
+       obj({ ["mode"] = choice({"editor","tokens","tuner"}), ["reset"] = choice({"map","sheet","sandbox","all"}), ["discardDirty"] = flag }))
+  if #entries ~= #MCP_COMMANDS then raise "Missing Studio tool" end
   return entries
 end
 
@@ -259,6 +316,7 @@ end
 -- locally, leaving domain-specific validations to the real document handlers.
 local function matches(rule: Obj, v: value): boolean
   const kind = rule["type"]
+  if kind == "null" and v ~= t.NULL then return false end
   if kind == "object" and not (v is Obj) then return false end
   if kind == "array" then
     if not (v is {value}) then return false end
@@ -315,43 +373,71 @@ end
 
 local record Capture
   const gl: headless.HeadlessGL
-  scene: preview.Scene?
+  map_scene: preview.Scene?
+  sheet_scene: sp.SheetScene?
+end
+
+local function Capture:close_scenes()
+  defer if self.sheet_scene ~= nil then self.sheet_scene:close(); self.sheet_scene = nil end
+  if self.map_scene ~= nil then self.map_scene:close(); self.map_scene = nil end
 end
 
 local function Capture:close()
   defer self.gl:close()
-  if self.scene ~= nil then self.scene:close() end
+  self:close_scenes()
 end
 
-local function Capture:renderer(): preview.Scene
-  if self.scene == nil then self.scene = preview.Scene(self.gl:device()) end
-  return self.scene
+local function Capture:map_renderer(): preview.Scene
+  const existing? = self.map_scene
+  if existing ~= nil then return existing end
+  const created = preview.Scene(self.gl:device())
+  self.map_scene = created
+  return created
 end
 
-local function Capture:render(s: session.Session, op: t.Op): t.Reply
+local function Capture:sheet_renderer(): sp.SheetScene
+  const existing? = self.sheet_scene
+  if existing ~= nil then return existing end
+  const created = sp.SheetScene(self.gl:device())
+  self.sheet_scene = created
+  return created
+end
+
+local function Capture:render_map(s: session.Session, op: t.Op): t.Reply
   const inline = t.flag(op.args["inline"], "inline", true)
   local w, h, image = 0, 0, ""
-  if op.name == "map_capture" then
-    image = s:with_map_capture(op.args, function (live: t.Live): string
-      w, h = live.view.width, live.view.height
-      headless.check_dimensions(w, h, inline)
-      const scene = self:renderer()
-      return self.gl:capture(w, h, function (target: gpu.Target) scene:render(target, live) end)
-    end)
-  else
-    image = s:with_sheet_capture(op.args, function (p: t.SheetPreview, v: t.SheetView): string
-      w, h = v.width, v.height
-      headless.check_dimensions(w, h, inline)
-      const scene = self:renderer()
-      scene:reference(s:reference())
-      return self.gl:capture(w, h, function (target: gpu.Target) scene:render_sheet(target, p, v) end)
-    end)
-  end
+  image = s:with_map_capture(op.args, function (live: mt.Live): string
+    w, h = live.view.width, live.view.height
+    headless.check_dimensions(w, h, inline)
+    const scene = self:map_renderer()
+    const meta? = s:guide_meta()
+    return self.gl:capture(w, h, function (target: gpu.Target) scene:render(target, live, meta) end)
+  end)
   return t.success({ ["width"] = w, ["height"] = h, ["bytes"] = #image },
                    { t.File("capture.png", image) })
 catch
   if error is gpu.Error then
-    if self.scene ~= nil then self.scene:close(); self.scene = nil end
+    self:close_scenes()
+    return t.failure("render_error", "view", str.tostring(error))
+  end
+  raise
+end
+
+local function Capture:render_sheet(s: sv.SheetSession, op: t.Op): t.Reply
+  const inline = t.flag(op.args["inline"], "inline", true)
+  local w, h, image = 0, 0, ""
+  image = s:with_capture(op.args, function (p: t.SheetPreview, v: t.SheetView, effect: float): string
+    w, h = v.width, v.height
+    headless.check_dimensions(w, h, inline)
+    const scene = self:sheet_renderer()
+    scene:reference(s:reference())
+    return self.gl:capture(w, h, function (target: gpu.Target) scene:render(target, p, v, 0.0, 0.0, effect, false) end)
+  end)
+  return t.success({ ["width"] = w, ["height"] = h, ["bytes"] = #image },
+                   { t.File("capture.png", image) })
+catch
+  if error is gpu.Error then
+    self:close_scenes()
     return t.failure("render_error", "view", str.tostring(error))
   end
   raise
@@ -377,7 +463,53 @@ local function input_files(root: io.Root, q: Obj): {t.File}
   return files
 end
 
-local function execute(s: session.Session, root: io.Root, name: string, q: Obj): Obj
+local record Workspace
+  const maps: session.Session
+  const sheets: sv.SheetSession
+  mode: string
+end
+
+local function Workspace:session_cmd(q: Obj): t.Reply
+  const reset = t.text(q["reset"], "reset", "")
+  const discard = t.flag(q["discardDirty"], "discardDirty", false)
+  if reset == "all" then
+    if not discard and (self.maps:dirty() or self.sheets:dirty()) then
+      return t.failure("unsaved", "all", "Save current changes or confirm discard")
+    end
+    const r1 = self.maps:perform(t.Op("session", { ["reset"] = "all", ["discardDirty"] = true }, {}))
+    if not r1:ok() then return r1 end
+    const r2 = self.sheets:perform(t.Op("session", { ["reset"] = "all", ["discardDirty"] = true }, {}))
+    if not r2:ok() then return r2 end
+  elseif reset == "map" or reset == "sandbox" then
+    const r = self.maps:perform(t.Op("session", q, {}))
+    if not r:ok() then return r end
+  elseif reset == "sheet" then
+    const r = self.sheets:perform(t.Op("session", q, {}))
+    if not r:ok() then return r end
+  elseif reset ~= "" then
+    t.invalid("reset", "Unknown reset target: " .. reset)
+  end
+  if q["mode"] ~= nil then
+    self.mode = t.text(q["mode"], "mode")
+  end
+  const ms = self.maps:summary()
+  const ss = self.sheets:summary()
+  const dirty = self.maps:dirty() or self.sheets:dirty()
+  return t.success({
+    ["mode"] = self.mode,
+    ["dirty"] = dirty,
+    ["map"] = ms["map"],
+    ["sheet"] = ss["sheet"],
+    ["library"] = ms["library"],
+    ["mapDirty"] = self.maps:dirty(),
+    ["sheetDirty"] = self.sheets:dirty(),
+    ["mapRevision"] = ms["mapRevision"],
+    ["sheetRevision"] = ss["sheetRevision"],
+    ["sandboxRevision"] = ms["sandboxRevision"]
+  })
+end
+
+local function execute(ws: Workspace, root: io.Root, name: string, q: Obj): Obj
   const capture = name == "map_capture" or name == "sheet_capture"
   const inline = capture and t.flag(q["inline"], "inline", true)
   const out, overwrite = t.text(q["out"], "out", ""), t.flag(q["overwrite"], "overwrite", false)
@@ -385,13 +517,38 @@ local function execute(s: session.Session, root: io.Root, name: string, q: Obj):
     const ext = name == "map_export" and ".zip" or ".png"
     if str.lower(path.extension(out)) ~= ext then t.invalid("out", "Expected a " .. ext .. " destination") end
   end
+  if name == "sheet_export" and q["registerAs"] ~= nil then
+    const reg = t.text(q["registerAs"], "registerAs")
+    if reg == "" or #reg > 128 or str.find(reg, "/") ~= nil or str.find(reg, "\\") ~= nil then
+      t.invalid("registerAs", "Use a short logical sheet id")
+    end
+  end
   q["out"], q["overwrite"] = nil, nil
   const files = input_files(root, q)
-  const reply = s:perform(t.Op(name, q, files))
+  local reply: t.Reply = t.success()
+  if name == "session" then
+    reply = ws:session_cmd(q)
+  elseif name == "history" then
+    const target = t.text(q["target"], "target")
+    if target == "sheet" then
+      reply = ws.sheets:perform(t.Op(name, q, files))
+    else
+      reply = ws.maps:perform(t.Op(name, q, files))
+    end
+  elseif str.sub(name, 1, 6) == "sheet_" then
+    reply = ws.sheets:perform(t.Op(name, q, files))
+  else
+    reply = ws.maps:perform(t.Op(name, q, files))
+  end
   if reply:ok() and out ~= "" then
     root:write(out, reply.files[1].bytes, overwrite)
-    if not capture then
-      s:mark_saved(name == "map_export" and "map" or "sheet", t.whole(reply.data["revision"], "revision"))
+    if name == "map_export" then
+      ws.maps:mark_saved("map", t.whole(reply.data["revision"], "revision"))
+    elseif name == "sheet_export" then
+      const saved, reg_id, reg_bytes = ws.sheets:mark_saved(t.whole(reply.data["revision"], "revision"))
+      if saved and reg_id ~= "" then
+        ws.maps:register_library(reg_id, t.File(reg_id .. ".png", reg_bytes))
+      end
     end
     reply.data["out"] = out
   end
@@ -400,15 +557,20 @@ end
 
 --- Called only by the native --mcp branch, before window creation. No GL calls
 -- until the first valid capture, even for imports, edits or LOS simulation.
-function run(s: session.Session, directory: string): integer
+function run(map_sess: session.Session, sheet_sess: sv.SheetSession, directory: string): integer
   const root = io.Root(directory)
   defer root:close()
-  const render = Capture(headless.HeadlessGL(), nil)
+  const render = Capture(headless.HeadlessGL(), nil, nil)
   defer render:close()
-  const capture = function (op: t.Op): t.Reply return render:render(s, op) end
-  s:register("map_capture", t.Handler(function (): integer return s:revision("map") end, capture))
-  s:register("sheet_capture", t.Handler(function (): integer return s:revision("sheet") end, capture))
-  s:seal(true)
+  sheet_sess:set_library(function (lib_id: string): t.File?
+    return map_sess.library[lib_id]
+  end)
+  map_sess:register("map_capture", t.Handler(
+    function (): integer return map_sess:revision("map") end,
+    function (op: t.Op): t.Reply return render:render_map(map_sess, op) end))
+  sheet_sess:set_capture(function (op: t.Op): t.Reply return render:render_sheet(sheet_sess, op) end)
+  map_sess:seal(true)
+  const ws = Workspace(map_sess, sheet_sess, "editor")
   const entries = catalog()
   const schemas: {string: Obj} = {}
   for i = 1, #entries do schemas[entries[i]["name"]] = entries[i]["inputSchema"] end
@@ -416,6 +578,6 @@ function run(s: session.Session, directory: string): integer
     if not matches(schemas[name], q) then
       t.invalid("arguments", "Invalid " .. name .. " arguments; see tools/list for the accepted fields and values")
     end
-    return execute(s, root, name, q)
+    return execute(ws, root, name, q)
   end)
 end

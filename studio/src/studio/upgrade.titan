@@ -1,0 +1,136 @@
+--- Dedicated v1 -> v2 map bundle converter (used by tools/upgrade_v1_map.titan and --upgrade-v1).
+-- Validates/renames unsafe v1 door IDs, sanitizes unknown v1 terrain bytes to '.',
+-- normalizes ground-layer painter order, preserves all non-manifest assets, and verifies readback.
+local t = import "studio.core"
+local edits = import "studio.edits"
+local maps = import "studio.maps"
+local checks = import "studio.diagnostics"
+local geom = import "isomap.geometry"
+local model = import "isomap.model"
+local zip = import "archive.zip"
+local writer = import "archive.zip_writer"
+local iter = import "iteration"
+local strings = import "string"
+local type Obj = t.Obj
+local type List = {value}
+local const MANIFEST = "map.json"
+
+local function sort_strings(items: {string})
+  local gap = #items // 2
+  while gap > 0 do
+    for i = gap + 1, #items do
+      const v = items[i]
+      local j = i
+      while j > gap and items[j - gap] > v do items[j] = items[j - gap]; j = j - gap end
+      items[j] = v
+    end
+    gap = gap // 2
+  end
+end
+
+local function convert_inner(bytes: string, renames: {string: string}?): (string?, {t.Issue})
+  const issues: {t.Issue} = {}
+  const input = maps.draft(bytes)
+  const doc = edits.copy(input.source)
+  if doc["version"] == 2 then
+    return nil, { t.Issue("error", "already_v2", "version", "Map bundle is already version 2") }
+  end
+  if doc["version"] ~= 1 then
+    return nil, { t.Issue("error", "invalid_version", "version", "Only a version 1 map bundle can be upgraded") }
+  end
+
+  -- Validate and rename legacy door IDs; collect every failing door ID in one pass.
+  const rename_map: {string: string} = renames or {}
+  const src_doors = edits.list(doc, "doors")
+  const doors: List = {}
+  const seen_ids: {string: boolean} = {}
+  local door_errors = false
+  for i = 1, #src_doors do
+    const d = t.object(src_doors[i], "doors")
+    const id = t.text(d["id"], "doors[" .. (i - 1) .. "].id")
+    const mapped = rename_map[id] or id
+    if not geom.is_safe_id(mapped) then
+      issues[#issues + 1] = t.Issue("error", "unsafe_door_id", "doors." .. id,
+        "Supply a safe v2 id for door " .. id .. " via --rename " .. id .. "=<new_id>", { ["id"] = id })
+      door_errors = true
+    elseif seen_ids[mapped] then
+      issues[#issues + 1] = t.Issue("error", "duplicate_door_id", "doors." .. mapped,
+        "Duplicate door id after rename: " .. mapped, { ["id"] = mapped })
+      door_errors = true
+    else
+      seen_ids[mapped] = true
+      if mapped ~= id then
+        const upd = edits.copy(d)
+        upd["id"] = mapped
+        doors[i] = upd
+      else
+        doors[i] = d
+      end
+    end
+  end
+  if door_errors then return nil, issues end
+  if doc["doors"] ~= nil then doc["doors"] = doors end
+
+  -- Sanitize cells: unknown v1 bytes (including '~' and '_') meant void '.' in v1.
+  const src_rows = edits.list(doc, "cells")
+  const rows: List = {}
+  for i = 1, #src_rows do
+    const row = t.text(src_rows[i], "cells")
+    const buf = strings.writer()
+    for j = 1, #row do
+      const b = strings.byte(row, j)
+      if b == 35 or b == 120 then buf:write(strings.sub(row, j, j)) else buf:write(".") end
+    end
+    rows[i] = buf:drain()
+    buf:close()
+  end
+  doc["version"], doc["cells"] = 2, rows
+
+  -- Normalize ground-layer painter order into canonical (x+y, y, x).
+  const fixed = edits.normalize_layer_order(doc, nil)
+  if fixed > 0 then
+    issues[#issues + 1] = t.Issue("info", "normalized_order", "layers",
+      "Normalized " .. fixed .. " ground-layer draw order inversion(s)", { ["count"] = fixed })
+  end
+
+  -- Validate resulting v2 manifest and assets via model.parse + diagnostics.
+  const json = t.encode(doc)
+  const m = model.parse(json)
+  checks.source(doc, input.assets, m, issues)
+  checks.inspect(doc, m, issues, {})
+  for i = 1, #issues do
+    if issues[i].severity == "error" then return nil, issues end
+  end
+
+  -- Package deterministic v2 ZIP preserving all original non-manifest files.
+  const out = writer.Writer()
+  out:add(MANIFEST, json, 8)
+  const asset_names: {string} = {}
+  for name, _ in iter.pairs(input.assets) do asset_names[#asset_names + 1] = name end
+  sort_strings(asset_names)
+  for i = 1, #asset_names do
+    const name = asset_names[i]
+    const stored = strings.lower(strings.sub(name, -4)) == ".png"
+    out:add(name, input.assets[name], stored and 0 or 8)
+  end
+  const archive = out:finish()
+  if #archive > t.MAX_FILE_BYTES then
+    return nil, { t.Issue("error", "file_limit", "files", "Upgraded ZIP exceeds the 64 MiB limit") }
+  end
+  -- Readback verification before returning bytes.
+  const reopened = zip.open(archive)
+  if reopened:read(MANIFEST) ~= json then
+    return nil, { t.Issue("error", "verify_failed", MANIFEST, "Archive verification failed") }
+  end
+  model.parse(json)
+  return archive, issues
+end
+
+--- Frozen public converter contract (B2): returns (v2_zip_bytes?, issues).
+function convert(bytes: string, renames: {string: string}?): (string?, {t.Issue})
+  return convert_inner(bytes, renames)
+catch
+  if error is t.Issue then return nil, { error as t.Issue } end
+  if error is string then return nil, { t.Issue("error", "upgrade_failed", "$", error as string) } end
+  raise
+end

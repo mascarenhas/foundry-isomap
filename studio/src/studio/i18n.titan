@@ -1,0 +1,118 @@
+--- Single-source runtime i18n lookup, parameter formatting, exact CLDR plurals
+-- and Issue localization. Generated data lives in studio.i18n_data.
+local core = import "studio.core"
+local data = import "studio.i18n_data"
+local iter = import "iteration"
+local str = import "string"
+local type Obj = core.Obj
+
+local current_lang: string = "en"
+
+function normalize(code: string?): string
+  if code ~= nil then
+    const lower = str.lower(code)
+    if str.sub(lower, 1, 2) == "pt" then return "pt-BR" end
+  end
+  return "en"
+end
+
+function lang(): string
+  return current_lang
+end
+
+function set_lang(code: string): string
+  current_lang = normalize(code)
+  return current_lang
+end
+
+local function value_text(v: value): string
+  if v == nil then return "" end
+  if v is string then return v as string end
+  if v is integer then return str.format("%d", v as integer) end
+  if v is float then return str.format("%.2f", v as float) end
+  if v == true then return "true" end
+  if v == false then return "false" end
+  return str.tostring(v)
+end
+
+local function interpolate(template: string, params: Obj?): string
+  if params == nil then return template end
+  const out = str.writer()
+  defer out:close()
+  local i = 1
+  const len = #template
+  while i <= len do
+    const open? = str.find(template, "{", i)
+    if open == nil then
+      out:write(str.sub(template, i))
+      break
+    end
+    const close? = str.find(template, "}", open + 1)
+    if close == nil then
+      out:write(str.sub(template, i))
+      break
+    end
+    if open > i then out:write(str.sub(template, i, open - 1)) end
+    const name = str.sub(template, open + 1, close - 1)
+    const val = params[name]
+    if val ~= nil then out:write(value_text(val))
+    else out:write(str.sub(template, open, close)) end
+    i = close + 1
+  end
+  return out:drain()
+end
+
+function t(key: string, override_lang: string?): string
+  const code = override_lang ~= nil and normalize(override_lang) or current_lang
+  if code == "pt-BR" then
+    const hit? = data.PT[key]
+    if hit ~= nil then return hit end
+  end
+  const fallback? = data.EN[key]
+  if fallback ~= nil then return fallback end
+  return key
+end
+
+function fmt(key: string, params: Obj, override_lang: string?): string
+  return interpolate(t(key, override_lang), params)
+end
+
+--- Exact CLDR cardinal plural selection: `n == 0` always matches `zero` first so
+-- pt-BR (where CLDR puts 0 in category `one`) renders "Nenhum problema" / "1 problema" / "2 problemas".
+function plural(key: string, n: integer, params: Obj?, override_lang: string?): string
+  const code = override_lang ~= nil and normalize(override_lang) or current_lang
+  local template: string? = nil
+  if code == "pt-BR" then
+    if n == 0 then template = data.PT_ZERO[key]
+    elseif n == 1 then template = data.PT_ONE[key]
+    else template = data.PT_OTHER[key] end
+  else
+    if n == 0 then template = data.EN_ZERO[key]
+    elseif n == 1 then template = data.EN_ONE[key]
+    else template = data.EN_OTHER[key] end
+  end
+  if template == nil then
+    if n == 0 then template = data.EN_ZERO[key]
+    elseif n == 1 then template = data.EN_ONE[key]
+    else template = data.EN_OTHER[key] end
+  end
+  if template == nil then return key end
+  const merged: Obj = { ["n"] = n }
+  if params ~= nil then
+    for k, v in iter.pairs(params) do merged[k] = v end
+    if merged["n"] == nil then merged["n"] = n end
+  end
+  return interpolate(template, merged)
+end
+
+function issue(iss: core.Issue, override_lang: string?): string
+  const key = "issue." .. iss.code
+  if data.EN[key] ~= nil then
+    const merged: Obj = { ["path"] = iss.path, ["message"] = iss.message }
+    if iss.params ~= nil then
+      for k, v in iter.pairs(iss.params) do merged[k] = v end
+    end
+    return fmt(key, merged, override_lang)
+  end
+  return iss.path ~= "" and (iss.path .. ": " .. iss.message) or iss.message
+end

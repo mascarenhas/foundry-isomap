@@ -1,11 +1,11 @@
 --- Portable tests use the actual ZIP, PNG, model, routing and atlas implementations.
 local test = import "test"
 local maps = import "studio.maps"
-local t = import "studio.types"
+local edits = import "studio.edits"
+local t = import "studio.core"
 local checks = import "studio.diagnostics"
 local tilesets = import "studio.tilesets"
 local model = import "isomap.model"
-local zip = import "archive.zip"
 local zw = import "archive.zip_writer"
 local image = import "image"
 local pw = import "image.png_writer"
@@ -39,10 +39,37 @@ local function catalog(): maps.Document
   return maps.from_tileset({ t.File("set.json", meta), t.File("set.png", png()) }, obj('{"grid":{"cols":5,"rows":4}}'))
 end
 
+local function semantic_doc(): maps.Document
+  const meta = [[{"format":"foundry-isomap-tileset","version":2,"image":"set.png","tileWidth":128,"tileHeight":64,
+    "tiles":[
+      {"name":"floor","category":"floor","rect":[0,0,2,2],"terrain":"#","floor":true},
+      {"name":"water","category":"floor","rect":[0,0,2,2],"terrain":"~","floor":true},
+      {"name":"stone_s","category":"wall","rect":[2,0,2,2],"wall":{"side":"s","twoSided":true,"move":true,"sight":true,"cutaway":true}},
+      {"name":"window_s","category":"wall","rect":[2,0,2,2],"wall":{"side":"s","twoSided":true,"move":true,"sight":false,"cutaway":true}},
+      {"name":"door_closed","category":"door","rect":[2,0,2,2],"door":{"pair":"door_open","side":"s","defaultState":"closed","move":true,"sight":true,"cutaway":true}},
+      {"name":"door_open","category":"door","role":"openLeaf","rect":[2,0,2,2]},
+      {"name":"candle","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "lights":[{"offset":[0.1,0.0],"height":30,"radius":4.0,"color":[1,0.8,0.5],"flicker":true,"halo":true,"haloRadius":0.9,
+                  "optics":{"bright":1.5,"intensity":1.2,"angle":120,"direction":90}}]},
+      {"name":"lever_off","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "toggle":{"off":"lever_off","on":"lever_on","defaultState":"off",
+                 "offState":{"move":false,"sight":false,"lights":[]},
+                 "onState":{"move":"walk","sight":false,"geometry":"footprint",
+                            "lights":[{"radius":3.0,"color":[0.2,0.9,0.6]}]}}},
+      {"name":"lever_on","category":"prop","role":"toggleOn","rect":[2,0,2,2]}
+    ]}]]
+  return maps.from_tileset({ t.File("set.json", meta), t.File("set.png", png()) }, obj('{"grid":{"cols":6,"rows":6}}'))
+end
+
 local function count(doc: maps.Document, section: string, layer: integer?): integer
   const q: Obj = { ["section"] = section }
   if layer ~= nil then q["layer"] = layer end
   return t.whole(doc:inspect(q)["total"], "total")
+end
+
+local function has_issue(issues: {t.Issue}, code: string): boolean
+  for i = 1, #issues do if issues[i].code == code then return true end end
+  return false
 end
 
 function test_brush_history(_: test.Context)
@@ -83,60 +110,188 @@ function test_brush_history(_: test.Context)
   test.assert(doc:projection().cols == 5 and count(doc, "placements", 0) == 12)
 end
 
-function test_v1_round_trip_and_upgrade(_: test.Context)
+function test_ground_painter_order_s2(_: test.Context)
+  const doc = catalog()
+  -- Paint back-to-front then erase (0,0) and re-paint (0,0): must insert BEFORE (1,0), never at end!
+  apply(doc, '[{"op":"rect","layer":0,"rect":[0,0,2,2],"tile":"slab"}]')
+  apply(doc, '[{"op":"erase","layer":0,"at":[0,0]}]')
+  apply(doc, '[{"op":"paint","layer":0,"at":[0,0],"tile":"alias"}]')
+  const tiles = t.array(t.object(t.array(doc.source["layers"], "layers")[1], "l0")["tiles"], "tiles")
+  test.assert(#tiles == 4)
+  test.assert(t.object(tiles[1], "t0")["x"] == 0 and t.object(tiles[1], "t0")["y"] == 0 and t.object(tiles[1], "t0")["tile"] == "alias")
+  test.assert(t.object(tiles[4], "t3")["x"] == 1 and t.object(tiles[4], "t3")["y"] == 1)
+  test.assert(not has_issue(doc:validate(), "painter_order"))
+
+  -- Intentional pre-existing inversion: painting a new tile must NOT silently reorder existing tiles (S2),
+  -- diagnostics flags painter_order, and explicit normalize_layer_order fixes it cleanly + undoably.
   const out = zw.Writer()
-  const manifest = [[{"format":"foundry-isomap","version":1,"grid":{"cols":2,"rows":1},"projection":{"tileWidth":128,"tileHeight":64},
-    "tiles":{"a":{"image":"tiles/a.png","anchor":[2,1]}},"cells":["#~"],"custom":{"array":[null,1,null],"opaque":null},
-    "doors":[{"id":"door.one","x":0,"y":0,"a":[0.5,-0.5],"b":[0.5,0.5],"kind":"wall-w","state":"closed","tiles":{"open":"a","closed":"a"}}]}]]
-  out:add("map.json", manifest, 8)
-  out:add("tiles/a.png", png(), 0)
-  out:add("LICENSE.txt", "CC0\n", 8)
-  const doc = maps.open(out:finish())
-  test.assert(not doc.dirty and doc:projection().version == 1 and doc.layout.level_count == 3)
-  const bytes = doc:export()
-  test.assert(bytes == doc:export() and zip.open(bytes):read("LICENSE.txt") == "CC0\n")
-  test.assert(t.encode(maps.open(bytes).source) == t.encode(obj(manifest)), "v1 and unknown nulls survive export")
-  const attachments = t.array(doc:inspect(obj('{"section":"assets"}'))["items"], "items")
-  test.assert(t.object(attachments[1], "first")["referenced"] == false and t.object(attachments[2], "second")["referenced"] == true)
-  test.assert(rejected(doc, '[{"op":"delete","collection":"assets","id":"tiles/a.png"}]'))
-  apply(doc, '[{"op":"delete","collection":"assets","id":"LICENSE.txt"}]')
-  test.assert(zip.open(doc:export()):entry("LICENSE.txt") == nil)
-  doc:undo()
-  test.assert(doc:export() == bytes)
-  test.assert(rejected(doc, '[{"op":"update","collection":"tiles","id":"a","set":{"flipX":true}}]'))
-  test.assert(rejected(doc, '[{"op":"upgrade"}]'), "unsafe legacy door ids must be renamed explicitly")
-  apply(doc, '[{"op":"upgrade","renames":{"door.one":"entry"}},{"op":"rename","collection":"tiles","id":"a","to":"gate"}]')
-  const m = doc:projection()
-  test.assert(m.version == 2 and m.tiles[1].name == "gate" and m.doors[1].id == "entry")
-  test.assert(m:surface_at(1, 0, 1) == nil, "legacy unknown cell remains void after upgrade")
-  doc:undo()
-  test.assert(not doc.dirty and doc:export() == bytes)
+  out:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":3,"rows":3},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"a":{"image":"a.png","anchor":[2,1]}},
+    "cells":["###","###","###"],
+    "layers":[{"kind":"ground","name":"Floor","tiles":[{"x":2,"y":0,"tile":"a"},{"x":0,"y":0,"tile":"a"}]}]}]], 8)
+  out:add("a.png", png(), 0)
+  const inverted = maps.open(out:finish())
+  test.assert(has_issue(inverted.issues, "painter_order"))
+  apply(inverted, '[{"op":"paint","layer":0,"at":[2,2],"tile":"a"}]')
+  const after_paint = t.array(t.object(t.array(inverted.source["layers"], "layers")[1], "l0")["tiles"], "tiles")
+  -- Existing (2,0) still precedes (0,0) because paint() never reorders existing tiles!
+  test.assert(t.object(after_paint[1], "t0")["x"] == 2 and t.object(after_paint[2], "t1")["x"] == 0)
+  apply(inverted, '[{"op":"normalize_layer_order","layer":0}]')
+  test.assert(not has_issue(inverted.issues, "painter_order"))
+  const normalized = t.array(t.object(t.array(inverted.source["layers"], "layers")[1], "l0")["tiles"], "tiles")
+  test.assert(t.object(normalized[1], "t0")["x"] == 0 and t.object(normalized[2], "t1")["x"] == 2 and t.object(normalized[3], "t2")["y"] == 2)
+  inverted:undo()
+  test.assert(has_issue(inverted.issues, "painter_order"))
+
+  -- Row-major ground layer (like scifi-dungeon.zip) has 0 painter_order warnings, and erasing + repainting
+  -- an interior tile inserts inside the valid partial-order window without reordering existing tiles.
+  const rm_zip = zw.Writer()
+  rm_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":3},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"a":{"image":"a.png","anchor":[2,1]}},
+    "cells":["####","####","####"],
+    "layers":[{"kind":"ground","name":"Floor","tiles":[
+      {"x":0,"y":0,"tile":"a"},{"x":1,"y":0,"tile":"a"},{"x":2,"y":0,"tile":"a"},{"x":3,"y":0,"tile":"a"},
+      {"x":0,"y":1,"tile":"a"},{"x":1,"y":1,"tile":"a"},{"x":2,"y":1,"tile":"a"},{"x":3,"y":1,"tile":"a"},
+      {"x":0,"y":2,"tile":"a"},{"x":1,"y":2,"tile":"a"},{"x":2,"y":2,"tile":"a"},{"x":3,"y":2,"tile":"a"}
+    ]}]}]], 8)
+  rm_zip:add("a.png", png(), 0)
+  const rm = maps.open(rm_zip:finish())
+  test.assert(not has_issue(rm.issues, "painter_order"), "row-major map must have zero painter_order warnings")
+  apply(rm, '[{"op":"erase","layer":0,"at":[1,1]}]')
+  apply(rm, '[{"op":"paint","layer":0,"at":[1,1],"tile":"a"}]')
+  test.assert(not has_issue(rm.issues, "painter_order"), "repainting inside row-major layer keeps zero inversions")
+end
+
+function test_semantic_paint_owned_lifecycle(_: test.Context)
+  const doc = semantic_doc()
+  -- Paint semantic wall on (2,2) edge 's' -> creates placement + exact half-grid wall segment.
+  apply(doc, '[{"op":"paint_semantic","tile":"stone_s","at":[2,2]}]')
+  test.assert(count(doc, "walls") == 1 and count(doc, "placements", 1) == 1)
+  const w0 = t.object(t.array(doc.source["walls"], "walls")[1], "w0")
+  test.assert(t.array(w0["a"], "a")[1] == 1.5 and t.array(w0["a"], "a")[2] == 1.5)
+  test.assert(t.array(w0["b"], "b")[1] == 2.5 and t.array(w0["b"], "b")[2] == 1.5)
+  test.assert(w0["move"] == true and w0["sight"] == true)
+
+  -- Overpainting with a window on same edge replaces the stone wall (zero duplicates!).
+  apply(doc, '[{"op":"paint_semantic","tile":"window_s","at":[2,2]}]')
+  test.assert(count(doc, "walls") == 1 and count(doc, "placements", 1) == 1)
+  const w1 = t.object(t.array(doc.source["walls"], "walls")[1], "w1")
+  test.assert(w1["move"] == true and w1["sight"] == false)
+
+  -- Painting a door on the same edge replaces the window wall cleanly!
+  apply(doc, '[{"op":"paint_semantic","tile":"door_closed","at":[2,2]}]')
+  test.assert(count(doc, "walls") == 0 and count(doc, "placements", 1) == 0 and count(doc, "doors") == 1)
+
+  -- Paint candle -> spawns owned warm light; test override, detach, reset, move, clone, flip, delete.
+  apply(doc, '[{"op":"paint_semantic","tile":"candle","at":[1,1]}]')
+  test.assert(count(doc, "lights") == 1)
+  const p_candle = t.object(t.array(t.object(t.array(doc.source["layers"], "layers")[2], "l1")["tiles"], "tiles")[1], "p")
+  const pid = t.text(p_candle["studioId"], "studioId")
+  apply(doc, '[{"op":"override_owned","id":"' .. pid .. '","light":{"slot":0,"radius":6.0}}]')
+  test.assert(doc:projection().lights[1].radius == 6.0)
+
+  -- Re-importing updated tileset updates tileDefaults while preserving instance overrides!
+  const updated_meta = [[{"format":"foundry-isomap-tileset","version":2,"image":"set.png","tileWidth":128,"tileHeight":64,
+    "tiles":[{"name":"candle","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "lights":[{"offset":[0.1,0.0],"height":30,"radius":5.0,"color":[1,0.9,0.6],"flicker":true,"halo":true,"haloRadius":0.9,
+                  "optics":{"bright":1.5,"intensity":1.2,"angle":120,"direction":90}}]}]}]]
+  doc:append(tilesets.compile({ t.File("set.json", updated_meta), t.File("set.png", png()) }))
+  test.assert(has_issue(doc.issues, "tileset_reimport"))
+  test.assert(doc:projection().lights[1].radius == 6.0, "instance override preserved across re-import")
+  apply(doc, '[{"op":"reset_owned","id":"' .. pid .. '"}]')
+  test.assert(doc:projection().lights[1].radius == 5.0, "reset_owned picks up updated tileDefaults")
+
+  -- Move, flip, clone, detach_light, delete_selection!
+  apply(doc, '[{"op":"move_selection","ids":["' .. pid .. '"],"dx":2,"dy":1}]')
+  test.assert(doc:projection().lights[1].x == 3.1 and doc:projection().lights[1].y == 2.0)
+  apply(doc, '[{"op":"flip_selection","ids":["' .. pid .. '"]}]')
+  test.assert(doc:projection().lights[1].x == 3.0 and doc:projection().lights[1].y == 2.1)
+  apply(doc, '[{"op":"clone_selection","ids":["' .. pid .. '"],"dx":1,"dy":0}]')
+  test.assert(count(doc, "lights") == 2 and count(doc, "placements", 1) == 2)
+  apply(doc, '[{"op":"detach_light","id":"' .. pid .. '","slot":0}]')
+  test.assert(count(doc, "lights") == 2)
+  apply(doc, '[{"op":"delete_selection","ids":["' .. pid .. '"]}]')
+  -- Detached light stays alive as a free light while candle placement disappears!
+  test.assert(count(doc, "placements", 1) == 1 and count(doc, "lights") == 2)
+
+  -- Flood/rect light-count preview (> 8 warning threshold) & > 64 light budget diagnostic.
+  const preview_n = edits.preview_light_count(doc.source, { obj('{"op":"paint_semantic","tile":"candle","rect":[0,0,3,4]}') })
+  test.assert(preview_n == 12, "3x4 candles previews 12 lights")
+  apply(doc, '[{"op":"paint_semantic","tile":"candle","rect":[0,0,3,4],"emitLights":false}]')
+  test.assert(count(doc, "lights") == 2, "emitLights:false suppresses light emission")
+end
+
+function test_toggles_features_and_reconcile_s1(_: test.Context)
+  const doc = semantic_doc()
+  -- Place unlinked toggle -> warning unlinked_toggle, exports static defaultState ('off').
+  apply(doc, '[{"op":"toggle_place","tile":"lever_off","at":[2,2]}]')
+  test.assert(has_issue(doc.issues, "unlinked_toggle"))
+  test.assert(count(doc, "placements", 1) == 1 and count(doc, "walls") == 0 and count(doc, "lights") == 0)
+
+  -- Create feature via feature_crud, link toggle + enable GM Switch -> generates on/off placements, 4 perimeter walls, 1 light, 1 switch!
+  apply(doc, '[{"op":"feature_crud","action":"create","label":"Bridge Power","active":false}]')
+  const tids = t.array(doc:inspect(obj('{"section":"toggles"}'))["items"], "toggles")
+  const tid = t.text(t.object(tids[1], "t0")["id"], "id")
+  apply(doc, '[{"op":"toggle_update","id":"' .. tid .. '","feature":"bridge_power","switch":true}]')
+  test.assert(not has_issue(doc.issues, "unlinked_toggle"))
+  test.assert(count(doc, "placements", 1) == 2 and count(doc, "walls") == 4 and count(doc, "lights") == 1 and count(doc, "switches") == 1)
+  test.assert(edits.feature_ref_count(doc.source, "bridge_power") == 8)
+
+  -- Flipping [Off | On] via toggle_update edits features[id].active directly!
+  apply(doc, '[{"op":"toggle_update","id":"' .. tid .. '","active":true}]')
+  test.assert(doc:projection().features[1].active == true)
+
+  -- Deleting feature via feature_crud cleanly unlinks toggle and removes switch without model.parse errors!
+  apply(doc, '[{"op":"feature_crud","action":"delete","id":"bridge_power"}]')
+  test.assert(count(doc, "features") == 0 and count(doc, "switches") == 0 and has_issue(doc.issues, "unlinked_toggle"))
+
+  -- Open-time reconciliation (S1): free wall coinciding with wall placement is adopted deterministically,
+  -- baseline is NOT dirty, NOT undoable, and round-trip export is byte-identical!
+  const raw_zip = zw.Writer()
+  raw_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":4},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"w":{"image":"w.png","anchor":[2,2]}},
+    "cells":["####","####","####","####"],
+    "layers":[{"kind":"ground","name":"Floor","floor":null,"tiles":[]},
+              {"kind":"upright","name":"Walls","tiles":[{"x":1,"y":1,"tile":"w","kind":"wall-s","studioId":null}]}],
+    "walls":[{"a":[0.5,0.5],"b":[1.5,0.5],"surface":"base","move":true,"sight":true,"studioId":null},
+             {"a":[0.5,2.5],"b":[3.5,2.5],"surface":"base","move":true,"sight":true,"studioId":null}],
+    "doors":[{"id":"main","studioId":"d_main","x":2,"y":1,"a":[1.5,0.5],"b":[2.5,0.5],"kind":"wall-s","state":"closed","tiles":{"open":"w","closed":"w"}}],
+    "studio":{"version":2,"nextId":5,"owned":{"d_main":{"door":"main","tile":"w","walls":[],"lights":[],"overrides":{}}},"toggles":{}}}]], 8)
+  raw_zip:add("w.png", png(), 0)
+  const opened = maps.open(raw_zip:finish())
+  test.assert(not opened.dirty, "open-time adoption must NOT mark document dirty (S1)")
+  test.assert(opened:inspect(obj('{"section":"history"}'))["undo"] == 0, "adoption must NOT add undo step")
+  test.assert(opened:inspect()["owned"] == 2, "1 door parent preserved + 1 coincident wall adopted; multi-cell wall stays free")
+  const exp1 = opened:export()
+  const reopened = maps.open(exp1)
+  test.assert(not reopened.dirty and reopened:export() == exp1, "adopted round-trip is idempotent and byte-identical")
 end
 
 function test_deck_references_and_overrides(_: test.Context)
   const doc = catalog()
-  apply(doc, '[{"op":"add","collection":"features","id":"raise","value":{"active":true}},' ..
-    '{"op":"add","collection":"surfaces","id":"bridge","value":{"elevation":1,"feature":"raise"}},' ..
-    '{"op":"rect","layer":2,"rect":[1,1,2,1],"tile":"slab"},' ..
-    '{"op":"add","collection":"links","value":{"from":[1,1],"to":[1,1,"bridge"],"feature":"raise"}},' ..
-    '{"op":"add","collection":"cellOverrides","value":{"x":2,"y":1,"surface":"bridge","terrain":"~"}},' ..
-    '{"op":"add","collection":"switches","value":{"id":"winch","x":0,"y":0,"feature":"raise"}}]')
-  apply(doc, '[{"op":"rename","collection":"surfaces","id":"bridge","to":"deck"},' ..
-    '{"op":"rename","collection":"features","id":"raise","to":"power"},' ..
-    '{"op":"elevation","surface":"deck","at":[2,1],"value":1.5}]')
-  const m = doc:projection()
-  test.assert(m:band_of("deck") == 2 and m:same_cell_link_bands(1, 1, 1, 1, 1, model.MOVE_NORMAL)[1] == 2)
-  const cell = doc:pick(obj('{"x":2,"y":1}'))
-  test.assert(cell["terrain"] == "~" and cell["lift"] == 96 and cell["surface"] == "deck")
-  test.assert(rejected(doc, '[{"op":"delete","collection":"features","id":"power"}]'))
-  test.assert(rejected(doc, '[{"op":"add","collection":"switches","value":{"id":"ghost","x":2,"y":2,"feature":"missing"}}]'))
-  test.assert(rejected(doc, '[{"op":"add","collection":"links","value":{"from":[0,1],"to":[0,1,"deck"]}}]'))
-  test.assert(rejected(doc, '[{"op":"add","collection":"links","value":{"from":[1,1],"to":[1,1,"deck"],"feature":"power","invertFeature":true}}]'))
-  test.assert(rejected(doc, '[{"op":"add","collection":"cellOverrides","value":{"x":0,"y":2,"terrain":"x","surface":"deck"}}]'))
-  m:apply_state({}, { ["power"] = false })
-  test.assert(doc:pick(obj('{"x":1,"y":1}'))["surface"] == "base", "pick uses shared live projection")
-  const loaded = maps.open(doc:export())
-  test.assert(loaded:projection().features[1].active and loaded:pick(obj('{"x":1,"y":1}'))["surface"] == "deck")
+  apply(doc, '[{"op":"add","collection":"features","id":"bridge","value":{"active":false}},' ..
+    '{"op":"add","collection":"surfaces","id":"catwalk","value":{"elevation":1}},' ..
+    '{"op":"paint","layer":2,"rect":[1,1,2,1],"tile":"slab"},' ..
+    '{"op":"elevation","surface":"catwalk","at":[2,1],"value":1.25},' ..
+    '{"op":"terrain","surface":"catwalk","at":[2,1],"value":"~"},' ..
+    '{"op":"add","collection":"links","value":{"from":[0,1,"base"],"to":[1,1,"catwalk"],"feature":"bridge"}},' ..
+    '{"op":"add","collection":"cellOverrides","value":{"x":1,"y":1,"surface":"catwalk","terrain":"x","feature":"bridge"}}]')
+  const catwalk = doc:pick(obj('{"x":2,"y":1,"surface":"catwalk"}'))
+  test.assert(catwalk["terrain"] == "~" and catwalk["elevation"] == 1.25)
+  test.assert(doc:validate(obj('{"from":{"x":0,"y":1,"surface":"base"}}'))[1] == nil)
+  apply(doc, '[{"op":"rename","collection":"surfaces","id":"catwalk","to":"loft"},' ..
+    '{"op":"rename","collection":"features","id":"bridge","to":"span"},' ..
+    '{"op":"rename","collection":"tiles","id":"slab","to":"deck"}]')
+  test.assert(doc:projection():band_of("loft") == 2 and doc:projection().features[1].id == "span")
+  test.assert(t.object(doc.source["tiles"], "tiles")["deck"] ~= nil)
+  test.assert(rejected(doc, '[{"op":"add","collection":"links","value":{"from":[0,0,"base"],"to":[0,0,"loft"]}}]'))
+  test.assert(rejected(doc, '[{"op":"add","collection":"cellOverrides","value":{"x":0,"y":0,"surface":"loft","terrain":"x"}}]'))
+  test.assert(rejected(doc, '[{"op":"delete","collection":"features","id":"span"}]'))
+  apply(doc, '[{"op":"add","collection":"surfaces","id":"rafter","value":{"elevation":2}},' ..
+    '{"op":"reorder","collection":"surfaces","id":"rafter","to":1}]')
+  test.assert(doc:projection():band_of("rafter") == 2 and doc:projection():band_of("loft") == 3)
+  apply(doc, '[{"op":"delete","collection":"surfaces","id":"rafter"}]')
+  test.assert(doc:projection():band_of("loft") == 2)
 end
 
 function test_bake_append_optics(_: test.Context)
@@ -154,9 +309,7 @@ function test_bake_append_optics(_: test.Context)
   apply(doc, '[{"op":"add","collection":"lights","value":{"x":1,"y":1,"radius":6,"color":[1,0.5,0.2],"optics":{"bright":3,"angle":90,"direction":90,"intensity":2}}}]')
   const beam = doc:projection().lights[1]
   test.assert(beam.r == 2 and beam.attenuation == 0.5 and beam.dir_x < -0.99)
-  const issues = doc:validate(obj('{"compatibility":"0.3.4"}'))
-  test.assert(issues[1].code == "legacy_optics" and issues[1].severity == "warning")
-  const saved = doc:export("0.3.4")
+  const saved = doc:export()
   test.assert(maps.open(saved):projection().lights[1].intensity == 2)
   test.assert(rejected(doc, '[{"op":"update","collection":"lights","index":0,"set":{"optics":{"bright":7}}}]'))
   test.assert(rejected(doc, '[{"op":"update","collection":"lights","index":0,"set":{"optics":{"angle":0}}}]'))
@@ -220,4 +373,52 @@ function test_scaled_map_history(_: test.Context)
   test.assert(doc.art_revision == art)
   doc:undo()
   test.assert(doc:pick(obj('{"x":199,"y":199}'))["terrain"] == ".")
+end
+
+function test_paint_semantic_untyped_v2_inference(_: test.Context)
+  -- 1. Ground-only v2 map with zero studio.tileDefaults / studio.palette (e.g. brush.zip).
+  const gonly_zip = zw.Writer()
+  gonly_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":4},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"stone":{"image":"stone.png","anchor":[2,1]}},
+    "cells":["####","####","####","####"],
+    "layers":[{"kind":"ground","name":"Floor","tiles":[]}]}]], 8)
+  gonly_zip:add("stone.png", png(), 0)
+  const gonly = maps.open(gonly_zip:finish())
+  apply(gonly, '[{"op":"paint_semantic","tile":"stone","at":[1,1]}]')
+  test.assert(count(gonly, "placements", 0) == 1, "untyped ground-only map paints onto layer 0")
+  apply(gonly, '[{"op":"paint_semantic","tile":"stone","rect":[2,2,2,2]}]')
+  test.assert(count(gonly, "placements", 0) == 5, "rect paint succeeds on ground-only untyped map")
+  apply(gonly, '[{"op":"paint_semantic","tile":"stone","at":[0,0],"fill":true}]')
+  test.assert(count(gonly, "placements", 0) == 16, "flood fill succeeds on ground-only untyped map")
+  test.assert(not has_issue(gonly.issues, "painter_order"), "painter order preserved on untyped ground map")
+
+  -- 2. Mixed ground + upright v2 map without studio.tileDefaults (like scifi-dungeon.zip or v1 palette hints).
+  const mixed_zip = zw.Writer()
+  mixed_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":4},
+    "projection":{"tileWidth":128,"tileHeight":64},
+    "tiles":{
+      "fl":{"image":"a.png","anchor":[2,1]},
+      "crate":{"image":"a.png","anchor":[2,2]},
+      "pal_wall":{"image":"a.png","anchor":[2,2]},
+      "pal_floor":{"image":"a.png","anchor":[2,1]},
+      "unplaced":{"image":"a.png","anchor":[2,1]}
+    },
+    "cells":["####","####","####","####"],
+    "layers":[
+      {"kind":"ground","name":"Floor","tiles":[{"x":0,"y":0,"tile":"fl"}]},
+      {"kind":"upright","name":"Props","tiles":[{"x":0,"y":1,"tile":"crate","kind":"prop"}]}
+    ],
+    "studio":{"version":2,"palette":{"pal_wall":{"kind":"wall","side":"s"},"pal_floor":{"kind":"ground"}}}}]], 8)
+  mixed_zip:add("a.png", png(), 0)
+  const mixed = maps.open(mixed_zip:finish())
+  apply(mixed, '[{"op":"paint_semantic","tile":"fl","at":[1,0]}]')
+  test.assert(count(mixed, "placements", 0) == 2 and count(mixed, "placements", 1) == 1, "existing floor tile routes to ground")
+  apply(mixed, '[{"op":"paint_semantic","tile":"crate","at":[1,1]}]')
+  test.assert(count(mixed, "placements", 0) == 2 and count(mixed, "placements", 1) == 2, "existing upright tile routes to upright")
+  apply(mixed, '[{"op":"paint_semantic","tile":"pal_wall","at":[2,1]}]')
+  test.assert(count(mixed, "placements", 0) == 2 and count(mixed, "placements", 1) == 3, "palette wall hint routes to upright")
+  apply(mixed, '[{"op":"paint_semantic","tile":"pal_floor","at":[2,0]}]')
+  test.assert(count(mixed, "placements", 0) == 3 and count(mixed, "placements", 1) == 3, "palette ground hint routes to ground")
+  apply(mixed, '[{"op":"paint_semantic","tile":"unplaced","at":[3,0]}]')
+  test.assert(count(mixed, "placements", 0) == 4 and count(mixed, "placements", 1) == 3, "unplaced untyped tile defaults to ground")
 end

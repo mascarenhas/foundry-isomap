@@ -1,0 +1,480 @@
+--- Popovers and modals for the Map Editor:
+-- File & Samples menu, New Map dialog, Layers & Features popover, Overlays + 6-row colorblind legend,
+-- Context menu, Flood/Rect >8 light confirm guard, legacy v1 migration notice, and unsaved confirm.
+-- Strictly zero cui.icons imports (all glyphs drawn via studio.platform_cui).
+local cui = import "cui"
+local controls = import "cui.controls"
+local cui_draw = import "cui.draw"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local overlay = import "cui.overlay"
+local math = import "math"
+local str = import "string"
+local t = import "studio.core"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
+local chrome = import "studio.map_chrome"
+local pcui = import "studio.platform_cui"
+local session = import "studio.session"
+local type Obj = t.Obj
+
+local const ALL_OVERLAYS: const {string} = {
+  "grid", "walls", "doors", "lights", "links", "switches", "terrain", "sight", "selection"
+}
+
+record PopoverState
+  local const map_name: cui.TextBuffer
+  local new_cols: integer
+  local new_rows: integer
+  local new_tw: integer
+  local new_th: integer
+  local const feat_name: cui.TextBuffer
+  local feat_active: boolean
+end
+
+function PopoverState.new(): PopoverState
+  return {
+    map_name = cui.TextBuffer("New Map", 64, 128),
+    new_cols = 24, new_rows = 24, new_tw = 128, new_th = 64,
+    feat_name = cui.TextBuffer("", 64, 64),
+    feat_active = false
+  }
+end
+
+local function toggle_overlay(s: session.Session, w: chrome.Workspace, key: string, key2: string?)
+  const live? = s.live
+  if live == nil then return end
+  const cur = live.view.overlays
+  const want = not (cur[key] == true)
+  const list: {string} = {}
+  for i = 1, #ALL_OVERLAYS do
+    const k = ALL_OVERLAYS[i]
+    local on = cur[k] == true
+    if k == key or (key2 ~= nil and k == key2) then on = want end
+    if on then list[#list + 1] = k end
+  end
+  const reply = s:perform(t.Op("map_preview", { ["view"] = { ["overlays"] = list } as Obj }, {}))
+  w:feedback(reply, "")
+end
+
+local function toggle_layer_hidden(s: session.Session, w: chrome.Workspace, idx: integer)
+  const live? = s.live
+  if live == nil then return end
+  const hidden: {integer} = {}
+  const n = #edits.list(s.map.source, "layers")
+  for i = 0, n - 1 do
+    local is_h = live.view.hidden_layers[i] == true
+    if i == idx then is_h = not is_h end
+    if is_h then hidden[#hidden + 1] = i end
+  end
+  const reply = s:perform(t.Op("map_preview", { ["view"] = { ["hiddenLayers"] = hidden } as Obj }, {}))
+  w:feedback(reply, "")
+end
+
+local function legend_row(ui: cui.Context, id: string, glyph: string, col: cui.Color, label: string)
+  layout.begin_row { ui = ui, id = id, width = cui.FILL, height = cui.px(22.0), align = cui.ALIGN_CENTER, gap = 8.0 }
+  cui_draw.canvas {
+    ui = ui, id = id .. ".g", width = cui.px(20.0), height = cui.px(20.0),
+    focusable = false, component_input = false,
+    paint = function (dl: cui_draw.DrawList, cw: float, ch: float)
+      pcui.draw_glyph(dl, glyph, 2.0, 2.0, math.min(cw, ch) - 4.0, col)
+    end
+  }
+  controls.text { ui = ui, text = label, size = 12.0, color = chrome.FG_PLAIN, nowrap = true, width = cui.FILL }
+  layout.end_row(ui)
+end
+
+local function draw_overlays_dialog(ui: cui.Context, s: session.Session, w: chrome.Workspace)
+  const open, still_open = overlay.begin_dialog {
+    ui = ui, title = i18n.t("legend.title"), open = true, width = 380.0, persistent = false
+  }
+  if open then
+    const live? = s.live
+    if live ~= nil then
+      const ov = live.view.overlays
+      layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0 }
+      ui:push_id("ov.grid")
+      const cg, _ = controls.checkbox(ui, i18n.t("overlay.grid"), ov["grid"] == true)
+      ui:pop_id()
+      if cg then toggle_overlay(s, w, "grid") end
+
+      ui:push_id("ov.walls")
+      const cw, _ = controls.checkbox(ui, i18n.t("overlay.walls"), ov["walls"] == true)
+      ui:pop_id()
+      if cw then toggle_overlay(s, w, "walls") end
+      layout.end_row(ui)
+
+      layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0 }
+      ui:push_id("ov.doors")
+      const cd, _ = controls.checkbox(ui, i18n.t("overlay.doors"), ov["doors"] == true)
+      ui:pop_id()
+      if cd then toggle_overlay(s, w, "doors") end
+
+      ui:push_id("ov.lights")
+      const cl, _ = controls.checkbox(ui, i18n.t("overlay.lights"), ov["lights"] == true)
+      ui:pop_id()
+      if cl then toggle_overlay(s, w, "lights") end
+      layout.end_row(ui)
+
+      layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0 }
+      ui:push_id("ov.special")
+      const cs, _ = controls.checkbox(ui, i18n.t("overlay.special"), ov["switches"] == true or ov["links"] == true)
+      ui:pop_id()
+      if cs then toggle_overlay(s, w, "switches", "links") end
+
+      ui:push_id("ov.terrain")
+      const ct, _ = controls.checkbox(ui, i18n.t("overlay.terrain"), ov["terrain"] == true)
+      ui:pop_id()
+      if ct then toggle_overlay(s, w, "terrain") end
+      layout.end_row(ui)
+      layout.separator(ui)
+    end
+
+    -- 6-row WCAG 1.4.1 colorblind-safe edge legend + 2 light ring rows (all via platform_cui.draw_glyph).
+    legend_row(ui, "leg.solid", "wall.solid", cui.rgb(0xe8943a), i18n.t("legend.wall_solid"))
+    legend_row(ui, "leg.window", "wall.window", cui.rgb(0x4cb8ff), i18n.t("legend.wall_window"))
+    legend_row(ui, "leg.low", "wall.low", cui.rgb(0xf2d95c), i18n.t("legend.wall_low"))
+    legend_row(ui, "leg.curtain", "wall.curtain", cui.rgb(0xd46bff), i18n.t("legend.wall_curtain"))
+    legend_row(ui, "leg.invis", "wall.invisible", cui.rgb(0xff6b6b), i18n.t("legend.wall_invisible"))
+    legend_row(ui, "leg.sight", "wall.sight", cui.rgb(0xc780ff), i18n.t("legend.wall_sight"))
+    layout.separator(ui)
+    legend_row(ui, "leg.la", "state.light_attached", chrome.FG_AMBER, i18n.t("legend.light_attached"))
+    legend_row(ui, "leg.lf", "state.light_free", chrome.FG_CYAN, i18n.t("legend.light_free"))
+
+    overlay.begin_dialog_footer(ui)
+    if chrome.button(ui, "ov.close", i18n.t("app.action.close")) then w.popover = "" end
+    overlay.end_dialog_footer(ui)
+    overlay.end_dialog(ui)
+  end
+  if not still_open then w.popover = "" end
+end
+
+local function draw_layers_dialog(ui: cui.Context, ps: PopoverState, s: session.Session, w: chrome.Workspace)
+  const open, still_open = overlay.begin_dialog {
+    ui = ui, title = i18n.t("layers.tab.layers") .. " / " .. i18n.t("layers.tab.features"),
+    open = true, width = 440.0, persistent = false
+  }
+  if open then
+    const tabs: {string} = { i18n.t("layers.tab.layers"), i18n.t("layers.tab.features") }
+    const ch_tab, tidx = controls.segmented { ui = ui, id = "layers.tabs", items = tabs, index = w.layers_tab, full_width = true }
+    if ch_tab then w.layers_tab = tidx end
+
+    const doc?, live? = s.map, s.live
+    if doc == nil or live == nil then
+      chrome.muted(ui, i18n.t("issue.no_map"))
+    elseif w.layers_tab == 1 then
+      -- Active viewing surface plane selector (Top / Base / stacked decks).
+      const m = live.live_model
+      const planes: {string} = { "top" }
+      const plane_labels: {string} = { i18n.t("layers.surface.top") }
+      for bi = 1, m.band_count do
+        const bname = m:band_name(bi)
+        planes[#planes + 1] = bname
+        plane_labels[#plane_labels + 1] = bname == "base" and i18n.t("layers.surface.base") or bname
+      end
+      const cur_pi = chrome.index_of(planes, live.view.plane)
+      const pch, pidx = controls.segmented {
+        ui = ui, id = "layers.plane", items = plane_labels, index = cur_pi > 0 and cur_pi or 1, full_width = true
+      }
+      if pch and pidx > 0 then
+        w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["plane"] = planes[pidx] } as Obj }, {})), "")
+      end
+
+      -- Check if any painter_order warning exists.
+      local has_order_warn = false
+      for ii = 1, #doc.issues do
+        if doc.issues[ii].code == "painter_order" then has_order_warn = true; break end
+      end
+      if has_order_warn then
+        if chrome.button(ui, "layers.norm.all", i18n.t("layers.normalize_order"), false, false, true) then
+          w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "normalize_layer_order" } as Obj } }, {})),
+                     i18n.t("layers.normalize_order"))
+          w.history = "map"
+        end
+      end
+
+      const layers = edits.list(doc.source, "layers")
+      pcui.begin_scroll(ui, "layers.scroll", cui.FILL, cui.px(230.0), 0.0, 4.0)
+      for i = 1, #layers do
+        const l = t.object(layers[i], "layers")
+        const idx = i - 1
+        const lname = t.text(l["name"], "name", "Layer " .. idx)
+        const lkind = t.text(l["kind"], "kind", "ground")
+        const lsurf = edits.surface(l)
+        const hidden = live.view.hidden_layers[idx] == true
+        const active = w.layer == idx
+
+        layout.begin_row {
+          ui = ui, id = "layer.row." .. idx, width = cui.FILL, align = cui.ALIGN_CENTER, gap = 4.0,
+          bg = active and chrome.BG_BTN_ACTIVE or chrome.BG_CARD, pad = 4.0, radius = 5.0
+        }
+        if pcui.icon_button(ui, "layer.vis." .. idx, hidden and "wall.sight" or "nav.sight", "Visibility", not hidden, false, 26.0, 26.0) then
+          toggle_layer_hidden(s, w, idx)
+        end
+        if chrome.chip_button(ui, "layer.sel." .. idx, chrome.clipped(lname .. " (" .. lkind .. "/" .. lsurf .. ")", 28), active, 226.0, 26.0) then
+          w.layer = idx
+          w.surface = lsurf
+        end
+        if pcui.icon_button(ui, "layer.up." .. idx, "nav.chevron_up", "Move up", false, idx == 0, 26.0, 26.0) then
+          w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "reorder", ["collection"] = "layers", ["index"] = idx, ["to"] = idx - 1 } as Obj } }, {})), "")
+          w.layer = idx - 1
+        end
+        if pcui.icon_button(ui, "layer.dn." .. idx, "nav.chevron_down", "Move down", false, i == #layers, 26.0, 26.0) then
+          w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "reorder", ["collection"] = "layers", ["index"] = idx, ["to"] = idx + 1 } as Obj } }, {})), "")
+          w.layer = idx + 1
+        end
+        layout.end_row(ui)
+      end
+      pcui.end_scroll(ui)
+
+      layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
+      if chrome.button(ui, "layers.add.g", i18n.t("layers.add_ground")) then
+        const op: Obj = { ["op"] = "add", ["collection"] = "layers", ["value"] = { ["name"] = "Ground " .. (#layers + 1), ["kind"] = "ground", ["tiles"] = {} as {value} } as Obj }
+        w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { op } }, {})), "")
+        w.layer = #layers
+      end
+      if chrome.button(ui, "layers.add.u", i18n.t("layers.add_upright")) then
+        const op: Obj = { ["op"] = "add", ["collection"] = "layers", ["value"] = { ["name"] = "Objects " .. (#layers + 1), ["kind"] = "upright", ["tiles"] = {} as {value} } as Obj }
+        w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { op } }, {})), "")
+        w.layer = #layers
+      end
+      layout.end_row(ui)
+      if chrome.button(ui, "layers.add.deck", i18n.t("layers.add_deck")) then
+        const deck_id = "deck_" .. (#layers + 1)
+        const op: Obj = { ["op"] = "add", ["collection"] = "layers", ["value"] = { ["name"] = deck_id, ["kind"] = "ground", ["surface"] = deck_id, ["elevation"] = 1.0, ["passUnder"] = true, ["floor"] = true, ["tiles"] = {} as {value} } as Obj }
+        w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { op } }, {})), "")
+        w.layer = #layers
+        w.surface = deck_id
+      end
+      if not has_order_warn then
+        if chrome.button(ui, "layers.norm", i18n.t("layers.normalize_order")) then
+          w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "normalize_layer_order" } as Obj } }, {})),
+                     i18n.t("layers.normalize_order"))
+        end
+      end
+    else
+      -- Features CRUD tab.
+      const feats = edits.field(doc.source, "features")
+      const fkeys = chrome.sorted_keys(feats)
+      if #fkeys == 0 then
+        chrome.muted(ui, i18n.t("features.empty"))
+      else
+        pcui.begin_scroll(ui, "features.scroll", cui.FILL, cui.px(210.0), 0.0, 4.0)
+        for i = 1, #fkeys do
+          const fid = fkeys[i]
+          const fobj = t.object(feats[fid], "features")
+          const active = fobj["active"] == true
+          const refs = edits.feature_ref_count(doc.source, fid)
+          layout.begin_row {
+            ui = ui, id = "feat.row." .. fid, width = cui.FILL, align = cui.ALIGN_CENTER, gap = 6.0,
+            bg = chrome.BG_CARD, pad = 5.0, radius = 5.0
+          }
+          ui:push_id("feat.act." .. fid)
+          const ch, _ = controls.checkbox(ui, chrome.clipped(fid, 18), active)
+          ui:pop_id()
+          if ch then
+            w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "feature_crud", ["action"] = "toggle", ["id"] = fid } as Obj } }, {})), "")
+          end
+          controls.text { ui = ui, text = i18n.plural("toggle.affects", refs), size = 11.0, color = chrome.FG_MUTED, nowrap = true, width = cui.FILL }
+          if pcui.icon_button(ui, "feat.del." .. fid, "action.delete", i18n.t("app.action.delete"), false, false, 26.0, 26.0) then
+            w:feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "feature_crud", ["action"] = "delete", ["id"] = fid } as Obj } }, {})), "")
+          end
+          layout.end_row(ui)
+        end
+        pcui.end_scroll(ui)
+      end
+
+      layout.separator(ui)
+      inputs.input { ui = ui, id = "feat.new.name", buffer = ps.feat_name, label = i18n.t("features.name"), placeholder = "laser_grid", width = cui.FILL }
+      ui:push_id("feat.new.active")
+      const _, fa = controls.checkbox(ui, i18n.t("features.active"), ps.feat_active)
+      ps.feat_active = fa
+      ui:pop_id()
+      if chrome.button(ui, "feat.create", i18n.t("features.create"), false, ps.feat_name:is_empty(), true) then
+        const fid = ps.feat_name:text()
+        const op: Obj = { ["op"] = "feature_crud", ["action"] = "create", ["id"] = fid, ["label"] = fid, ["active"] = ps.feat_active }
+        const rep = s:perform(t.Op("map_edit", { ["ops"] = { op } }, {}))
+        w:feedback(rep, "")
+        if rep:ok() then ps.feat_name:clear() end
+      end
+    end
+
+    overlay.begin_dialog_footer(ui)
+    if chrome.button(ui, "layers.close", i18n.t("app.action.close")) then w.popover = "" end
+    overlay.end_dialog_footer(ui)
+    overlay.end_dialog(ui)
+  end
+  if not still_open then w.popover = "" end
+end
+
+--- Draw active popovers and modal dialogs. Returns an action string for map_app if triggered.
+function draw(ui: cui.Context, ps: PopoverState, s: session.Session, w: chrome.Workspace,
+              port: t.Port, native: boolean): string
+  local action = ""
+
+  -- 1. Legacy v1 migration notice (highest visibility).
+  if w.v1_notice then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("v1.notice.title"), open = true,
+      description = i18n.t("v1.notice.body"), width = 440.0, persistent = false
+    }
+    if open then
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "v1.ok", i18n.t("app.action.close"), false, false, true) then w.v1_notice = false end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.v1_notice = false end
+    return ""
+  end
+
+  -- 2. Unsaved changes confirm modal.
+  if w.confirm_kind ~= "" then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("app.unsaved.title"), open = true,
+      description = i18n.t("app.unsaved.prompt"), width = 360.0, persistent = false
+    }
+    if open then
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "conf.cancel", i18n.t("app.action.cancel")) then
+        w.confirm_kind, w.pending_sample = "", ""
+      end
+      if chrome.button(ui, "conf.discard", i18n.t("app.action.discard"), false, false, false, true) then
+        action = "confirm_discard:" .. w.confirm_kind
+      end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.confirm_kind, w.pending_sample = "", "" end
+    return action
+  end
+
+  -- 3. Flood/Rect > 8 light guard modal.
+  if w.pending_fill_ops ~= nil then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("fill.light_guard.title"), open = true,
+      description = i18n.plural("fill.light_guard.body", w.pending_fill_lights), width = 420.0, persistent = false
+    }
+    if open then
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "lg.cancel", i18n.t("app.action.cancel")) then
+        w.pending_fill_ops, w.pending_fill_lights = nil, 0
+      end
+      if chrome.button(ui, "lg.art", i18n.t("fill.light_guard.art_only")) then action = "fill_confirm:art_only" end
+      if chrome.button(ui, "lg.lights", i18n.t("fill.light_guard.with_lights"), false, false, true) then action = "fill_confirm:with_lights" end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.pending_fill_ops, w.pending_fill_lights = nil, 0 end
+    return action
+  end
+
+  if w.popover == "" then return "" end
+
+  -- 4. File & Samples popover.
+  if w.popover == "file" then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("map.menu.file"), open = true, width = 320.0, persistent = false
+    }
+    if open then
+      if chrome.button(ui, "file.new", i18n.t("map.menu.new")) then w.popover = "new_map" end
+      if chrome.button(ui, "file.open", i18n.t("map.menu.open"), false, false, true) then w.popover = ""; action = "open" end
+      if chrome.button(ui, "file.tileset", i18n.t("map.menu.import_tileset")) then w.popover = ""; port.choose("tileset") end
+      if chrome.button(ui, "file.export_ts", i18n.t("map.menu.export_tileset"), false, s.map == nil) then w.popover = ""; action = "export_tileset" end
+      if port.load_sample ~= nil then
+        layout.separator(ui)
+        chrome.section(ui, i18n.t("map.menu.samples"))
+        if chrome.button(ui, "file.sample.scifi", i18n.t("map.menu.sample_scifi")) then w.popover = ""; action = "sample:scifi" end
+        if chrome.button(ui, "file.sample.library", i18n.t("map.menu.sample_library")) then w.popover = ""; action = "sample:library" end
+      end
+      if native then
+        layout.separator(ui)
+        if chrome.button(ui, "file.path.open", i18n.t("map.menu.open_path")) then w.popover = ""; action = "path_open" end
+        if chrome.button(ui, "file.path.save", i18n.t("map.menu.save_path"), false, s.map == nil) then w.popover = ""; action = "path_save" end
+        if chrome.button(ui, "file.quit", i18n.t("map.menu.quit")) then w.popover = ""; action = "quit" end
+      end
+      if s.map ~= nil then
+        layout.separator(ui)
+        if chrome.button(ui, "file.close", i18n.t("map.menu.close"), false, false, false, true) then w.popover = ""; action = "close_map" end
+      end
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "file.cancel", i18n.t("app.action.close")) then w.popover = "" end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.popover = "" end
+    return action
+  end
+
+  -- 5. New Map dialog.
+  if w.popover == "new_map" then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("map.new.title"), open = true, width = 360.0, persistent = false
+    }
+    if open then
+      inputs.input { ui = ui, id = "new.name", label = i18n.t("map.new.name"), buffer = ps.map_name, width = cui.FILL }
+      layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0 }
+      const _, nc = chrome.int_field(ui, "new.cols", i18n.t("map.new.cols"), ps.new_cols, 1, 200)
+      const _, nr = chrome.int_field(ui, "new.rows", i18n.t("map.new.rows"), ps.new_rows, 1, 200)
+      ps.new_cols, ps.new_rows = nc, nr
+      layout.end_row(ui)
+      layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0 }
+      const _, nw = chrome.int_field(ui, "new.tw", i18n.t("map.new.tile_w"), ps.new_tw, 16, 1024)
+      const _, nh = chrome.int_field(ui, "new.th", i18n.t("map.new.tile_h"), ps.new_th, 8, 512)
+      ps.new_tw, ps.new_th = nw, nh
+      layout.end_row(ui)
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "new.cancel", i18n.t("app.action.cancel")) then w.popover = "" end
+      if chrome.button(ui, "new.create", i18n.t("map.new.create"), false, false, true) then
+        const op: Obj = {
+          ["name"] = ps.map_name:is_empty() and "New Map" or ps.map_name:text(),
+          ["cols"] = ps.new_cols, ["rows"] = ps.new_rows,
+          ["tileWidth"] = ps.new_tw, ["tileHeight"] = ps.new_th,
+          ["discardDirty"] = true
+        }
+        const rep = s:perform(t.Op("map_new", op, {}))
+        w:feedback(rep, i18n.t("map.new.create"))
+        if rep:ok() then w.popover = ""; w:clear_selection(); w.layer = 0; w.surface = "base" end
+      end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.popover = "" end
+    return ""
+  end
+
+  -- 6. Layers & Features popover.
+  if w.popover == "layers" then
+    draw_layers_dialog(ui, ps, s, w)
+    return ""
+  end
+
+  -- 7. Overlays & Legend popover.
+  if w.popover == "overlays" then
+    draw_overlays_dialog(ui, s, w)
+    return ""
+  end
+
+  -- 8. Right-click context menu in Select mode.
+  if w.popover == "context" then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.plural("selection.count", #w.selected), open = true, width = 240.0, persistent = false
+    }
+    if open then
+      if chrome.button(ui, "ctx.dup", i18n.t("app.action.duplicate") .. " (Ctrl+D)") then w.popover = ""; action = "clone_selection" end
+      if chrome.button(ui, "ctx.flip", i18n.t("inspector.flip_x") .. " (X)") then w.popover = ""; action = "flip_x" end
+      if #w.selected == 1 and (w.selected[1].kind == "door" or w.selected[1].kind == "toggle") then
+        if chrome.button(ui, "ctx.test", i18n.t("inspector.toggle.test")) then w.popover = ""; action = "context_test_toggle" end
+      end
+      if chrome.button(ui, "ctx.del", i18n.t("app.action.delete") .. " (Del)", false, false, false, true) then w.popover = ""; action = "delete_selection" end
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "ctx.close", i18n.t("app.action.close")) then w.popover = "" end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.popover = "" end
+    return action
+  end
+
+  return ""
+end

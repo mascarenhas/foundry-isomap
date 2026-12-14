@@ -4,3 +4,6 @@ declare function connect(/** @titan-async-callback */ receive:
 declare function chooseFiles(action: string): void;
 declare function saveFile(name: string, mime: string, bytes: Uint8Array): void;
 declare function publishStatus(topic: string, json: string): void;
+declare function setLocale(lang: string): void;
+declare function openUrl(path: string): void;
+declare function loadSample(id: string): void;

@@ -1,5 +1,7 @@
---- Native sample-tool tests; no downloaded art or generated assets required.
+--- Native sample-tool tests; verifies v2 Arcane Library, tileset PNG, and Kenney token.
 local test = import "test"
+local fs = import "fs"
+local iteration = import "iteration"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
@@ -9,6 +11,7 @@ local png = import "image.png"
 local writer = import "image.png_writer"
 local zip = import "archive.zip"
 local zw = import "archive.zip_writer"
+local model = import "isomap.model"
 local art = import "sample_art"
 local map = import "make_sample_map.titan"
 local token = import "make_sample_token.titan"
@@ -18,6 +21,145 @@ local function rejects(fn: function()): boolean
   return false
 catch
   return true
+end
+
+local function assert_ground_order(tiles: {value})
+  local px, py, pd = -1, -1, -1
+  for i = 1, #tiles do
+    const tile: {string: value} = tiles[i]
+    const x: integer = tile["x"]
+    const y: integer = tile["y"]
+    const d = x + y
+    if i > 1 then
+      test.assert(d > pd or (d == pd and (y > py or (y == py and x >= px))),
+                  "ground tile out of (x+y,y,x) painter order at index " .. i)
+    end
+    px, py, pd = x, y, d
+  end
+end
+
+local function assert_studio_ownership(parsed: {string: value})
+  const studio: {string: value} = parsed["studio"]
+  test.assert(studio["version"] == 2)
+  const next_id: integer = studio["nextId"]
+  test.assert(next_id > 1)
+  const defaults: {string: value} = studio["tileDefaults"]
+  local def_count = 0
+  for _, _ in iteration.pairs(defaults) do def_count = def_count + 1 end
+  test.assert(def_count == 63)
+
+  const layers: {value} = parsed["layers"]
+  const structure: {string: value} = layers[3]
+  const pieces: {value} = structure["tiles"]
+  const walls: {value} = parsed["walls"]
+  const doors: {value} = parsed["doors"]
+  const lights: {value} = parsed["lights"]
+
+  const parent_ids: {string: boolean} = {}
+  for i = 1, #pieces do
+    const p: {string: value} = pieces[i]
+    const sid = p["studioId"]
+    if sid is string then
+      test.assert(parent_ids[sid as string] == nil, "duplicate piece studioId " .. (sid as string))
+      parent_ids[sid as string] = true
+    end
+  end
+  for i = 1, #doors do
+    const d: {string: value} = doors[i]
+    const sid = d["studioId"]
+    test.assert(sid is string, "door missing studioId")
+    test.assert(parent_ids[sid as string] == nil, "duplicate door studioId")
+    parent_ids[sid as string] = true
+  end
+
+  const wall_ids: {string: boolean} = {}
+  for i = 1, #walls do
+    const w: {string: value} = walls[i]
+    const sid = w["studioId"]
+    if sid is string then
+      test.assert(wall_ids[sid as string] == nil, "duplicate wall studioId")
+      wall_ids[sid as string] = true
+    end
+  end
+
+  const light_ids: {string: boolean} = {}
+  local owned_lights, free_lights = 0, 0
+  for i = 1, #lights do
+    const l: {string: value} = lights[i]
+    const sid = l["studioId"]
+    if sid is string then
+      test.assert(light_ids[sid as string] == nil, "duplicate light studioId")
+      light_ids[sid as string] = true
+      owned_lights = owned_lights + 1
+    else
+      free_lights = free_lights + 1
+      -- The 8th light at (16, 7) is the free blue display-case light.
+      test.assert(l["x"] == 16 and l["y"] == 7)
+    end
+  end
+  test.assert(owned_lights == 7 and free_lights == 1)
+
+  const owned_map: {string: value} = studio["owned"]
+  const claimed_walls: {string: boolean} = {}
+  const claimed_lights: {string: boolean} = {}
+  local owned_entries, candle_owners, door_owners = 0, 0, 0
+  for pid, rec_v in iteration.pairs(owned_map) do
+    owned_entries = owned_entries + 1
+    test.assert(parent_ids[pid] == true, "studio.owned references missing parent " .. pid)
+    const rec: {string: value} = rec_v
+    if rec["door"] ~= nil then door_owners = door_owners + 1 end
+    const ow: {value} = rec["walls"]
+    for i = 1, #ow do
+      const wid: string = ow[i]
+      test.assert(wall_ids[wid] == true, "studio.owned references missing wall " .. wid)
+      test.assert(claimed_walls[wid] == nil, "wall owned by two parents: " .. wid)
+      claimed_walls[wid] = true
+    end
+    const ol: {value} = rec["lights"]
+    if #ol > 0 then candle_owners = candle_owners + 1 end
+    for i = 1, #ol do
+      const lid: string = ol[i]
+      test.assert(light_ids[lid] == true, "studio.owned references missing light " .. lid)
+      test.assert(claimed_lights[lid] == nil, "light owned by two parents: " .. lid)
+      claimed_lights[lid] = true
+    end
+  end
+  test.assert(candle_owners == 7 and door_owners == 4 and owned_entries >= 28)
+end
+
+local function assert_tileset_v2(raw_text: string)
+  -- Must be pure ASCII in tEXt (UTF-8 Portuguese accents escaped to \uXXXX).
+  for i = 1, #raw_text do test.assert(strings.byte(raw_text, i) < 128, "non-ASCII byte in isomap.tileset tEXt") end
+  const ts: {string: value} = json.decode(raw_text)
+  test.assert(ts["format"] == "foundry-isomap-tileset" and ts["version"] == 2)
+  test.assert(ts["tileWidth"] == 128 and ts["tileHeight"] == 64)
+  const items: {value} = ts["tiles"]
+  test.assert(#items == 63)
+  const by_name: {string: {string: value}} = {}
+  for i = 1, #items do
+    const item: {string: value} = items[i]
+    const name: string = item["name"]
+    const label: {string: value} = item["label"]
+    test.assert(label["en"] is string and label["pt-BR"] is string)
+    by_name[name] = item
+  end
+  const candle: {string: value} = by_name["candleStand_N"]
+  const clights: {value} = candle["lights"]
+  test.assert(#clights == 1)
+  const dcandle: {string: value} = by_name["candleStandDouble_N"]
+  const dlights: {value} = dcandle["lights"]
+  test.assert(#dlights == 1)
+  const door_e: {string: value} = by_name["stoneWallDoorClosed_E"]
+  const door_spec: {string: value} = door_e["door"]
+  test.assert(door_e["category"] == "door" and door_spec["pair"] == "stoneWallDoorOpen_E")
+  const door_open: {string: value} = by_name["stoneWallDoorOpen_E"]
+  test.assert(door_open["role"] == "openLeaf")
+  const gate: {string: value} = by_name["stoneWallGateClosed_S"]
+  const gate_spec: {string: value} = gate["door"]
+  test.assert(gate_spec["pair"] == "stoneWallGateOpen_S" and gate_spec["defaultState"] == "locked")
+  const planks: {string: value} = by_name["planks_E"]
+  const plabel: {string: value} = planks["label"]
+  test.assert(plabel["pt-BR"] == "Tábuas de Madeira")
 end
 
 function test_sample_options(_: test.Context)
@@ -35,11 +177,14 @@ function test_floorplan_regions_and_hash(_: test.Context)
   test.assert(map.cell_hash(6, 15) == 3132973980 and map.cell_hash(199, 199) == 1544640807)
   const p = map.parse([[
     size 3 2
-    # Weighted floors and a later, overlapping room.
+    # Weighted floors, overlapping rooms, and out-of-order rugs sorted into (x+y,y,x).
     region old floor_a*2,floor_b back front
     region new wood library stoneWall
     room old 0 0 1 1
     room new 1 1 2 1
+    rug carpet 2 1
+    rug carpet 0 1
+    rug carpet 1 0
     light 1.5 1 28 0.3 0.5 0.95 4.25
   ]])
   const old = p.regions["old"]
@@ -48,10 +193,14 @@ function test_floorplan_regions_and_hash(_: test.Context)
   test.assert(p.lights[1].x == 1.5 and p.lights[1].radius == 4.25 and p.lights[1].color[3] == 0.95)
   const layout = map.build(p)
   test.assert(layout.cells[1] == "##." and layout.cells[2] == "###")
-  -- Depth 1 ties follow the row-major input order (1,0), (0,1).
+  -- Depth 1 ties follow canonical (x+y, y, x): (1,0) before (0,1).
   const a: map.Flat = layout.floor.tiles[2]
   const b: map.Flat = layout.floor.tiles[3]
   test.assert(a.x == 1 and a.y == 0 and b.x == 0 and b.y == 1)
+  const r1: map.Flat = layout.rugs.tiles[1]
+  const r2: map.Flat = layout.rugs.tiles[2]
+  const r3: map.Flat = layout.rugs.tiles[3]
+  test.assert(r1.x == 1 and r1.y == 0 and r2.x == 0 and r2.y == 1 and r3.x == 2 and r3.y == 1)
   test.assert(rejects(function () map.parse("size 2 2\nroom absent 0 0 1 1") end))
   test.assert(rejects(function () map.parse("size 2 2\nregion a tile*0 wall wall") end))
   test.assert(rejects(function () map.parse("size 2 2\ndoor id gate 0 0 W locked") end))
@@ -112,16 +261,64 @@ function test_bundle_roundtrip(_: test.Context)
   const layout = map.build(p)
   const names = map.sorted_names(layout)
   for i = 2, #names do test.assert(names[i - 1] < names[i]) end
-  test.assert(#names == 63 and #layout.walls == 101 and #layout.doors == 4 and #p.lights == 8)
-  const doc = map.document(p, layout, {})
+  test.assert(#names == 63 and #layout.walls == 101 and #layout.doors == 4 and #layout.lights == 8)
+  const sprites: {map.Sprite} = {}
+  const px = strings.rep("\xff\x80\x40\xff", 16)
+  for i = 1, #names do
+    sprites[i] = map.Sprite(names[i], image.Image(4, 4, px), { 2.0, 2.0 }, 0, 0)
+  end
+  const tiles, sheet_png = map.pack_sheet(names, sprites)
+  const doc = map.document(p, layout, tiles)
   const archive = zw.Writer()
   archive:add("map.json", doc, 8)
-  const parsed: {string: value} = json.decode(zip.open(archive:finish()):read("map.json"))
+  archive:add("sheets/kenney.png", sheet_png, 0)
+  const opened = zip.open(archive:finish())
+  const manifest_raw = opened:read("map.json")
+  const parsed: {string: value} = json.decode(manifest_raw)
+  test.assert(parsed["version"] == 2)
   const layers: {value} = parsed["layers"]
-  const layer: {string: value} = layers[3]
-  const pieces: {value} = layer["tiles"]
-  test.assert(#layers == 3 and layer["kind"] == "upright" and #pieces == 202 and layer["buckets"] == nil)
-  test.assert(map.document(p, map.build(p), {}) == doc)
+  const floor_layer: {string: value} = layers[1]
+  const rugs_layer: {string: value} = layers[2]
+  const struct_layer: {string: value} = layers[3]
+  const pieces: {value} = struct_layer["tiles"]
+  test.assert(#layers == 3 and floor_layer["floor"] == true and rugs_layer["floor"] == false)
+  test.assert(struct_layer["kind"] == "upright" and #pieces == 202 and struct_layer["buckets"] == nil)
+  assert_ground_order(floor_layer["tiles"])
+  assert_ground_order(rugs_layer["tiles"])
+  assert_studio_ownership(parsed)
+  const pwalls: {value} = parsed["walls"]
+  test.assert(#pwalls == 101)
+  const m = model.parse(manifest_raw)
+  test.assert(m.version == 2 and m.band_count == 1 and #m.tiles == 63 and #m.flats == 298
+              and #m.pieces == 206 and #m.doors == 4 and #m.lights == 8)
+  const sheet = png.decode(opened:read("sheets/kenney.png"))
+  assert_tileset_v2(sheet.text["isomap.tileset"])
+  test.assert(map.document(p, map.build(p), tiles) == doc)
+end
+
+function test_checked_in_arcane_library_v2(_: test.Context)
+  const raw = fs.read_file("module/maps/arcane-library.zip")
+  const opened = zip.open(raw)
+  const manifest_raw = opened:read("map.json")
+  const parsed: {string: value} = json.decode(manifest_raw)
+  test.assert(parsed["version"] == 2)
+  const layers: {value} = parsed["layers"]
+  const floor_layer: {string: value} = layers[1]
+  const rugs_layer: {string: value} = layers[2]
+  assert_ground_order(floor_layer["tiles"])
+  assert_ground_order(rugs_layer["tiles"])
+  assert_studio_ownership(parsed)
+  const pwalls: {value} = parsed["walls"]
+  test.assert(#pwalls == 101)
+  const m = model.parse(manifest_raw)
+  test.assert(m.version == 2 and m.cols == 24 and m.rows == 24 and m.band_count == 1)
+  test.assert(#m.tiles == 63 and #m.flats == 298 and #m.pieces == 206 and #m.doors == 4 and #m.lights == 8)
+  for i = 1, #m.tiles do
+    test.assert(m.tiles[i].image == "sheets/kenney.png" and m.tiles[i].rect ~= nil)
+  end
+  const sheet = png.decode(opened:read("sheets/kenney.png"))
+  test.assert(sheet.width <= 1024 and sheet.height <= 2048)
+  assert_tileset_v2(sheet.text["isomap.tileset"])
 end
 
 function test_even_alpha_union_and_token_metadata(_: test.Context)

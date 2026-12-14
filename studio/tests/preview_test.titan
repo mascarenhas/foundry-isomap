@@ -7,10 +7,10 @@ local atlas = import "isomap.atlas"
 local model = import "isomap.model"
 local lighting = import "isomap.lighting"
 local explored = import "isomap.explored"
-local sheets = import "isomap.sheet"
 local projection = import "studio.projection"
 local guides = import "studio.guides"
-local types = import "studio.types"
+local types = import "studio.core"
+local mt = import "studio.types"
 
 local function room(extra: string, version: integer): model.Map
   return model.parse('{"format":"foundry-isomap","version":' .. version .. ',"grid":{"cols":9,"rows":9},' ..
@@ -111,7 +111,7 @@ function test_legacy_point_lights_and_validation(_: test.Context)
   test.assert(invalid('{"intensity":-1}') and invalid('{"direction":"east"}') and invalid('false'))
 end
 
-local function stack(): types.Live
+local function stack(): mt.Live
   const m = model.parse([[{
     "format":"foundry-isomap","version":2,"grid":{"cols":5,"rows":5},
     "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"art":{"image":"a.png","anchor":[16,200]}},
@@ -124,7 +124,7 @@ local function stack(): types.Live
   }]])
   const im = image.from_rgba(32, 201, strings.rep("\255\200\100\255", 32 * 201))
   const layout = atlas.pack({ im }, { 0.0, 0.0 }, 1024)
-  return types.Live(m, layout, 1, 1, types.Sandbox(), types.View())
+  return mt.Live(m, layout, 1, 1, mt.Sandbox(), mt.View())
 end
 
 function test_fit_pick_overhang_and_camera_drag(_: test.Context)
@@ -155,7 +155,7 @@ function test_fit_pick_overhang_and_camera_drag(_: test.Context)
   test.assert(not present and tx == 0.25 and ty == 0.125, "blank grid still accepts the first tile")
 end
 
-function test_plane_and_feature_filter_guides(_: test.Context)
+function test_plane_and_six_edge_colorblind_guides(_: test.Context)
   const live = stack()
   const m, v = live.live_model, live.view
   const b = batch.new()
@@ -171,31 +171,41 @@ function test_plane_and_feature_filter_guides(_: test.Context)
   m:apply_state({}, { ["lift"] = false })
   guides.map(b, projection.camera(live), live)
   test.assert(b:index_count() == 0, "no switch or barrier after support retracts")
-end
 
-function test_anchor_scale_contacts_and_scrubbing(_: test.Context)
-  const im = image.from_rgba(12, 20, strings.rep("\100\200\255\255", 240), {
-    ["isomap"] = '{"frame":[4,5],"tile_size":64,"anchor":[1.5,4.25],"facings":["sw","se","ne","nw"],' ..
-                 '"animations":{"walk":{"start":1,"count":2,"fps":15}}}' })
-  const s = sheets.Sheet(im)
-  const packed = types.SheetPreview("sampler", s, s:pack(128.0, 1024))
-  const v = types.SheetView()
-  v.animation, v.frame, v.footprint, v.zoom = "walk", 1, 3, 0.5
-  const pos = projection.sheet(packed, v)
-  test.assert(#pos.frames == 1 and pos.frames[1] == 6)
-  const sprite = packed.layout.sprites[pos.frames[1]]
-  test.assert(pos.tile == 192.0 and pos.source_x == 3.0 and pos.source_y == 3.0)
-  test.assert(sprite.ox * pos.scale == -4.5 and sprite.oy * pos.scale == -12.75)
-  v.contact = true
-  const row = projection.sheet(packed, v)
-  test.assert(#row.frames == 4 and row.pitch == v.width * 0.25)
-  const seen: {integer: boolean} = {}
-  for i = 1, #row.frames do seen[row.frames[i]] = true end
-  test.assert(seen[3] and seen[6] and seen[9] and seen[12], "borrowed rows must not duplicate contacts")
-  const before = sheets.Sheet.from_meta(12, 20, '{"frame":[4,5],"facings":["se","sw","nw","ne"],' ..
-    '"animations":{"walk":{"start":0,"count":3,"fps":15}}}')
-  const old? = projection.reference_frames(before, s, v, #row.frames)
-  test.assert(old ~= nil and old[1] == 2 and row.frames[1] == 6, "same pose even when row and clip changed")
-  v.animation = "fly"
-  test.assert(projection.reference_frames(before, s, v, 1) == nil, "do not compare to an unrelated animation")
+  -- Exercise all 6 colorblind-safe edge styles (solid, window, low, curtain, invisible, sight-only) + doors + lights + toggles.
+  const src_json = [[{
+    "format":"foundry-isomap","version":2,"grid":{"cols":6,"rows":6},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"t":{"image":"a.png","anchor":[8,8]}},
+    "cells":["######","######","######","######","######","######"],
+    "features":{"f1":{"active":true}},
+    "layers":[{"kind":"upright","name":"Obj","tiles":[{"x":2,"y":2,"tile":"t","kind":"prop","studioId":"p_1"}]}],
+    "walls":[
+      {"a":[0.5,0.5],"b":[1.5,0.5],"move":true,"sight":true,"studioId":"w_1"},
+      {"a":[1.5,0.5],"b":[2.5,0.5],"move":true,"sight":false,"studioId":"w_2"},
+      {"a":[2.5,0.5],"b":[3.5,0.5],"move":"walk","sight":false,"studioId":"w_3"},
+      {"a":[3.5,0.5],"b":[4.5,0.5],"move":false,"sight":true,"studioId":"w_4"},
+      {"a":[0.5,1.5],"b":[1.5,1.5],"move":true,"sight":true},
+      {"a":[1.5,1.5],"b":[2.5,1.5],"move":false,"sight":true}
+    ],
+    "doors":[
+      {"id":"d1","x":1,"y":2,"a":[0.5,2.5],"b":[1.5,2.5],"kind":"wall-n","state":"closed","tiles":{"open":"t","closed":"t"}},
+      {"id":"d2","x":2,"y":2,"a":[1.5,2.5],"b":[2.5,2.5],"kind":"wall-n","state":"open","tiles":{"open":"t","closed":"t"}},
+      {"id":"d3","x":3,"y":2,"a":[2.5,2.5],"b":[3.5,2.5],"kind":"wall-n","state":"secret","tiles":{"open":"t","closed":"t"}}
+    ],
+    "lights":[
+      {"x":2,"y":2,"radius":3,"color":[1,0.8,0.5],"studioId":"l_1"},
+      {"x":4,"y":4,"radius":3,"color":[0.5,0.8,1]}
+    ],
+    "studio":{"version":2,"toggles":{"t_1":{"tile":"t","feature":"f1","offPlacement":"p_1"}}}
+  }]]
+  const m6 = model.parse(src_json)
+  const im = image.from_rgba(16, 16, strings.rep("\255\200\100\255", 256))
+  const layout = atlas.pack({ im }, { 0.0, 0.0 }, 1024)
+  const live6 = mt.Live(m6, layout, 1, 1, mt.Sandbox(), mt.View())
+  live6.view.overlays = { ["walls"] = true, ["doors"] = true, ["lights"] = true, ["toggles"] = true }
+  const meta = guides.meta_of(types.object(types.decode(src_json), "src"), m6)
+  test.assert(meta.owned_walls[1] == true and meta.owned_walls[5] == nil and meta.owned_lights[1] == true and #meta.toggles == 1)
+  b:clear()
+  guides.map(b, projection.camera(live6), live6, nil, meta)
+  test.assert(b:index_count() > 200, "all 6 wall edge styles, 3 door states, attached/free lights, and toggle markers emit geometry")
 end
