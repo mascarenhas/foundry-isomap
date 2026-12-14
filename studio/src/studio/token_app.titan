@@ -303,6 +303,7 @@ function selection_facts(s: sv.SheetSession, area: StageArea, compact: boolean,
     ["compact"] = compact,
     ["fullscreen"] = fullscreen == true,
     ["clipEditor"] = clip_editor == true,
+    ["playing"] = s.view.play,
     ["lang"] = i18n.lang(),
     ["facing"] = s.view.facing,
     ["viewport"] = { area.x, area.y, area.w, area.h } as {float}
@@ -830,8 +831,10 @@ function AppState:commit_clip_editor(ui: cui.Context)
         v.condition = "normal"
         v.animation = edited
       end
+      const sh_after = self.session:packed().sheet
+      const st_after = sv.resolve_clip(sh_after, v)
       v.frame = 0
-      v.play = true
+      v.play = st_after.bloodsplat or st_after.teleport_fallback or sv.clip_step_count(st_after, sh_after) > 1
       self.session.clock:reset()
     end
     self:sync_forms()
@@ -872,15 +875,21 @@ function AppState:handle_action(ui: cui.Context, action: string)
     end
   elseif action == "play_toggle" then
     if s.sheet ~= nil then
-      s.view.play = not s.view.play
-      if s.view.play then
-        const sh = s:packed().sheet
-        const st = sv.resolve_clip(sh, s.view)
-        const total = sv.clip_step_count(st, sh)
-        if total > 1 and s.view.frame >= total - 1 then
-          s.view.frame = 0
+      const sh = s:packed().sheet
+      const st = sv.resolve_clip(sh, s.view)
+      const total = sv.clip_step_count(st, sh)
+      const playable = st.bloodsplat or st.teleport_fallback or total > 1
+      if not playable then
+        s.view.play = false
+      else
+        s.view.play = not s.view.play
+        if s.view.play then
+          const non_loop = st.bloodsplat or (not st.teleport_fallback and not sh:loops(st.clip))
+          if non_loop and total > 1 and s.view.frame >= total - 1 then
+            s.view.frame = 0
+          end
+          s.clock.frame = 0.0
         end
-        s.clock.frame = 0.0
       end
     end
   elseif action == "turn_ccw" then
@@ -1339,13 +1348,14 @@ local function AppState:draw_play_bar(ui: cui.Context, compact: boolean, touch: 
   end
   const disabled = doc == nil
   const step_disabled = disabled or is_tp_fallback or total <= 1
+  const play_disabled = disabled or (not is_tp_fallback and total <= 1)
 
   if pcui.icon_button(ui, "play.prev", "play.prev", nil, false, step_disabled, sz, sz) and doc ~= nil then
     v.play = false
     v.frame = (v.frame - 1 + total) % total
     ui:request_redraw()
   end
-  if pcui.icon_button(ui, "play.toggle", v.play and "play.pause" or "play.play", nil, v.play, disabled, sz, sz) and doc ~= nil then
+  if pcui.icon_button(ui, "play.toggle", v.play and "play.pause" or "play.play", nil, v.play, play_disabled, sz, sz) and doc ~= nil then
     self:handle_action(ui, "play_toggle")
   end
   if pcui.icon_button(ui, "play.next", "play.next", nil, false, step_disabled, sz, sz) and doc ~= nil then
@@ -1668,7 +1678,8 @@ local function AppState:draw_anim_cond_sections(ui: cui.Context, touch: boolean)
       v.animation = name
       if v.condition == "splat" then v.condition = "normal" end
       v.frame = 0
-      v.play = true
+      const next_st = sv.resolve_clip(sh, v)
+      v.play = next_st.bloodsplat or next_st.teleport_fallback or sv.clip_step_count(next_st, sh) > 1
       s.clock:reset()
       ui:request_redraw()
     end
@@ -1692,7 +1703,7 @@ local function AppState:draw_anim_cond_sections(ui: cui.Context, touch: boolean)
       v.frame = 0
       s.clock:reset()
       const next_st = sv.resolve_clip(sh, v)
-      if cname == "splat" or sv.clip_step_count(next_st, sh) > 1 then v.play = true end
+      v.play = cname == "splat" or next_st.teleport_fallback or sv.clip_step_count(next_st, sh) > 1
       ui:request_redraw()
     end
   end

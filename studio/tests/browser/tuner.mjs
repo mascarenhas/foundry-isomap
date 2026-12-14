@@ -127,6 +127,22 @@ export async function tunerTouch(page) {
   assert.notEqual(fNext.frame, fStart, "idle playback advanced frame");
   await canvasClick(page, 78, playBtnY);
 
+  // Non-looping animation (duster jump: 4 frames @ 10fps, loop:false) plays once and flips playing -> false autonomously.
+  await canvasClick(page, 126, 618);
+  await waitFor(
+    page,
+    f => f.playing === true,
+    "clicking non-looping jump chip starts playback",
+    2000,
+  );
+  const jumpDone = await waitFor(
+    page,
+    f => f.frame === 3 && f.playing === false,
+    "non-looping jump must stop at last frame and revert Play/Pause button to Play while idle",
+    3000,
+  );
+  assert.equal(jumpDone.playing, false, "non-looping jump reverted play state to false");
+
   // Idle turntable (without touching the UI!) must rotate facing autonomously.
   const facingStart = (await facts(page)).facing;
   await canvasClick(page, 360, playBtnY);
