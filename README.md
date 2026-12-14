@@ -10,7 +10,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.4.0).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.5.0).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -597,7 +597,7 @@ plans routes, and renders the Scene.
 
 Use **Titan 0.6.7+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
 Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
-**`titan-cui-browser` 0.3.3+** and **`titan-gpu-browser` 0.2.0+**:
+**`titan-cui-browser` 0.4.0+** and **`titan-gpu-browser` 0.2.1+**:
 
 ```sh
 luarocks install titan-cui-browser
@@ -635,7 +635,7 @@ samples, testing, and packaging require no Python. The optional Python scripts i
 
 ### Standalone editors and the bilingual static site
 
-Install the matching native **`titan-cui` 0.3.3+** and **`titan-gpu` 0.2.0+** providers for
+Install the matching native **`titan-cui` 0.4.0+** and **`titan-gpu` 0.2.1+** providers for
 desktop and MCP builds. Linux offscreen rendering uses Mesa's `libEGL.so.1` and OpenGL ES 3;
 it works without a display. Install Node dependencies with `npm ci` to generate the site.
 

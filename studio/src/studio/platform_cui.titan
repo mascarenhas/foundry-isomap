@@ -1,6 +1,5 @@
---- Thin adapter isolating titan-cui version-specific capabilities (Phase A: 0.3.3 -> Phase B: 0.4.0).
+--- Thin adapter isolating titan-cui 0.4.0 capabilities (touch, density, safe-area, close interception, icons).
 -- Callers pass strictly semantic ASCII glyph IDs (never raw Unicode symbols or cui.icons constants).
--- Every function signature below mirrors the frozen titan-cui 0.4.0 contract so Phase B is a 1-file swap.
 local cui = import "cui"
 local cui_app = import "cui.app"
 local controls = import "cui.controls"
@@ -8,6 +7,7 @@ local draw = import "cui.draw"
 local icons = import "cui.icons"
 local layout = import "cui.layout"
 local overlay = import "cui.overlay"
+local theme = import "cui.theme"
 local math = import "math"
 
 record Insets
@@ -40,19 +40,15 @@ local const FG_IDLE: cui.Color = cui.rgb(0xe7edf6)
 local const FG_ACTIVE: cui.Color = cui.rgb(0x9bf5ee)
 local const FG_DISABLED: cui.Color = cui.rgb(0x647285)
 
--- Phase A (titan-cui 0.3.3): icons already shipped in 0.3.3.
--- Phase B (titan-cui 0.4.0): swap/add the 32 new Lucide 1.91.0 constants in this table only:
---   tool.select=MOUSE_POINTER_2, tool.paint=PAINTBRUSH, tool.fill=PAINT_BUCKET, tool.rect=SQUARE_DASHED,
---   tool.erase=ERASER, tool.pick=PIPETTE, tool.pan=HAND, state.light_attached=FLAME,
---   state.light_free=LIGHTBULB, door.open=DOOR_OPEN, door.closed=DOOR_CLOSED, wall.window=GRID_2X2,
---   wall.curtain=WAVES, wall.invisible=BAN, action.flip_h=FLIP_HORIZONTAL_2, action.flip_v=FLIP_VERTICAL,
---   action.rotate_cw=ROTATE_CW, toggle.off=TOGGLE_LEFT, toggle.on=TOGGLE_RIGHT,
---   anim.idle=PERSON_STANDING, anim.walk=FOOTPRINTS, anim.run=WIND, anim.jump=ARROW_UP_FROM_LINE,
---   anim.swim=WAVES, anim.climb=MOUNTAIN, anim.attack=SWORDS, anim.cast=WAND_SPARKLES,
---   cond.dead=SKULL, cond.unconscious=MOON_STAR, cond.prone=BED, action.handle=CROSSHAIR.
+-- Semantic ASCII glyph IDs mapped to titan-cui 0.4.0 Lucide 1.91.0 icon constants.
 local const LUCIDE: {string: string} = {
-  ["tool.paint"] = icons.PENCIL,
-  ["tool.rect"] = icons.SQUARE,
+  ["tool.select"] = icons.MOUSE_POINTER_2,
+  ["tool.paint"] = icons.PAINTBRUSH,
+  ["tool.fill"] = icons.PAINT_BUCKET,
+  ["tool.rect"] = icons.SQUARE_DASHED,
+  ["tool.erase"] = icons.ERASER,
+  ["tool.pick"] = icons.PIPETTE,
+  ["tool.pan"] = icons.HAND,
   ["action.undo"] = icons.UNDO_2,
   ["action.redo"] = icons.REDO_2,
   ["action.export"] = icons.DOWNLOAD,
@@ -73,11 +69,11 @@ local const LUCIDE: {string: string} = {
   ["action.zoom_in"] = icons.ZOOM_IN,
   ["action.zoom_out"] = icons.ZOOM_OUT,
   ["action.reset"] = icons.ROTATE_CCW,
-  ["action.flip"] = icons.REPEAT,
-  ["action.flip_h"] = icons.REPEAT,
-  ["action.flip_v"] = icons.REPEAT,
-  ["action.rotate_cw"] = icons.REFRESH_CW,
-  ["action.handle"] = icons.TARGET,
+  ["action.flip"] = icons.FLIP_HORIZONTAL_2,
+  ["action.flip_h"] = icons.FLIP_HORIZONTAL_2,
+  ["action.flip_v"] = icons.FLIP_VERTICAL,
+  ["action.rotate_cw"] = icons.ROTATE_CW,
+  ["action.handle"] = icons.CROSSHAIR,
   ["nav.chevron_down"] = icons.CHEVRON_DOWN,
   ["nav.chevron_up"] = icons.CHEVRON_UP,
   ["nav.chevron_right"] = icons.CHEVRON_RIGHT,
@@ -91,10 +87,16 @@ local const LUCIDE: {string: string} = {
   ["state.lock"] = icons.LOCK,
   ["state.unlock"] = icons.UNLOCK,
   ["state.warn"] = icons.TRIANGLE_ALERT,
-  ["state.light_attached"] = icons.SPARKLES,
-  ["state.light_free"] = icons.SUN,
+  ["state.light_attached"] = icons.FLAME,
+  ["state.light_free"] = icons.LIGHTBULB,
   ["state.toggle"] = icons.ZAP,
-  ["wall.window"] = icons.GRID_3X3,
+  ["door.open"] = icons.DOOR_OPEN,
+  ["door.closed"] = icons.DOOR_CLOSED,
+  ["toggle.off"] = icons.TOGGLE_LEFT,
+  ["toggle.on"] = icons.TOGGLE_RIGHT,
+  ["wall.window"] = icons.GRID_2X2,
+  ["wall.curtain"] = icons.WAVES,
+  ["wall.invisible"] = icons.BAN,
   ["wall.sight"] = icons.EYE_OFF,
   ["play.play"] = icons.PLAY,
   ["play.pause"] = icons.PAUSE,
@@ -102,51 +104,69 @@ local const LUCIDE: {string: string} = {
   ["play.next"] = icons.SKIP_FORWARD,
   ["play.turntable"] = icons.REFRESH_CW,
   ["play.compare"] = icons.SLIDERS_HORIZONTAL,
-  ["anim.run"] = icons.ACTIVITY,
-  ["anim.walk"] = icons.ARROW_RIGHT,
+  ["anim.idle"] = icons.PERSON_STANDING,
+  ["anim.walk"] = icons.FOOTPRINTS,
+  ["anim.run"] = icons.WIND,
+  ["anim.jump"] = icons.ARROW_UP_FROM_LINE,
   ["anim.fly"] = icons.ROCKET,
+  ["anim.swim"] = icons.WAVES,
+  ["anim.climb"] = icons.MOUNTAIN,
+  ["anim.attack"] = icons.SWORDS,
+  ["anim.cast"] = icons.WAND_SPARKLES,
   ["anim.teleport"] = icons.ZAP,
   ["anim.blink"] = icons.SPARKLES,
-  ["anim.cast"] = icons.SPARKLES,
   ["cond.normal"] = icons.SHIELD,
-  ["cond.unconscious"] = icons.MOON,
-  ["cond.stunned"] = icons.ZAP
+  ["cond.prone"] = icons.BED,
+  ["cond.unconscious"] = icons.MOON_STAR,
+  ["cond.stunned"] = icons.ZAP,
+  ["cond.dead"] = icons.SKULL
 }
 
---- Phase A (0.3.3): returns zero insets. Phase B (0.4.0): delegates to `app:safe_area()`.
-function safe_area(_: cui_app.App?): Insets
-  return ZERO_INSETS
+--- Return device safe-area insets (e.g. notch / gesture bar on mobile browsers), or zero offscreen.
+function safe_area(app: cui_app.App?): Insets
+  if app == nil then return ZERO_INSETS end
+  const sa = app:safe_area()
+  return Insets(sa.top, sa.right, sa.bottom, sa.left)
 end
 
---- Phase A (0.3.3): returns false. Phase B (0.4.0): delegates to `app:has_coarse_pointer()`.
-function has_coarse_pointer(_: cui_app.App?): boolean
-  return false
+--- Whether the host reports a coarse touch pointer (mobile/tablet), or false offscreen.
+function has_coarse_pointer(app: cui_app.App?): boolean
+  return app ~= nil and app:has_coarse_pointer()
 end
 
---- Phase A (0.3.3): no-op. Phase B (0.4.0): delegates to `app:set_intercept_close(intercept)`.
-function set_intercept_close(_: cui_app.App?, _: boolean)
+--- Enable or disable native window close / browser beforeunload interception for dirty prompts.
+function set_intercept_close(app: cui_app.App?, intercept: boolean)
+  if app ~= nil then app:set_intercept_close(intercept) end
 end
 
---- Phase A (0.3.3): returns false. Phase B (0.4.0): delegates to `app:close_requested()`.
-function close_requested(_: cui_app.App?): boolean
-  return false
+--- Whether the user attempted to close the native window while interception was enabled.
+function close_requested(app: cui_app.App?): boolean
+  return app ~= nil and app:close_requested()
 end
 
---- Phase A (0.3.3): no-op. Phase B (0.4.0): `theme.set_density(ui, touch and DENSITY_TOUCH or DENSITY_DEFAULT)`.
-function set_density(_: cui.Context, _: boolean)
+--- Apply titan-cui 0.4.0 control density (`DENSITY_TOUCH` enforces >= 44 pt interactive targets).
+function set_density(ui: cui.Context, touch: boolean)
+  theme.set_density(ui, touch and cui.DENSITY_TOUCH or cui.DENSITY_DEFAULT)
 end
 
---- Phase A (0.3.3): no-op. Phase B (0.4.0): delegates to `dl:touch_region(x, y, w, h, yield_scroll)`.
-function touch_region(_: draw.DrawList, _: float, _: float, _: float, _: float, _: boolean?)
+--- Mark a canvas-local rectangle as a raw multi-touch region inside a `draw.canvas` paint callback.
+function touch_region(dl: draw.DrawList, x: float, y: float, w: float, h: float, yield_scroll: boolean?)
+  dl:touch_region(x, y, w, h, yield_scroll == true)
 end
 
---- Phase A (0.3.3): no-op. Phase B (0.4.0): delegates to `ui:claim_touch()`.
-function claim_touch(_: cui.Context)
+--- Claim an active pending 1-finger touch gesture (e.g. foot handle inside a yielding touch_region).
+function claim_touch(ui: cui.Context)
+  ui:claim_touch()
 end
 
---- Phase A (0.3.3): returns false. Phase B (0.4.0): `ui:last_pointer_kind() == cui.POINTER_TOUCH`.
-function is_touch_pointer(_: cui.Context): boolean
-  return false
+--- Whether the most recent pointer input came from touch.
+function is_touch_pointer(ui: cui.Context): boolean
+  return ui:last_pointer_kind() == cui.POINTER_TOUCH
+end
+
+--- Query whether the loaded CUI font contains a Unicode codepoint.
+function has_glyph(ui: cui.Context, codepoint: integer, font: integer?): boolean
+  return theme.has_glyph(ui, codepoint, font)
 end
 
 --- Minimum interactive target height/width in CUI points (WCAG 2.2 SC 2.5.5: 44 pt in compact/touch).
@@ -154,7 +174,7 @@ function min_target(touch: boolean): float
   return touch and 44.0 or 30.0
 end
 
---- Phase A: forwards to layout.begin_scroll. Phase B: 0.4.0 automatically adds native touch-scroll & momentum.
+--- Scrollable column with titan-cui 0.4.0 native touch-scroll, 8 pt slop arbitration & momentum.
 function begin_scroll(ui: cui.Context, id: string, w: cui.Size, h: cui.Size, pad: float?, gap: float?)
   layout.begin_scroll { ui = ui, id = id, width = w, height = h, pad = pad or 0.0, gap = gap or 6.0 }
 end
@@ -163,7 +183,7 @@ function end_scroll(ui: cui.Context)
   layout.end_scroll(ui)
 end
 
---- Stable-ID slider decoupled from translated labels. Phase B inherits 0.4.0 touch-safe directional lock.
+--- Stable-ID slider decoupled from translated labels (inherits titan-cui 0.4.0 directional lock).
 function slider(ui: cui.Context, id: string, label: string, lo: float, hi: float, val: float,
                 step: float, touch: boolean, format: string?): (boolean, float)
   ui:push_id(id)
@@ -177,98 +197,95 @@ function slider(ui: cui.Context, id: string, label: string, lo: float, hi: float
   }
 end
 
---- Phase A: returns inactive Pinch. Phase B (0.4.0): reads multi-touch slots inside `area`.
-function poll_pinch(_: cui.Context, _: cui.Rect): Pinch
+-- Stateful 2-finger pinch tracker (cumulative `scale` from start, per-frame midpoint `dx`/`dy`).
+local pinch_ui: cui.Context? = nil
+local pinch_f1: integer = 0
+local pinch_f2: integer = 0
+local pinch_start_dist: float = 0.0
+local pinch_prev_cx: float = 0.0
+local pinch_prev_cy: float = 0.0
+
+--- Clear any latched 2-finger pinch state.
+function reset_pinch()
+  pinch_ui = nil
+  pinch_f1, pinch_f2 = 0, 0
+  pinch_start_dist, pinch_prev_cx, pinch_prev_cy = 0.0, 0.0, 0.0
+end
+
+local function in_rect(p: cui.Vec2, area: cui.Rect): boolean
+  return p.x >= area.x and p.x <= area.x + area.w and p.y >= area.y and p.y <= area.y + area.h
+end
+
+local function touch_active(ui: cui.Context, finger: integer): boolean
+  return finger >= 1 and finger <= cui.TOUCH_MAX
+     and ui:touch_down(finger) and not ui:touch_released(finger)
+end
+
+--- Poll raw 1-based multi-touch slots (`1 .. cui.TOUCH_MAX`) inside `area` for 2-finger pinch/pan.
+function poll_pinch(ui: cui.Context, area: cui.Rect): Pinch
+  if pinch_ui ~= nil and pinch_ui ~= ui then reset_pinch() end
+
+  local active_count = 0
+  local first_in, second_in = 0, 0
+  for f = 1, cui.TOUCH_MAX do
+    if touch_active(ui, f) then
+      active_count = active_count + 1
+      if first_in == 0 or second_in == 0 then
+        const p = ui:touch_pos(f)
+        if in_rect(p, area) then
+          if first_in == 0 then first_in = f
+          elseif second_in == 0 then second_in = f end
+        end
+      end
+    end
+  end
+
+  if active_count < 2 then
+    if pinch_f1 ~= 0 then reset_pinch() end
+    return NO_PINCH
+  end
+
+  if pinch_f1 ~= 0 and pinch_f2 ~= 0 then
+    if not touch_active(ui, pinch_f1) or not touch_active(ui, pinch_f2) then
+      reset_pinch()
+      return NO_PINCH
+    end
+    const p1, p2 = ui:touch_pos(pinch_f1), ui:touch_pos(pinch_f2)
+    const cx, cy = (p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5
+    const dist = math.max(8.0, math.sqrt((p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y)))
+    const scale = dist / math.max(8.0, pinch_start_dist)
+    const dx, dy = cx - pinch_prev_cx, cy - pinch_prev_cy
+    pinch_prev_cx, pinch_prev_cy = cx, cy
+    return Pinch(true, active_count, cx, cy, scale, dx, dy)
+  end
+
+  if first_in ~= 0 and second_in ~= 0 then
+    const p1, p2 = ui:touch_pos(first_in), ui:touch_pos(second_in)
+    const cx, cy = (p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5
+    pinch_ui = ui
+    pinch_f1, pinch_f2 = first_in, second_in
+    pinch_start_dist = math.max(8.0, math.sqrt((p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y)))
+    pinch_prev_cx, pinch_prev_cy = cx, cy
+    return Pinch(true, active_count, cx, cy, 1.0, 0.0, 0.0)
+  end
+
   return NO_PINCH
 end
 
---- Vector DrawList fallbacks for glyphs not yet in titan-cui 0.3.3 Lucide.
+--- Vector DrawList fallbacks strictly for semantic glyphs without a Lucide icon.
 local function draw_vector(dl: draw.DrawList, glyph: string, x: float, y: float, s: float, col: cui.Color)
   const t = math.max(1.4, s * 0.11)
-  if glyph == "tool.select" then
-    dl:polygon({
-      x + s * 0.22, y + s * 0.14,
-      x + s * 0.22, y + s * 0.84,
-      x + s * 0.44, y + s * 0.64,
-      x + s * 0.68, y + s * 0.86,
-      x + s * 0.78, y + s * 0.76,
-      x + s * 0.56, y + s * 0.54,
-      x + s * 0.82, y + s * 0.54
-    }, col)
-  elseif glyph == "tool.fill" then
-    dl:polygon({ x + s * 0.18, y + s * 0.46, x + s * 0.50, y + s * 0.16,
-                 x + s * 0.76, y + s * 0.42, x + s * 0.44, y + s * 0.72 }, col)
-    dl:circle(x + s * 0.78, y + s * 0.72, s * 0.13, col)
-  elseif glyph == "tool.erase" then
-    dl:polygon({ x + s * 0.20, y + s * 0.62, x + s * 0.56, y + s * 0.24,
-                 x + s * 0.82, y + s * 0.48, x + s * 0.46, y + s * 0.82 }, col)
-    dl:line(x + s * 0.18, y + s * 0.84, x + s * 0.84, y + s * 0.84, t, col)
-  elseif glyph == "tool.pick" then
-    dl:line(x + s * 0.22, y + s * 0.78, x + s * 0.72, y + s * 0.28, t * 1.4, col)
-    dl:circle(x + s * 0.74, y + s * 0.26, s * 0.13, col)
-  elseif glyph == "tool.pan" then
-    dl:rect(x + s * 0.26, y + s * 0.44, s * 0.48, s * 0.36, col, s * 0.12)
-    dl:line(x + s * 0.32, y + s * 0.22, x + s * 0.32, y + s * 0.50, t, col)
-    dl:line(x + s * 0.50, y + s * 0.16, x + s * 0.50, y + s * 0.50, t, col)
-    dl:line(x + s * 0.68, y + s * 0.24, x + s * 0.68, y + s * 0.50, t, col)
-  elseif glyph == "door.closed" then
-    dl:rect_border(x + s * 0.22, y + s * 0.14, s * 0.56, s * 0.74, BG_IDLE, col, t, 2.0)
-    dl:circle(x + s * 0.64, y + s * 0.52, s * 0.07, col)
-  elseif glyph == "door.open" then
-    dl:polygon({ x + s * 0.22, y + s * 0.14, x + s * 0.64, y + s * 0.24,
-                 x + s * 0.64, y + s * 0.84, x + s * 0.22, y + s * 0.88 }, col)
-    dl:line(x + s * 0.76, y + s * 0.14, x + s * 0.76, y + s * 0.88, t, col)
-  elseif glyph == "toggle.off" then
-    dl:rect_border(x + s * 0.12, y + s * 0.30, s * 0.76, s * 0.40, BG_IDLE, col, t, s * 0.20)
-    dl:circle(x + s * 0.32, y + s * 0.50, s * 0.12, col)
-  elseif glyph == "toggle.on" then
-    dl:rect(x + s * 0.12, y + s * 0.30, s * 0.76, s * 0.40, col, s * 0.20)
-    dl:circle(x + s * 0.68, y + s * 0.50, s * 0.12, BG_IDLE)
-  elseif glyph == "wall.solid" then
+  if glyph == "wall.solid" then
     dl:rect(x + s * 0.12, y + s * 0.34, s * 0.76, s * 0.32, col, 1.5)
   elseif glyph == "wall.low" then
     dl:polygon({ x + s * 0.50, y + s * 0.20, x + s * 0.84, y + s * 0.78, x + s * 0.16, y + s * 0.78 }, col)
-  elseif glyph == "wall.curtain" then
-    dl:polyline({ x + s * 0.12, y + s * 0.38, x + s * 0.32, y + s * 0.24, x + s * 0.52, y + s * 0.38,
-                  x + s * 0.72, y + s * 0.24, x + s * 0.88, y + s * 0.38 }, t, col, false)
-    dl:polyline({ x + s * 0.12, y + s * 0.68, x + s * 0.32, y + s * 0.54, x + s * 0.52, y + s * 0.68,
-                  x + s * 0.72, y + s * 0.54, x + s * 0.88, y + s * 0.68 }, t, col, false)
-  elseif glyph == "wall.invisible" then
-    dl:arc(x + s * 0.50, y + s * 0.50, s * 0.34, 0.0, 6.283185, t, col)
-    dl:line(x + s * 0.26, y + s * 0.74, x + s * 0.74, y + s * 0.26, t, col)
-  elseif glyph == "anim.idle" then
-    dl:circle(x + s * 0.50, y + s * 0.24, s * 0.13, col)
-    dl:line(x + s * 0.50, y + s * 0.38, x + s * 0.50, y + s * 0.66, t, col)
-    dl:line(x + s * 0.28, y + s * 0.50, x + s * 0.72, y + s * 0.50, t, col)
-    dl:line(x + s * 0.50, y + s * 0.66, x + s * 0.34, y + s * 0.88, t, col)
-    dl:line(x + s * 0.50, y + s * 0.66, x + s * 0.66, y + s * 0.88, t, col)
-  elseif glyph == "anim.jump" then
-    dl:arc(x + s * 0.50, y + s * 0.72, s * 0.34, 3.35, 6.08, t, col)
-    dl:polyline({ x + s * 0.64, y + s * 0.44, x + s * 0.82, y + s * 0.52, x + s * 0.72, y + s * 0.70 }, t, col, false)
-  elseif glyph == "anim.swim" then
-    dl:polyline({ x + s * 0.12, y + s * 0.44, x + s * 0.32, y + s * 0.30, x + s * 0.50, y + s * 0.44,
-                  x + s * 0.68, y + s * 0.30, x + s * 0.88, y + s * 0.44 }, t, col, false)
-    dl:polyline({ x + s * 0.12, y + s * 0.72, x + s * 0.32, y + s * 0.58, x + s * 0.50, y + s * 0.72,
-                  x + s * 0.68, y + s * 0.58, x + s * 0.88, y + s * 0.72 }, t, col, false)
-  elseif glyph == "anim.climb" then
-    dl:line(x + s * 0.30, y + s * 0.16, x + s * 0.30, y + s * 0.84, t, col)
-    dl:line(x + s * 0.70, y + s * 0.16, x + s * 0.70, y + s * 0.84, t, col)
-    dl:line(x + s * 0.30, y + s * 0.32, x + s * 0.70, y + s * 0.32, t, col)
-    dl:line(x + s * 0.30, y + s * 0.52, x + s * 0.70, y + s * 0.52, t, col)
-    dl:line(x + s * 0.30, y + s * 0.72, x + s * 0.70, y + s * 0.72, t, col)
-  elseif glyph == "anim.attack" then
-    dl:line(x + s * 0.22, y + s * 0.78, x + s * 0.80, y + s * 0.20, t * 1.2, col)
-    dl:line(x + s * 0.26, y + s * 0.54, x + s * 0.46, y + s * 0.74, t, col)
-  elseif glyph == "anim.crawl" or glyph == "cond.prone" then
+  elseif glyph == "anim.crawl" then
     dl:circle(x + s * 0.24, y + s * 0.52, s * 0.12, col)
     dl:line(x + s * 0.36, y + s * 0.56, x + s * 0.84, y + s * 0.56, t, col)
     dl:line(x + s * 0.14, y + s * 0.74, x + s * 0.86, y + s * 0.74, t * 0.8, col)
   elseif glyph == "anim.burrow" then
     dl:arc(x + s * 0.50, y + s * 0.76, s * 0.34, 3.14159, 6.283185, t, col)
     dl:line(x + s * 0.14, y + s * 0.76, x + s * 0.86, y + s * 0.76, t, col)
-  elseif glyph == "cond.dead" then
-    dl:circle(x + s * 0.50, y + s * 0.42, s * 0.24, col)
-    dl:rect(x + s * 0.36, y + s * 0.62, s * 0.28, s * 0.20, col, 2.0)
   elseif glyph == "cond.splat" then
     dl:circle(x + s * 0.50, y + s * 0.52, s * 0.20, col)
     dl:circle(x + s * 0.28, y + s * 0.42, s * 0.09, col)

@@ -1,6 +1,6 @@
 # Foundry Isometric Maps (`foundry-isomap`) — Agent Guide
 
-`foundry-isomap` is a Foundry VTT V14 module whose map renderer is written in **Titan** (`0.6.7+`), compiled to WebAssembly (`--target browser`) against **`titan-cui-browser`** (`0.3.3+`) and **`titan-gpu-browser`** (`0.2.0+`), and mounted over Foundry's canvas (`#board`). The standalone Studio also uses matching native `titan-cui` and `titan-gpu`.
+`foundry-isomap` is a Foundry VTT V14 module whose map renderer is written in **Titan** (`0.6.7+`), compiled to WebAssembly (`--target browser`) against **`titan-cui-browser`** (`0.4.0+`) and **`titan-gpu-browser`** (`0.2.1+`), and mounted over Foundry's canvas (`#board`). The standalone Studio also uses matching native `titan-cui` and `titan-gpu`.
 
 Before writing or editing `.titan` code here, load the Titan skills if available (`titan-programmer`, `titan-dts-bindings`, `titan-ffi`, `titan-cui`, `titan-gpu`).
 

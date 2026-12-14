@@ -120,4 +120,55 @@ function test_stable_widget_ids_and_platform_cui(_: test.Context)
   test.assert(not pcui.has_coarse_pointer(nil) and not pcui.close_requested(nil) and not pcui.is_touch_pointer(ui))
   pcui.set_intercept_close(nil, true)
   test.assert(not pcui.poll_pinch(ui, target_rect).active)
+  test.assert(pcui.has_glyph(ui, 65), "ASCII 'A' glyph present in CUI font")
+  test.assert(pcui.has_glyph(ui, 0x00E7), "pt-BR 'ç' glyph present in CUI font")
+end
+
+function test_platform_cui_pinch_and_touch_pointer(_: test.Context)
+  defer pcui.reset_pinch()
+  const ui = cui.Context.offscreen(400, 400)
+  defer ui:close()
+  const area = cui.Rect(0.0, 0.0, 400.0, 400.0)
+  local saw_touch = false
+  local last_pinch = pcui.poll_pinch(ui, area)
+  const step = function ()
+    ui:frame(function (u: cui.Context)
+      draw.canvas {
+        ui = u, id = "pinch.stage", width = cui.FILL, height = cui.FILL,
+        paint = function (dl: draw.DrawList, w: float, h: float)
+          pcui.touch_region(dl, 0.0, 0.0, w, h, false)
+        end
+      }
+      saw_touch = pcui.is_touch_pointer(u)
+      last_pinch = pcui.poll_pinch(u, area)
+    end)
+  end
+
+  step() -- prime touch_region rect
+  test.assert(not last_pinch.active)
+
+  -- Two fingers land 100 pt apart centered at (200, 200).
+  ui:input_touch(1, true, 150.0, 200.0)
+  ui:input_touch(2, true, 250.0, 200.0)
+  step()
+  test.assert(saw_touch, "touch input updates is_touch_pointer")
+  test.assert(last_pinch.active and last_pinch.count == 2)
+  test.assert(last_pinch.scale > 0.99 and last_pinch.scale < 1.01)
+  test.assert(last_pinch.dx == 0.0 and last_pinch.dy == 0.0)
+
+  -- Expand to 200 pt apart and pan midpoint by (+20, -10).
+  ui:input_touch_move(1, 120.0, 190.0)
+  ui:input_touch_move(2, 320.0, 190.0)
+  step()
+  test.assert(last_pinch.active and last_pinch.scale > 1.99 and last_pinch.scale < 2.01)
+  test.assert(last_pinch.dx > 19.5 and last_pinch.dx < 20.5)
+  test.assert(last_pinch.dy > -10.5 and last_pinch.dy < -9.5)
+
+  -- Lift finger 2 while finger 1 stays down -> pinch must end immediately.
+  ui:input_touch(2, false, 320.0, 190.0)
+  step()
+  test.assert(not last_pinch.active, "pinch ends on first finger lift")
+  ui:input_touch(1, false, 120.0, 190.0)
+  step()
+  test.assert(not last_pinch.active)
 end

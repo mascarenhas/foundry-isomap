@@ -289,6 +289,7 @@ record AppState
   local grip_dx: float
   local grip_dy: float
   local pinch_active: boolean
+  local pinch_cooldown: boolean
   local pinch_start_zoom: float
   local scale_armed: boolean
   -- Advanced desktop form caches synced to document revision.
@@ -345,7 +346,7 @@ function AppState.new(ui: cui.Context, s: sv.SheetSession, port: t.Port, native:
     fallback = false, gpu_ready = false, epoch = -1, unavailable_epoch = -1,
     wheel_id = 0, dragging = false, drag_moved = false, handle_hovered = false,
     drag_sx = 0.0, drag_sy = 0.0, source_x = 1.0, source_y = 1.0, grip_dx = 0.0, grip_dy = 0.0,
-    pinch_active = false, pinch_start_zoom = 1.0, scale_armed = false,
+    pinch_active = false, pinch_cooldown = false, pinch_start_zoom = 1.0, scale_armed = false,
     form_rev = -1, f_ax = 0.0, f_ay = 0.0, f_ts = 128.0,
     f_fw = 64, f_fh = 64, f_cols = 1, f_rows = 1, f_mx = 0, f_my = 0, f_gx = 0, f_gy = 0,
     f_facings = {}, f_anim_names = {}, f_anim_idx = 1,
@@ -464,6 +465,7 @@ local function AppState:open_batch_now(batch: t.Batch, discard: boolean)
   const r = self:perform(t.Op("sheet_open", args, batch.files), "")
   if r:ok() then
     self:cancel_drag()
+    self.pinch_active, self.pinch_cooldown = false, false
     self.raw_candidate, self.raw_preset, self.raw_manual = 0, 0, false
     self.adjust_feet = false
     self.form_rev = -1
@@ -650,6 +652,7 @@ local function AppState:stage_input(ui: cui.Context, r: draw.CanvasResult, wheel
   const v = s.view
   if doc == nil or r.w < 1.0 or r.h < 1.0 then
     self:cancel_drag()
+    self.pinch_active, self.pinch_cooldown = false, false
     self.has_handle = false
     return
   end
@@ -665,7 +668,7 @@ local function AppState:stage_input(ui: cui.Context, r: draw.CanvasResult, wheel
     self:cancel_drag()
   end
 
-  -- 2-finger pinch (Phase B titan-cui 0.4.0): immediately cancels any in-flight foot drag!
+  -- 2-finger pinch (titan-cui 0.4.0): immediately cancels any in-flight foot drag!
   const pinch = pcui.poll_pinch(ui, cui.Rect(r.x, r.y, r.w, r.h))
   if pinch.active then
     if self.dragging then self:cancel_drag() end
@@ -677,7 +680,30 @@ local function AppState:stage_input(ui: cui.Context, r: draw.CanvasResult, wheel
     ui:request_redraw()
     return
   else
+    if self.pinch_active and (ui:touch_count() > 0 or r.pressed) then
+      self.pinch_cooldown = true
+    end
     self.pinch_active = false
+  end
+
+  -- Post-pinch 1-finger lift guard: block foot drags until all fingers & pointer press clear.
+  if self.pinch_cooldown then
+    if self.dragging then self:cancel_drag() end
+    if ui:touch_count() == 0 and not r.pressed and not ui:mouse_down(cui.MOUSE_LEFT) then
+      self.pinch_cooldown = false
+    end
+    return
+  end
+
+  -- Landing-frame claim_touch on frame 0 so any enclosing scroll area yields during 8 pt slop.
+  if can_handle and not self.dragging and ui:touch_pressed(0) then
+    const tp = ui:touch_pos(0)
+    const lx, ly = tp.x - r.x, tp.y - r.y
+    if lx >= 0.0 and lx <= r.w and ly >= 0.0 and ly <= r.h then
+      const on_h = sv.hit_foot_handle(pos, lx, ly, sv.FOOT_HANDLE_RADIUS, 0.0, 0.0)
+      const on_t = self.adjust_feet and math.abs(lx - pos.x) <= pos.tile * 0.55 and math.abs(ly - pos.y) <= pos.tile * 0.35
+      if on_h or on_t then pcui.claim_touch(ui) end
+    end
   end
 
   const mx, my = r.mouse_x, r.mouse_y
@@ -694,7 +720,6 @@ local function AppState:stage_input(ui: cui.Context, r: draw.CanvasResult, wheel
     const on_handle = sv.hit_foot_handle(pos, mx, my, sv.FOOT_HANDLE_RADIUS, 0.0, 0.0)
     const on_tile = self.adjust_feet and math.abs(mx - pos.x) <= pos.tile * 0.55 and math.abs(my - pos.y) <= pos.tile * 0.35
     if on_handle or on_tile then
-      -- Claim touch so parent begin_scroll in titan-cui 0.4.0 yields this foot drag.
       pcui.claim_touch(ui)
       self.dragging = true
       self.drag_moved = false
@@ -731,12 +756,12 @@ local function AppState:stage_input(ui: cui.Context, r: draw.CanvasResult, wheel
   end
 end
 
-local function AppState:draw_top_bar(ui: cui.Context, vw: float, compact: boolean, touch: boolean)
+local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean, touch: boolean)
   const s = self.session
   const doc? = s.sheet
-  const bar_h = compact and TOP_BAR_COMPACT or TOP_BAR_DESKTOP
+  const bar_h = touch and TOP_BAR_COMPACT or TOP_BAR_DESKTOP
   const btn_sz = pcui.min_target(touch)
-  const narrow = vw < 660.0
+  const narrow = compact
   const home_url = i18n.lang() == "pt-BR" and "/pt-br/" or "/"
   const docs_url = i18n.lang() == "pt-BR" and "/pt-br/docs/spritesheets/" or "/docs/spritesheets/"
 
@@ -900,15 +925,16 @@ local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, t
     end
   else
     -- Desktop stage header bar: footprint segmented, Compare, Background, Zoom -/Fit/+.
+    const ctrl_h = touch and 44.0 or 28.0
     layout.begin_row {
-      ui = ui, id = "stage.bar.top", width = cui.FILL, height = cui.px(36.0),
+      ui = ui, id = "stage.bar.top", width = cui.FILL, height = cui.px(touch and 52.0 or 36.0),
       bg = BG_PANEL, border_color = BORDER_SUBTLE, border = 1.0,
       pad_x = 8.0, gap = 6.0, align = cui.ALIGN_CENTER
     }
     defer layout.end_row(ui)
     ui:push_id("stage.footprint")
     const fp_changed, next_fp = controls.segmented {
-      ui = ui, id = "fp", items = FOOTPRINTS, index = v.footprint, size = cui.SIZE_SM
+      ui = ui, id = "fp", items = FOOTPRINTS, index = v.footprint, size = touch and cui.SIZE_LG or cui.SIZE_SM
     }
     ui:pop_id()
     if fp_changed and next_fp >= 1 and next_fp <= 3 then
@@ -916,22 +942,22 @@ local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, t
       ui:request_redraw()
     end
     if pcui.icon_button(ui, "stage.compare", "play.compare", i18n.t("token.play.compare"),
-                        v.compare, doc == nil or doc.raw, sz, 28.0) then
+                        v.compare, doc == nil or doc.raw, sz, ctrl_h) then
       v.compare = not v.compare
       ui:request_redraw()
     end
-    if tactile_button(ui, "stage.bg", bg_label(v.background), false, false, 68.0, 28.0) then
+    if tactile_button(ui, "stage.bg", bg_label(v.background), false, false, touch and 78.0 or 68.0, ctrl_h) then
       v.background = next_bg(v.background)
       ui:request_redraw()
     end
     layout.spacer(ui)
-    if pcui.icon_button(ui, "stage.zoom_out", "action.zoom_out", i18n.t("app.action.zoom_out"), false, doc == nil, 28.0, 28.0) then
+    if pcui.icon_button(ui, "stage.zoom_out", "action.zoom_out", i18n.t("app.action.zoom_out"), false, doc == nil, ctrl_h, ctrl_h) then
       self:handle_action(ui, "zoom_out")
     end
-    if pcui.icon_button(ui, "stage.fit", "action.fit", i18n.t("app.action.fit"), false, doc == nil, 28.0, 28.0) then
+    if pcui.icon_button(ui, "stage.fit", "action.fit", i18n.t("app.action.fit"), false, doc == nil, ctrl_h, ctrl_h) then
       self:handle_action(ui, "fit")
     end
-    if pcui.icon_button(ui, "stage.zoom_in", "action.zoom_in", i18n.t("app.action.zoom_in"), false, doc == nil, 28.0, 28.0) then
+    if pcui.icon_button(ui, "stage.zoom_in", "action.zoom_in", i18n.t("app.action.zoom_in"), false, doc == nil, ctrl_h, ctrl_h) then
       self:handle_action(ui, "zoom_in")
     end
   end
@@ -942,7 +968,7 @@ local function AppState:draw_play_bar(ui: cui.Context, compact: boolean, touch: 
   const doc? = s.sheet
   const v = s.view
   const sz = pcui.min_target(touch)
-  const bar_h = compact and 52.0 or 44.0
+  const bar_h = touch and 52.0 or 44.0
 
   layout.begin_row {
     ui = ui, id = "stage.playbar", width = cui.FILL, height = cui.px(bar_h),
@@ -1157,6 +1183,7 @@ local function AppState:draw_scale_section(ui: cui.Context, touch: boolean)
   -- Continuous slider (step = 0.0) gated on real pointer/keyboard input so non-0.05-multiple
   -- authored scales (e.g. kenney-adventurer.png) never quantize or mark dirty on open.
   const slider_input = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
+    or ui:touch_count() > 0 or ui:touch_released(0)
     or ui:key_pressed(cui.KEY_LEFT) or ui:key_pressed(cui.KEY_RIGHT)
     or ui:key_pressed(cui.KEY_UP) or ui:key_pressed(cui.KEY_DOWN)
     or ui:key_pressed(cui.KEY_HOME) or ui:key_pressed(cui.KEY_END)

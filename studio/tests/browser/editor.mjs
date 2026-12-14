@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { luma, difference, count } from "../../../tests/lib/png.mjs";
 import { v2Bundle } from "../../../tests/lib/bundle.mjs";
-import { canvasClick, cell, clickAt, delta, drop, facts, file, frames, healthy, key, manifest, pane, probe,
-  save, shot, open, waitFor } from "./driver.mjs";
+import { canvasClick, canvasOf, cell, changedPixels, clickAt, delta, drop, facts, file, frames, healthy, key,
+  manifest, pane, probe, save, shot, open, touchPinch, touchSwipe, waitFor } from "./driver.mjs";
 import { loose, room, strip, tileset } from "./fixtures.mjs";
 
 async function apply(page, shortcut, start, end) {
@@ -100,4 +100,66 @@ export async function editor(page, { dir }) {
   assert.deepEqual(output.links, source.links);
   assert.deepEqual(output.switches, source.switches);
   assert.equal(output.tokens, undefined);
+}
+
+/** Real tablet landscape touch E2E at 1024×768 (`hasTouch: true`) on titan-cui 0.4.0+. */
+export async function editorTouch(page) {
+  await open(page, "/editor/?sample=library");
+  const before = await waitFor(
+    page,
+    f => f.cols === 24 && f.rows === 24 && f.camera && f.viewport,
+    "tablet library map loaded",
+    30000,
+  );
+  assert.equal(
+    await page.locator("#map-viewport-guard").evaluate(el => el.hidden),
+    true,
+    "1024x768 landscape tablet must keep #map-viewport-guard hidden",
+  );
+  assert.equal(before.dirty, false, "fresh library sample opens clean");
+
+  const box = await canvasOf(page).boundingBox();
+  const [vx, vy, vw, vh] = before.viewport;
+  const cx = box.x + vx + vw * 0.5;
+  const cy = box.y + vy + vh * 0.5;
+  const spanX = Math.min(130, vw * 0.28);
+  const spanY = Math.min(70, vh * 0.22);
+
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // 1. 2-finger pinch expand + pan (releasing finger 2 before finger 1).
+    await touchPinch(
+      cdp,
+      [cx - spanX * 0.4, cy - spanY * 0.4],
+      [cx + spanX * 0.4, cy + spanY * 0.4],
+      [cx - spanX + 32, cy - spanY + 20],
+      [cx + spanX + 32, cy + spanY + 20],
+      8,
+    );
+    await frames(page, 6);
+    const afterPinch = await facts(page);
+    assert.ok(
+      afterPinch.camera[2] > before.camera[2] * 1.1,
+      `2-finger pinch must zoom in: ${before.camera[2]} -> ${afterPinch.camera[2]}`,
+    );
+    assert.equal(afterPinch.revision, before.revision, "2-finger pinch must not paint stray tiles");
+    assert.equal(afterPinch.dirty, false, "2-finger pinch must keep map clean");
+
+    // 2. 1-finger vertical touch-scroll on the left tile palette.
+    const paletteRect = [8, 308, 260, Math.round(box.height) - 32];
+    const beforePalette = await shot(page);
+    await touchSwipe(cdp, box.x + 130, box.y + 660, box.x + 130, box.y + 320, 10);
+    await frames(page, 6);
+    const afterPalette = await shot(page);
+    const scrolledPx = changedPixels(beforePalette, afterPalette, paletteRect);
+    assert.ok(scrolledPx > 1500, `left tile palette touch-scroll must visibly scroll (changed=${scrolledPx})`);
+    const afterScroll = await facts(page);
+    assert.equal(afterScroll.revision, before.revision, "palette scroll must not mutate revision");
+    assert.equal(afterScroll.dirty, false, "palette scroll must keep map clean");
+
+    await healthy(page);
+    await shot(page, "phase-b-map-tablet");
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
 }

@@ -10,6 +10,7 @@ local math = import "math"
 local str = import "string"
 local t = import "studio.core"
 local i18n = import "studio.i18n"
+local pcui = import "studio.platform_cui"
 local sv = import "studio.sheet_view"
 local token_app = import "studio.token_app"
 local type Obj = t.Obj
@@ -305,4 +306,76 @@ function test_unmodified_open_stays_clean_for_fractional_scale(_: test.Context)
   hr.ui:set_viewport(1440, 900)
   step(hr, 3)
   test.assert(not hr.session:dirty() and hr.session:revision() == rev0, "desktop restore stays clean")
+end
+
+function test_touch_pinch_cooldown_and_foot_handle(_: test.Context)
+  defer pcui.reset_pinch()
+  i18n.set_lang("en")
+  const hr = make_harness(390, 844)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true, 57.0)) }))
+  step(hr, 4)
+  test.assert(hr.app.compact and hr.app.has_handle, "compact 390x844 primed with foot handle")
+  const rev0 = hr.session:revision()
+  const zoom0 = hr.session.view.zoom
+  const a = hr.app.stage_area
+
+  -- 1. 1-finger touch swipe OUTSIDE amber foot handle leaves anchor & revision untouched.
+  const sx, sy = a.x + 28.0, a.y + 64.0
+  hr.ui:input_touch(1, true, sx, sy)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, sx, sy + 110.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, sx, sy + 110.0)
+  step(hr, 2)
+  test.assert(hr.session:revision() == rev0 and not hr.session:dirty(),
+              "1-finger touch swipe outside foot handle must not mutate anchor")
+
+  -- 2. 2-finger pinch zooms the stage, cancels any in-flight drag, and staggered release
+  --    (finger 2 lifts 1 frame before finger 1 while finger 1 shifts on the handle!) stays clean.
+  const hx, hy = a.x + hr.app.handle_x, a.y + hr.app.handle_y
+  -- Start finger 1 directly on the amber foot handle, drag slightly, then land finger 2 to pinch.
+  hr.ui:input_touch(1, true, hx, hy)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx + 12.0, hy)
+  step(hr, 1)
+  hr.ui:input_touch(2, true, hx + 72.0, hy)
+  step(hr, 1)
+  -- Expand 2 fingers apart -> zooms in and cancels the in-flight drag.
+  hr.ui:input_touch_move(1, hx - 20.0, hy)
+  hr.ui:input_touch_move(2, hx + 112.0, hy)
+  step(hr, 1)
+  test.assert(hr.session.view.zoom > zoom0 * 1.3,
+              str.format("2-finger pinch zoomed stage (%.2f -> %.2f)", zoom0, hr.session.view.zoom))
+  -- Staggered lift: finger 2 lifts 1 frame BEFORE finger 1 while finger 1 shifts near the handle.
+  hr.ui:input_touch(2, false, hx + 112.0, hy)
+  hr.ui:input_touch_move(1, hx + 18.0, hy - 14.0)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx + 30.0, hy - 22.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, hx + 30.0, hy - 22.0)
+  step(hr, 2)
+  test.assert(hr.session:revision() == rev0 and not hr.session:dirty(),
+              "staggered 2-finger pinch release must never mutate anchor or dirty state")
+  const sh_mid = hr.session:packed().sheet
+  test.assert(math.abs(sh_mid.anchor_x - 16.0) < 0.01 and math.abs(sh_mid.anchor_y - 48.0) < 0.01,
+              "anchor untouched after cancelled drag + staggered pinch lift")
+
+  -- 3. After all fingers lift, a fresh 1-finger touch drag ON the amber foot handle moves anchor cleanly.
+  const hx2, hy2 = a.x + hr.app.handle_x, a.y + hr.app.handle_y
+  hr.ui:input_touch(1, true, hx2, hy2)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx2 + 16.0, hy2 - 12.0)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx2 + 32.0, hy2 - 24.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, hx2 + 32.0, hy2 - 24.0)
+  step(hr, 2)
+  test.assert(hr.session:revision() == rev0 + 1 and hr.session:dirty(),
+              "fresh 1-finger touch drag on amber foot handle commits edit")
+  const sh_end = hr.session:packed().sheet
+  test.assert(math.abs(sh_end.anchor_x - 16.0) > 0.5 or math.abs(sh_end.anchor_y - 48.0) > 0.5,
+              "touch foot drag moved anchor")
 end

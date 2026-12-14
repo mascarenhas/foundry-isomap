@@ -117,7 +117,8 @@ local function draw_sandbox(ui: cui.Context, s: session.Session, w: chrome.Works
   ui:pop_id()
   if cg then w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["globalLight"] = gl } as Obj }, {})), "") end
 
-  const user_act = ui:mouse_down(cui.MOUSE_LEFT) or ui:wants_keyboard()
+  const user_act = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
+                   or ui:wants_keyboard() or ui:touch_count() > 0 or ui:touch_released(0)
   const cd, dark = pcui.slider(ui, "sb.dark", i18n.t("sandbox.darkness"), 0.0, 1.0, live.view.darkness, 0.0, touch, "%.2f")
   if cd and user_act and math.abs(dark - live.view.darkness) > 0.004 then
     const qdark = math.floor(dark * 20.0 + 0.5) * 0.05
@@ -395,7 +396,8 @@ local function draw_light_controls(ui: cui.Context, id_prefix: string, lobj: Obj
   end
   layout.end_row(ui)
 
-  const user_act = ui:mouse_down(cui.MOUSE_LEFT) or ui:wants_keyboard()
+  const user_act = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
+                   or ui:wants_keyboard() or ui:touch_count() > 0 or ui:touch_released(0)
   const cr, nr = pcui.slider(ui, id_prefix .. ".rad", i18n.t("inspector.light.radius"), 0.5, 30.0, rad, 0.0, touch, "%.1f")
   if cr and user_act and math.abs(nr - rad) > 0.01 then
     on_update({ ["radius"] = math.floor(nr * 2.0 + 0.5) * 0.5 } as Obj)

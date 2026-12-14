@@ -175,8 +175,13 @@ const legacyRedirectPaths = /^\/(?:pt-br\/)?tuner(?:\/.*)?$/;
 
 export async function client(browser, site, options = {}) {
   const { origin, assets } = site;
-  const { debugTrace = false, ...contextOptions } = options;
-  const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 }, ...contextOptions });
+  const { debugTrace = false, hasTouch = false, ...contextOptions } = options;
+  const context = await browser.newContext({
+    baseURL: origin,
+    viewport: { width: 1440, height: 900 },
+    hasTouch: Boolean(hasTouch),
+    ...contextOptions,
+  });
   const errors = [], gets = [];
   context.on("weberror", error => errors.push(String(error.error()?.stack || error.error())));
   context.on("console", msg => {

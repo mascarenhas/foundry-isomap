@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { count } from "../../../tests/lib/png.mjs";
 import { strip } from "./fixtures.mjs";
-import { canvasClick, canvasOf, drop, facts, frames, healthy, metadata, open, pane, sameArt, save, shot, waitFor } from "./driver.mjs";
+import { canvasClick, canvasOf, changedPixels, drop, facts, frames, healthy, metadata, open, pane, sameArt, save,
+  shot, touchPinch, touchSwipe, waitFor } from "./driver.mjs";
 
 const red = ([r, g, b]) => r > 160 && g < 100 && b < 80;
 const colors = (img, [x, y, w, h], match) => count(img, x, y, x + w, y + h, match);
@@ -57,4 +58,97 @@ export async function tuner(page, { dir }) {
   await page.setViewportSize({ width: 1440, height: 900 });
   await waitFor(page, f => f.compact === false && f.viewport, "desktop layout restored on resize");
   await canvasClick(page, vx + vw * 0.5, vy + vh * 0.5);
+}
+
+/** Real mobile touch E2E at 390×844 (`hasTouch: true`) on titan-cui 0.4.0+. */
+export async function tunerTouch(page) {
+  // Capture clean pt-BR mobile screenshot first (dirty === false avoids beforeunload on subsequent goto).
+  await open(page, "/pt-br/tokens/?sample=kenney");
+  const ptLoaded = await waitFor(
+    page,
+    f => f.compact === true && f.raw === false && f.lang === "pt-BR" && f.handle && f.viewport,
+    "pt-BR mobile kenney loaded",
+    30000,
+  );
+  assert.equal(ptLoaded.dirty, false, "pt-BR mobile sample opens clean");
+  await shot(page, "phase-b-token-mobile-pt");
+
+  // Load English mobile Token Editor with kenney sample.
+  await open(page, "/tokens/?sample=kenney");
+  const loaded = await waitFor(
+    page,
+    f => f.compact === true && f.raw === false && f.handle && f.viewport,
+    "en mobile kenney loaded",
+    30000,
+  );
+  assert.equal(loaded.dirty, false, "en mobile sample opens clean");
+  await shot(page, "phase-b-token-mobile-en");
+
+  const box = await canvasOf(page).boundingBox();
+  const [vx, vy, vw, vh] = loaded.viewport;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // Test 1: Real vertical touch-scroll on controls panel (`token.controls.scroll`).
+    const controlsTop = Math.min(430, Math.round(vy + vh + 58));
+    const controlsRect = [4, controlsTop, Math.round(box.width) - 4, Math.round(box.height) - 8];
+    const beforeScroll = await shot(page);
+    await touchSwipe(cdp, box.x + 195, box.y + 760, box.x + 195, box.y + 440, 10);
+    await frames(page, 6);
+    const afterScroll = await shot(page);
+    const scrolledPx = changedPixels(beforeScroll, afterScroll, controlsRect);
+    assert.ok(scrolledPx > 1500, `controls panel touch-scroll must visibly scroll (changed=${scrolledPx})`);
+    const afterScrollFacts = await facts(page);
+    assert.equal(afterScrollFacts.revision, loaded.revision, "touch scroll must not mutate revision");
+    assert.deepEqual(afterScrollFacts.anchor, loaded.anchor, "touch scroll must not mutate anchor");
+    assert.equal(afterScrollFacts.dirty, false, "touch scroll must leave sheet clean");
+
+    // Test 2: Stage 1-finger touch swipe OUTSIDE amber foot handle must not mutate sheet.
+    const [hx, hy] = afterScrollFacts.handle;
+    const awayX = Math.abs((vx + 30) - hx) > 50 ? vx + 30 : vx + vw - 30;
+    const awayY0 = Math.max(vy + 24, Math.min(vy + 60, vy + vh - 130));
+    const awayY1 = Math.min(vy + vh - 16, awayY0 + 120);
+    await touchSwipe(cdp, box.x + awayX, box.y + awayY0, box.x + awayX, box.y + awayY1, 8);
+    await frames(page, 4);
+    const afterStageSwipe = await facts(page);
+    assert.equal(afterStageSwipe.revision, loaded.revision, "stage swipe outside handle must not mutate revision");
+    assert.deepEqual(afterStageSwipe.anchor, loaded.anchor, "stage swipe outside handle must not mutate anchor");
+    assert.equal(afterStageSwipe.dirty, false, "stage swipe outside handle must keep sheet clean");
+
+    // Test 3: Stage 1-finger touch drag ON amber foot handle mutates anchor & revision.
+    const [dhx, dhy] = afterStageSwipe.handle;
+    const dragDx = (dhx + 32 < vx + vw - 8) ? 28 : -28;
+    const dragDy = (dhy + 32 < vy + vh - 8) ? 28 : -28;
+    await touchSwipe(cdp, box.x + dhx, box.y + dhy, box.x + dhx + dragDx, box.y + dhy + dragDy, 8);
+    const afterHandle = await waitFor(
+      page,
+      f => f.revision > afterStageSwipe.revision,
+      "touch drag on amber foot handle must commit anchor change",
+    );
+    assert.ok(
+      afterHandle.anchor[0] !== afterStageSwipe.anchor[0] || afterHandle.anchor[1] !== afterStageSwipe.anchor[1],
+      `anchor must move after handle drag: ${JSON.stringify(afterStageSwipe.anchor)} -> ${JSON.stringify(afterHandle.anchor)}`,
+    );
+
+    // Test 4: Stage 2-finger touch pinch (with staggered lift) zooms stage without mutating anchor/revision.
+    const stageRect = [Math.round(vx) + 4, Math.round(vy) + 4, Math.round(vx + vw) - 4, Math.round(vy + vh) - 4];
+    const beforePinch = await shot(page);
+    const scx = box.x + vx + vw * 0.5;
+    const scy = box.y + vy + vh * 0.5;
+    await touchPinch(
+      cdp,
+      [scx - 36, scy - 16], [scx + 36, scy + 16],
+      [scx - 96, scy - 44], [scx + 96, scy + 44],
+      8,
+    );
+    await frames(page, 5);
+    const afterPinchImg = await shot(page);
+    const zoomedPx = changedPixels(beforePinch, afterPinchImg, stageRect);
+    assert.ok(zoomedPx > 1500, `2-finger pinch must visibly zoom stage (changed=${zoomedPx})`);
+    const afterPinch = await facts(page);
+    assert.equal(afterPinch.revision, afterHandle.revision, "2-finger pinch must not mutate revision");
+    assert.deepEqual(afterPinch.anchor, afterHandle.anchor, "2-finger pinch must not mutate anchor");
+    await healthy(page);
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
 }

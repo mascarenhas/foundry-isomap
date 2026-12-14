@@ -6,9 +6,9 @@ import { client, renderer, withSite } from "../../../site/tests/host.mjs";
 import { connect } from "../mcp.mjs";
 import { canvasOf, delta, drop, facts, file, frames, healthy, key, manifest, metadata, open, openGuarded,
   sameArt, save, shot, waitFor } from "./driver.mjs";
-import { editor, importArt } from "./editor.mjs";
+import { editor, editorTouch, importArt } from "./editor.mjs";
 import { legacyV1Map, strip } from "./fixtures.mjs";
-import { tuner } from "./tuner.mjs";
+import { tuner, tunerTouch } from "./tuner.mjs";
 
 async function interop(page, input, output) {
   assert.notEqual(resolve(input), resolve(output));
@@ -233,11 +233,12 @@ const dir = mkdtempSync(join(tmpdir(), "studio-browser-"));
 try {
   await withSite(async (browser, site) => {
     const run = async (name, testFn, options = {}) => {
-      const { viewport: vp, deviceScaleFactor, debugTrace } = options;
+      const { viewport: vp, deviceScaleFactor, debugTrace, hasTouch } = options;
       const c = await client(browser, site, {
         viewport: vp ?? { width: 1440, height: 900 },
         deviceScaleFactor: deviceScaleFactor ?? 1,
         debugTrace: debugTrace === true,
+        hasTouch: Boolean(hasTouch),
       });
       try {
         await testFn(c.page, { ...c, dir, ...options });
@@ -263,6 +264,14 @@ try {
     for (const kind of ["grid", "rect", "baked"]) await run(`palette ${kind}`, importArt, { kind });
     await run("editor, layers, undo, switches, optics and token sight", editor);
     await run("Token Editor, raw confirmation, safe handle, grounding and compact resize", tuner);
+    await run("mobile Token Editor touch scroll, foot handle and pinch (390×844)", tunerTouch, {
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    await run("tablet Map Editor touch pinch-zoom and palette scroll (1024×768)", editorTouch, {
+      viewport: { width: 1024, height: 768 },
+      hasTouch: true,
+    });
     await validateNative(dir);
     console.log("STUDIO_BROWSER_AND_NATIVE_EXPORTS_VERIFIED");
   });

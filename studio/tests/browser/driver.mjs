@@ -207,3 +207,99 @@ export function delta(before, after, viewport) {
   const [x, y, w, h] = viewport;
   return difference(before, after, x + 4, y + 4, x + w - 4, y + h - 4);
 }
+
+/** Count pixels in [x0, y0, x1, y1) whose RGB Manhattan diff exceeds `threshold`. */
+export function changedPixels(before, after, [x0, y0, x1, y1], threshold = 8) {
+  assert.equal(before.width, after.width);
+  assert.equal(before.height, after.height);
+  let changed = 0;
+  const minY = Math.max(0, Math.round(y0)), maxY = Math.min(before.height, Math.round(y1));
+  const minX = Math.max(0, Math.round(x0)), maxX = Math.min(before.width, Math.round(x1));
+  for (let y = minY; y < maxY; y++) {
+    for (let x = minX; x < maxX; x++) {
+      const o = (y * before.width + x) * 4;
+      const d = Math.abs(before.pixels[o] - after.pixels[o])
+        + Math.abs(before.pixels[o + 1] - after.pixels[o + 1])
+        + Math.abs(before.pixels[o + 2] - after.pixels[o + 2]);
+      if (d > threshold) changed++;
+    }
+  }
+  return changed;
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Real 1-finger CDP touch swipe (`touchStart` -> interpolated `touchMove` -> `touchEnd`). */
+export async function touchSwipe(cdp, x0, y0, x1, y1, steps = 8) {
+  const sx = Math.round(x0), sy = Math.round(y0);
+  const ex = Math.round(x1), ey = Math.round(y1);
+  const n = Math.max(1, steps);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: sx, y: sy, id: 1 }],
+  });
+  await pause(18);
+  for (let i = 1; i <= n; i++) {
+    const t = i / n;
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x: Math.round(sx + (ex - sx) * t), y: Math.round(sy + (ey - sy) * t), id: 1 }],
+    });
+    await pause(18);
+  }
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await pause(24);
+}
+
+/**
+ * Real 2-finger CDP touch pinch/pan with staggered finger release:
+ * finger 2 lifts (`touchEnd` with id:2) while finger 1 remains down for >1 frame
+ * (exercising both 2-finger zoom/pan and the 1-finger post-pinch lift guard).
+ */
+export async function touchPinch(cdp, a0, b0, a1, b1, steps = 8) {
+  const [ax0, ay0] = a0.map(Math.round);
+  const [bx0, by0] = b0.map(Math.round);
+  const [ax1, ay1] = a1.map(Math.round);
+  const [bx1, by1] = b1.map(Math.round);
+  const n = Math.max(1, steps);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: ax0, y: ay0, id: 1 }],
+  });
+  await pause(20);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: ax0, y: ay0, id: 1 }, { x: bx0, y: by0, id: 2 }],
+  });
+  await pause(20);
+  for (let i = 1; i <= n; i++) {
+    const t = i / n;
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [
+        { x: Math.round(ax0 + (ax1 - ax0) * t), y: Math.round(ay0 + (ay1 - ay0) * t), id: 1 },
+        { x: Math.round(bx0 + (bx1 - bx0) * t), y: Math.round(by0 + (by1 - by0) * t), id: 2 },
+      ],
+    });
+    await pause(20);
+  }
+  // Release finger 2 only while finger 1 stays held for >1 frame.
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [{ x: bx1, y: by1, id: 2 }],
+  });
+  await pause(24);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [{ x: ax1 + 4, y: ay1 + 4, id: 1 }],
+  });
+  await pause(24);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await pause(24);
+}

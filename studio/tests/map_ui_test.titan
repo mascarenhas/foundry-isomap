@@ -16,6 +16,7 @@ local map_app = import "studio.map_app"
 local canvas = import "studio.map_canvas"
 local chrome = import "studio.map_chrome"
 local map_import = import "studio.map_import"
+local pcui = import "studio.platform_cui"
 local projection = import "studio.projection"
 local session = import "studio.session"
 local type Obj = t.Obj
@@ -414,4 +415,59 @@ function test_untagged_png_classify_and_import_flows(_: test.Context)
   click_btn(hr2, cui.MOUSE_LEFT, 1440.0 - 160.0, 122.0)
   step(hr2, 4)
   test.assert(hr2.session.map ~= nil and hr2.app.palette.selected == "brick", "rect tileset created map with brick first")
+end
+
+function test_touch_pinch_zoom_pan_and_staggered_lift_guard(_: test.Context)
+  defer pcui.reset_pinch()
+  i18n.set_lang("en")
+  const hr = make_harness(1024, 768)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", make_semantic_v2_zip()) }), hr.ui)
+  step(hr, 4)
+  hr.app.palette.selected = "wall_N"
+  hr.app.w.tile = "wall_N"
+  hr.app.w:use_tool("paint")
+  step(hr, 2)
+
+  const a = hr.app.surface.area
+  const cx, cy = a.x + a.w * 0.5, a.y + a.h * 0.5
+  const cam0 = hr.app.surface:camera_of(hr.session.live)
+  const rev0 = hr.session:revision("map")
+  test.assert(not hr.session:dirty(), "map starts clean before pinch")
+
+  -- 1. Staggered 2-finger landing (finger 1 lands 1 frame before finger 2) -> pinch cancels any partial paint.
+  hr.ui:input_touch(1, true, cx - 50.0, cy)
+  step(hr, 1)
+  hr.ui:input_touch(2, true, cx + 50.0, cy)
+  step(hr, 1)
+
+  -- 2. Expand distance 2x and pan midpoint by (+30, -20).
+  hr.ui:input_touch_move(1, cx - 100.0 + 30.0, cy - 20.0)
+  hr.ui:input_touch_move(2, cx + 100.0 + 30.0, cy - 20.0)
+  step(hr, 1)
+
+  const cam1 = hr.app.surface:camera_of(hr.session.live)
+  test.assert(cam1.zoom > cam0.zoom * 1.5, "2-finger pinch must zoom map canvas in")
+  test.assert(math.abs(cam1.x - cam0.x) > 1.0 or math.abs(cam1.y - cam0.y) > 1.0,
+              "2-finger pinch midpoint movement must pan map canvas")
+
+  -- 3. Staggered release: lift finger 2 one frame before finger 1 while finger 1 shifts slightly.
+  hr.ui:input_touch(2, false, cx + 130.0, cy - 20.0)
+  hr.ui:input_touch_move(1, cx - 52.0, cy - 8.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, cx - 52.0, cy - 8.0)
+  step(hr, 2)
+
+  test.assert(hr.session:revision("map") == rev0, "staggered pinch lift must not paint stray tiles")
+  test.assert(not hr.session:dirty(), "map must remain clean after 2-finger pinch + staggered lift")
+  test.assert(#edits.list(hr.session.map.source, "walls") == 0, "zero stray walls painted during pinch")
+
+  -- 4. After cooldown clears, a normal Paint click still works cleanly.
+  const cam_now = hr.app.surface:camera_of(hr.session.live)
+  const sx, sy = cam_now:project(hr.session.live.live_model, 4.0, 4.0, 0.0)
+  click_btn(hr, cui.MOUSE_LEFT, a.x + sx, a.y + sy)
+  test.assert(hr.session:revision("map") == rev0 + 1 and #edits.list(hr.session.map.source, "walls") == 1,
+              "normal Paint click succeeds once pinch cooldown clears")
 end

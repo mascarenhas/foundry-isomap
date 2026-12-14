@@ -105,6 +105,7 @@ record Surface
   local pan_last_y: float
   local pan_dragged: boolean
   local pinch_active: boolean
+  local pinch_cooldown: boolean
   local pinch_zoom: float
   local const host: gcui.Host
   local const viewport: gcui.Viewport
@@ -129,7 +130,7 @@ function Surface.new(ui: cui.Context): Surface
     hover_x = -1, hover_y = -1, hover_band = 0, lift = 0.0, dx = 0.0, dy = 0.0,
     left_stroke = nil, panning = false, pan_btn = 0, pan_sx = 0.0, pan_sy = 0.0,
     pan_last_x = 0.0, pan_last_y = 0.0, pan_dragged = false,
-    pinch_active = false, pinch_zoom = 1.0,
+    pinch_active = false, pinch_cooldown = false, pinch_zoom = 1.0,
     host = host, viewport = host:viewport(true),
     scene = nil, texture = nil, target = nil, bitmap = nil,
     fallback = false, active = false, wheel_id = 0, hovered = false,
@@ -154,7 +155,7 @@ end
 function Surface:cancel()
   self.left_stroke = nil
   self.panning, self.pan_dragged = false, false
-  self.pinch_active = false
+  self.pinch_active, self.pinch_cooldown = false, false
   self.dx, self.dy = 0.0, 0.0
   self.hover_x, self.hover_y, self.hover_revision = -1, -1, -1
 end
@@ -339,11 +340,14 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
   if not r.hovered then w.hover, self.hover_x = "", -1 end
   if r.clicked then draw.request_component_focus(ui, ui:make_id("studio-view")) end
 
-  -- Phase B (titan-cui 0.4.0) 2-finger pinch/pan inside the map canvas.
+  const left_down = ui:mouse_down(cui.MOUSE_LEFT) or r.pressed
+
+  -- Phase B (titan-cui 0.4.0) 2-finger pinch/pan inside the map canvas + post-pinch lift guard.
   const pinch = pcui.poll_pinch(ui, cui.Rect(r.x, r.y, r.w, r.h))
   if pinch.active then
     self.left_stroke = nil
     self.panning = false
+    self.pinch_cooldown = false
     const cam = projection.camera(live, self.fitter)
     if not self.pinch_active then
       self.pinch_active = true
@@ -352,16 +356,29 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
     const factor = bound(pinch.scale, 0.25, 4.0)
     const lx, ly = pinch.cx - r.x, pinch.cy - r.y
     const target_zoom = bound(self.pinch_zoom * factor, 0.00001, 64.0)
-    const rel = target_zoom / math.max(0.00001, cam.zoom)
-    zoom(live, cam, lx, ly, rel)
-    if pinch.dx ~= 0.0 or pinch.dy ~= 0.0 then
-      const c2 = projection.camera(live, self.fitter)
-      projection.set_camera(live, c2.x - pinch.dx / c2.zoom, c2.y - pinch.dy / c2.zoom, c2.zoom)
-    end
+    -- Keep the world point under the previous midpoint glued to the new midpoint at target_zoom.
+    const wx, wy = cam:iso(lx - pinch.dx, ly - pinch.dy)
+    projection.set_camera(live, wx - (lx - cam.width * 0.5) / target_zoom,
+                          wy - (ly - cam.height * 0.5) / target_zoom, target_zoom)
     ui:request_redraw()
     return nil
-  else
+  elseif self.pinch_active then
     self.pinch_active = false
+    self.left_stroke = nil
+    self.panning = false
+    if ui:touch_count() > 0 or left_down then
+      self.pinch_cooldown = true
+    end
+    return nil
+  end
+
+  if self.pinch_cooldown then
+    self.left_stroke = nil
+    self.panning = false
+    if ui:touch_count() == 0 and not left_down then
+      self.pinch_cooldown = false
+    end
+    return nil
   end
 
   -- Wheel zoom pivoted at cursor.
@@ -381,7 +398,6 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
     self.hover_x, w.hover = -1, ""
   end
 
-  const left_down = ui:mouse_down(cui.MOUSE_LEFT) or r.pressed
   const right_down = ui:mouse_down(cui.MOUSE_RIGHT)
   const mid_down = ui:mouse_down(cui.MOUSE_MIDDLE)
   const space_pan = ui:key_down(cui.KEY_SPACE) and not ui:wants_keyboard()

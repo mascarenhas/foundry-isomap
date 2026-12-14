@@ -344,7 +344,7 @@ end
 
 function tool_chip(ui: cui.Context, id: string, glyph: string, label: string, tooltip: string,
                    active: boolean, icon_only: boolean, touch: boolean): boolean
-  const h = touch and 38.0 or 32.0
+  const h = touch and 44.0 or 32.0
   if icon_only then
     return pcui.icon_button(ui, id, glyph, tooltip, active, false, h, h)
   end
@@ -390,7 +390,7 @@ function Workspace:top_bar(ui: cui.Context, s: session.Session, vw: float, nativ
   const sight_mode = has_map and s.live.view.mode == "sight"
   const compact_tools = vw < 1180.0
   const compact_meta = vw < 1040.0
-  const h = touch and 38.0 or 32.0
+  const h = touch and 44.0 or 32.0
 
   layout.begin_row {
     ui = ui, id = "map.topbar", width = cui.FILL, height = cui.px(TOP_BAR),
