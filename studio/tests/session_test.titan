@@ -1,10 +1,12 @@
---- Portable CPU integration. GPU capture, file I/O and interactive input have their own host gates.
+--- Portable CPU integration for the map-only studio.session boundary.
+-- Sheet session tests live in studio/tests/tuner_test.titan / sheet_view tests (S3).
 local test = import "test"
-local t = import "studio.types"
+local t = import "studio.core"
+local mt = import "studio.types"
 local session = import "studio.session"
 local img = import "image"
 local png = import "image.png_writer"
-local decode = import "image.png"
+local zw = import "archive.zip_writer"
 local str = import "string"
 local type Obj = t.Obj
 
@@ -51,6 +53,12 @@ function test_transaction_guards(_: test.Context)
   test.assert(s:dirty() and s.live.live_model.cols == 10)
   ok(s, "map_open", '{"discardDirty":true}', out.files)
   test.assert(not s:dirty() and s.live.live_model.cols == 7 and s.live.live_model.rows == 6)
+
+  -- Confirm v1 map rejection returns structured v1_unsupported error cleanly.
+  const z = zw.Writer()
+  z:add("map.json", '{"format":"foundry-isomap","version":1,"grid":{"cols":1,"rows":1},"projection":{"tileWidth":128,"tileHeight":64},"tiles":{},"cells":["#"]}', 8)
+  const v1 = run(s, "map_open", '{"discardDirty":true}', { t.File("legacy.zip", z:finish()) })
+  test.assert(not v1:ok() and v1.issues[1].code == "v1_unsupported")
 end
 
 function test_real_sight_and_motion(_: test.Context)
@@ -58,6 +66,9 @@ function test_real_sight_and_motion(_: test.Context)
   ok(s, "map_edit", [[{"ops":[{"op":"add","collection":"walls","value":{"a":[4.5,-0.5],"b":[4.5,8.5],"move":true,"sight":true}}]}]])
   const duplicates = run(s, "token_import", '{"replace":true}', {token(),token()})
   test.assert(not duplicates:ok() and s.library["friend"] == nil)
+  -- Raw token without isomap metadata is rejected cleanly without importing studio.tuner.
+  const raw_tok = t.File("raw.png", png.encode(img.Image(4, 4, str.rep("\255\200\000\255", 16))))
+  test.assert(not run(s, "token_import", "{}", {raw_tok}):ok())
   ok(s, "token_import", "{}", {token()})
   const added = ok(s, "token_edit", [[{"ops":[{"op":"add","id":"eye","value":{"x":1,"y":1,"sheet":"friend","sight":{"range":12}}},
     {"op":"add","id":"target","value":{"x":6,"y":2,"width":2,"height":2}}]}]])
@@ -93,7 +104,7 @@ function test_sandbox_vs_authored(_: test.Context)
   ok(s, "history", '{"target":"map","op":"undo"}')
   test.assert(not s.live.live_model.lights[1].active)
   const v = s.live.view
-  const check = s:with_map_capture(obj('{"view":{"width":512,"height":512},"region":[0,0,2,2]}'), function(live: t.Live): string
+  const check = s:with_map_capture(obj('{"view":{"width":512,"height":512},"region":[0,0,2,2]}'), function(live: mt.Live): string
     test.assert(not live.view.fit and live.view.width == 512)
     return t.encode(live.view.center)
   end)
@@ -115,57 +126,32 @@ function test_pick_uses_active_support(_: test.Context)
   test.assert(ok(s, "map_pick", '{"x":2,"y":2}').data["terrain"] == "#")
 end
 
-function test_raw_onboarding_and_capture_restore(_: test.Context)
-  const s = fresh()
-  const pixels = str.rep("\144\080\025\255", 16)
-  const raw = t.File("raw.png", png.encode(img.from_rgba(4, 4, pixels)))
-  const opened = ok(s, "sheet_open", "{}", {raw})
-  test.assert(opened.data["raw"] == true and not run(s, "sheet_export", "{}"):ok())
-  const guesses = ok(s, "sheet_detect", "{}")
-  test.assert(#t.array(guesses.data["candidates"], "candidates") > 0 and s.sheet.raw)
-  ok(s, "sheet_edit", '{"patch":{"frame":[4,4],"anchor":[2,3]}}')
-  test.assert(not s.sheet.raw and s.sheet.dirty)
-  ok(s, "history", '{"target":"sheet","op":"undo"}')
-  test.assert(s.sheet.raw and not run(s, "sheet_export", "{}"):ok())
-  ok(s, "history", '{"target":"sheet","op":"redo"}')
-  const out = ok(s, "sheet_export", "{}")
-  test.assert(decode.decode(out.files[1].bytes).pixels == pixels)
-  const old_view = s.sheet_view
-  do
-    s:with_sheet_capture(obj('{"view":{"compare":true}}'), function(_: t.SheetPreview, _: t.SheetView): string
-      raise "capture rejected"
-    end)
-    test.assert(false)
-  catch
-    test.assert(error == "capture rejected")
-  end
-  test.assert(s.sheet_view == old_view and not s.sheet_view.compare)
-end
-
-function test_tuner_preview_and_save_ack(_: test.Context)
-  const s = fresh()
-  ok(s, "sheet_open", "{}", {token()})
-  ok(s, "sheet_edit", '{"patch":{"anchor":[3,2]}}')
-  const result = ok(s, "sheet_preview", '{"view":{"compare":true,"play":true,"contact":true},"advanceSeconds":0.25}')
-  test.assert(result.data["frame"] == 1 and #t.array(result.data["frames"], "frames") == 2)
-  test.assert(s:reference().sheet.anchor_x == 2.0 and s:packed().sheet.anchor_x == 3.0)
-  test.assert(not run(s, "sheet_preview", '{"view":{"frame":99}}'):ok() and s.sheet_view.frame == 1)
-  const thumb = s:with_sheet_capture(obj('{"view":{"tileWidth":256,"frame":0}}'), function(p:t.SheetPreview, view:t.SheetView):string
-    const current, reference = p.layout.sprites[1], s:reference().layout.sprites[1]
-    test.assert(view.tile_width == 256 and current.w == 8.0 and current.ox == -6.0)
-    test.assert(reference.w == 8.0 and reference.ox == -4.0)
-    return p.key
-  end)
-  test.assert(s.sheet_view.frame == 1 and s.sheet_view.tile_width == 128 and thumb ~= s:packed().key)
-  const out = ok(s, "sheet_export", '{"registerAs":"pilot"}')
-  test.assert(s.library["pilot"] == nil and s.sheet.dirty)
-  ok(s, "session", '{"mode":"editor"}')
-  s:mark_saved("sheet", t.whole(out.data["revision"], "revision"))
-  test.assert(s.sheet.dirty and s.library["pilot"] == nil)
-  const again = ok(s, "sheet_export", '{"registerAs":"pilot"}')
-  s:mark_saved("sheet", t.whole(again.data["revision"], "revision"))
-  test.assert(not s.sheet.dirty and s.map.dirty and s.library["pilot"].bytes == out.files[1].bytes)
-  test.assert(decode.decode(out.files[1].bytes).pixels == decode.decode(token().bytes).pixels)
-  ok(s, "token_edit", '{"ops":[{"op":"add","id":"test","value":{"sheet":"pilot","x":2,"y":2}}]}')
-  test.assert(s.live.textures[1].sheet.anchor_y == 2.0)
+function test_semantic_session_and_register_library(_: test.Context)
+  const s = session.Session()
+  s:seal(false)
+  const set_meta = [[{"format":"foundry-isomap-tileset","version":2,"image":"set.png","tileWidth":128,"tileHeight":64,
+    "tiles":[
+      {"name":"candle","category":"prop","rect":[0,0,4,4],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "lights":[{"radius":4.0,"color":[1,0.8,0.5]}]},
+      {"name":"lever_off","category":"prop","rect":[0,0,4,4],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "toggle":{"off":"lever_off","on":"lever_on","defaultState":"off","offState":{},"onState":{"lights":[{"radius":3,"color":[0.2,1,0.5]}]}}},
+      {"name":"lever_on","category":"prop","role":"toggleOn","rect":[0,0,4,4]}
+    ]}]]
+  const sheet_png = png.encode(img.Image(4, 4, str.rep("\255\200\100\255", 16)))
+  ok(s, "map_tileset", '{"cols":6,"rows":6}', { t.File("set.json", set_meta), t.File("set.png", sheet_png) })
+  -- Preview lights for rect fill (>8 warning check), then semantic paint + toggle + feature_crud rename.
+  test.assert(s:preview_lights({ obj('{"op":"paint_semantic","tile":"candle","rect":[0,0,3,3]}') }) == 9)
+  ok(s, "map_edit", '{"ops":[{"op":"paint_semantic","tile":"candle","at":[1,1]},{"op":"feature_crud","action":"create","label":"Power","active":false},{"op":"toggle_place","tile":"lever_off","at":[2,2],"feature":"power","switch":true}]}')
+  const meta? = s:guide_meta()
+  test.assert(meta ~= nil and meta.owned_lights[1] == true and #meta.toggles == 1)
+  ok(s, "map_preview", '{"features":{"power":true}}')
+  ok(s, "map_edit", '{"ops":[{"op":"feature_crud","action":"rename","id":"power","to":"grid_power"}]}')
+  test.assert(s.live.sandbox.features["grid_power"] == true and s.live.sandbox.features["power"] == nil)
+  -- External sheet registration hook for MCP composition.
+  s:register_library("pilot", token())
+  ok(s, "token_edit", '{"ops":[{"op":"add","id":"test","value":{"sheet":"pilot","x":3,"y":3}}]}')
+  test.assert(s.live.textures[1].sheet.anchor_y == 4.0)
+  -- sheet_* commands are cleanly rejected as unknown_command on map-only session.Session (S3).
+  const bad_sheet = run(s, "sheet_open", "{}", { token() })
+  test.assert(not bad_sheet:ok() and bad_sheet.issues[1].code == "unknown_command")
 end

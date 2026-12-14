@@ -5,19 +5,22 @@ import { decode, difference } from "./png.mjs";
 import { MODULE_ID } from "./world.mjs";
 
 // Titan captures the WebGL sinks when the image module is evaluated. Install before the first
-// mount, in a dedicated browser context. Only count the v1 renderer's 16k × 36-float chunks,
-// never PIXI, CUI, light fans, indices or the per-frame UBO.
+// mount, in a dedicated browser context. Only count the renderer's 16k-quad sprite chunks
+// (v1: 36 floats/quad, v2: 64 floats/quad), never PIXI, CUI, light fans, indices or the UBO.
 function observeSprites() {
   if (sessionStorage.skipSpriteProbe) return;
   const proto = WebGL2RenderingContext.prototype;
   const { bufferSubData } = proto;
   const uploads = { count: 0, bytes: 0 };
+  const V1_CHUNK = 16384 * 36 * 4;
+  const V2_CHUNK = 16384 * 64 * 4;
   proto.bufferSubData = function (target, offset, data) {
     const result = bufferSubData.apply(this, arguments);
     // The SDK can fill a vertex buffer through a copy binding rather than ARRAY_BUFFER.
     // Read the allocation actually bound to the upload's target, not the draw binding.
-    if (this.canvas?.parentElement?.id === "isomap-stage"
-        && this.getBufferParameter(target, this.BUFFER_SIZE) === 16384 * 36 * 4) {
+    const size = this.canvas?.parentElement?.id === "isomap-stage"
+      ? this.getBufferParameter(target, this.BUFFER_SIZE) : 0;
+    if (size === V1_CHUNK || size === V2_CHUNK) {
       uploads.count++;
       uploads.bytes += data.byteLength;
     }
@@ -113,7 +116,9 @@ export async function runFrameTests({ run, browser, page, ids, reset }) {
       await settle(client);
       const selected = await sample(client);
       assert.ok(selected.gl.count > hover.gl.count, "sight and selection invalidate geometry");
-      await client.evaluate(id => canvas.scene.update({ [`flags.${id}.doors.library`]: "open" }), MODULE_ID);
+      await client.evaluate(id => canvas.scene.update({
+        [`flags.${id}.doorStates.${canvas.level.id}.library`]: "open",
+      }), MODULE_ID);
       await waitStats(client, "s => s.doors.library === 'open'");
       assert.ok((await sample(client)).gl.count > selected.gl.count, "a changed door invalidates the batch");
     } finally {

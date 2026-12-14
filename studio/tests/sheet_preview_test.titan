@@ -1,0 +1,265 @@
+local test = import "test"
+local math = import "math"
+local str = import "string"
+local batch = import "gpu.batch"
+local image = import "image"
+local png = import "image.png"
+local writer = import "image.png_writer"
+local bloodsplat = import "isomap.bloodsplat"
+local sheets = import "isomap.sheet"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local sv = import "studio.sheet_view"
+local sp = import "studio.sheet_preview"
+local type Obj = t.Obj
+
+local const RED = "\xff\0\0\xff"
+local const BLUE = "\0\0\xff\xff"
+local const GREEN = "\0\xff\0\xff"
+local const CLEAR = "\0\0\0\0"
+
+local function obj(text: string): Obj return t.object(t.decode(text), "test") end
+
+local function run(s: sv.SheetSession, name: string, args: string?, files: {t.File}?): t.Reply
+  return s:perform(t.Op(name, args ~= nil and obj(args) or {}, files or {}))
+end
+
+local function ok(s: sv.SheetSession, name: string, args: string?, files: {t.File}?): t.Reply
+  const r = run(s, name, args, files)
+  test.assert(r:ok(), name .. ": " .. (#r.issues > 0 and r.issues[1].message or "failed"))
+  return r
+end
+
+local function hero_png(): t.File
+  -- 4x2 grid of 4x6 frames (16x12) with idle(0..1), run(1..2), stun(2..1), prone(3..1), plus custom "dance".
+  const c = image.Canvas(16, 12)
+  const body = image.Image(2, 4, str.rep(RED, 8))
+  for row = 0, 1 do
+    for col = 0, 3 do
+      c:blit(body, col * 4 + 1, row * 6 + 1)
+    end
+  end
+  const meta = [[{"frame":[4,6],"tile_size":8,"anchor":[2,5],"facings":["sw","se"],
+    "animations":{"idle":{"start":0,"count":1,"fps":6},"run":{"start":1,"count":2,"fps":10},
+    "stun":{"start":2,"count":1,"fps":4,"loop":false},"prone":{"start":3,"count":1,"fps":1},
+    "dance":{"start":0,"count":2,"fps":8}}}]]
+  const img = c:finish()
+  return t.File("hero.png", writer.encode(image.Image(img.width, img.height, img.pixels,
+      { ["isomap"] = meta, ["credit"] = "keep-me" })))
+end
+
+local function raw_png(): t.File
+  const c = image.Canvas(16, 16)
+  const block = image.Image(4, 6, str.rep(BLUE, 24))
+  for row = 0, 1 do
+    for col = 0, 1 do c:blit(block, col * 8 + 2, row * 8 + 1) end
+  end
+  return t.File("raw_hero.png", writer.encode(c:finish()))
+end
+
+function test_sheet_session_round_trip(_: test.Context)
+  const s = sv.SheetSession()
+  const f = hero_png()
+  const orig_pixels = png.decode(f.bytes).pixels
+
+  -- Guard when no sheet is open.
+  test.assert(not run(s, "sheet_inspect"):ok() and not run(s, "sheet_export"):ok())
+  test.assert(sv.handles("sheet_open") and sv.handles("history") and sv.handles("session") and not sv.handles("map_open"))
+
+  -- Open tagged sheet and verify initial summary/scale.
+  const opened = ok(s, "sheet_open", "{}", { f })
+  test.assert(opened.data["raw"] == false and opened.data["scaleFactor"] == 0.5 and opened.data["opaqueHeight"] == 4.0)
+  test.assert(s:revision() == 0 and not s:dirty())
+
+  -- Edit absolute scale (1.25x -> tile_size = 4.0 / 1.25 = 3.2), anchor and frameGrid.
+  ok(s, "sheet_edit", '{"heightTiles":1.25,"offset":[0.5,-0.5]}')
+  test.assert(s:dirty() and s:revision() == 1 and math.abs(s.sheet:scale_of() - 1.25) < 1.0e-6)
+  test.assert(not run(s, "sheet_edit", '{"ifRevision":99,"centerFeet":true}'):ok())
+
+  -- Dirty guard on opening another file without discardDirty.
+  test.assert(not run(s, "sheet_open", "{}", { raw_png() }):ok())
+
+  -- Preview + Compare + playback advance + rollback-safe with_capture.
+  const prev = ok(s, "sheet_preview", '{"view":{"animation":"run","compare":true,"play":true,"contact":true},"advanceSeconds":0.15}')
+  test.assert(prev.data["frame"] == 1 and #t.array(prev.data["frames"], "frames") == 2)
+  test.assert(s:reference() ~= nil and s:reference().sheet.anchor_x == 2.0 and s:packed().sheet.anchor_x == 1.5)
+
+  const old_view = s.view
+  const cap_ok = s:with_capture(obj('{"view":{"tileWidth":256,"condition":"splat","frame":3}}'),
+    function (packed: t.SheetPreview, v: t.SheetView, _: float): string
+      test.assert(v.tile_width == 256 and v.condition == "splat" and v.frame == 3 and packed.sheet.frame_w == 4)
+      return "captured"
+    end)
+  test.assert(cap_ok == "captured" and s.view == old_view and s.view.condition == "normal")
+  do
+    s:with_capture(obj('{"view":{"background":"checker"}}'), function (_: t.SheetPreview, _: t.SheetView, _: float): string
+      raise "boom"
+    end)
+    test.assert(false)
+  catch
+    test.assert(error == "boom")
+  end
+  test.assert(s.view == old_view and s.view.background == "dark")
+
+  -- Undo/redo and Reset to file.
+  ok(s, "history", '{"target":"sheet","op":"undo"}')
+  test.assert(not s:dirty() and s.sheet:at_file_metadata())
+  ok(s, "history", '{"target":"sheet","op":"redo"}')
+  test.assert(s:dirty())
+  ok(s, "sheet_edit", '{"resetToFile":true}')
+  test.assert(not s:dirty() and s.sheet:at_file_metadata())
+  ok(s, "history", '{"target":"sheet","op":"undo"}')
+  test.assert(s:dirty())
+
+  -- Validate & lossless export with deferred save receipt + registerAs.
+  const val = ok(s, "sheet_validate", '{"tileWidth":128,"footprint":1}')
+  test.assert(#val.issues == 0)
+  const exp = ok(s, "sheet_export", '{"registerAs":"hero_tok"}')
+  test.assert(#exp.files == 1 and png.decode(exp.files[1].bytes).pixels == orig_pixels)
+  test.assert(png.decode(exp.files[1].bytes).text["credit"] == "keep-me")
+  test.assert(s:dirty(), "export alone never clears dirty before save receipt")
+  const bad_save, _, _ = s:mark_saved(s:revision() - 1)
+  test.assert(not bad_save and s:dirty())
+  const saved, reg_id, reg_bytes = s:mark_saved(s:revision())
+  test.assert(saved and not s:dirty() and reg_id == "hero_tok" and reg_bytes == exp.files[1].bytes)
+
+  -- Raw PNG onboarding + library lookup via set_library.
+  s:set_library(function (id: string): t.File?
+    if id == "raw_id" then return raw_png() end
+    return nil
+  end)
+  const raw_open = ok(s, "sheet_open", '{"id":"raw_id"}')
+  test.assert(raw_open.data["raw"] == true and #raw_open.issues > 0 and raw_open.issues[1].severity == "warning")
+  test.assert(not run(s, "sheet_export"):ok(), "unconfirmed raw sheet cannot export")
+  const det = ok(s, "sheet_detect", "{}")
+  test.assert(#t.array(det.data["candidates"], "candidates") >= 1)
+  ok(s, "sheet_edit", '{"candidate":0}')
+  test.assert(not s.sheet.raw and s:dirty())
+  const raw_exp = ok(s, "sheet_export", "{}")
+  test.assert(png.decode(raw_exp.files[1].bytes).pixels == png.decode(raw_png().bytes).pixels)
+
+  -- Session reset with discardDirty.
+  test.assert(not run(s, "session", '{"reset":"sheet"}'):ok())
+  const reset_r = ok(s, "session", '{"reset":"sheet","discardDirty":true}')
+  test.assert(reset_r.data["sheet"] == "" and s.sheet == nil)
+end
+
+function test_animations_conditions_fallback_and_bloodsplat(_: test.Context)
+  const s = sv.SheetSession()
+  ok(s, "sheet_open", "{}", { hero_png() })
+  const sheet = s:packed().sheet
+
+  -- Available animations include authored standard + teleport fallback + custom non-condition "dance",
+  -- excluding condition clips ("prone", "stun").
+  const anims = sv.available_animations(sheet, s.sheet.meta)
+  local has_idle, has_run, has_tp, has_dance, has_prone = false, false, false, false, false
+  for i = 1, #anims do
+    if anims[i] == "idle" then has_idle = true
+    elseif anims[i] == "run" then has_run = true
+    elseif anims[i] == "teleport" then has_tp = true
+    elseif anims[i] == "dance" then has_dance = true
+    elseif anims[i] == "prone" then has_prone = true end
+  end
+  test.assert(has_idle and has_run and has_tp and has_dance and not has_prone)
+  test.assert(#sv.available_conditions() == 5)
+  test.assert(sv.has_condition_clip(sheet, "normal") and sv.has_condition_clip(sheet, "prone"))
+  test.assert(sv.has_condition_clip(sheet, "stunned") and sv.has_condition_clip(sheet, "splat"))
+  test.assert(not sv.has_condition_clip(sheet, "unconscious"))
+  test.assert(sv.anim_glyph("teleport") == "anim.teleport" and sv.anim_glyph("dance") == "anim.custom")
+  test.assert(sv.cond_glyph("splat") == "cond.splat" and sv.cond_glyph("stunned") == "cond.stunned")
+
+  -- Teleport procedural fallback + bilingual stage labels.
+  ok(s, "sheet_preview", '{"view":{"animation":"teleport","condition":"normal","play":true}}')
+  const tp_state = s:clip_state()
+  test.assert(tp_state.teleport_fallback and tp_state.fallback and tp_state.clip == "idle")
+  test.assert(s:stage_label("en") == "Teleport (fallback) · Normal")
+  test.assert(s:stage_label("pt-BR") == "Teleporte (fallback) · Normal")
+  const sx0, sy0, a0 = sv.teleport_fallback_factors(0.0)
+  test.assert(sx0 == 1.0 and sy0 == 1.0 and a0 == 1.0)
+  const sx1, sy1, a1 = sv.teleport_fallback_factors(0.11)
+  test.assert(math.abs(sx1 - 0.65) < 1.0e-5 and math.abs(sy1 - 1.125) < 1.0e-5 and math.abs(a1 - 0.5) < 1.0e-5)
+  const _, _, a_hold = sv.teleport_fallback_factors(0.30)
+  test.assert(a_hold == 0.0)
+  test.assert(s:advance(0.11) and math.abs(s.clock.effect - 0.11) < 1.0e-5)
+
+  -- Stunned resolves to authored "stun"; missing unconscious falls back to idle with fallback tag.
+  ok(s, "sheet_preview", '{"view":{"animation":"idle","condition":"stunned"}}')
+  test.assert(s:clip_state().clip == "stun" and s:clip_state().authored)
+  test.assert(s:stage_label("pt-BR") == "Parado · Atordoado")
+  ok(s, "sheet_preview", '{"view":{"animation":"idle","condition":"unconscious"}}')
+  test.assert(s:clip_state().clip == "idle" and s:clip_state().fallback)
+  test.assert(s:stage_label("en") == "Idle · Unconscious (fallback)")
+  test.assert(s:stage_label("pt-BR") == "Parado · Inconsciente (fallback)")
+
+  -- Defeated · Splat condition: bloodsplat frames 0..6 one-shot + valid procedural atlas for tiers 1..3.
+  const splat_r = ok(s, "sheet_preview", '{"view":{"condition":"splat","play":true,"frame":0}}')
+  test.assert(splat_r.data["bloodsplat"] == true and s:clip_state().bloodsplat)
+  test.assert(s:stage_label("en") == "Defeated · Splat" and s:stage_label("pt-BR") == "Derrotado · Splat")
+  test.assert(s:advance(1.0) and s.view.frame == bloodsplat.FRAMES - 1 and not s.view.play)
+  const slot = sp.bloodsplat_frame(s:packed().key, s.view)
+  test.assert(slot >= 1 and slot <= bloodsplat.VARIANTS * bloodsplat.FRAMES)
+  const bl = bloodsplat.layout(1, 2048)
+  test.assert(bl:slot_count() == bloodsplat.VARIANTS * bloodsplat.FRAMES and bl.sprites[slot].w == 96.0)
+  test.assert(sv.reference_frames(sheet, sheet, s.view, 1) == nil, "no ghost reference during splat")
+end
+
+function test_layout_foot_handle_and_guides(_: test.Context)
+  const im = image.from_rgba(12, 20, str.rep(GREEN, 240), {
+    ["isomap"] = '{"frame":[4,5],"tile_size":64,"anchor":[1.5,4.25],"facings":["sw","se","ne","nw"],' ..
+                 '"animations":{"walk":{"start":1,"count":2,"fps":15}}}' })
+  const sh = sheets.Sheet(im)
+  const packed = t.SheetPreview("sampler", sh, sh:pack(128.0, 1024))
+  const v = t.SheetView()
+  v.animation, v.frame, v.footprint, v.zoom = "walk", 1, 2, 1.0
+  const pos = sv.sheet_layout(packed, v)
+  test.assert(#pos.frames == 1 and pos.tile == 256.0 and pos.x == v.width * 0.5)
+
+  -- Foot handle coordinates track transient drag displacement and enforce >= 44x44 pt hit target.
+  const hx0, hy0 = sv.foot_handle_pos(pos)
+  test.assert(hx0 == pos.x and hy0 == pos.y)
+  test.assert(sv.hit_foot_handle(pos, hx0 + 21.0, hy0 - 21.0))
+  test.assert(not sv.hit_foot_handle(pos, hx0 + 25.0, hy0))
+  const hx1, hy1 = sv.foot_handle_pos(pos, 2.0, -1.0)
+  test.assert(hx1 == pos.x + 2.0 * pos.source_x and hy1 == pos.y - 1.0 * pos.source_y)
+  test.assert(sv.hit_foot_handle(pos, hx1, hy1, nil, 2.0, -1.0))
+
+  -- Ruler ticks span 0.0..2.0x and CPU guide batches emit non-empty triangles for floor, checker & feet.
+  const ticks = sp.ruler_ticks(pos, v)
+  test.assert(#ticks >= 3 and ticks[1].value == 0.0 and ticks[2].value == 0.5 and ticks[3].value == 1.0)
+  const b = batch.new()
+  defer b:close()
+  v.background = "checker"
+  sp.build_checker(b, 64.0, 64.0)
+  const checker_n = b:index_count()
+  test.assert(checker_n > 0)
+  v.compare = true
+  sp.build_floor(b, pos, v, false)
+  const floor_n = b:index_count() - checker_n
+  test.assert(floor_n > 0)
+  sp.build_feet(b, pos, v, 2.0, -1.0, true)
+  const feet_n = b:index_count() - checker_n - floor_n
+  test.assert(feet_n > 0)
+
+  -- Bloodsplat omits amber foot handle while keeping floor & ruler guides.
+  b:clear()
+  v.condition = "splat"
+  v.frame = 0
+  const spos = sv.sheet_layout(packed, v)
+  sp.build_feet(b, spos, v)
+  const splat_feet_n = b:index_count()
+  test.assert(splat_feet_n > 0 and splat_feet_n < feet_n)
+
+  -- Contact strip deduplicates borrowed facings and reference_frames tracks facing across row reorders.
+  v.condition, v.animation, v.frame, v.contact = "normal", "walk", 1, true
+  const row = sv.sheet_layout(packed, v)
+  test.assert(#row.frames == 4 and row.pitch == v.width * 0.25)
+  const before = sheets.Sheet.from_meta(12, 20, '{"frame":[4,5],"facings":["se","sw","nw","ne"],' ..
+    '"animations":{"walk":{"start":0,"count":3,"fps":15}}}')
+  const old? = sv.reference_frames(before, sh, v, #row.frames)
+  test.assert(old ~= nil and old[1] == 2 and row.frames[1] == 6)
+  v.animation = "fly"
+  test.assert(sv.reference_frames(before, sh, v, 1) == nil)
+  -- Restore i18n language to default en.
+  i18n.set_lang("en")
+  test.assert(CLEAR == "\0\0\0\0")
+end

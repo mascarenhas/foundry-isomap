@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{{title}}</title>
+  <meta name="description" content="{{description}}">
+  {{{alternates}}}
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/studio.css">
+</head>
+<body class="layout-app" data-app="{{app}}" data-lang="{{lang}}">
+  <input id="studio-files" type="file" multiple hidden>
+
+  <div class="studio-notices">
+    <div id="studio-status" class="studio-status" role="status" aria-live="polite" hidden></div>
+    <div id="studio-error" class="studio-error" role="alert" aria-live="assertive" hidden></div>
+  </div>
+
+  {{{guard}}}
+
+  <main id="studio-panel" class="studio-panel"></main>
+
+  {{{appScript}}}
+</body>
+</html>

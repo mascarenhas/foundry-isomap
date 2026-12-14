@@ -1,0 +1,535 @@
+--- Map Editor chrome: shared dark palette, 48 pt single top bar (960 px pt-BR safe),
+-- selection model, non-modal workspace state, keyboard shortcuts and calm status strip.
+-- Strictly zero cui.icons imports (all glyphs go through studio.platform_cui).
+local cui = import "cui"
+local controls = import "cui.controls"
+local draw = import "cui.draw"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local overlay = import "cui.overlay"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local pcui = import "studio.platform_cui"
+local session = import "studio.session"
+local type Obj = t.Obj
+
+const TOP_BAR: float = 48.0
+const FOOTER: float = 26.0
+const LEFT_W: float = 268.0
+const RIGHT_W: float = 280.0
+
+const BG_APP: cui.Color = cui.rgb(0x111722)
+const BG_BAR: cui.Color = cui.rgb(0x141b26)
+const BG_PANEL: cui.Color = cui.rgb(0x181f2b)
+const BG_CARD: cui.Color = cui.rgb(0x1f2837)
+const BG_BTN: cui.Color = cui.rgb(0x232b38)
+const BG_BTN_HOVER: cui.Color = cui.rgb(0x2e394a)
+const BG_BTN_ACTIVE: cui.Color = cui.rgb(0x264852)
+const BG_PILL: cui.Color = cui.rgba(0x0c121cd8)
+const BORDER: cui.Color = cui.rgb(0x2f3b4d)
+const BORDER_ACTIVE: cui.Color = cui.rgb(0x62e3db)
+const FG_PLAIN: cui.Color = cui.rgb(0xe7edf6)
+const FG_MUTED: cui.Color = cui.rgb(0x9aa8bc)
+const FG_DIM: cui.Color = cui.rgb(0x69788d)
+const FG_AMBER: cui.Color = cui.rgb(0xf5bf68)
+const FG_CYAN: cui.Color = cui.rgb(0x7ee7df)
+const FG_DANGER: cui.Color = cui.rgb(0xff9482)
+const FG_OK: cui.Color = cui.rgb(0x7ee7a8)
+
+const TOOLS: const {string} = { "select", "paint", "fill", "rect" }
+local const TOOL_GLYPHS: {string: string} = {
+  ["select"] = "tool.select",
+  ["paint"] = "tool.paint",
+  ["fill"] = "tool.fill",
+  ["rect"] = "tool.rect"
+}
+
+record Geometry
+  const left: float
+  const right: float
+end
+
+function geometry(w: float, show_left: boolean, show_right: boolean): Geometry
+  const left = show_left and LEFT_W or 0.0
+  const right = show_right and RIGHT_W or 0.0
+  if w - left - right < 300.0 then
+    if show_right then return Geometry(0.0, RIGHT_W) end
+    return Geometry(left, 0.0)
+  end
+  return Geometry(left, right)
+end
+
+--- One selected authoring entity (never a derived child wall/light of an owned parent).
+record SelectedItem
+  const kind: string
+  const id: string
+  const layer: integer
+  const index: integer
+  const x: integer
+  const y: integer
+  const surface: string
+end
+
+function SelectedItem.new(kind: string, id: string, layer: integer, index: integer,
+                          x: integer, y: integer, surface: string): SelectedItem
+  return { kind = kind, id = id, layer = layer, index = index, x = x, y = y, surface = surface }
+end
+
+function same_item(a: SelectedItem, b: SelectedItem): boolean
+  if a.kind ~= b.kind then return false end
+  if a.id ~= "" and b.id ~= "" then return a.id == b.id end
+  return a.layer == b.layer and a.index == b.index and a.x == b.x and a.y == b.y and a.surface == b.surface
+end
+
+record Workspace
+  tool: string
+  tile: string
+  special: string
+  flip_x: boolean
+  layer: integer
+  surface: string
+  history: string
+  token: string
+  sheet: string
+  selected: {SelectedItem}
+  selected_x: integer
+  selected_y: integer
+  has_cell: boolean
+  inspector_open: boolean
+  palette_open: boolean
+  popover: string
+  layers_tab: integer
+  context_x: float
+  context_y: float
+  hover: string
+  notice: string
+  issues: {t.Issue}
+  failed: boolean
+  v1_notice: boolean
+  pending_fill_ops: {Obj}?
+  pending_fill_lights: integer
+  confirm_kind: string
+  pending_sample: string
+end
+
+function Workspace.new(): Workspace
+  return {
+    tool = "select", tile = "", special = "", flip_x = false,
+    layer = 0, surface = "base", history = "map", token = "", sheet = "",
+    selected = {}, selected_x = 0, selected_y = 0, has_cell = false,
+    inspector_open = false, palette_open = true, popover = "", layers_tab = 1,
+    context_x = 0.0, context_y = 0.0, hover = "", notice = "", issues = {}, failed = false,
+    v1_notice = false, pending_fill_ops = nil, pending_fill_lights = 0,
+    confirm_kind = "", pending_sample = ""
+  }
+end
+
+function Workspace:clear_selection()
+  self.selected = {}
+  self.has_cell = false
+  self.inspector_open = false
+end
+
+function Workspace:select_single(item: SelectedItem)
+  self.selected = { item }
+  self.selected_x, self.selected_y, self.has_cell = item.x, item.y, true
+  self.surface = item.surface
+  self.inspector_open = true
+end
+
+function Workspace:toggle_selected(item: SelectedItem)
+  for i = 1, #self.selected do
+    if same_item(self.selected[i], item) then
+      const next_list: {SelectedItem} = {}
+      for j = 1, #self.selected do
+        if j ~= i then next_list[#next_list + 1] = self.selected[j] end
+      end
+      self.selected = next_list
+      return
+    end
+  end
+  self.selected[#self.selected + 1] = item
+  self.selected_x, self.selected_y, self.has_cell = item.x, item.y, true
+  self.inspector_open = true
+end
+
+function Workspace:has_selected(item: SelectedItem): boolean
+  for i = 1, #self.selected do
+    if same_item(self.selected[i], item) then return true end
+  end
+  return false
+end
+
+function Workspace:feedback(reply: t.Reply, fallback_title: string)
+  self.issues = reply.issues
+  self.failed = not reply:ok()
+  self.v1_notice = false
+  if #reply.issues > 0 then
+    local first = reply.issues[1]
+    for i = 1, #reply.issues do
+      if reply.issues[i].code == "v1_unsupported" then self.v1_notice = true end
+      if reply.issues[i].severity == "error" and first.severity ~= "error" then first = reply.issues[i] end
+    end
+    self.notice = i18n.issue(first)
+  else
+    self.notice = fallback_title
+  end
+end
+
+function Workspace:use_tool(name: string)
+  for i = 1, #TOOLS do
+    if TOOLS[i] == name then
+      self.tool = name
+      if self.popover == "context" then self.popover = "" end
+      return
+    end
+  end
+end
+
+function Workspace:toggle_popover(name: string)
+  if self.popover == name then self.popover = "" else self.popover = name end
+end
+
+--- Event-time keyboard shortcut queue (handles single-frame Xvfb chords cleanly).
+record Shortcuts
+  local const pending: {string}
+  count: integer
+  modal: boolean
+end
+
+local function map_binding(e: cui.InputEvent, native: boolean): string
+  const primary = (e.mods & (cui.MOD_CTRL | cui.MOD_SUPER)) ~= 0
+  const shift = (e.mods & cui.MOD_SHIFT) ~= 0
+  const alt = (e.mods & cui.MOD_ALT) ~= 0
+  if alt then return "" end
+  if primary then
+    if not shift then
+      if e.key == cui.KEY_Z then return "undo" end
+      if e.key == cui.KEY_Y then return "redo" end
+      if e.key == cui.KEY_D then return "clone_selection" end
+      if e.key == cui.KEY_S then return "export" end
+      if e.key == cui.KEY_O then return "open" end
+      if e.key == cui.KEY_N then return "new_map" end
+      if native and e.key == cui.KEY_Q then return "quit" end
+    else
+      if e.key == cui.KEY_Z then return "redo" end
+      if native and e.key == cui.KEY_O then return "path_open" end
+      if native and e.key == cui.KEY_S then return "path_save" end
+    end
+    return ""
+  end
+  if shift then
+    if e.key == cui.KEY_EQUAL then return "zoom_in" end
+    if e.key == cui.KEY_1 then return "layer_raise" end
+    if e.key == cui.KEY_2 then return "layer_lower" end
+    return ""
+  end
+  if e.key == cui.KEY_V or e.key == cui.KEY_S or e.key == cui.KEY_I then return "tool:select" end
+  if e.key == cui.KEY_B then return "tool:paint" end
+  if e.key == cui.KEY_G then return "tool:fill" end
+  if e.key == cui.KEY_R then return "tool:rect" end
+  if e.key == cui.KEY_DELETE or e.key == cui.KEY_BACKSPACE then return "delete_selection" end
+  if e.key == cui.KEY_LEFT_BRACKET then return "variant_prev" end
+  if e.key == cui.KEY_RIGHT_BRACKET then return "variant_next" end
+  if e.key == cui.KEY_X then return "flip_x" end
+  if e.key == cui.KEY_F then return "fit" end
+  if e.key == cui.KEY_EQUAL then return "zoom_in" end
+  if e.key == cui.KEY_MINUS then return "zoom_out" end
+  if e.key == cui.KEY_C then return "toggle_cutaway" end
+  if e.key == cui.KEY_L then return "popover:layers" end
+  if e.key == cui.KEY_1 then return "layer_prev" end
+  if e.key == cui.KEY_2 then return "layer_next" end
+  return ""
+end
+
+function Shortcuts.new(ui: cui.Context, native: boolean): Shortcuts
+  const q: Shortcuts = { pending = {}, count = 0, modal = false }
+  ui:set_input_hook(function (e: cui.InputEvent): boolean
+    if e.kind ~= cui.INPUT_KEY or not e.down or e.key == cui.KEY_NONE then return false end
+    if e.key == cui.KEY_ESCAPE then
+      if q.count < 32 then
+        q.count = q.count + 1
+        q.pending[q.count] = "cancel"
+        ui:request_redraw()
+      end
+      return false
+    end
+    if q.modal or ui:wants_keyboard() then return false end
+    const act = map_binding(e, native)
+    if act == "" then return false end
+    if q.count < 32 then
+      q.count = q.count + 1
+      q.pending[q.count] = act
+      ui:request_redraw()
+    end
+    return true
+  end)
+  return q
+end
+
+function Shortcuts:get(i: integer): string
+  return self.pending[i]
+end
+
+--- Reusable crisp CUI form helpers (zero cui.icons imports).
+function clipped(s: string, limit: integer): string
+  if #s <= limit then return s end
+  return str.sub(s, 1, math.imax(1, limit - 3)) .. "..."
+end
+
+function index_of(items: const? {string}, target: string): integer
+  for i = 1, #items do
+    if items[i] == target then return i end
+  end
+  return 0
+end
+
+function sorted_keys(obj: Obj): {string}
+  const out: {string} = {}
+  for k, _ in iter.pairs(obj) do
+    local i = #out + 1
+    while i > 1 and out[i - 1] > k do out[i] = out[i - 1]; i = i - 1 end
+    out[i] = k
+  end
+  return out
+end
+
+function section(ui: cui.Context, title: string)
+  controls.text { ui = ui, text = title, size = 11.5, font = cui.FONT_MONO, color = FG_AMBER, nowrap = true }
+end
+
+function muted(ui: cui.Context, text: string)
+  controls.text { ui = ui, text = text, size = 12.0, color = FG_MUTED, width = cui.FILL }
+end
+
+function warn_text(ui: cui.Context, text: string)
+  controls.text { ui = ui, text = text, size = 12.0, color = FG_AMBER, width = cui.FILL }
+end
+
+function button(ui: cui.Context, id: string, label: string, selected: boolean?, disabled: boolean?,
+                primary: boolean?, danger: boolean?): boolean
+  ui:push_id(id)
+  defer ui:pop_id()
+  const variant = danger == true and cui.BUTTON_DANGER
+                  or (primary == true and cui.BUTTON_PRIMARY or cui.BUTTON_SECONDARY)
+  return controls.button {
+    ui = ui, label = label, width = cui.FILL, variant = variant,
+    selected = selected == true, disabled = disabled == true
+  }
+end
+
+function chip_button(ui: cui.Context, id: string, label: string, active: boolean, w: float, h: float,
+                     tooltip: string?): boolean
+  local hovered = false
+  const res = draw.canvas {
+    ui = ui, id = id, width = cui.px(w), height = cui.px(h),
+    focusable = true, component_input = false,
+    paint = function (dl: draw.DrawList, cw: float, ch: float)
+      const bg = active and BG_BTN_ACTIVE or (hovered and BG_BTN_HOVER or BG_BTN)
+      const border = active and BORDER_ACTIVE or BORDER
+      const fg = active and FG_CYAN or FG_PLAIN
+      dl:rect_border(0.0, 0.0, cw, ch, bg, border, active and 1.5 or 1.0, 6.0)
+      const fs = 12.0
+      const tw = #label * fs * 0.54
+      dl:text(math.max(4.0, (cw - tw) * 0.5), math.max(2.0, (ch - fs) * 0.5 - 1.0), label, fg, fs)
+    end
+  }
+  hovered = res.hovered
+  if tooltip ~= nil and tooltip ~= "" then overlay.tooltip(ui, tooltip) end
+  return res.clicked
+end
+
+function tool_chip(ui: cui.Context, id: string, glyph: string, label: string, tooltip: string,
+                   active: boolean, icon_only: boolean, touch: boolean): boolean
+  const h = touch and 44.0 or 32.0
+  if icon_only then
+    return pcui.icon_button(ui, id, glyph, tooltip, active, false, h, h)
+  end
+  const w = math.max(70.0, 26.0 + #label * 7.2 + 12.0)
+  local hovered = false
+  const res = draw.canvas {
+    ui = ui, id = id, width = cui.px(w), height = cui.px(h),
+    focusable = true, component_input = false,
+    paint = function (dl: draw.DrawList, cw: float, ch: float)
+      const bg = active and BG_BTN_ACTIVE or (hovered and BG_BTN_HOVER or BG_BTN)
+      const border = active and BORDER_ACTIVE or BORDER
+      const fg = active and FG_CYAN or FG_PLAIN
+      dl:rect_border(0.0, 0.0, cw, ch, bg, border, active and 1.5 or 1.0, 6.0)
+      const isz = 16.0
+      pcui.draw_glyph(dl, glyph, 8.0, (ch - isz) * 0.5, isz, fg)
+      dl:text(28.0, (ch - 12.5) * 0.5 - 1.0, label, fg, 12.5)
+    end
+  }
+  hovered = res.hovered
+  if tooltip ~= "" then overlay.tooltip(ui, tooltip) end
+  return res.clicked
+end
+
+function number_field(ui: cui.Context, id: string, label: string, val: float, lo: float, hi: float,
+                      step: float, decimals: integer): (boolean, float)
+  ui:push_id(id)
+  defer ui:pop_id()
+  return inputs.number {
+    ui = ui, id = id, label = label, value = val, min = lo, max = hi,
+    step = step, decimals = decimals, width = cui.FILL
+  }
+end
+
+function int_field(ui: cui.Context, id: string, label: string, val: integer, lo: integer, hi: integer): (boolean, integer)
+  const changed, n = number_field(ui, id, label, val * 1.0, lo * 1.0, hi * 1.0, 1.0, 0)
+  return changed, math.tointeger(math.floor(n + 0.5)) or val
+end
+
+--- Single 48 pt top bar engineered to fit cleanly at 960 px in pt-BR with zero text truncation.
+function Workspace:top_bar(ui: cui.Context, s: session.Session, vw: float, native: boolean, touch: boolean): string
+  local action = ""
+  const has_map = s.live ~= nil
+  const sight_mode = has_map and s.live.view.mode == "sight"
+  const compact_tools = vw < 1180.0
+  const compact_meta = vw < 1040.0
+  const h = touch and 44.0 or 32.0
+
+  layout.begin_row {
+    ui = ui, id = "map.topbar", width = cui.FILL, height = cui.px(TOP_BAR),
+    bg = BG_BAR, border_color = BORDER, border = 1.0,
+    pad_x = 8.0, gap = vw < 1080.0 and 4.0 or 6.0, align = cui.ALIGN_CENTER, clip = true
+  }
+  defer layout.end_row(ui)
+
+  -- Home button (returns to site home on web; toggles palette on native).
+  if pcui.icon_button(ui, "map.bar.home", "nav.layers", i18n.t("app.site.home"), false, false, h, h) then
+    action = native and "toggle_palette" or "open_home"
+  end
+
+  -- File / Open menu popover button.
+  ui:push_id("map.bar.file")
+  if controls.button {
+    ui = ui, label = i18n.t("map.menu.file"), selected = self.popover == "file",
+    variant = cui.BUTTON_SECONDARY, width = cui.FIT
+  } then action = "popover:file" end
+  ui:pop_id()
+
+  -- 4 Universal Tools: Select (V), Paint (B), Flood Fill (G), Rect (R).
+  for i = 1, #TOOLS do
+    const code = TOOLS[i]
+    const glyph = TOOL_GLYPHS[code] or "tool.select"
+    const label = i18n.t("tool." .. code)
+    const tip = i18n.t("tool." .. code .. ".tip")
+    if tool_chip(ui, "map.tool." .. code, glyph, label, tip, self.tool == code and not sight_mode, compact_tools, touch) then
+      action = "tool:" .. code
+    end
+  end
+
+  -- Undo / Redo.
+  if pcui.icon_button(ui, "map.bar.undo", "action.undo", i18n.t("app.action.undo") .. " (Ctrl+Z)", false, not has_map, h, h) then
+    action = "undo"
+  end
+  if pcui.icon_button(ui, "map.bar.redo", "action.redo", i18n.t("app.action.redo") .. " (Ctrl+Y)", false, not has_map, h, h) then
+    action = "redo"
+  end
+
+  -- Layers & Features popover.
+  if tool_chip(ui, "map.bar.layers", "nav.layers", i18n.t("map.layers"),
+               i18n.t("layers.tab.layers") .. " (L)", self.popover == "layers", compact_meta, touch) then
+    action = "popover:layers"
+  end
+
+  -- Test Sight toggle.
+  if tool_chip(ui, "map.bar.sight", "nav.sight",
+               sight_mode and i18n.t("map.exit_sight") or i18n.t("map.test_sight"),
+               i18n.t("map.test_sight"), sight_mode, compact_meta, touch) then
+    action = "toggle_sight"
+  end
+
+  -- Overlays + Colorblind-safe 6-row legend popover.
+  if tool_chip(ui, "map.bar.overlays", "nav.overlays", i18n.t("map.overlays"),
+               i18n.t("legend.title"), self.popover == "overlays", compact_tools, touch) then
+    action = "popover:overlays"
+  end
+
+  layout.spacer(ui)
+
+  -- Language toggle (EN / PT-BR).
+  const lang_label = i18n.lang() == "pt-BR" and i18n.t("app.lang.pt") or i18n.t("app.lang.en")
+  if tool_chip(ui, "map.bar.lang", "action.lang", lang_label, i18n.t("app.lang.label"), false, false, touch) then
+    action = "toggle_lang"
+  end
+
+  -- Docs (?) button.
+  if pcui.icon_button(ui, "map.bar.docs", "action.help", i18n.t("app.docs"), false, false, h, h) then
+    action = "open_docs"
+  end
+
+  -- Primary Export ZIP button (width = 140 pt so "Exportar ZIP" / "* Exportar ZIP" never clip,
+  -- and browser E2E click at width - 55, y = 24 lands dead center inside its hitbox).
+  const export_base = i18n.t("map.export_zip")
+  const export_label = s:dirty() and ("* " .. export_base) or export_base
+  ui:push_id("map.bar.export")
+  if controls.button {
+    ui = ui, label = export_label, variant = cui.BUTTON_PRIMARY,
+    width = cui.px(140.0), disabled = not has_map
+  } then action = "export" end
+  ui:pop_id()
+
+  return action
+end
+
+--- Calm bottom status strip: hover coords, active layer/surface, issue counter, zoom -/Fit/+ and inspector toggle.
+function Workspace:status_bar(ui: cui.Context, s: session.Session, vw: float): string
+  local action = ""
+  layout.begin_row {
+    ui = ui, id = "map.statusbar", width = cui.FILL, height = cui.px(FOOTER),
+    bg = BG_APP, border_color = BORDER, border = 1.0,
+    pad_x = 8.0, gap = 8.0, align = cui.ALIGN_CENTER, clip = true
+  }
+  defer layout.end_row(ui)
+
+  if s.live ~= nil then
+    const m = s.live.live_model
+    const dim = i18n.fmt("inspector.dimensions", {
+      ["cols"] = m.cols, ["rows"] = m.rows,
+      ["tw"] = math.tointeger(math.floor(m.half_w * 2.0 + 0.5)) or 128,
+      ["th"] = math.tointeger(math.floor(m.half_h * 2.0 + 0.5)) or 64
+    })
+    controls.text { ui = ui, text = clipped(s.name ~= "" and (s.name .. " · " .. dim) or dim, vw >= 1200.0 and 50 or 30),
+                    size = 11.5, color = FG_MUTED, nowrap = true }
+    if self.hover ~= "" then
+      controls.text { ui = ui, text = clipped(self.hover, 40), size = 11.5, font = cui.FONT_MONO, color = FG_CYAN, nowrap = true }
+    end
+  else
+    controls.text { ui = ui, text = i18n.t("app.map.title"), size = 11.5, color = FG_DIM, nowrap = true }
+  end
+
+  if self.notice ~= "" then
+    controls.text {
+      ui = ui, text = clipped(self.notice, vw >= 1200.0 and 58 or 28), size = 11.5,
+      color = self.failed and FG_DANGER or FG_MUTED, nowrap = true, width = cui.FILL
+    }
+  else
+    layout.spacer(ui)
+  end
+
+  if s.map ~= nil then
+    const n_issues = #s.map.issues
+    const iss_txt = i18n.plural("issues.count", n_issues)
+    controls.text { ui = ui, text = iss_txt, size = 11.5,
+                    color = n_issues > 0 and FG_AMBER or FG_OK, nowrap = true }
+  end
+
+  if s.live ~= nil then
+    const fit_lbl = i18n.t("app.action.fit")
+    const fit_w = math.max(44.0, #fit_lbl * 6.8 + 14.0)
+    if chip_button(ui, "map.zoom.out", "-", false, 24.0, 20.0, i18n.t("app.action.zoom_out")) then action = "zoom_out" end
+    if chip_button(ui, "map.zoom.fit", fit_lbl, false, fit_w, 20.0, fit_lbl .. " (F)") then action = "fit" end
+    if chip_button(ui, "map.zoom.in", "+", false, 24.0, 20.0, i18n.t("app.action.zoom_in")) then action = "zoom_in" end
+  end
+
+  if chip_button(ui, "map.toggle.inspector", self.inspector_open and ">" or "<", self.inspector_open, 24.0, 20.0,
+                 i18n.t("inspector.summary")) then
+    action = "toggle_inspector"
+  end
+  return action
+end

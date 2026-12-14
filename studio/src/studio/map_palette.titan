@@ -1,0 +1,463 @@
+--- 268 pt Semantic 6-Category (2x3) Palette + Special Visual Tiles + Tileset PNG Export.
+-- Uses studio.platform_cui exclusively for glyphs (zero cui.icons imports).
+-- Uploads visible tile thumbnails outside paint callbacks (Panel:prepare).
+local cui = import "cui"
+local controls = import "cui.controls"
+local draw = import "cui.draw"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local image = import "image"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local t = import "studio.core"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
+local chrome = import "studio.map_chrome"
+local pcui = import "studio.platform_cui"
+local session = import "studio.session"
+local tilesets = import "studio.tilesets"
+local type Obj = t.Obj
+
+local const ROW_H: float = 57.0
+local const CAT_ALL = 1
+local const CAT_FLOOR = 2
+local const CAT_WALL = 3
+local const CAT_DOOR = 4
+local const CAT_PROP = 5
+local const CAT_SPECIAL = 6
+
+local const SPECIAL_CODES: const {string} = {
+  "invisible_wall", "sight_blocker", "low_barrier", "water", "pit", "link", "switch", "free_light"
+}
+local const SPECIAL_GLYPHS: {string: string} = {
+  ["invisible_wall"] = "wall.invisible",
+  ["sight_blocker"] = "wall.sight",
+  ["low_barrier"] = "wall.low",
+  ["water"] = "anim.swim",
+  ["pit"] = "action.close",
+  ["link"] = "nav.move",
+  ["switch"] = "state.toggle",
+  ["free_light"] = "state.light_free"
+}
+local const DIR_SUFFIXES: const {string} = { "_N", "_NE", "_E", "_SE", "_S", "_SW", "_W", "_NW" }
+
+local record TileEntry
+  const name: string
+  const slot: integer
+  const flip: boolean
+  const category: integer
+  const label_en: string
+  const label_pt: string
+  const detail: string
+  const search: string
+  const order: integer
+  const has_lights: boolean
+  const has_toggle: boolean
+end
+
+record Panel
+  selected: string
+  selected_special: string
+  filter: integer
+  local const search: cui.TextBuffer
+  local term: string
+  local rows: {TileEntry}
+  local matches: {TileEntry}
+  local stamp: value
+  local art: value
+  local used: {integer: boolean}
+  local const thumbnails: {integer: draw.Image}
+end
+
+function Panel.new(): Panel
+  return {
+    selected = "", selected_special = "", filter = CAT_ALL,
+    search = cui.TextBuffer("", 64, 256), term = "",
+    rows = {}, matches = {}, stamp = nil, art = nil, used = {}, thumbnails = {}
+  }
+end
+
+function Panel:close()
+  for slot, tex in iter.pairs(self.thumbnails) do
+    tex:close()
+    self.thumbnails[slot] = nil
+  end
+  self.stamp, self.art, self.used, self.rows, self.matches = nil, nil, {}, {}, {}
+end
+
+local function earlier(a: TileEntry, b: TileEntry): boolean
+  if a.category ~= b.category then return a.category < b.category end
+  if a.order ~= b.order then return a.order < b.order end
+  return a.name < b.name
+end
+
+local function sort_rows(rows: {TileEntry})
+  local gap = 1
+  while gap < #rows // 3 do gap = gap * 3 + 1 end
+  while gap > 0 do
+    for i = gap + 1, #rows do
+      const row = rows[i]
+      local j = i
+      while j > gap and earlier(row, rows[j - gap]) do
+        rows[j] = rows[j - gap]
+        j = j - gap
+      end
+      rows[j] = row
+    end
+    gap = gap // 3
+  end
+end
+
+local function split_variant(name: string): (string, integer)
+  for i = 1, #DIR_SUFFIXES do
+    const suf = DIR_SUFFIXES[i]
+    if #name > #suf and str.sub(name, -#suf) == suf then
+      return str.sub(name, 1, #name - #suf), i
+    end
+  end
+  return name, 0
+end
+
+--- Cycle among sibling orientation variants (e.g. stoneWall_N -> _E -> _S -> _W) for `[` / `]`.
+function Panel:cycle_variant(step: integer): string
+  if self.selected == "" then return "" end
+  const base, idx = split_variant(self.selected)
+  if idx == 0 then return self.selected end
+  const siblings: {string} = {}
+  const order_idx: {integer} = {}
+  for i = 1, #self.rows do
+    const b, di = split_variant(self.rows[i].name)
+    if b == base and di > 0 then
+      local pos = #siblings + 1
+      while pos > 1 and order_idx[pos - 1] > di do
+        siblings[pos] = siblings[pos - 1]
+        order_idx[pos] = order_idx[pos - 1]
+        pos = pos - 1
+      end
+      siblings[pos] = self.rows[i].name
+      order_idx[pos] = di
+    end
+  end
+  if #siblings <= 1 then return self.selected end
+  local cur = 1
+  for i = 1, #siblings do
+    if siblings[i] == self.selected then cur = i; break end
+  end
+  const next_i = ((cur - 1 + step) % #siblings) + 1
+  self.selected = siblings[next_i]
+  self.selected_special = ""
+  return self.selected
+end
+
+local function Panel:filter_tiles()
+  const out: {TileEntry} = {}
+  for i = 1, #self.rows do
+    const r = self.rows[i]
+    const cat_ok = self.filter == CAT_ALL or self.filter == r.category
+    const term_ok = self.term == "" or str.find(r.search, self.term) ~= nil
+    if cat_ok and term_ok then out[#out + 1] = r end
+  end
+  self.matches = out
+end
+
+local function category_of(def: Obj, hint: Obj, inferred: string): integer
+  const cat = t.text(def["category"], "category", "")
+  if cat == "floor" then return CAT_FLOOR end
+  if cat == "wall" then return CAT_WALL end
+  if cat == "door" then return CAT_DOOR end
+  if cat == "prop" or cat == "light" then return CAT_PROP end
+  const hk = t.text(hint["kind"], "kind", "")
+  if hk == "ground" then return CAT_FLOOR end
+  if hk == "wall" then return CAT_WALL end
+  if hk == "upright" then return CAT_PROP end
+  if inferred == "door" then return CAT_DOOR end
+  if str.sub(inferred, 1, 5) == "wall-" then return CAT_WALL end
+  if inferred == "ground" then return CAT_FLOOR end
+  return CAT_PROP
+end
+
+local function Panel:rebuild_catalog(s: session.Session)
+  const doc = s.map
+  const src = doc.source
+  const studio = edits.field(src, "studio")
+  const hints = edits.field(studio, "palette")
+  const defaults = edits.field(studio, "tileDefaults")
+
+  const found: {string: string} = {}
+  const layers = edits.list(src, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const items = edits.list(layer, "tiles")
+    for ti = 1, #items do
+      const p = t.object(items[ti], "tiles")
+      const id = t.text(p["tile"], "tile", "")
+      if id ~= "" and found[id] == nil then
+        found[id] = layer["kind"] == "ground" and "ground" or t.text(p["kind"], "kind", "prop")
+      end
+    end
+  end
+  const map = doc:projection()
+  const tiles = map.tiles
+  const open_leaves: {string: boolean} = {}
+  for i = 1, #map.doors do
+    const d = map.doors[i]
+    const opened = tiles[d.open_tile].name
+    const closed = tiles[d.closed_tile].name
+    if found[closed] == nil then found[closed] = "door" end
+    if found[opened] == nil then found[opened] = "door" end
+    if opened ~= closed then open_leaves[opened] = true end
+  end
+
+  local valid = false
+  self.rows = {}
+  for i = 1, #tiles do
+    const tile = tiles[i]
+    const def = edits.field(defaults, tile.name)
+    const hint = edits.field(hints, tile.name)
+    const role = t.text(def["role"], "role", "")
+    -- Hide internal paired companion art (`openLeaf` / `toggleOn`) so doors & toggles appear once.
+    if role ~= "openLeaf" and role ~= "toggleOn" and not (open_leaves[tile.name] == true and def["door"] == nil) then
+      const inferred = found[tile.name] or "ground"
+      const cat = category_of(def, hint, inferred)
+      const lbl = edits.field(def, "label")
+      const en = t.text(lbl["en"], "en", tile.name)
+      const pt = t.text(lbl["pt-BR"], "pt-BR", en)
+      const has_lights = #edits.list(def, "lights") > 0
+      const has_toggle = def["toggle"] ~= nil and def["toggle"] is Obj
+      local detail = ""
+      if cat == CAT_FLOOR then
+        detail = "Floor"
+      elseif cat == CAT_WALL then
+        const wobj = edits.field(def, "wall")
+        const side = t.text(wobj["side"], "side", t.text(hint["side"], "side", ""))
+        detail = side ~= "" and ("Wall " .. str.upper(side)) or "Wall"
+        if wobj["sight"] == false and wobj["move"] ~= false then detail = detail .. " · Window"
+        elseif wobj["move"] == false and wobj["sight"] == true then detail = detail .. " · Curtain" end
+      elseif cat == CAT_DOOR then
+        detail = "Door"
+      else
+        detail = has_toggle and "ON/OFF" or (has_lights and "Light" or "Prop")
+      end
+      const tags = edits.list(def, "tags")
+      local tag_txt = ""
+      for j = 1, #tags do
+        if tags[j] ~= nil and tags[j] is string then tag_txt = tag_txt .. " #" .. (tags[j] as string) end
+      end
+      const order = t.whole(hint["order"], "order", i)
+      const search_txt = str.lower(tile.name .. " " .. en .. " " .. pt .. " " .. detail .. tag_txt)
+      self.rows[#self.rows + 1] = TileEntry(tile.name, tile.slot, tile.flip_x, cat, en, pt, detail, search_txt, order, has_lights, has_toggle)
+      if tile.name == self.selected then valid = true end
+    end
+  end
+  sort_rows(self.rows)
+  if not valid then self.selected = #self.rows > 0 and self.rows[1].name or "" end
+  self:filter_tiles()
+  self.stamp = src
+end
+
+--- Prepare visible CUI tile thumbnails outside paint callbacks.
+function Panel:prepare(ui: cui.Context, s: session.Session)
+  const doc? = s.map
+  if doc == nil then
+    if self.art ~= nil then self:close(); self.selected = "" end
+    return
+  end
+  if self.art ~= doc.layout then self:close(); self.art = doc.layout end
+  if self.stamp ~= doc.source then self:rebuild_catalog(s) end
+  const used = self.used
+  for slot, tex in iter.pairs(self.thumbnails) do
+    if used[slot] ~= true or tex:is_lost() then
+      tex:close()
+      self.thumbnails[slot] = nil
+    end
+  end
+  for slot, _ in iter.pairs(used) do
+    if self.thumbnails[slot] == nil then
+      const _, _, w, h, _, _, raw = doc.layout:slot_at(slot)
+      const pixels = image.to_rgba(image.Image(w, h, raw, {}))
+      self.thumbnails[slot] = draw.create_image(ui, w, h, pixels)
+    end
+  end
+  self.used = {}
+end
+
+local function Panel:draw_tile_row(ui: cui.Context, row: TileEntry): boolean
+  const selected = self.selected_special == "" and row.name == self.selected
+  const tex? = self.thumbnails[row.slot]
+  if tex == nil then ui:request_redraw() end
+  self.used[row.slot] = true
+  const title = i18n.lang() == "pt-BR" and row.label_pt or row.label_en
+  const r = draw.canvas {
+    ui = ui, id = "tile." .. row.name, width = cui.FILL, height = cui.px(ROW_H), focusable = true,
+    paint = function (d: draw.DrawList, w: float, h: float)
+      d:push_clip(0.0, 0.0, w, h)
+      if selected then
+        d:rect(0.0, 1.0, w, h - 2.0, chrome.BG_BTN_ACTIVE, 6.0)
+        d:rect(0.0, 6.0, 3.0, h - 12.0, chrome.BORDER_ACTIVE, 1.5)
+      end
+      d:rect(6.0, 6.0, 45.0, 45.0, chrome.BG_APP, 5.0)
+      if tex ~= nil and not tex:is_lost() then
+        const sc = 42.0 / math.max(tex.width, tex.height)
+        const tw, th = tex.width * sc, tex.height * sc
+        d:image(tex, 28.5 - tw * 0.5, 28.5 - th * 0.5, tw, th, row.flip and 1.0 or 0.0, 0.0, row.flip and 0.0 or 1.0, 1.0)
+      end
+      d:text(58.0, 9.0, chrome.clipped(title, 22), selected and chrome.FG_CYAN or chrome.FG_PLAIN, 12.5)
+      d:text(58.0, 30.0, row.detail, chrome.FG_MUTED, 11.0)
+      if row.has_lights then pcui.draw_glyph(d, "state.light_attached", w - 22.0, 10.0, 14.0, chrome.FG_AMBER) end
+      if row.has_toggle then pcui.draw_glyph(d, "state.toggle", w - 22.0, 30.0, 14.0, chrome.FG_CYAN) end
+      d:pop_clip()
+    end
+  }
+  if r.clicked then
+    self.selected = row.name
+    self.selected_special = ""
+    ui:request_redraw()
+    return true
+  end
+  return false
+end
+
+local function Panel:draw_special_list(ui: cui.Context): boolean
+  local picked = false
+  pcui.begin_scroll(ui, "map.special.list", cui.FILL, cui.FILL, 0.0, 4.0)
+  defer pcui.end_scroll(ui)
+  for i = 1, #SPECIAL_CODES do
+    const code = SPECIAL_CODES[i]
+    const label = i18n.t("special." .. code)
+    if self.term == "" or str.find(str.lower(label .. " " .. code), self.term) ~= nil then
+      const active = self.selected_special == code
+      const glyph = SPECIAL_GLYPHS[code] or "nav.target"
+      const r = draw.canvas {
+        ui = ui, id = "special." .. code, width = cui.FILL, height = cui.px(44.0), focusable = true,
+        paint = function (d: draw.DrawList, w: float, h: float)
+          const bg = active and chrome.BG_BTN_ACTIVE or chrome.BG_CARD
+          const border = active and chrome.BORDER_ACTIVE or chrome.BORDER
+          d:rect_border(0.0, 1.0, w, h - 2.0, bg, border, active and 1.5 or 1.0, 6.0)
+          pcui.draw_glyph(d, glyph, 10.0, (h - 18.0) * 0.5, 18.0, active and chrome.FG_CYAN or chrome.FG_AMBER)
+          d:text(36.0, (h - 13.0) * 0.5 - 1.0, chrome.clipped(label, 24), active and chrome.FG_CYAN or chrome.FG_PLAIN, 12.5)
+        end
+      }
+      if r.clicked then
+        self.selected_special = code
+        picked = true
+        ui:request_redraw()
+      end
+    end
+  end
+  return picked
+end
+
+--- Draw the 268 pt left palette. Returns (picked_item: boolean, export_tileset_clicked: boolean).
+-- Vertical geometry places Row 1 at y ~ 304..361 and Row 2 at y ~ 361..418 (matches E2E y = 383!).
+function Panel:draw(ui: cui.Context, s: session.Session, port: t.Port, w: chrome.Workspace): (boolean, boolean)
+  ui:push_id("map.palette")
+  defer ui:pop_id()
+  local picked = false
+  local export_ts = false
+
+  -- 1. Search bar (34 pt -> y = 58..92).
+  inputs.search {
+    ui = ui, id = "pal.search", buffer = self.search,
+    placeholder = i18n.t("palette.search"), clearable = true, width = cui.FILL
+  }
+  const term = str.lower(self.search:text())
+  if term ~= self.term then
+    self.term = term
+    self:filter_tiles()
+  end
+
+  -- 2. 6-Category 2x3 grid (64 pt -> y = 98..162).
+  const cw = 79.0
+  const ch = 30.0
+  const all_lbl = i18n.lang() == "pt-BR" and "Todos" or "All"
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 4.0 }
+  if chrome.chip_button(ui, "cat.all", all_lbl, self.filter == CAT_ALL, cw, ch) then
+    self.filter = CAT_ALL; self:filter_tiles()
+  end
+  if chrome.chip_button(ui, "cat.floor", i18n.t("cat.floors"), self.filter == CAT_FLOOR, cw, ch) then
+    self.filter = CAT_FLOOR; self:filter_tiles()
+  end
+  if chrome.chip_button(ui, "cat.wall", i18n.t("cat.walls"), self.filter == CAT_WALL, cw, ch) then
+    self.filter = CAT_WALL; self:filter_tiles()
+  end
+  layout.end_row(ui)
+
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 4.0 }
+  if chrome.chip_button(ui, "cat.door", i18n.t("cat.doors"), self.filter == CAT_DOOR, cw, ch) then
+    self.filter = CAT_DOOR; self:filter_tiles()
+  end
+  if chrome.chip_button(ui, "cat.prop", i18n.t("cat.props"), self.filter == CAT_PROP, cw, ch) then
+    self.filter = CAT_PROP; self:filter_tiles()
+  end
+  if chrome.chip_button(ui, "cat.special", i18n.t("cat.special"), self.filter == CAT_SPECIAL, cw, ch) then
+    self.filter = CAT_SPECIAL
+  end
+  layout.end_row(ui)
+
+  -- 3. Asset import / bake / export actions (68 pt -> y = 168..236).
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
+  if chrome.button(ui, "pal.tileset", "Tileset") then port.choose("tileset") end
+  if chrome.button(ui, "pal.bake", i18n.lang() == "pt-BR" and "Empacotar" or "Bake Tiles") then port.choose("tiles") end
+  layout.end_row(ui)
+  if chrome.button(ui, "pal.export_ts", i18n.t("map.menu.export_tileset"), false, s.map == nil) then
+    export_ts = true
+  end
+
+  if s.map == nil then
+    chrome.muted(ui, i18n.t("map.empty.body"))
+    if chrome.button(ui, "pal.open", i18n.t("map.menu.open"), false, false, true) then port.choose("map") end
+    return false, false
+  end
+
+  -- 4. Active tile summary / variant hint card (56 pt -> y = 242..298).
+  layout.begin_column {
+    ui = ui, id = "pal.active", width = cui.FILL, height = cui.px(56.0),
+    bg = chrome.BG_CARD, border_color = chrome.BORDER, border = 1.0, radius = 6.0, pad = 6.0, gap = 3.0
+  }
+  const active_name = self.selected_special ~= "" and i18n.t("special." .. self.selected_special)
+                      or (self.selected ~= "" and self.selected or "-")
+  layout.begin_row { ui = ui, width = cui.FILL, align = cui.ALIGN_CENTER, gap = 4.0 }
+  controls.text { ui = ui, text = chrome.clipped(active_name, 20), size = 12.0, color = chrome.FG_CYAN, nowrap = true, width = cui.FILL }
+  if chrome.chip_button(ui, "pal.flip", w.flip_x and "Flip*" or "Flip", w.flip_x, 42.0, 20.0, i18n.t("inspector.flip_x") .. " (X)") then
+    w.flip_x = not w.flip_x
+  end
+  layout.end_row(ui)
+  controls.text { ui = ui, text = chrome.clipped(i18n.t("palette.variant_hint"), 34), size = 10.5, color = chrome.FG_DIM, nowrap = true }
+  layout.end_column(ui)
+
+  -- 5. Tile list or Special tiles list (starts at y ~ 304 -> row 2 covers y = 383!).
+  if self.filter == CAT_SPECIAL then
+    picked = self:draw_special_list(ui)
+    return picked, export_ts
+  end
+  if #self.matches == 0 then
+    chrome.muted(ui, i18n.t("palette.empty"))
+    return false, export_ts
+  end
+  layout.virtual_list {
+    ui = ui, id = "map.pal.list." .. self.filter .. ":" .. self.term,
+    count = #self.matches, row_height = ROW_H, height = cui.FILL,
+    body = function (i: integer)
+      if self:draw_tile_row(ui, self.matches[i]) then picked = true end
+    end
+  }
+  return picked, export_ts
+end
+
+--- Export reusable self-describing Tileset PNG from current open map.
+function export_map_tileset(s: session.Session, port: t.Port): t.Reply
+  const doc? = s.map
+  if doc == nil then return t.failure("no_map", "map", i18n.t("issue.no_map")) end
+  const file = tilesets.export_from_map(doc.source, doc.assets)
+  if not port.save(file, "image/png") then
+    return t.failure("cancelled", "", "Export cancelled")
+  end
+  return t.success({ ["saved"] = file.name })
+catch
+  if error is t.Issue then
+    const iss: t.Issue = error
+    return t.Reply({}, {}, { iss })
+  end
+  raise
+end

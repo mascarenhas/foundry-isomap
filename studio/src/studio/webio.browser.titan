@@ -99,3 +99,24 @@ function publish_status(topic: string, json: string)
   const __dts_a2 = browser.BrowserValue.is_string(json)
   __dts_discard(__dts_cached_binding("publishStatus"):call(__dts_a1, __dts_a2))
 end
+
+--- Corresponds to `declare function setLocale(lang: string): void` from `studio/webio.d.ts:7`, and calls custom binding `setLocale`.
+-- @dts_origin webio.d.ts:7:18:27
+function set_locale(lang: string)
+  const __dts_a1 = browser.BrowserValue.is_string(lang)
+  __dts_discard(__dts_cached_binding("setLocale"):call(__dts_a1))
+end
+
+--- Corresponds to `declare function openUrl(path: string): void` from `studio/webio.d.ts:8`, and calls custom binding `openUrl`.
+-- @dts_origin webio.d.ts:8:18:25
+function open_url(path: string)
+  const __dts_a1 = browser.BrowserValue.is_string(path)
+  __dts_discard(__dts_cached_binding("openUrl"):call(__dts_a1))
+end
+
+--- Corresponds to `declare function loadSample(id: string): void` from `studio/webio.d.ts:9`, and calls custom binding `loadSample`.
+-- @dts_origin webio.d.ts:9:18:28
+function load_sample(id: string)
+  const __dts_a1 = browser.BrowserValue.is_string(id)
+  __dts_discard(__dts_cached_binding("loadSample"):call(__dts_a1))
+end

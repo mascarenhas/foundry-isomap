@@ -1,0 +1,226 @@
+--- Standalone native Map Editor executable (`isomap-editor`).
+-- Hosts the desktop Map Editor GUI, headless 23-tool MCP server (`--mcp`),
+-- and v1 -> v2 map bundle converter (`--upgrade-v1`).
+local cui_app = import "cui.app"
+local gpu = import "gpu"
+local os = import "os"
+local str = import "string"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local nativeio = import "studio.nativeio"
+local prefs = import "studio.prefs"
+local session = import "studio.session"
+local sv = import "studio.sheet_view"
+local tools = import "studio.tools"
+local upgrade = import "studio.upgrade"
+local map_app = import "studio.map_app"
+
+local const USAGE =
+  "Usage:\n" ..
+  "  isomap-editor [--lang <en|pt-BR>] [--editor] [map.zip [--token sheet.png]]\n" ..
+  "  isomap-editor --mcp [--root DIR]   (alias: isomap-editor mcp [--root DIR])\n" ..
+  "  isomap-editor --upgrade-v1 [--rename old=new]... [--overwrite] <in.zip> <out.zip>\n" ..
+  "  (Token spritesheets moved to the standalone isomap-token-editor executable.)\n"
+
+local function parse_rename(spec: string, renames: {string: string}): boolean
+  const eq? = str.find(spec, "=")
+  if eq == nil or eq <= 1 or eq >= #spec then return false end
+  renames[str.sub(spec, 1, eq - 1)] = str.sub(spec, eq + 1)
+  return true
+end
+
+local function run_upgrade(args: {string}): integer
+  const renames: {string: string} = {}
+  const pos: {string} = {}
+  local overwrite = false
+  local i = 1
+  while i <= #args do
+    const a = args[i]
+    if a == "--upgrade-v1" then
+      i = i + 1
+    elseif a == "-h" or a == "--help" then
+      os.stdout:write(USAGE)
+      return 0
+    elseif a == "--overwrite" then
+      overwrite = true
+      i = i + 1
+    elseif a == "--rename" then
+      if i + 1 > #args or not parse_rename(args[i + 1], renames) then
+        os.stderr:write("error: expected --rename old=new\n")
+        return 2
+      end
+      i = i + 2
+    elseif str.sub(a, 1, 9) == "--rename=" then
+      if not parse_rename(str.sub(a, 10), renames) then
+        os.stderr:write("error: expected --rename=old=new\n")
+        return 2
+      end
+      i = i + 1
+    elseif str.sub(a, 1, 1) == "-" then
+      os.stderr:write("error: unknown option for --upgrade-v1: " .. a .. "\n" .. USAGE)
+      return 2
+    else
+      pos[#pos + 1] = a
+      i = i + 1
+    end
+  end
+  if #pos ~= 2 then
+    os.stderr:write("error: --upgrade-v1 requires <in.zip> and <out.zip>\n" .. USAGE)
+    return 2
+  end
+  const in_path, out_path = pos[1], pos[2]
+  do
+    const raw = nativeio.read_path(in_path)
+    const converted?, issues = upgrade.convert(raw, renames)
+    for k = 1, #issues do
+      const iss = issues[k]
+      os.stderr:write(iss.severity .. " [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n")
+    end
+    if converted == nil then return 1 end
+    nativeio.save_path(out_path, t.File("map.zip", converted), overwrite)
+    os.stdout:write("upgraded v1 -> v2: " .. out_path .. " (" .. #converted .. " bytes)\n")
+    return 0
+  catch
+    if error is t.Issue then
+      const iss: t.Issue = error
+      os.stderr:write("error [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n")
+      return 1
+    end
+    raise
+  end
+end
+
+local function run_mcp(args: {string}): integer
+  local root = "."
+  local i = 1
+  while i <= #args do
+    const a = args[i]
+    if a == "--mcp" or (i == 1 and a == "mcp") then
+      i = i + 1
+    elseif a == "-h" or a == "--help" then
+      os.stdout:write(USAGE)
+      return 0
+    elseif a == "--root" then
+      if i + 1 > #args or args[i + 1] == "" then
+        os.stderr:write("error: --root requires a directory\n" .. USAGE)
+        return 2
+      end
+      root = args[i + 1]
+      i = i + 2
+    elseif str.sub(a, 1, 7) == "--root=" then
+      root = str.sub(a, 8)
+      if root == "" then
+        os.stderr:write("error: --root requires a directory\n" .. USAGE)
+        return 2
+      end
+      i = i + 1
+    else
+      os.stderr:write("error: unexpected argument for --mcp: " .. a .. "\n" .. USAGE)
+      return 2
+    end
+  end
+  return tools.run(session.Session(), sv.SheetSession(), root)
+end
+
+local function map_port(initial_path: string?, token_path: string?): t.Port
+  const base = nativeio.port(initial_path, token_path)
+  local window: cui_app.App? = nil
+  local dirty = false
+  const sync_title = function ()
+    if window ~= nil then
+      window:set_title((dirty and "* " or "") .. i18n.t("app.map.title"))
+    end
+  end
+  return t.Port {
+    attach = function (w: cui_app.App)
+      window = w
+      base.attach(w)
+      sync_title()
+    end,
+    choose = base.choose,
+    take = base.take,
+    save = base.save,
+    status = function (topic: string, data: t.Obj)
+      if topic == "dirty" then
+        dirty = data["dirty"] == true
+        sync_title()
+      elseif topic == "ready" then
+        sync_title()
+      end
+    end,
+    fallback = function (): gpu.Device? return base.fallback() end,
+    close = function () base.close(); window = nil end,
+    set_locale = function (lang: string)
+      prefs.save_lang(lang)
+      sync_title()
+    end,
+    open_url = nil,
+    load_sample = nil
+  }
+end
+
+function main(args: {string}): integer
+  if #args >= 1 and args[1] == "mcp" then return run_mcp(args) end
+  for i = 1, #args do
+    if args[i] == "--tuner" then
+      os.stderr:write("error: --tuner has moved to the standalone isomap-token-editor executable. Run: isomap-token-editor [sheet.png]\n")
+      return 2
+    end
+    if args[i] == "--mcp" then return run_mcp(args) end
+    if args[i] == "--upgrade-v1" then return run_upgrade(args) end
+  end
+
+  local cli_lang: string? = nil
+  local map_path: string? = nil
+  local token_path: string? = nil
+  local i = 1
+  while i <= #args do
+    const a = args[i]
+    if a == "-h" or a == "--help" then
+      os.stdout:write(USAGE)
+      return 0
+    elseif a == "--editor" then
+      i = i + 1
+    elseif a == "--lang" then
+      if i + 1 > #args or args[i + 1] == "" then
+        os.stderr:write(USAGE)
+        return 2
+      end
+      cli_lang = args[i + 1]
+      i = i + 2
+    elseif str.sub(a, 1, 7) == "--lang=" then
+      cli_lang = str.sub(a, 8)
+      if cli_lang == "" then
+        os.stderr:write(USAGE)
+        return 2
+      end
+      i = i + 1
+    elseif a == "--token" then
+      if i + 1 > #args or args[i + 1] == "" then
+        os.stderr:write(USAGE)
+        return 2
+      end
+      token_path = args[i + 1]
+      i = i + 2
+    elseif str.sub(a, 1, 8) == "--token=" then
+      token_path = str.sub(a, 9)
+      if token_path == "" then
+        os.stderr:write(USAGE)
+        return 2
+      end
+      i = i + 1
+    elseif str.sub(a, 1, 1) == "-" then
+      os.stderr:write("error: unknown option: " .. a .. "\n" .. USAGE)
+      return 2
+    elseif map_path == nil then
+      map_path = a
+      i = i + 1
+    else
+      os.stderr:write(USAGE)
+      return 2
+    end
+  end
+
+  i18n.set_lang(prefs.resolve_lang(cli_lang))
+  return map_app.run(session.Session(), map_port(map_path, token_path), true)
+end

@@ -1,8 +1,8 @@
 --- Reversible copy-on-write branches of a map's authored JSON. Atlas layouts, gameplay
 -- overrides and parsed models never enter the journal. Binary assets are immutable.
-local types = import "studio.types"
+local core = import "studio.core"
 local iter = import "iteration"
-local type Obj = types.Obj
+local type Obj = core.Obj
 local type Assets = {string: string}
 local const MAX_STEPS = 100
 local const MAX_BYTES = 64 * 1024 * 1024
@@ -52,7 +52,7 @@ function Journal:push(before: State, after: State)
     cost = cost + changed_files(before.assets, after.assets) + changed_files(after.assets, before.assets)
   end
   if cost > MAX_BYTES then
-    raise types.Issue("error", "history_limit", "files", "This edit exceeds the 64 MiB undo budget")
+    raise core.Issue("error", "history_limit", "files", "This edit exceeds the 64 MiB undo budget")
   end
   for i = #self.steps, self.cursor + 1, -1 do
     self.bytes = self.bytes - self.steps[i].cost
@@ -76,7 +76,7 @@ end
 --- Peek first, so a failed re-pack never changes the cursor. Positive = redo.
 function Journal:target(offset: integer): State
   if offset == 0 or offset < -self.cursor or offset > #self.steps - self.cursor then
-    raise types.Issue("error", "history_range", "count", "Not enough edits in history")
+    raise core.Issue("error", "history_range", "count", "Not enough edits in history")
   end
   if offset < 0 then return self.steps[self.cursor + offset + 1].before end
   return self.steps[self.cursor + offset].after

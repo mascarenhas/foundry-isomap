@@ -35,6 +35,12 @@ import { BUNDLE, MODULE_ID, SPRITESHEET, buildWorld, enableModule } from "./lib/
 const filters = process.argv.slice(2);
 const run = (name, body) => (!filters.length || filters.some(f => name.includes(f)) ? test(name, body) : Promise.resolve());
 const FLAG = `flags.${MODULE_ID}.spritesheet`;
+const libraryDoorFlag = p => p.evaluate(() =>
+  canvas.scene.flags["foundry-isomap"]?.doorStates?.[canvas.level?.id]?.library ?? null);
+const waitLibraryDoorFlag = (p, state) => p.waitForFunction(
+  want => canvas.scene.flags["foundry-isomap"]?.doorStates?.[canvas.level?.id]?.library === want,
+  state,
+);
 
 const stopServer = await ensureServer();
 const browser = await launch();
@@ -517,7 +523,7 @@ try {
 
     // Holding Alt targets the door deliberately.
     await altClick(page, await cellPoint(page, 10.5, 10, 30));
-    await page.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
+    await waitLibraryDoorFlag(page, "open");
     await waitStats(page, "s => s.doors.library === 'open'");
     await settle(page);
     await drag(page, await cellPoint(page, 9, 10, 16), await cellPoint(page, 12, 10));
@@ -734,7 +740,7 @@ try {
       await settle(p);
       const door = await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30));
       await altClick(p, door);
-      await p.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
+      await waitLibraryDoorFlag(p, "open");
       await waitStats(p, "s => s.doors.library === 'open'");
     } finally {
       await player.context.close();
@@ -1103,6 +1109,7 @@ try {
         { action: "door", scene: sceneId, id: "library", state: "open", user: game.user.id }), ids.iso);
       await p.keyboard.press("ArrowRight", { delay: 40 });
       await p.waitForTimeout(800);
+      assert.equal((await libraryDoorFlag(page)) ?? "closed", "closed");
       assert.equal(await page.evaluate(() => canvas.scene.flags["foundry-isomap"]?.doors?.library ?? "closed"), "closed");
       assert.deepEqual([(await tokenData(page, T.Hero)).x, (await tokenData(page, T.Hero)).y], [900, 1000]);
       await shot(p, "19-paused-door-refused");
@@ -1110,7 +1117,7 @@ try {
       await page.evaluate(() => game.togglePause(false, { broadcast: true }));
       await p.waitForFunction(() => !game.paused);
       await altClick(p, await p.evaluate(() => game.modules.get("foundry-isomap").api.stage.cellToClient(10.5, 10, 30)));
-      await page.waitForFunction(() => canvas.scene.flags["foundry-isomap"]?.doors?.library === "open");
+      await waitLibraryDoorFlag(page, "open");
     } finally {
       await player.context.close();
       await page.evaluate(() => game.paused && game.togglePause(false, { broadcast: true }));
@@ -2535,7 +2542,8 @@ try {
     await page.evaluate(({ id, sheet, MODULE_ID }) =>
       canvas.scene.tokens.get(id).update({ [`flags.${MODULE_ID}.spritesheet`]: sheet }, { animate: false }),
       { id: T.Hero, sheet: relExtreme, MODULE_ID });
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => [...document.querySelectorAll("#notifications .notification")]
+      .some(n => /rescale|clamped|tile_size|limit/i.test(n.textContent)), null, { timeout: 6000 });
     await settle(page);
     assert.equal((await stageState(page)).phase.state, "ready", "extreme tile_size=1 does not crash renderer");
     assert.ok((await notifications(page)).some(n => /rescale|clamped|tile_size|limit/i.test(n)),

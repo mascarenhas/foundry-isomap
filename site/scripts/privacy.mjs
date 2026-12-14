@@ -8,6 +8,21 @@ const sdkPath = /^\/tmp\/luarocks_titan-browser-0\.6\.7-1-\d+\/titan\/vendor\/lp
 const maxExpanded = 256 * MiB;
 // Verbatim upstream OFL notice; the copyright line includes the author's address.
 const interLicense = "cc36dd53b88f8c7f138b9708e0c4b598816e4e52c7e252859e67e1e7edbcf117";
+
+const studioForbidden = [
+  "isomap.state", "isomap.flags", "isomap.pose", "isomap.bridge",
+  "isomap.authority", "isomap.cache", "isomap.presence", "isomap.keys",
+];
+export const forbiddenSymbols = Object.freeze({
+  map: Object.freeze([...studioForbidden, "tools/list", "jsonrpc", "studio.tuner", "studio.analysis", "studio.token_app"]),
+  token: Object.freeze([
+    ...studioForbidden, "isomap.model", "isomap.terrain", "isomap.lighting", "isomap.explored",
+    "isomap.renderer", "visibility.segments", "archive.zip", "archive.zip_writer",
+    "studio.maps", "studio.edits", "studio.tilesets", "studio.simulation", "studio.diagnostics",
+    "studio.map_app", "tools/list", "jsonrpc",
+  ]),
+});
+
 const privatePatterns = [
   ["local path", /\/(?:home|Users|private\/tmp|root)\/|[a-z]:[\\/]Users[\\/]|[\\/]\.ssh[\\/]/i],
   // DNS labels are at most 63 characters. Titan C type names such as
@@ -131,12 +146,28 @@ export function scanAsset(name, bytes) {
     if (createHash("sha256").update(bytes).digest("hex") !== interLicense) throw Error("Unexpected Inter license content");
     return;
   }
-  if (/^studio\/[0-9a-f]{64}\/isostudio\.wasm\.bin$/.test(name)) {
+  const wasmMatch = /^apps\/(map|token)\/[0-9a-f]{64}\/(map|token)-editor\.wasm\.bin$/.exec(name);
+  if (wasmMatch && wasmMatch[1] === wasmMatch[2]) {
+    const app = wasmMatch[1];
     const wasm = gunzipSync(bytes, { maxOutputLength: 128 * MiB });
-    if (!WebAssembly.validate(wasm)) throw Error("Invalid Studio WebAssembly");
-    if (wasm.includes("tools/list") || wasm.includes("jsonrpc")) throw Error("MCP included in browser runtime");
+    if (!WebAssembly.validate(wasm)) throw Error(`Invalid ${app} WebAssembly`);
+    for (const symbol of forbiddenSymbols[app]) {
+      if (wasm.includes(symbol)) {
+        if (symbol === "tools/list" || symbol === "jsonrpc") throw Error("MCP included in browser runtime");
+        throw Error(`Forbidden ${app} symbol in ${name}: ${symbol}`);
+      }
+    }
     scanText(wasm.toString("latin1"), name, true);
-  } else {
-    inspect(bytes, name, { left: maxExpanded }, 0);
+    return;
   }
+  const traceMatch = /^apps\/(map|token)\/[0-9a-f]{64}\/(map|token)-editor\.wasm\.trace\.bin$/.exec(name);
+  if (traceMatch && traceMatch[1] === traceMatch[2]) {
+    const trace = gunzipSync(bytes, { maxOutputLength: 64 * MiB });
+    scanText(trace.toString("latin1"), name, false);
+    return;
+  }
+  if (/\.(?:wasm\.bin|wasm\.trace\.bin)$/i.test(name)) {
+    throw Error(`Unexpected compressed runtime path: ${name}`);
+  }
+  inspect(bytes, name, { left: maxExpanded }, 0);
 }

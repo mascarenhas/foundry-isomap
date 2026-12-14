@@ -1,0 +1,697 @@
+--- Pure CPU sheet projection, animation/condition resolution, playback clock,
+-- and standalone SheetSession shared by the Token Editor and native MCP server.
+-- Strictly free of map-model, visibility, zip, CUI, GPU and Foundry imports.
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local bloodsplat = import "isomap.bloodsplat"
+local sheets = import "isomap.sheet"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local tuner = import "studio.tuner"
+local type Obj = t.Obj
+
+const COMMANDS: const {string} = {
+  "sheet_open", "sheet_detect", "sheet_inspect", "sheet_edit", "sheet_validate",
+  "sheet_preview", "sheet_capture", "sheet_export", "history", "session"
+}
+
+const STANDARD_ANIMATIONS: const {string} = {
+  "idle", "walk", "run", "jump", "fly", "swim", "teleport", "climb", "crawl", "burrow", "blink"
+}
+
+const CONDITIONS: const {string} = {
+  "normal", "prone", "unconscious", "stunned", "splat"
+}
+
+const FOOT_HANDLE_RADIUS: float = 22.0
+const TELEPORT_PHASE_SEC: float = 0.22
+const TELEPORT_HOLD_SEC: float = 0.16
+const TELEPORT_CYCLE_SEC: float = 0.60
+
+local const STANDARD_ANIM_SET: {string: boolean} = {
+  ["idle"] = true, ["walk"] = true, ["run"] = true, ["jump"] = true,
+  ["fly"] = true, ["swim"] = true, ["teleport"] = true, ["climb"] = true,
+  ["crawl"] = true, ["burrow"] = true, ["blink"] = true
+}
+
+local const CONDITION_CLIPS: {string: boolean} = {
+  ["prone"] = true, ["unconscious"] = true, ["stunned"] = true, ["stun"] = true
+}
+
+local const ANIM_GLYPHS: {string: string} = {
+  ["idle"] = "anim.idle", ["walk"] = "anim.walk", ["run"] = "anim.run",
+  ["jump"] = "anim.jump", ["fly"] = "anim.fly", ["fly_idle"] = "anim.fly",
+  ["swim"] = "anim.swim", ["teleport"] = "anim.teleport", ["climb"] = "anim.climb",
+  ["crawl"] = "anim.crawl", ["burrow"] = "anim.burrow", ["blink"] = "anim.blink",
+  ["attack"] = "anim.attack", ["cast"] = "anim.cast"
+}
+
+local const COND_GLYPHS: {string: string} = {
+  ["normal"] = "cond.normal", ["prone"] = "cond.prone", ["unconscious"] = "cond.unconscious",
+  ["stunned"] = "cond.stunned", ["stun"] = "cond.stunned",
+  ["splat"] = "cond.splat", ["dead"] = "cond.dead"
+}
+
+record ClipState
+  const animation: string
+  const condition: string
+  const clip: string
+  const authored: boolean
+  const fallback: boolean
+  const teleport_fallback: boolean
+  const bloodsplat: boolean
+end
+
+record SheetLayout
+  --- First diamond's foot point, packed-image multiplier and pitch between facings.
+  const x: float
+  const y: float
+  const scale: float
+  const tile: float
+  const pitch: float
+  const frames: {integer}
+  --- Logical points per unscaled source pixel, accounting for integer resampling.
+  const source_x: float
+  const source_y: float
+end
+
+--- Fractional frames, turns and procedural effect time carried between paints.
+record Clock
+  frame: float
+  turn: float
+  effect: float
+end
+
+function Clock.new(frame: float?, turn: float?, effect: float?): Clock
+  return { frame = frame or 0.0, turn = turn or 0.0, effect = effect or 0.0 }
+end
+
+function Clock:reset()
+  self.frame, self.turn, self.effect = 0.0, 0.0, 0.0
+end
+
+local function bounded(v: float, lo: float, hi: float, path: string): float
+  if v < lo or v > hi then t.invalid(path, "Expected " .. lo .. " to " .. hi) end
+  return v
+end
+
+local function view_size(v: Obj, w: integer, h: integer): (integer, integer)
+  const a, b = t.whole(v["width"], "view.width", w), t.whole(v["height"], "view.height", h)
+  if a < 64 or b < 64 or a > 4096 or b > 4096 or a * b > 8388608 then
+    t.invalid("view", "Expected 64..4096 per side and at most 8388608 pixels")
+  end
+  return a, b
+end
+
+local function field_obj(src: Obj, key: string): Obj
+  const raw = src[key]
+  if raw == nil then return {} end
+  return t.object(raw, key)
+end
+
+--- Resolve active animation + Foundry condition into an authored clip or procedural fallback,
+-- matching Foundry runtime precedence (unconscious > prone > stun/stunned > custom > movement).
+function resolve_clip(sheet: sheets.Sheet, view: t.SheetView): ClipState
+  const anim = view.animation
+  const cond = view.condition ~= "" and view.condition or "normal"
+  if cond == "splat" then
+    return ClipState(anim, "splat", "", false, false, false, true)
+  end
+  if cond == "unconscious" then
+    if sheet:has("unconscious") then return ClipState(anim, cond, "unconscious", true, false, false, false) end
+    return ClipState(anim, cond, "idle", false, true, false, false)
+  end
+  if cond == "prone" then
+    if sheet:has("prone") then return ClipState(anim, cond, "prone", true, false, false, false) end
+    return ClipState(anim, cond, "idle", false, true, false, false)
+  end
+  if cond == "stunned" or cond == "stun" then
+    if sheet:has("stunned") then return ClipState(anim, cond, "stunned", true, false, false, false) end
+    if sheet:has("stun") then return ClipState(anim, cond, "stun", true, false, false, false) end
+    return ClipState(anim, cond, "idle", false, true, false, false)
+  end
+  if cond ~= "normal" then
+    if sheet:has(cond) then return ClipState(anim, cond, cond, true, false, false, false) end
+    return ClipState(anim, cond, "idle", false, true, false, false)
+  end
+  if sheet:has(anim) then
+    return ClipState(anim, "normal", anim, true, false, false, false)
+  end
+  if anim == "teleport" then
+    return ClipState("teleport", "normal", "idle", false, true, true, false)
+  end
+  if anim == "fly" and sheet:has("fly_idle") then
+    return ClipState("fly", "normal", "fly_idle", true, false, false, false)
+  end
+  return ClipState(anim, "normal", "idle", false, true, false, false)
+end
+
+--- Whether the sheet authors a dedicated clip for `cond` (or Foundry renders it procedurally).
+function has_condition_clip(sheet: sheets.Sheet, cond: string): boolean
+  if cond == "normal" or cond == "splat" then return true end
+  if cond == "stunned" or cond == "stun" then return sheet:has("stunned") or sheet:has("stun") end
+  return sheet:has(cond)
+end
+
+--- Ordered animation chip names for the Token Editor: authored standard animations plus
+-- `"teleport"` (for Foundry's procedural teleport fallback) and any custom non-condition clips.
+function available_animations(sheet: sheets.Sheet, meta: Obj?): {string}
+  const out: {string} = {}
+  for i = 1, #STANDARD_ANIMATIONS do
+    const name = STANDARD_ANIMATIONS[i]
+    if sheet:has(name) or name == "teleport" or (name == "fly" and sheet:has("fly_idle")) then
+      out[#out + 1] = name
+    end
+  end
+  if meta ~= nil and meta["animations"] ~= nil and meta["animations"] is Obj then
+    const extra: {string} = {}
+    for name, _ in iter.pairs(meta["animations"] as Obj) do
+      if STANDARD_ANIM_SET[name] ~= true and CONDITION_CLIPS[name] ~= true
+         and name ~= "fly_idle" and sheet:has(name) then
+        local pos = #extra + 1
+        while pos > 1 and extra[pos - 1] > name do extra[pos] = extra[pos - 1]; pos = pos - 1 end
+        extra[pos] = name
+      end
+    end
+    for i = 1, #extra do out[#out + 1] = extra[i] end
+  end
+  return out
+end
+
+--- Ordered Foundry condition chips (`normal`, `prone`, `unconscious`, `stunned`, `splat`).
+function available_conditions(): {string}
+  const out: {string} = {}
+  for i = 1, #CONDITIONS do out[i] = CONDITIONS[i] end
+  return out
+end
+
+function anim_glyph(name: string): string
+  const g? = ANIM_GLYPHS[name]
+  return g ~= nil and g or "anim.custom"
+end
+
+function cond_glyph(name: string): string
+  const g? = COND_GLYPHS[name]
+  return g ~= nil and g or "cond.custom"
+end
+
+function label_anim(name: string, override_lang: string?): string
+  const key = "anim." .. name
+  const text = i18n.t(key, override_lang)
+  return text == key and name or text
+end
+
+function label_cond(name: string, override_lang: string?): string
+  const key = "cond." .. name
+  const text = i18n.t(key, override_lang)
+  return text == key and name or text
+end
+
+--- Localized stage pill label (e.g. "Teleport · Unconscious", "Teleport (fallback) · Normal",
+-- or "Defeated · Splat").
+function stage_label(sheet: sheets.Sheet, view: t.SheetView, override_lang: string?): string
+  const state = resolve_clip(sheet, view)
+  if state.bloodsplat then
+    return label_cond("splat", override_lang)
+  end
+  local anim_text = label_anim(state.animation, override_lang)
+  if state.teleport_fallback or (state.condition == "normal" and state.fallback) then
+    anim_text = i18n.fmt("token.stage.fallback", { ["anim"] = anim_text }, override_lang)
+  end
+  local cond_text = label_cond(state.condition, override_lang)
+  if state.condition ~= "normal" and state.fallback then
+    cond_text = i18n.fmt("token.stage.fallback", { ["anim"] = cond_text }, override_lang)
+  end
+  return i18n.fmt("token.stage.pill", { ["anim"] = anim_text, ["cond"] = cond_text }, override_lang)
+end
+
+--- Smooth vanish/materialize scale and alpha matching Foundry's procedural teleport fallback.
+function teleport_fallback_factors(effect_time: float): (float, float, float)
+  if effect_time <= 0.0 or not (effect_time - effect_time == 0.0) then return 1.0, 1.0, 1.0 end
+  const phase_t = effect_time - math.floor(effect_time / TELEPORT_CYCLE_SEC) * TELEPORT_CYCLE_SEC
+  local k = 1.0
+  if phase_t < TELEPORT_PHASE_SEC then
+    k = 1.0 - phase_t / TELEPORT_PHASE_SEC
+  elseif phase_t < TELEPORT_PHASE_SEC + TELEPORT_HOLD_SEC then
+    k = 0.0
+  else
+    k = (phase_t - TELEPORT_PHASE_SEC - TELEPORT_HOLD_SEC) / TELEPORT_PHASE_SEC
+  end
+  if k < 0.0 then k = 0.0 elseif k > 1.0 then k = 1.0 end
+  return 0.3 + 0.7 * k, 1.0 + 0.25 * (1.0 - k), k
+end
+
+--- Clockwise from the requested facing, emitting each actual source row once.
+function contact_frames(sheet: sheets.Sheet, view: t.SheetView): {integer}
+  const state = resolve_clip(sheet, view)
+  if state.bloodsplat then
+    if view.frame < 0 or view.frame >= bloodsplat.FRAMES then
+      t.invalid("view.frame", "Frame outside bloodsplat animation")
+    end
+    return { view.frame + 1 }
+  end
+  if state.condition == "normal" and not state.authored and not state.teleport_fallback then
+    t.invalid("view.animation", "Unknown animation: " .. view.animation)
+  end
+  const count = sheet:count_of(state.clip)
+  if count < 1 then t.invalid("view.animation", "Unknown animation: " .. view.animation) end
+  if view.frame < 0 or view.frame >= count then t.invalid("view.frame", "Frame outside animation") end
+  local f = t.facing(view.facing)
+  const frames: {integer} = {}
+  for i = 1, 8 do
+    const frame = sheet:frame_of(state.clip, f, 0.0) + view.frame
+    if i > 1 and frame == frames[1] then break end
+    frames[i] = frame
+    if not view.contact then break end
+    f = sheet:turn(f, 1)
+  end
+  return frames
+end
+
+--- Map contacts by canonical facing, not physical row index: reordering rows is
+-- itself a tuneable property. A missing old animation or bloodsplat has no comparison.
+function reference_frames(before: sheets.Sheet, after: sheets.Sheet, view: t.SheetView,
+                          count: integer): {integer}?
+  const state = resolve_clip(after, view)
+  if state.bloodsplat then return nil end
+  if state.condition == "normal" and not state.authored and not state.teleport_fallback then return nil end
+  if before:count_of(state.clip) <= view.frame then return nil end
+  local f = t.facing(view.facing)
+  const frames: {integer} = {}
+  for i = 1, count do
+    frames[i] = before:frame_of(state.clip, f, 0.0) + view.frame
+    f = after:turn(f, 1)
+  end
+  return frames
+end
+
+function sheet_layout(packed: t.SheetPreview, view: t.SheetView): SheetLayout
+  const s = packed.sheet
+  const state = resolve_clip(s, view)
+  const frames = contact_frames(s, view)
+  const pitch = view.width / #frames
+  const size = view.footprint * view.tile_width * 1.0
+  const ratio = s:draw_scale(view.tile_width * 0.5) * view.footprint
+  const slot = state.bloodsplat and 1 or frames[1]
+  const sp = packed.layout.sprites[slot]
+  -- Only auto-fit contact strips; ordinary tuning must keep the floor still as
+  -- anchors and scale change, or an apparent grounding fix can be illusory.
+  local zoom = view.zoom
+  local y = view.height * 0.64
+  if view.contact and not state.bloodsplat then
+    const above = math.max(size * 0.25, -sp.oy * ratio)
+    const below = math.max(size * 0.25, (sp.oy + sp.h) * ratio)
+    const width = math.max(size, 2.0 * math.max(-sp.ox, sp.w + sp.ox) * ratio)
+    zoom = zoom * 0.9 * math.min(pitch / width, view.height / (above + below))
+    y = (view.height + (above - below) * zoom) * 0.5
+  end
+  const scale = zoom * ratio
+  return SheetLayout(pitch * 0.5, y, scale, size * zoom, pitch, frames,
+                     scale * sp.w / s.frame_w, scale * sp.h / s.frame_h)
+end
+
+--- Screen position (logical points) of the explicit draggable amber foot handle.
+function foot_handle_pos(pos: SheetLayout, dx: float?, dy: float?): (float, float)
+  return pos.x + (dx or 0.0) * pos.source_x, pos.y + (dy or 0.0) * pos.source_y
+end
+
+--- Whether logical point `(px, py)` falls inside the explicit `>= 44x44 pt` foot handle hit box.
+function hit_foot_handle(pos: SheetLayout, px: float, py: float,
+                         radius_pt: float?, dx: float?, dy: float?): boolean
+  const r = math.max(FOOT_HANDLE_RADIUS, radius_pt or FOOT_HANDLE_RADIUS)
+  const hx, hy = foot_handle_pos(pos, dx, dy)
+  return math.abs(px - hx) <= r and math.abs(py - hy) <= r
+end
+
+--- Validate and apply a partial `view` patch to a `SheetView` without mutating `prev`.
+function sheet_view(prev: t.SheetView, v: Obj): t.SheetView
+  const w, h = view_size(v, prev.width, prev.height)
+  const tile = t.whole(v["tileWidth"], "view.tileWidth", prev.tile_width)
+  const footprint = t.whole(v["footprint"], "view.footprint", prev.footprint)
+  if tile < 8 or tile > 4096 then t.invalid("view.tileWidth", "Expected 8..4096") end
+  if footprint < 1 or footprint > 3 then t.invalid("view.footprint", "Expected 1, 2 or 3") end
+  const bg = t.text(v["background"], "view.background", prev.background)
+  if bg ~= "dark" and bg ~= "light" and bg ~= "black" and bg ~= "white" and bg ~= "checker" then
+    t.invalid("view.background", "Expected dark, light, black, white or checker")
+  end
+  const anim = t.text(v["animation"], "view.animation", prev.animation)
+  const cond = t.text(v["condition"], "view.condition", prev.condition)
+  if #anim == 0 then t.invalid("view.animation", "Expected a non-empty animation name") end
+  if #cond == 0 then t.invalid("view.condition", "Expected a non-empty condition name") end
+  const face = t.text(v["facing"], "view.facing", prev.facing)
+  t.facing(face)
+  const same_clip = anim == prev.animation and cond == prev.condition
+  const result = t.SheetView()
+  result.width, result.height, result.tile_width, result.footprint = w, h, tile, footprint
+  result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.001, 64.0, "view.zoom")
+  result.background, result.animation, result.condition, result.facing = bg, anim, cond, face
+  result.frame = t.whole(v["frame"], "view.frame", same_clip and prev.frame or 0)
+  result.speed = bounded(t.number(v["speed"], "view.speed", prev.speed), 0.01, 64.0, "view.speed")
+  result.play = t.flag(v["play"], "view.play", prev.play)
+  result.turntable = t.flag(v["turntable"], "view.turntable", prev.turntable)
+  result.contact = t.flag(v["contact"], "view.contact", prev.contact)
+  result.guides = t.flag(v["guides"], "view.guides", prev.guides)
+  result.compare = t.flag(v["compare"], "view.compare", prev.compare)
+  return result
+end
+
+function Clock:advance(view: t.SheetView, packed: t.SheetPreview, dt: float): boolean
+  if dt <= 0.0 then return false end
+  local changed = false
+  const s = packed.sheet
+  const state = resolve_clip(s, view)
+  if view.play then
+    if state.bloodsplat then
+      self.frame = self.frame + dt * view.speed * bloodsplat.FPS
+      const steps = math.tointeger(math.floor(self.frame)) or 0
+      self.frame = self.frame - steps
+      if steps > 0 then
+        const idx = view.frame + steps
+        if idx >= bloodsplat.FRAMES then
+          view.frame, view.play = bloodsplat.FRAMES - 1, false
+        else
+          view.frame = idx
+        end
+        changed = true
+      end
+    elseif state.teleport_fallback then
+      self.effect = self.effect + dt * view.speed
+      changed = true
+    else
+      const count = s:count_of(state.clip)
+      self.frame = self.frame + dt * view.speed * s:fps_of(state.clip)
+      const steps = math.tointeger(math.floor(self.frame)) or 0
+      self.frame = self.frame - steps
+      if count > 0 and steps > 0 then
+        const idx = view.frame + steps
+        if not s:loops(state.clip) and idx >= count then
+          view.frame, view.play = count - 1, false
+        else
+          view.frame = idx % count
+        end
+        changed = true
+      end
+    end
+  end
+  if view.turntable and not state.bloodsplat then
+    self.turn = self.turn + dt * view.speed * 2.0
+    const n = math.tointeger(math.floor(self.turn)) or 0
+    if n > 0 then
+      self.turn = self.turn - n
+      view.facing = t.FACINGS[s:turn(t.facing(view.facing), n)]
+      changed = true
+    end
+  end
+  return changed
+end
+
+--- Standalone command session for Token Editor apps and native MCP composition.
+-- Owns sheet document, preview view, playback clock, compare baseline and save receipts.
+record SheetSession
+  sheet: tuner.Document?
+  view: t.SheetView
+  limit: integer
+  clock: Clock
+  local baseline: Obj?
+  local prior: t.SheetPreview?
+  local prior_width: integer
+  local pending_rev: integer
+  local pending_register: string?
+  local pending_bytes: string?
+  local library_lookup: (function (string): t.File?)?
+  local capture_handler: (function (t.Op): t.Reply)?
+  local busy: boolean
+end
+
+function SheetSession.new(limit: integer?): SheetSession
+  return {
+    sheet = nil, view = t.SheetView(), limit = limit or 8192, clock = Clock(),
+    baseline = nil, prior = nil, prior_width = 0,
+    pending_rev = -1, pending_register = nil, pending_bytes = nil,
+    library_lookup = nil, capture_handler = nil, busy = false
+  }
+end
+
+function SheetSession:set_library(lookup: (function (string): t.File?)?)
+  self.library_lookup = lookup
+end
+
+function SheetSession:set_capture(handler: (function (t.Op): t.Reply)?)
+  self.capture_handler = handler
+end
+
+function SheetSession:dirty(): boolean
+  return self.sheet ~= nil and self.sheet.dirty
+end
+
+function SheetSession:revision(): integer
+  return self.sheet ~= nil and self.sheet.revision or 0
+end
+
+local function SheetSession:doc(): tuner.Document
+  const d? = self.sheet
+  if d == nil then raise t.Issue("error", "no_sheet", "sheet", "Open a spritesheet first") end
+  return d
+end
+
+local function SheetSession:check_discard(args: Obj)
+  if self:dirty() and not t.flag(args["discardDirty"], "discardDirty", false) then
+    raise t.Issue("error", "unsaved", "sheet", "Save current changes or confirm discard")
+  end
+end
+
+function SheetSession:summary(): Obj
+  const d? = self.sheet
+  const v = self.view
+  const dirty = d ~= nil and d.dirty
+  const raw = d ~= nil and d.raw
+  const has_meta = d ~= nil and d:has_file_metadata()
+  return {
+    ["mode"] = "tuner",
+    ["sheet"] = d ~= nil and d.file.name or "",
+    ["revision"] = d ~= nil and d.revision or 0,
+    ["dirty"] = dirty,
+    ["sheetDirty"] = dirty,
+    ["sheetRevision"] = d ~= nil and d.revision or 0,
+    ["raw"] = raw,
+    ["undo"] = d ~= nil and d:undo_count() or 0,
+    ["redo"] = d ~= nil and d:redo_count() or 0,
+    ["scaleFactor"] = d ~= nil and d:scale_of() or 1.0,
+    ["hasFileMetadata"] = has_meta,
+    ["animation"] = v.animation,
+    ["condition"] = v.condition,
+    ["facing"] = v.facing
+  }
+end
+
+function SheetSession:packed(): t.SheetPreview
+  return self:doc():pack(self.view.tile_width, self.limit)
+end
+
+function SheetSession:reference(): t.SheetPreview?
+  const meta? = self.baseline
+  const d? = self.sheet
+  if not self.view.compare or meta == nil or d == nil or d.raw then return nil end
+  const w = self.view.tile_width
+  if self.prior == nil or self.prior_width ~= w then
+    const im = d.image
+    const s = sheets.Sheet.from_meta(im.width, im.height, t.encode(meta))
+    self.prior = t.SheetPreview("reference", s, s:pack_image(im, w, self.limit))
+    self.prior_width = w
+  end
+  return self.prior
+end
+
+function SheetSession:layout(): SheetLayout
+  return sheet_layout(self:packed(), self.view)
+end
+
+function SheetSession:clip_state(): ClipState
+  return resolve_clip(self:packed().sheet, self.view)
+end
+
+function SheetSession:stage_label(override_lang: string?): string
+  return stage_label(self:packed().sheet, self.view, override_lang)
+end
+
+function SheetSession:advance(dt: float): boolean
+  if self.busy or dt <= 0.0 then return false end
+  const d? = self.sheet
+  const v = self.view
+  if d == nil or not (v.play or v.turntable) then return false end
+  return self.clock:advance(v, self:packed(), dt)
+end
+
+--- Confirm host save receipt. Returns `(saved, register_id, exported_bytes)` (empty strings
+-- when `registerAs` was not requested) so MCP can register into its library only after save.
+function SheetSession:mark_saved(revision: integer): (boolean, string, string)
+  if self.pending_rev < 0 or self.pending_rev ~= revision or revision ~= self:revision() then
+    return false, "", ""
+  end
+  const reg = self.pending_register or ""
+  const data = self.pending_bytes or ""
+  self.pending_rev, self.pending_register, self.pending_bytes = -1, nil, nil
+  self:doc():mark_saved(revision)
+  return true, reg, data
+end
+
+local function SheetSession:sheet_changed(): t.Reply
+  const d = self:doc()
+  if d.raw then self.baseline, self.prior = nil, nil
+  elseif self.baseline == nil then self.baseline = d.meta end
+  const v = self.view
+  const s = sheets.Sheet.from_meta(d.image.width, d.image.height, t.encode(d.meta))
+  const state = resolve_clip(s, v)
+  if state.bloodsplat then
+    if v.frame < 0 or v.frame >= bloodsplat.FRAMES then v.frame = 0 end
+  else
+    if state.condition == "normal" and not state.authored and not state.teleport_fallback then
+      v.animation = "idle"
+      v.frame = 0
+    else
+      if v.frame >= s:count_of(state.clip) then v.frame = 0 end
+    end
+  end
+  local issues = d.issues
+  if d.raw then
+    issues = {}
+    for i = 1, #d.issues do
+      const item = d.issues[i]
+      issues[i] = t.Issue("warning", item.code, item.path, item.message, item.params)
+    end
+  end
+  return t.success(d:inspect({ ["tileWidth"] = v.tile_width, ["limit"] = self.limit }), nil, issues)
+end
+
+local function SheetSession:dispatch(op: t.Op): t.Reply
+  const name, q = op.name, op.args
+  if name == "sheet_open" then
+    self:check_discard(q)
+    local file: t.File? = nil
+    if q["id"] ~= nil then
+      if #op.files ~= 0 then t.invalid("id", "Choose a sheet file or library id, not both") end
+      const lookup? = self.library_lookup
+      if lookup == nil then t.invalid("id", "Sheet library unavailable") end
+      file = lookup(t.text(q["id"], "id"))
+      if file == nil then t.invalid("id", "Sheet not in library") end
+    else
+      if #op.files ~= 1 then t.invalid("files", "Supply a single input file") end
+      file = op.files[1]
+    end
+    const d = tuner.open(file)
+    self.sheet, self.view = d, t.SheetView()
+    self.baseline, self.prior, self.clock = nil, nil, Clock()
+    self.pending_rev, self.pending_register, self.pending_bytes = -1, nil, nil
+    return self:sheet_changed()
+  end
+  if name == "session" then
+    const reset = t.text(q["reset"], "reset", "")
+    if reset ~= "" then
+      if reset ~= "sheet" and reset ~= "all" then t.invalid("reset", "Unknown reset target") end
+      self:check_discard(q)
+      self.sheet, self.baseline, self.prior = nil, nil, nil
+      self.view, self.clock = t.SheetView(), Clock()
+      self.pending_rev, self.pending_register, self.pending_bytes = -1, nil, nil
+    end
+    return t.success(self:summary())
+  end
+  if name == "history" then
+    const target = t.text(q["target"], "target", "sheet")
+    if target ~= "sheet" then t.invalid("target", "Expected sheet") end
+    const action = t.text(q["op"], "op")
+    const count = t.whole(q["count"], "count", 1)
+    if action ~= "undo" and action ~= "redo" then t.invalid("op", "Expected undo or redo") end
+    const d = self:doc()
+    local ok = false
+    if action == "undo" then ok = d:undo(count)
+    else ok = d:redo(count) end
+    if not ok then
+      raise t.Issue("error", "history_range", "count", "Not enough edits in history")
+    end
+    self.pending_rev, self.pending_register, self.pending_bytes = -1, nil, nil
+    return self:sheet_changed()
+  end
+  if name == "sheet_capture" then
+    const cap? = self.capture_handler
+    if cap == nil then return t.failure("unsupported", "sheet_capture", "Capture renderer not attached") end
+    return cap(op)
+  end
+  const d = self:doc()
+  if name == "sheet_inspect" then return t.success(d:inspect(q)) end
+  if name == "sheet_detect" then return t.success({ ["candidates"] = d:detect(q) }) end
+  if name == "sheet_edit" then
+    d:apply(q)
+    self.pending_rev, self.pending_register, self.pending_bytes = -1, nil, nil
+    return self:sheet_changed()
+  end
+  if name == "sheet_validate" then return t.success({ ["revision"] = d.revision }, nil, d:validate(q)) end
+  if name == "sheet_preview" then
+    const v = sheet_view(self.view, field_obj(q, "view"))
+    const p = d:pack(v.tile_width, self.limit)
+    contact_frames(p.sheet, v)
+    const clock = Clock()
+    const dt = bounded(t.number(q["advanceSeconds"], "advanceSeconds", 0.0), 0.0, 86400.0, "advanceSeconds")
+    if dt > 0.0 then clock:advance(v, p, dt) end
+    const pos = sheet_layout(p, v)
+    const state = resolve_clip(p.sheet, v)
+    self.view, self.clock = v, clock
+    if not v.compare then self.prior = nil end
+    return t.success({
+      ["animation"] = v.animation, ["condition"] = v.condition, ["clip"] = state.clip,
+      ["fallback"] = state.fallback, ["bloodsplat"] = state.bloodsplat,
+      ["facing"] = v.facing, ["frame"] = v.frame, ["frames"] = pos.frames,
+      ["scale"] = pos.scale, ["ground"] = { pos.x, pos.y } as {float},
+      ["anchor"] = { p.sheet.anchor_x, p.sheet.anchor_y } as {float},
+      ["tileWidth"] = v.tile_width, ["footprint"] = v.footprint, ["play"] = v.play
+    })
+  end
+  if name == "sheet_export" then
+    const data = d:export(q)
+    local reg: string? = nil
+    local saved_bytes: string? = nil
+    if q["registerAs"] ~= nil then
+      const id = t.text(q["registerAs"], "registerAs")
+      if #id == 0 then t.invalid("registerAs", "Expected a non-empty library id") end
+      reg = id
+      saved_bytes = data
+    end
+    self.pending_rev = d.revision
+    self.pending_register = reg
+    self.pending_bytes = saved_bytes
+    return t.success({ ["revision"] = d.revision, ["bytes"] = #data }, { t.File(d.file.name, data) }, d:validate(q))
+  end
+  return t.failure("unknown_command", "name", "Unknown command: " .. name)
+end
+
+function SheetSession:perform(op: t.Op): t.Reply
+  if self.busy then return t.failure("busy", "session", "Another command is already running") end
+  self.busy = true
+  defer self.busy = false
+  return self:dispatch(op)
+catch
+  if error is t.Issue then return t.Reply({}, {}, { error as t.Issue }) end
+  raise
+end
+
+--- Temporary capture view. Never mutates interactive view, compare cache or clock on error.
+function SheetSession:with_capture(args: Obj, draw: function (t.SheetPreview, t.SheetView, float): string): string
+  const old_view, old_prior?, old_width = self.view, self.prior, self.prior_width
+  const old_effect = self.clock.effect
+  defer self.view = old_view
+  defer self.prior = old_prior
+  defer self.prior_width = old_width
+  const v = sheet_view(old_view, field_obj(args, "view"))
+  const p = self:doc():pack(v.tile_width, self.limit)
+  contact_frames(p.sheet, v)
+  const temp_clock = Clock(0.0, 0.0, old_effect)
+  const dt = bounded(t.number(args["advanceSeconds"], "advanceSeconds", 0.0), 0.0, 86400.0, "advanceSeconds")
+  if dt > 0.0 then temp_clock:advance(v, p, dt) end
+  self.view = v
+  return draw(p, v, temp_clock.effect)
+end
+
+--- Convenience check: whether `name` is handled by `SheetSession`.
+function handles(name: string): boolean
+  return name == "history" or name == "session" or str.sub(name, 1, 6) == "sheet_"
+end

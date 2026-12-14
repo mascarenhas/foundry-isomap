@@ -205,7 +205,7 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       cols: 10,
       rows: 10,
       tokens: [{ key: "Hero", actorId: ids.hero, x: 4, y: 4, sheet: "" }],
-    }, async ({ tokens }) => {
+    }, async ({ sceneId, tokens }) => {
       const rep = await mapReport(page);
       assert.equal(rep.version, 1, "legacy bundle reports version 1");
       assert.equal(rep.mipLevels, 3, "v1 bundle retains 3-level mip chain");
@@ -240,9 +240,31 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       await page.evaluate(() => canvas.tokens.releaseAll());
       await altClick(page, await cellPoint(page, 7, 5, 24));
       await waitStats(page, "s => s.doors?.legacyDoor === 'open'");
-      const flags = await sceneFlags(page);
+      let flags = await sceneFlags(page);
       assert.equal(flags.doors.legacyDoor, "open", "v1 door writes flat flags.foundry-isomap.doors");
       assert.deepEqual(flags.doorStates, {}, "v1 door does not write v2 doorStates");
+
+      // Player->GM User#query toggles a v1 door in flat `flags.foundry-isomap.doors` (never v2 `doorStates`).
+      const player = await join(browser, "Player One");
+      try {
+        const p = player.page;
+        await viewScene(p, sceneId);
+        await waitStage(p, sceneId);
+        await waitStats(p, "s => s.mode === 'sight' && s.doors?.legacyDoor === 'open'");
+        await altClick(p, await cellPoint(p, 7, 5, 24));
+        await waitStats(p, "s => s.doors?.legacyDoor === 'closed'");
+        await waitStats(page, "s => s.doors?.legacyDoor === 'closed'");
+        flags = await sceneFlags(page);
+        assert.equal(flags.doors.legacyDoor, "closed", "v1 player door close writes flat flags.foundry-isomap.doors");
+        assert.deepEqual(flags.doorStates, {}, "v1 player door close does not write v2 doorStates");
+        await altClick(p, await cellPoint(p, 7, 5, 24));
+        await waitStats(p, "s => s.doors?.legacyDoor === 'open'");
+        flags = await sceneFlags(page);
+        assert.equal(flags.doors.legacyDoor, "open", "v1 player door open writes flat flags.foundry-isomap.doors");
+        assert.deepEqual(flags.doorStates, {}, "v1 player door open does not write v2 doorStates");
+      } finally {
+        await player.context.close();
+      }
     });
   });
 

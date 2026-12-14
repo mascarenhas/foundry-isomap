@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { decode } from "../../tests/lib/png.mjs";
 import { scanAsset } from "../scripts/privacy.mjs";
-import { navManifest } from "../scripts/pages.mjs";
+import { SITE_ORIGIN, navManifest } from "../scripts/pages.mjs";
 import { client, root, withSite, renderer } from "./host.mjs";
 
 const nav = navManifest(readFileSync("site/content/nav.json", "utf8"));
@@ -21,12 +21,17 @@ async function crawl({ origin, assets }) {
   assert.deepEqual(samples, ["arcane-library.zip", "doc.png", "duster.png", "kenney-adventurer.png",
     "preserved.png", "preserved_mercenary.png", "scifi-dungeon.zip", "smoca.png", "sparky.png", "wraith.png"].map(f => `samples/${f}`));
   assert.ok(![...assets].some(name => /(?:\.worker\.mjs|\.wasm$|\.wasm\.map|\.rockspec|\.titan(?:-|$)|capture\.bindings|^(?:module|examples|tests|build|packages|\.agent)\/)/.test(name)));
-  const normalized = mode => read(`${mode}/index.html`).toString().replace(/<title>.*?<\/title>/, "").replace(`data-studio="${mode}"`, "");
-  assert.equal(normalized("editor"), normalized("tuner"), "Editor and Tuner must share the same shell");
+  // Verify app shells share identical minimal full-viewport structure (zero <header>, empty #studio-panel).
+  for (const rel of ["editor/index.html", "pt-br/editor/index.html", "tokens/index.html", "pt-br/tokens/index.html"]) {
+    const html = read(rel).toString("utf8");
+    assert.ok(!html.includes("<header"), `${rel}: app must not include HTML header`);
+    assert.match(html, /<main id="studio-panel" class="studio-panel"><\/main>/);
+    assert.equal(html.includes('id="map-viewport-guard"'), rel.includes("editor/"));
+  }
   for (const name of assets) {
     const expected = read(name);
     scanAsset(name, expected);
-    if (name === "_headers") continue;
+    if (name === "_headers" || name === "_redirects") continue;
     const path = `/${name}`.replace(/\/index\.html$/, "/");
     const response = await fetch(origin + path);
     assert.equal(response.status, 200, path);
@@ -35,7 +40,7 @@ async function crawl({ origin, assets }) {
     const actual = Buffer.from(await response.arrayBuffer());
     assert.equal(hash(actual), hash(expected), `Public bytes changed at ${path}`);
   }
-  console.log(`Verified all ${assets.size - 1} public responses against staged bytes; Studio shells match`);
+  console.log(`Verified all ${assets.size - 2} public responses against staged bytes; two-app shells & bilingual parity OK`);
 }
 
 async function screenshot(page, label) {
@@ -78,13 +83,17 @@ async function gallery(page) {
   assert.ok(await first.evaluate(element => element.matches(":focus")));
 }
 
-async function inspection(page, path, width) {
+async function inspection(page, row, width) {
   const result = await page.evaluate(async () => {
     const bad = [];
     await document.fonts.ready;
     const links = Array.from(document.querySelectorAll("a[href]"), link => link.href);
     const ids = Array.from(document.querySelectorAll("[id]"), element => element.id);
-    const nav = Array.from(document.querySelectorAll('nav[aria-label="Site"] a'), e => e.pathname);
+    const navLinks = Array.from(document.querySelectorAll('nav.site-nav a'), e => e.pathname);
+    const hreflang = Object.fromEntries(
+      Array.from(document.querySelectorAll('link[rel="alternate"][hreflang]'), el => [el.hreflang, el.getAttribute("href")]),
+    );
+    const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? "";
     const content = document.body.innerText;
     await Promise.all([...document.images].filter(image => !image.closest("dialog")).map(async image => {
       image.loading = "eager";
@@ -103,7 +112,7 @@ async function inspection(page, path, width) {
         pre.scrollLeft = 0;
       }
     }
-    for (const cta of document.querySelectorAll(".hero-actions a, .copy-btn, .studio-btn, [data-mode], .nav-toggle")) {
+    for (const cta of document.querySelectorAll(".hero-actions a, .copy-btn, .nav-toggle, .map-viewport-guard-actions a")) {
       if (!cta.getClientRects().length) continue;
       cta.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
       const r = cta.getBoundingClientRect();
@@ -112,34 +121,56 @@ async function inspection(page, path, width) {
       }
     }
     window.scrollTo({ top: 0, behavior: "instant" });
-    return { bad, content, nav, ids, links };
+    return { bad, content, navLinks, ids, links, hreflang, canonical, htmlLang: document.documentElement.lang };
   });
-  assert.deepEqual(result.bad, [], `${width} ${path}`);
-  assert.deepEqual(result.nav, nav.filter(entry => entry.group !== "hidden").map(entry => entry.path), `navigation on ${path}`);
-  if (path === "/" || path === "/install/") assert.ok(result.content.includes(manifest), `${path}: install manifest`);
+  assert.deepEqual(result.bad, [], `${width} ${row.path}`);
+  assert.equal(result.htmlLang, row.lang, `html lang on ${row.path}`);
+  assert.equal(result.canonical, `${SITE_ORIGIN}${row.path}`, `canonical on ${row.path}`);
+  assert.ok(result.hreflang.en && result.hreflang["pt-BR"] && result.hreflang["x-default"] === result.hreflang.en, `hreflang on ${row.path}`);
+  if (row.layout !== "app") {
+    assert.deepEqual(
+      result.navLinks,
+      nav.filter(entry => entry.lang === row.lang && entry.group !== "hidden").map(entry => entry.path),
+      `navigation on ${row.path}`,
+    );
+  }
+  if (["/", "/pt-br/", "/install/", "/pt-br/install/"].includes(row.path)) {
+    assert.ok(result.content.includes(manifest), `${row.path}: install manifest`);
+  }
   return result;
 }
 
 async function viewports(browser, site) {
   for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
-    const { page, close } = await client(browser, site, { viewport: { width, height }, reducedMotion: "reduce" });
+    const { page, gets, close } = await client(browser, site, { viewport: { width, height }, reducedMotion: "reduce" });
     const ids = new Map(), links = new Set();
     try {
       for (const row of nav) {
+        const beforeGets = gets.length;
         const response = await page.goto(row.path);
         assert.equal(response.status(), 200, row.path);
-        if (row.layout === "studio") {
-          await page.waitForSelector("[data-ready=true]", { timeout: 30000 });
-          await renderer(page);
+        if (row.layout === "app") {
+          const isMap = row.path.endsWith("/editor/");
+          const expectGuard = isMap && (width < 768 || height < 500 || (width < 900 && height > width));
+          if (expectGuard) {
+            await page.waitForSelector("[data-guarded=true]", { timeout: 10000 });
+            const pageGets = gets.slice(beforeGets);
+            assert.equal(pageGets.filter(p => p.endsWith(".wasm.bin")).length, 0, `${row.path}: guarded phone must not fetch Wasm`);
+          } else {
+            await page.waitForSelector("[data-ready=true]", { timeout: 30000 });
+            await renderer(page);
+            const pageGets = gets.slice(beforeGets);
+            assert.equal(pageGets.filter(p => p.includes(".wasm.trace")).length, 0, `${row.path}: 0 B cold trace`);
+          }
         }
-        const result = await inspection(page, row.path, width);
+        const result = await inspection(page, row, width);
         ids.set(row.path, new Set(result.ids));
         for (const href of result.links) links.add(href);
-        if (["/", "/editor/", "/tuner/", "/gallery/", "/docs/maps/"].includes(row.path)) {
+        if (["/", "/pt-br/", "/editor/", "/tokens/", "/pt-br/tokens/", "/gallery/"].includes(row.path)) {
           await screenshot(page, `${width}-${row.path.split("/").filter(Boolean).join("-") || "home"}`);
         }
-        if (row.path === "/") await keyboard(page, width);
-        if (row.path === "/gallery/") await gallery(page);
+        if (row.path === "/" || row.path === "/pt-br/") await keyboard(page, width);
+        if (row.path === "/gallery/" || row.path === "/pt-br/gallery/") await gallery(page);
       }
       for (const link of links) {
         const url = new URL(link);
@@ -148,9 +179,25 @@ async function viewports(browser, site) {
         assert.ok(pageIds || site.assets.has(url.pathname.slice(1)), `Broken public link: ${link}`);
         if (url.hash) assert.ok(pageIds?.has(decodeURIComponent(url.hash.slice(1))), `Missing public fragment: ${link}`);
       }
-      console.log(`Site ${width}×${height}: ${nav.length} pages, ${links.size} distinct links; focus, lightbox, CTAs and scroll OK`);
+      console.log(`Site ${width}×${height}: ${nav.length} pages, ${links.size} distinct links; focus, lightbox, CTAs, hreflang and scroll OK`);
     } finally { await close(); }
   }
+}
+
+async function localeSwitching(browser, site) {
+  // Explicit click on PT-BR saves isomap.lang and root `/` then auto-redirects to `/pt-br/`.
+  const { page, close } = await client(browser, site, { viewport: { width: 1440, height: 900 } });
+  try {
+    await page.goto("/guide/#pointer-controls");
+    await page.locator('.lang-switch a[data-set-lang="pt-BR"]').click();
+    await page.waitForURL("**/pt-br/guide/#pointer-controls");
+    assert.equal(await page.evaluate(() => localStorage.getItem("isomap.lang")), "pt-BR");
+    await page.goto("/");
+    await page.waitForURL("**/pt-br/");
+    await page.locator('.lang-switch a[data-set-lang="en"]').click();
+    await page.waitForURL(url => new URL(url).pathname === "/");
+    assert.equal(await page.evaluate(() => localStorage.getItem("isomap.lang")), "en");
+  } finally { await close(); }
 }
 
 function dryRuns(assets) {
@@ -171,6 +218,7 @@ function dryRuns(assets) {
 await withSite(async (browser, site) => {
   await crawl(site);
   await viewports(browser, site);
+  await localeSwitching(browser, site);
   if (!site.live) dryRuns(site.assets);
 });
 console.log("PUBLIC_SITE_VERIFIED");

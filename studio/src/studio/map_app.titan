@@ -1,0 +1,954 @@
+--- Standalone 100% pure-titan-cui Map Editor application (native desktop + web Wasm).
+-- Exports frozen `run(sess, port, native)`, `AppState` (for offscreen CUI tests), and `selection_facts`.
+-- Strictly free of cui.icons, studio.tuner, studio.analysis, token_app, MCP and Foundry imports.
+local cui = import "cui"
+local cui_app = import "cui.app"
+local layout = import "cui.layout"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
+local timer = import "timer"
+local model = import "isomap.model"
+local t = import "studio.core"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
+local canvas = import "studio.map_canvas"
+local chrome = import "studio.map_chrome"
+local imports = import "studio.map_import"
+local inspector_mod = import "studio.map_inspector"
+local layers_mod = import "studio.map_layers"
+local palette_mod = import "studio.map_palette"
+local pcui = import "studio.platform_cui"
+local projection = import "studio.projection"
+local session = import "studio.session"
+local type Obj = t.Obj
+local type List = {value}
+
+local const LIGHT_FILL_GUARD: integer = 8
+
+--- Safe neutral display telemetry published to host DOM (matches boot.mjs neutral allowlist).
+-- Never leaks filenames, tile names, feature IDs, or user strings.
+function selection_facts(s: session.Session, w: chrome.Workspace, area: canvas.Area,
+                         fitter: projection.Fitter): Obj
+  const d: Obj = {
+    ["mode"] = "map",
+    ["lang"] = i18n.lang(),
+    ["tool"] = w.tool,
+    ["layer"] = w.layer,
+    ["revision"] = s:revision("map"),
+    ["selectedCount"] = #w.selected,
+    ["dirty"] = s:dirty(),
+    ["viewport"] = { area.x, area.y, area.w, area.h } as {float}
+  }
+  const live? = s.live
+  if live ~= nil then
+    const cam = projection.camera(live, fitter)
+    const m = live.live_model
+    d["viewMode"] = live.view.mode
+    d["sandbox"] = live.view.mode == "sight"
+    d["camera"] = { cam.x, cam.y, cam.zoom } as {float}
+    d["tokens"] = #live.sandbox.tokens
+    d["cols"] = m.cols
+    d["rows"] = m.rows
+    d["tileWidth"] = m.half_w * 2.0
+    d["tileHeight"] = m.half_h * 2.0
+  end
+  return d
+end
+
+record AppState
+  const session: session.Session
+  const port: t.Port
+  const native: boolean
+  window: cui_app.App?
+  w: chrome.Workspace
+  const surface: canvas.Surface
+  const palette: palette_mod.Panel
+  const importer: imports.Panel
+  const inspector: inspector_mod.Inspector
+  const popovers: layers_mod.PopoverState
+  local const keys: chrome.Shortcuts
+  local const fitter: projection.Fitter
+  local ready: boolean
+  local rendered: boolean
+  local last_dirty: boolean
+  local last_selection: string
+  local last_notice: string
+  local last_failed: boolean
+  local pending_save: boolean
+  local last_pick_x: integer
+  local last_pick_y: integer
+  local pick_cycle: integer
+end
+
+function AppState.new(ui: cui.Context, s: session.Session, port: t.Port, native: boolean,
+                      window: cui_app.App?): AppState
+  return {
+    session = s, port = port, native = native, window = window,
+    w = chrome.Workspace(),
+    surface = canvas.Surface(ui),
+    palette = palette_mod.Panel(),
+    importer = imports.Panel(),
+    inspector = inspector_mod.Inspector(),
+    popovers = layers_mod.PopoverState(),
+    keys = chrome.Shortcuts(ui, native),
+    fitter = projection.Fitter(),
+    ready = false, rendered = false, last_dirty = false,
+    last_selection = "", last_notice = "", last_failed = false,
+    pending_save = false, last_pick_x = -1, last_pick_y = -1, pick_cycle = 0
+  }
+end
+
+function AppState:close(ui: cui.Context?)
+  if ui ~= nil then ui:set_input_hook(nil) end
+  self.palette:close()
+  self.surface:close()
+end
+
+local function AppState:request_redraw(ui: cui.Context?)
+  if self.window ~= nil then self.window:request_redraw() end
+  if ui ~= nil then ui:request_redraw() end
+end
+
+local function AppState:sync_title()
+  if self.window == nil then return end
+  const base = i18n.t("app.map.title")
+  const title = self.session.name ~= "" and (base .. " — " .. self.session.name) or base
+  self.window:set_title(title)
+end
+
+function AppState:toggle_lang(ui: cui.Context?)
+  const next_lang = i18n.lang() == "pt-BR" and "en" or "pt-BR"
+  i18n.set_lang(next_lang)
+  if self.port.set_locale ~= nil then self.port.set_locale(next_lang) end
+  self:sync_title()
+  self:request_redraw(ui)
+end
+
+local function AppState:place_preview_token(sheet_id: string)
+  const s = self.session
+  const live? = s.live
+  if live == nil then return end
+  const m = live.live_model
+  const tx = math.imin(5, m.cols - 1)
+  const ty = math.imin(5, m.rows - 1)
+  const val: Obj = { ["x"] = tx, ["y"] = ty, ["surface"] = "base", ["sheet"] = sheet_id, ["rotation"] = 270.0 }
+  const rep = s:perform(t.Op("token_edit", { ["ops"] = { { ["op"] = "add", ["id"] = "preview", ["value"] = val } as Obj } }, {}))
+  if rep:ok() then
+    self.w.token = "preview"
+    self.w.sheet = sheet_id
+  end
+end
+
+function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
+  const s = self.session
+  self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.reading") })
+  defer self.port.status("busy", { ["busy"] = false })
+  self.surface:cancel()
+  const before? = s.map
+  const had_tokens = s.live ~= nil and #s.live.sandbox.tokens or 0
+  const reply? = self.importer:offer(s, batch)
+  if s.map ~= before then
+    self.w:clear_selection()
+    self.w.layer = 0
+    self.w.surface = "base"
+    self.w.popover = ""
+    self:sync_title()
+  end
+  if reply ~= nil then
+    self.w:feedback(reply, "")
+    if reply:ok() and batch.action == "tokens" or (reply:ok() and reply.data["sheets"] ~= nil) then
+      const arr = edits.list(reply.data, "sheets")
+      if #arr > 0 then
+        const sid = t.text(t.object(arr[1], "sheet")["id"], "id", "")
+        if sid ~= "" then
+          self.w.sheet = sid
+          if had_tokens == 0 then self:place_preview_token(sid) end
+        end
+      end
+    end
+  end
+  if self.importer.active then self.w.inspector_open = true end
+  self:request_redraw(ui)
+end
+
+local function AppState:export_zip(ui: cui.Context?)
+  const s = self.session
+  self.pending_save = false
+  if s.map == nil then return end
+  self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.exporting") })
+  defer self.port.status("busy", { ["busy"] = false })
+  const rep = s:perform(t.Op("map_export", {}, {}))
+  if not rep:ok() then
+    self.w:feedback(rep, "")
+    self.w.inspector_open = true
+    self:request_redraw(ui)
+    return
+  end
+  const title = s.name ~= "" and s.name or "map"
+  if not self.port.save(t.File(title .. ".zip", rep.files[1].bytes), "application/zip") then
+    self.w:feedback(t.failure("cancelled", "", "Export cancelled"), "")
+    return
+  end
+  s:mark_saved("map", t.whole(rep.data["revision"], "revision"))
+  self.w:feedback(rep, i18n.t("map.saved_notice"))
+  self:request_redraw(ui)
+end
+
+local function AppState:commit_ops(ops: {Obj}, notice: string, check_light_guard: boolean)
+  const s, w = self.session, self.w
+  if s.map == nil or #ops == 0 then return end
+  if check_light_guard then
+    const n_lights = s:preview_lights(ops)
+    if n_lights > LIGHT_FILL_GUARD then
+      w.pending_fill_ops = ops
+      w.pending_fill_lights = n_lights
+      return
+    end
+  end
+  const rep = s:perform(t.Op("map_edit", { ["ops"] = ops }, {}))
+  w:feedback(rep, notice)
+  if rep:ok() then w.history = "map" end
+end
+
+local function AppState:delete_selection()
+  const s, w = self.session, self.w
+  if s.map == nil or #w.selected == 0 then return end
+  const ids: {string} = {}
+  const ops: {Obj} = {}
+  for i = 1, #w.selected do
+    const it = w.selected[i]
+    if it.id ~= "" and (it.kind == "placement" or it.kind == "door" or it.kind == "toggle") then
+      ids[#ids + 1] = it.id
+    elseif it.kind == "floor" and it.layer >= 0 then
+      ops[#ops + 1] = { ["op"] = "erase", ["layer"] = it.layer, ["at"] = { it.x, it.y } as {integer} } as Obj
+    elseif it.kind == "wall" then
+      ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "walls", ["index"] = it.index } as Obj
+    elseif it.kind == "light" then
+      ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "lights", ["index"] = it.index } as Obj
+    elseif it.kind == "switch" then
+      ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "switches", ["index"] = it.index } as Obj
+    elseif it.kind == "link" then
+      ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "links", ["index"] = it.index } as Obj
+    elseif it.kind == "door" then
+      ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "doors", ["index"] = it.index } as Obj
+    elseif it.kind == "placement" and it.layer >= 0 then
+      ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "placements", ["layer"] = it.layer, ["index"] = it.index } as Obj
+    end
+  end
+  if #ids > 0 then
+    const combined: {Obj} = { { ["op"] = "delete_selection", ["ids"] = ids } as Obj }
+    for i = 1, #ops do combined[#combined + 1] = ops[i] end
+    self:commit_ops(combined, i18n.t("app.action.delete"), false)
+  elseif #ops > 0 then
+    self:commit_ops(ops, i18n.t("app.action.delete"), false)
+  end
+  w:clear_selection()
+end
+
+--- Collect all authoring entities at (cx, cy, surf) in natural priority order,
+-- never returning derived child wall/light segments of an owned parent.
+local function pick_entities_at(s: session.Session, cx: integer, cy: integer, surf: string): {chrome.SelectedItem}
+  const out: {chrome.SelectedItem} = {}
+  const doc?, live? = s.map, s.live
+  if doc == nil or live == nil then return out end
+  const src = doc.source
+  const studio = edits.field(src, "studio")
+  const toggles = edits.field(studio, "toggles")
+
+  const place_to_toggle: {string: string} = {}
+  for tid, raw in iter.pairs(toggles) do
+    if raw ~= nil and raw is Obj then
+      const tobj = raw as Obj
+      const off_p = edits.opt_text(tobj["offPlacement"], "offPlacement")
+      const on_p = edits.opt_text(tobj["onPlacement"], "onPlacement")
+      if off_p ~= "" then place_to_toggle[off_p] = tid end
+      if on_p ~= "" then place_to_toggle[on_p] = tid end
+    end
+  end
+
+  -- 1. Doors.
+  const doors = edits.list(src, "doors")
+  for i = #doors, 1, -1 do
+    const d = t.object(doors[i], "doors")
+    const dsurf = t.text(d["surface"], "surface", "base")
+    if t.whole(d["x"], "x", -999) == cx and t.whole(d["y"], "y", -999) == cy and dsurf == surf then
+      const sid = edits.opt_text(d["studioId"], "studioId")
+      const did = t.text(d["id"], "id", "")
+      out[#out + 1] = chrome.SelectedItem("door", sid ~= "" and sid or did, -1, i - 1, cx, cy, surf)
+    end
+  end
+
+  -- 2. Toggles & standalone switches & free lights & links.
+  const seen_toggles: {string: boolean} = {}
+  for tid, raw in iter.pairs(toggles) do
+    if raw ~= nil and raw is Obj then
+      const tobj = raw as Obj
+      const tsurf = t.text(tobj["surface"], "surface", "base")
+      if t.whole(tobj["x"], "x", -999) == cx and t.whole(tobj["y"], "y", -999) == cy and tsurf == surf then
+        seen_toggles[tid] = true
+        out[#out + 1] = chrome.SelectedItem("toggle", tid, -1, 0, cx, cy, surf)
+      end
+    end
+  end
+
+  const switches = edits.list(src, "switches")
+  for i = #switches, 1, -1 do
+    const sw = t.object(switches[i], "switches")
+    if edits.opt_text(sw["studioId"], "studioId") == "" then
+      const sws = t.text(sw["surface"], "surface", "base")
+      if t.whole(sw["x"], "x", -999) == cx and t.whole(sw["y"], "y", -999) == cy and sws == surf then
+        out[#out + 1] = chrome.SelectedItem("switch", t.text(sw["id"], "id", ""), -1, i - 1, cx, cy, surf)
+      end
+    end
+  end
+
+  const lights = edits.list(src, "lights")
+  for i = #lights, 1, -1 do
+    const l = t.object(lights[i], "lights")
+    if edits.opt_text(l["studioId"], "studioId") == "" then
+      const lx, ly = model.cell_of(t.number(l["x"], "x", -999.0), t.number(l["y"], "y", -999.0))
+      const lsurf = t.text(l["surface"], "surface", "base")
+      if lx == cx and ly == cy and lsurf == surf then
+        out[#out + 1] = chrome.SelectedItem("light", "", -1, i - 1, cx, cy, surf)
+      end
+    end
+  end
+
+  const links = edits.list(src, "links")
+  for i = #links, 1, -1 do
+    const lk = t.object(links[i], "links")
+    const from = edits.list(lk, "from")
+    if #from >= 2 and t.whole(from[1], "x", -999) == cx and t.whole(from[2], "y", -999) == cy then
+      const lsurf = #from >= 3 and t.text(from[3], "surface", "base") or "base"
+      if lsurf == surf then out[#out + 1] = chrome.SelectedItem("link", "", -1, i - 1, cx, cy, surf) end
+    end
+  end
+
+  -- 3. Upright placements (resolving toggle placements to their toggle parent).
+  const layers = edits.list(src, "layers")
+  for li = #layers, 1, -1 do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "upright" and live.view.hidden_layers[li - 1] ~= true then
+      const lsurf = edits.surface(layer)
+      const tiles = edits.list(layer, "tiles")
+      for ti = #tiles, 1, -1 do
+        const p = t.object(tiles[ti], "tiles")
+        const psurf = t.text(p["surface"], "surface", lsurf)
+        if t.whole(p["x"], "x", -999) == cx and t.whole(p["y"], "y", -999) == cy and psurf == surf then
+          const sid = edits.opt_text(p["studioId"], "studioId")
+          const tid? = sid ~= "" and place_to_toggle[sid]
+          if tid ~= nil then
+            if not seen_toggles[tid] then
+              seen_toggles[tid] = true
+              out[#out + 1] = chrome.SelectedItem("toggle", tid, li - 1, ti - 1, cx, cy, surf)
+            end
+          else
+            out[#out + 1] = chrome.SelectedItem("placement", sid, li - 1, ti - 1, cx, cy, surf)
+          end
+        end
+      end
+    end
+  end
+
+  -- 4. Free walls only (never owned child wall segments!).
+  const walls = edits.list(src, "walls")
+  for i = #walls, 1, -1 do
+    const wobj = t.object(walls[i], "walls")
+    if edits.opt_text(wobj["studioId"], "studioId") == "" and t.text(wobj["surface"], "surface", "base") == surf then
+      const a, b_pt = edits.list(wobj, "a"), edits.list(wobj, "b")
+      if #a == 2 and #b_pt == 2 then
+        const mx = (t.number(a[1], "a") + t.number(b_pt[1], "b")) * 0.5
+        const my = (t.number(a[2], "a") + t.number(b_pt[2], "b")) * 0.5
+        if math.abs(mx - cx) <= 0.6 and math.abs(my - cy) <= 0.6 then
+          out[#out + 1] = chrome.SelectedItem("wall", "", -1, i - 1, cx, cy, surf)
+        end
+      end
+    end
+  end
+
+  -- 5. Topmost ground floor tile at (cx, cy, surf), or bare floor cell.
+  local ground_layer = -1
+  for li = #layers, 1, -1 do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "ground" and edits.surface(layer) == surf and live.view.hidden_layers[li - 1] ~= true then
+      const tiles = edits.list(layer, "tiles")
+      for ti = #tiles, 1, -1 do
+        const p = t.object(tiles[ti], "tiles")
+        if t.whole(p["x"], "x", -999) == cx and t.whole(p["y"], "y", -999) == cy then
+          ground_layer = li - 1
+          out[#out + 1] = chrome.SelectedItem("floor", "", li - 1, ti - 1, cx, cy, surf)
+          break
+        end
+      end
+      if ground_layer >= 0 then break end
+    end
+  end
+  if ground_layer < 0 then
+    out[#out + 1] = chrome.SelectedItem("floor", "", -1, -1, cx, cy, surf)
+  end
+  return out
+end
+
+local function AppState:handle_alt_interact(cx: integer, cy: integer, surf: string)
+  const s, w = self.session, self.w
+  const live? = s.live
+  if live == nil then return end
+  const m = live.live_model
+  const hit = s:perform(t.Op("map_pick", { ["x"] = cx, ["y"] = cy, ["surface"] = surf }, {})).data
+
+  -- 1. Live switch or door toggle (Foundry 0.3.4+ parity, non-persistent sandbox preview).
+  const sws = edits.list(hit, "switches")
+  if #sws > 0 then
+    const sw = t.object(t.object(sws[#sws], "sw")["value"], "val")
+    w:feedback(s:perform(t.Op("map_preview", { ["switch"] = t.text(sw["id"], "id", "") }, {})), "")
+    return
+  end
+  const doors = edits.list(hit, "doors")
+  if #doors > 0 then
+    const di = t.whole(t.object(doors[#doors], "door")["index"], "idx", -1)
+    if di >= 0 and di < #m.doors then
+      const d = m.doors[di + 1]
+      if d.active then
+        const nxt = d.state == "closed" and "open" or "closed"
+        w:feedback(s:perform(t.Op("map_preview", { ["doors"] = { [d.id] = nxt } as Obj }, {})), d.id .. " · " .. nxt)
+        return
+      end
+    end
+  end
+
+  -- 2. In edit mode, Alt+Click on any tile acts as instant Eyedropper (`Pick`).
+  if live.view.mode == "gm" then
+    const pls = edits.list(hit, "placements")
+    if #pls > 0 then
+      const top = t.object(pls[#pls], "placement")
+      const tname = t.text(t.object(top["value"], "val")["tile"], "tile", "")
+      if tname ~= "" then
+        self.palette.selected = tname
+        self.palette.selected_special = ""
+        w.tile, w.special = tname, ""
+        w.layer = t.whole(top["layer"], "layer", w.layer)
+        w:use_tool("paint")
+        w.notice = tname
+      end
+    end
+  end
+end
+
+local function AppState:paint_special(g: canvas.Gesture, surf: string)
+  const s, w = self.session, self.w
+  const sp = w.special
+  if sp == "water" or sp == "pit" then
+    const code = sp == "water" and "~" or "_"
+    const op: Obj = { ["op"] = "terrain", ["surface"] = surf, ["value"] = code }
+    if g.kind == "rect" then
+      const x0, y0 = math.imin(g.x, g.ex), math.imin(g.y, g.ey)
+      op["rect"] = { x0, y0, math.imax(g.x, g.ex) - x0 + 1, math.imax(g.y, g.ey) - y0 + 1 } as {integer}
+    elseif g.kind == "fill" then
+      op["at"] = { g.x, g.y } as {integer}
+    else
+      op["points"] = g.points
+    end
+    self:commit_ops({ op }, i18n.t("special." .. sp), false)
+    return
+  end
+  if sp == "invisible_wall" or sp == "sight_blocker" or sp == "low_barrier" then
+    const ax, ay, bx, by = g.x - 0.5, g.y - 0.5, g.x + 0.5, g.y - 0.5
+    local mv: value = true
+    local sv = true
+    if sp == "sight_blocker" then mv, sv = false, true
+    elseif sp == "low_barrier" then mv, sv = "walk", false end
+    const val: Obj = { ["a"] = { ax, ay } as {float}, ["b"] = { bx, by } as {float}, ["surface"] = surf, ["move"] = mv, ["sight"] = sv }
+    self:commit_ops({ { ["op"] = "add", ["collection"] = "walls", ["value"] = val } as Obj }, i18n.t("special." .. sp), false)
+    return
+  end
+  if sp == "free_light" then
+    const val: Obj = {
+      ["x"] = g.x * 1.0, ["y"] = g.y * 1.0, ["surface"] = surf,
+      ["radius"] = 5.0, ["color"] = { 1.0, 0.76, 0.45 } as {float}, ["height"] = 32.0, ["flicker"] = true, ["halo"] = true
+    }
+    self:commit_ops({ { ["op"] = "add", ["collection"] = "lights", ["value"] = val } as Obj }, i18n.t("special.free_light"), false)
+    return
+  end
+  if sp == "link" then
+    const m = s.live.live_model
+    local dest = surf
+    for bi = 1, m.band_count do
+      if m:band_name(bi) ~= surf then dest = m:band_name(bi); break end
+    end
+    const val: Obj = { ["from"] = { g.x, g.y, surf } as List, ["to"] = { g.ex, g.ey, dest } as List }
+    self:commit_ops({ { ["op"] = "add", ["collection"] = "links", ["value"] = val } as Obj }, i18n.t("special.link"), false)
+    return
+  end
+  if sp == "switch" then
+    const ok, reason = edits.can_host_switch(s.map.source, g.x, g.y, surf)
+    if not ok then w.notice = reason; w.failed = true; return end
+    const feats = chrome.sorted_keys(edits.field(s.map.source, "features"))
+    const val: Obj = { ["id"] = "sw_" .. g.x .. "_" .. g.y, ["x"] = g.x, ["y"] = g.y, ["surface"] = surf }
+    if #feats > 0 then val["feature"] = feats[1]
+    else
+      for i = 1, #s.live.live_model.doors do
+        if s.live.live_model.doors[i].initial == "secret" then val["secretDoor"] = s.live.live_model.doors[i].id; break end
+      end
+    end
+    if val["feature"] == nil and val["secretDoor"] == nil then
+      w.popover = "layers"; w.layers_tab = 2; w.notice = i18n.t("features.empty"); return
+    end
+    self:commit_ops({ { ["op"] = "add", ["collection"] = "switches", ["value"] = val } as Obj }, i18n.t("special.switch"), false)
+  end
+end
+
+function AppState:handle_gesture(g: canvas.Gesture, ui: cui.Context?)
+  const s, w = self.session, self.w
+  const live? = s.live
+  if live == nil then return end
+  const m = live.live_model
+  const surf = m:band_name(g.band)
+
+  if g.kind == "right_cancel" then
+    w:use_tool("select")
+    self:request_redraw(ui)
+    return
+  end
+
+  if g.kind == "right_click" then
+    if w.tool ~= "select" then
+      w:use_tool("select")
+    else
+      const items = pick_entities_at(s, g.x, g.y, surf)
+      if #items > 0 and items[1].kind ~= "floor" then
+        w:select_single(items[1])
+        w.context_x, w.context_y = g.sx0, g.sy0
+        w.popover = "context"
+      else
+        w:clear_selection()
+        w.popover = ""
+      end
+    end
+    self:request_redraw(ui)
+    return
+  end
+
+  if g.kind == "alt_interact" then
+    self:handle_alt_interact(g.x, g.y, surf)
+    self:request_redraw(ui)
+    return
+  end
+
+  if g.kind == "sandbox" then
+    const tokens = live.sandbox.tokens
+    local hit_id = ""
+    for i = #tokens, 1, -1 do
+      const tok = tokens[i]
+      if t.whole(tok["x"], "x", -999) == g.x and t.whole(tok["y"], "y", -999) == g.y then
+        hit_id = t.text(tok["id"], "id", "")
+        break
+      end
+    end
+    if hit_id ~= "" then w.token = hit_id end
+    if w.token ~= "" and (g.ex ~= g.x or g.ey ~= g.y or hit_id == "") then
+      w:feedback(s:perform(t.Op("token_edit", {
+        ["ops"] = { { ["op"] = "move", ["id"] = w.token, ["x"] = g.ex, ["y"] = g.ey, ["surface"] = surf } as Obj }
+      }, {})), "")
+      w.history = "sandbox"
+    end
+    self:request_redraw(ui)
+    return
+  end
+
+  if g.kind == "select_click" then
+    const items = pick_entities_at(s, g.x, g.y, surf)
+    if #items == 0 then
+      if not g.shift then w:clear_selection() end
+    else
+      if g.x == self.last_pick_x and g.y == self.last_pick_y and not g.shift then
+        self.pick_cycle = (self.pick_cycle % #items) + 1
+      else
+        self.last_pick_x, self.last_pick_y, self.pick_cycle = g.x, g.y, 1
+      end
+      const chosen = items[math.imin(self.pick_cycle, #items)]
+      if g.shift then w:toggle_selected(chosen) else w:select_single(chosen) end
+    end
+    self:request_redraw(ui)
+    return
+  end
+
+  if g.kind == "marquee" then
+    const cam = self.surface:camera_of(live)
+    const found = canvas.marquee_items(s, cam, g.sx0, g.sy0, g.sx1, g.sy1)
+    if g.shift then
+      for i = 1, #found do
+        if not w:has_selected(found[i]) then w.selected[#w.selected + 1] = found[i] end
+      end
+    else
+      w.selected = found
+    end
+    if #w.selected > 0 then w.inspector_open = true end
+    self:request_redraw(ui)
+    return
+  end
+
+  if g.kind == "move_selection" then
+    const dx_c, dy_c = g.ex - g.x, g.ey - g.y
+    const ids: {string} = {}
+    for i = 1, #w.selected do
+      if w.selected[i].id ~= "" then ids[#ids + 1] = w.selected[i].id end
+    end
+    if #ids > 0 and (dx_c ~= 0 or dy_c ~= 0) then
+      self:commit_ops({ { ["op"] = "move_selection", ["ids"] = ids, ["dx"] = dx_c, ["dy"] = dy_c } as Obj }, "", false)
+      -- Shift cached selection coordinates so highlight follows immediately.
+      const moved: {chrome.SelectedItem} = {}
+      for i = 1, #w.selected do
+        const it = w.selected[i]
+        moved[i] = chrome.SelectedItem(it.kind, it.id, it.layer, it.index, it.x + dx_c, it.y + dy_c, it.surface)
+      end
+      w.selected = moved
+    end
+    self:request_redraw(ui)
+    return
+  end
+
+  -- Paint / Fill / Rect.
+  if w.special ~= "" then
+    self:paint_special(g, surf)
+    self:request_redraw(ui)
+    return
+  end
+  if w.tile == "" then
+    w.palette_open = true
+    return
+  end
+
+  const defs = edits.field(edits.field(s.map.source, "studio"), "tileDefaults")
+  const def = edits.field(defs, w.tile)
+  if def["toggle"] ~= nil and def["toggle"] is Obj then
+    const op: Obj = {
+      ["op"] = "toggle_place", ["tile"] = w.tile, ["at"] = { g.x, g.y } as {integer},
+      ["surface"] = surf, ["flipX"] = w.flip_x
+    }
+    self:commit_ops({ op }, w.tile, false)
+    -- Auto-select placed toggle so user can immediately link a feature in the inspector!
+    const after = pick_entities_at(s, g.x, g.y, surf)
+    for i = 1, #after do
+      if after[i].kind == "toggle" then w:select_single(after[i]); break end
+    end
+    self:request_redraw(ui)
+    return
+  end
+
+  const op: Obj = { ["op"] = "paint_semantic", ["tile"] = w.tile, ["surface"] = surf, ["flipX"] = w.flip_x }
+  if g.kind == "rect" then
+    const x0, y0 = math.imin(g.x, g.ex), math.imin(g.y, g.ey)
+    op["rect"] = { x0, y0, math.imax(g.x, g.ex) - x0 + 1, math.imax(g.y, g.ey) - y0 + 1 } as {integer}
+  elseif g.kind == "fill" then
+    op["at"] = { g.x, g.y } as {integer}
+    op["fill"] = true
+  else
+    op["points"] = g.points
+  end
+  self:commit_ops({ op }, w.tile, g.kind == "rect" or g.kind == "fill")
+  self:request_redraw(ui)
+end
+
+function AppState:handle_action(ui: cui.Context, action: string)
+  if action == "" then return end
+  const s, w = self.session, self.w
+
+  if action == "cancel" then
+    self.surface:cancel()
+    if self.importer.active then self.importer:cancel()
+    elseif w.v1_notice then w.v1_notice = false
+    elseif w.confirm_kind ~= "" then w.confirm_kind, w.pending_sample = "", ""
+    elseif w.pending_fill_ops ~= nil then w.pending_fill_ops, w.pending_fill_lights = nil, 0
+    elseif w.popover ~= "" then w.popover = ""
+    elseif w.tool ~= "select" then w:use_tool("select")
+    else w:clear_selection() end
+    ui:focus_id(0)
+  elseif str.sub(action, 1, 5) == "tool:" then
+    w:use_tool(str.sub(action, 6))
+  elseif str.sub(action, 1, 8) == "popover:" then
+    w:toggle_popover(str.sub(action, 9))
+  elseif action == "toggle_lang" then
+    self:toggle_lang(ui)
+  elseif action == "open_home" then
+    if self.port.open_url ~= nil then self.port.open_url(i18n.lang() == "pt-BR" and "/pt-br/" or "/") end
+  elseif action == "open_docs" then
+    if self.port.open_url ~= nil then self.port.open_url(i18n.lang() == "pt-BR" and "/pt-br/docs/studio/" or "/docs/studio/") end
+  elseif action == "toggle_palette" then
+    w.palette_open = not w.palette_open
+  elseif action == "toggle_inspector" then
+    w.inspector_open = not w.inspector_open
+  elseif action == "open" then
+    self.port.choose("map")
+  elseif action == "new_map" then
+    w.popover = "new_map"
+  elseif action == "export" then
+    self.pending_save = true
+  elseif action == "export_tileset" then
+    w:feedback(palette_mod.export_map_tileset(s, self.port), i18n.t("map.menu.export_tileset"))
+  elseif action == "path_open" or action == "path_save" then
+    if self.native then
+      self.importer:open_path(action == "path_save")
+      w.inspector_open = true
+    elseif action == "path_save" then self.pending_save = true
+    else self.port.choose("map") end
+  elseif action == "undo" or action == "redo" then
+    self.surface:cancel()
+    w:feedback(s:perform(t.Op("history", { ["target"] = w.history, ["op"] = action }, {})), "")
+  elseif action == "zoom_in" then
+    self.surface:magnify(s, 1.25)
+  elseif action == "zoom_out" then
+    self.surface:magnify(s, 0.8)
+  elseif action == "fit" then
+    self.surface:magnify(s, 0.0)
+  elseif action == "delete_selection" then
+    self:delete_selection()
+  elseif action == "clone_selection" then
+    const ids: {string} = {}
+    for i = 1, #w.selected do if w.selected[i].id ~= "" then ids[#ids + 1] = w.selected[i].id end end
+    if #ids > 0 then self:commit_ops({ { ["op"] = "clone_selection", ["ids"] = ids, ["dx"] = 1, ["dy"] = 0 } as Obj }, "", false) end
+  elseif action == "flip_x" then
+    const ids: {string} = {}
+    for i = 1, #w.selected do if w.selected[i].id ~= "" then ids[#ids + 1] = w.selected[i].id end end
+    if w.tool == "select" and #ids > 0 then
+      self:commit_ops({ { ["op"] = "flip_selection", ["ids"] = ids } as Obj }, "", false)
+    else
+      w.flip_x = not w.flip_x
+    end
+  elseif action == "variant_prev" or action == "variant_next" then
+    const nxt = self.palette:cycle_variant(action == "variant_next" and 1 or -1)
+    if nxt ~= "" then w.tile, w.special = nxt, "" end
+  elseif action == "toggle_cutaway" and s.live ~= nil then
+    w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["cutaway"] = not s.live.view.cutaway } as Obj }, {})), "")
+  elseif action == "toggle_sight" and s.live ~= nil then
+    const live = s.live
+    if live.view.mode == "sight" then
+      w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["mode"] = "gm", ["viewer"] = "" } as Obj }, {})), "")
+    else
+      const tokens = live.sandbox.tokens
+      if #tokens == 0 then
+        -- Automatically place a built-in pawn test token so Test Sight works in 1 click!
+        self:place_preview_token("")
+      end
+      const vid = #s.live.sandbox.tokens > 0 and t.text(s.live.sandbox.tokens[1]["id"], "id", "preview") or ""
+      w.token = vid
+      w.inspector_open = true
+      w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["mode"] = "sight", ["viewer"] = vid } as Obj }, {})), "")
+    end
+  elseif action == "context_test_toggle" and #w.selected == 1 then
+    const it = w.selected[1]
+    self:handle_alt_interact(it.x, it.y, it.surface)
+  elseif str.sub(action, 1, 7) == "sample:" then
+    const sid = str.sub(action, 8)
+    if s:dirty() then
+      w.confirm_kind, w.pending_sample = "sample", sid
+    elseif self.port.load_sample ~= nil then
+      self.port.load_sample(sid)
+    end
+  elseif str.sub(action, 1, 13) == "fill_confirm:" then
+    const mode = str.sub(action, 14)
+    const ops? = w.pending_fill_ops
+    w.pending_fill_ops, w.pending_fill_lights = nil, 0
+    if ops ~= nil then
+      if mode == "art_only" then
+        for i = 1, #ops do ops[i]["emitLights"] = false end
+      end
+      self:commit_ops(ops, "", false)
+    end
+  elseif action == "quit" or action == "close_map" then
+    if s:dirty() then
+      w.confirm_kind = action
+    elseif action == "quit" then
+      if self.window ~= nil then self.window:quit() end
+    else
+      self.surface:cancel()
+      self.importer:cancel()
+      w:feedback(s:perform(t.Op("session", { ["reset"] = "map", ["discardDirty"] = true }, {})), "")
+      w:clear_selection()
+    end
+  elseif str.sub(action, 1, 16) == "confirm_discard:" then
+    const kind = str.sub(action, 17)
+    const sid = w.pending_sample
+    w.confirm_kind, w.pending_sample = "", ""
+    if kind == "quit" then
+      if self.window ~= nil then self.window:quit() end
+    elseif kind == "close_map" then
+      self.surface:cancel()
+      self.importer:cancel()
+      w:feedback(s:perform(t.Op("session", { ["reset"] = "map", ["discardDirty"] = true }, {})), "")
+      w:clear_selection()
+    elseif kind == "sample" and sid ~= "" and self.port.load_sample ~= nil then
+      self.port.load_sample(sid)
+    end
+  elseif (action == "layer_prev" or action == "layer_next") and s.map ~= nil then
+    const n = #edits.list(s.map.source, "layers")
+    if n > 0 then
+      w.layer = (w.layer + (action == "layer_next" and 1 or -1)) % n
+      w.surface = edits.surface(t.object(edits.list(s.map.source, "layers")[w.layer + 1], "layers"))
+    end
+  end
+  self:request_redraw(ui)
+end
+
+local function AppState:report_status(ui: cui.Context, good: boolean)
+  const s, w = self.session, self.w
+  if not self.ready and good and self.rendered then
+    self.port.status("ready", { ["mode"] = "map" })
+    self.ready = true
+  end
+  if not self.ready then
+    self.rendered = good
+    if good then ui:request_redraw() end
+    return
+  end
+  if s:dirty() ~= self.last_dirty then
+    self.last_dirty = s:dirty()
+    self.port.status("dirty", { ["dirty"] = self.last_dirty })
+  end
+  if w.notice ~= self.last_notice or w.failed ~= self.last_failed then
+    if self.last_failed and not w.failed then self.port.status("error", { ["message"] = "" }) end
+    self.last_notice, self.last_failed = w.notice, w.failed
+    if w.failed then self.port.status("error", { ["message"] = w.notice })
+    elseif #w.issues > 0 then self.port.status("issues", { ["message"] = w.notice }) end
+  end
+  if good then
+    const facts = selection_facts(s, w, self.surface.area, self.fitter)
+    const encoded = t.encode(facts)
+    if encoded ~= self.last_selection then
+      self.last_selection = encoded
+      self.port.status("selection", facts)
+    end
+  end
+end
+
+--- Build one complete Map Editor frame (callable from both live run() and offscreen map_ui_test).
+function AppState:frame(ui: cui.Context, dt: float)
+  const batch? = self.port.take()
+  if batch ~= nil then self:receive_batch(batch, ui) end
+
+  const s, w = self.session, self.w
+  pcui.set_intercept_close(self.window, s:dirty())
+  if pcui.close_requested(self.window) then self:handle_action(ui, "quit") end
+
+  const count = self.keys.count
+  self.keys.count = 0
+  for i = 1, count do self:handle_action(ui, self.keys:get(i)) end
+
+  if not self.surface:unavailable(ui) and s:advance(dt) then ui:request_redraw() end
+  self.palette:prepare(ui, s)
+  w.tile = self.palette.selected
+  w.special = self.palette.selected_special
+
+  const vp = ui:viewport_size()
+  const vw = vp.x
+  const coarse = pcui.has_coarse_pointer(self.window)
+  const touch = coarse
+  pcui.set_density(ui, touch)
+  const insets = pcui.safe_area(self.window)
+
+  const show_right = self.importer.active or w.inspector_open or (s.live ~= nil and s.live.view.mode == "sight")
+  const g = chrome.geometry(vw - insets.left - insets.right, w.palette_open, show_right)
+
+  layout.begin_column {
+    ui = ui, id = "map.root", width = cui.FILL, height = cui.FILL, bg = chrome.BG_APP, gap = 0.0,
+    pad_top = insets.top, pad_right = insets.right, pad_bottom = insets.bottom, pad_left = insets.left
+  }
+
+  -- 1. Single 48 pt Top Bar.
+  const bar_act = w:top_bar(ui, s, vw - insets.left - insets.right, self.native, touch)
+  if bar_act ~= "" then self:handle_action(ui, bar_act) end
+
+  -- 2. Main 3-column Body: Left Palette (268 pt) | GPU Map Canvas | Contextual Right Inspector (280 pt).
+  layout.begin_row { ui = ui, id = "map.body", width = cui.FILL, height = cui.FILL, gap = 0.0, clip = true }
+
+  if g.left > 0.0 then
+    layout.begin_column {
+      ui = ui, id = "map.left", width = cui.px(g.left), height = cui.FILL,
+      bg = chrome.BG_PANEL, border_color = chrome.BORDER, border = 1.0, pad = 10.0, gap = 6.0, clip = true
+    }
+    const picked, exp_ts = self.palette:draw(ui, s, self.port, w)
+    layout.end_column(ui)
+    w.tile = self.palette.selected
+    w.special = self.palette.selected_special
+    if picked and w.tool == "select" and #w.selected == 0 then
+      w:use_tool("paint")
+    end
+    if exp_ts then self:handle_action(ui, "export_tileset") end
+  end
+
+  const gesture? = self.surface:interact(ui, s, w, dt)
+  if gesture ~= nil then self:handle_gesture(gesture, ui) end
+
+  if g.right > 0.0 then
+    layout.begin_column {
+      ui = ui, id = "map.right", width = cui.px(g.right), height = cui.FILL,
+      bg = chrome.BG_PANEL, border_color = chrome.BORDER, border = 1.0, pad = 12.0, gap = 6.0, clip = true
+    }
+    pcui.begin_scroll(ui, "map.right.scroll", cui.FILL, cui.FILL, 0.0, 6.0)
+    if self.importer.active then
+      const old? = s.map
+      const rep? = self.importer:draw(ui, s, self.port)
+      if s.map ~= old then
+        w:clear_selection(); w.layer = 0; w.surface = "base"; self.surface:cancel(); self:sync_title()
+      end
+      if rep ~= nil then
+        w:feedback(rep, "")
+        if rep:ok() and rep.data["save"] == true then self.pending_save = true end
+      end
+    else
+      self.inspector:draw(ui, s, w, self.port, touch)
+    end
+    pcui.end_scroll(ui)
+    layout.end_column(ui)
+  end
+
+  layout.end_row(ui)
+
+  -- 3. Calm Bottom Status Strip.
+  const foot_act = w:status_bar(ui, s, vw - insets.left - insets.right)
+  if foot_act ~= "" then self:handle_action(ui, foot_act) end
+
+  layout.end_column(ui)
+
+  -- 4. Floating Popovers & Modals.
+  const pop_act = layers_mod.draw(ui, self.popovers, s, w, self.port, self.native)
+  if pop_act ~= "" then self:handle_action(ui, pop_act) end
+
+  self.keys.modal = self.importer:entering_path() or w.popover == "new_map" or w.popover == "layers"
+                    or w.confirm_kind ~= "" or w.pending_fill_ops ~= nil or w.v1_notice
+  if self.pending_save then self:export_zip(ui) end
+
+  const good = self.surface:render(ui, s, self.port)
+  if self.surface.area.w <= 0.0 or self.surface.area.h <= 0.0 then ui:request_redraw(); return end
+  self:report_status(ui, good)
+catch
+  if canvas.is_loss(error) then ui:request_redraw()
+  elseif error is t.Issue then
+    const iss: t.Issue = error
+    self.w:feedback(t.Reply({}, {}, { iss }), "")
+    self.port.status("error", { ["message"] = self.w.notice })
+    self.last_failed, self.last_notice = true, self.w.notice
+    ui:request_redraw()
+  else raise end
+end
+
+--- Run the standalone Map Editor interactive window loop (shared by native and browser entrypoints).
+function run(s: session.Session, port: t.Port, native: boolean): integer
+  const window = cui_app.create {
+    title = i18n.t("app.map.title"),
+    width = 1440, height = 900, min_width = 768, min_height = 500,
+    renderer = cui_app.RENDERER_OPENGL, theme = cui.THEME_DARK, accent = cui.ACCENT_AMBER
+  }
+  defer window:close()
+  defer port.close()
+  port.attach(window)
+  const app_state = AppState(window:ui(), s, port, native, window)
+  defer app_state:close(window:ui())
+  local last = timer.monotonic_ns()
+  while window:frame() do
+    const now = timer.monotonic_ns()
+    app_state:frame(window:ui(), math.min(0.12, (now - last) / 1.0e9))
+    last = now
+  end
+  return 0
+end

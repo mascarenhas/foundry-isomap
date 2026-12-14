@@ -1,6 +1,7 @@
 --- Session-local sandbox. Positions in the command API are top-left cell indices;
 -- the route planner, renderer and visibility engine work in footprint centers.
-local t = import "studio.types"
+local t = import "studio.core"
+local mt = import "studio.types"
 local edits = import "studio.edits"
 local projection = import "studio.projection"
 local views = import "studio.views"
@@ -40,8 +41,8 @@ function Stage.new(limit: integer): Stage
   return { textures = {}, motions = {}, paths = {}, limit = limit }
 end
 
-function copy(box: t.Sandbox): t.Sandbox
-  const next = t.Sandbox()
+function copy(box: mt.Sandbox): mt.Sandbox
+  const next = mt.Sandbox()
   for i = 1, #box.tokens do next.tokens[i] = box.tokens[i] end
   for k, v in iter.pairs(box.features) do next.features[k] = v end
   for k, v in iter.pairs(box.doors) do next.doors[k] = v end
@@ -55,7 +56,7 @@ local function index(tokens: Tokens, id: string): integer
   return 0
 end
 
-function viewer(box: t.Sandbox, v: t.View): boolean
+function viewer(box: mt.Sandbox, v: mt.View): boolean
   return v.viewer ~= "" and index(box.tokens, v.viewer) > 0
 end
 
@@ -102,7 +103,7 @@ local function optics(raw: Obj)
   t.flag(raw["flicker"], "flicker", false)
 end
 
-local function check_token(m: model.Map, box: t.Sandbox, tok: Obj, force: boolean)
+local function check_token(m: model.Map, box: mt.Sandbox, tok: Obj, force: boolean)
   local surface = t.text(tok["surface"], "surface", "")
   if surface == "top" then surface = "" end
   const b = m:band_of(surface)
@@ -140,7 +141,7 @@ local function blocked()
   raise t.Issue("error", "blocked", "ops", "No traversable route for this footprint and movement action")
 end
 
-local function move(stage: Stage, live: t.Live, tok: Obj, op: Obj, action: string, id: string)
+local function move(stage: Stage, live: mt.Live, tok: Obj, op: Obj, action: string, id: string)
   const m = live.live_model
   const gx, gy, w, h = center(tok)
   const src? = support(m, tok)
@@ -193,7 +194,7 @@ local function move(stage: Stage, live: t.Live, tok: Obj, op: Obj, action: strin
 end
 
 --- Stage all nested edits on new records, preserving the previous history branch on error.
-function edit(live: t.Live, stage: Stage, box: t.Sandbox, ops: {Obj})
+function edit(live: mt.Live, stage: Stage, box: mt.Sandbox, ops: {Obj})
   for i = 1, #ops do
     const op = ops[i]
     const kind, id = t.text(op["op"], "op"), t.text(op["id"], "id")
@@ -232,7 +233,7 @@ function edit(live: t.Live, stage: Stage, box: t.Sandbox, ops: {Obj})
   end
 end
 
-function override(live: t.Live, box: t.Sandbox, args: Obj)
+function override(live: mt.Live, box: mt.Sandbox, args: Obj)
   const m = live.live_model
   for id, v in iter.pairs(edits.field(args, "doors")) do
     const state = t.text(v, "doors." .. id)
@@ -285,7 +286,7 @@ local function cone(raw: Obj): float
   return math.cos(angle * math.pi / 360.0)
 end
 
-function restore_sources(live: t.Live)
+function restore_sources(live: mt.Live)
   const l, box, v = live.live_lighting, live.sandbox, live.view
   const eyes: {lighting.Viewer} = {}
   const lamps: {lighting.TokenLight} = {}
@@ -333,7 +334,7 @@ local function at(leg: Motion, time: float): (float, float, float, integer, inte
   return x, y, lift, band, 0
 end
 
-local function texture(live: t.Live, stage: Stage, id: string): integer
+local function texture(live: mt.Live, stage: Stage, id: string): integer
   const cached? = stage.textures[id]
   if cached ~= nil then return cached end
   const file? = live.sandbox.sheets[id]
@@ -345,7 +346,7 @@ local function texture(live: t.Live, stage: Stage, id: string): integer
   return i
 end
 
-local function figure(live: t.Live, stage: Stage, tok: Obj, i: integer): boolean
+local function figure(live: mt.Live, stage: Stage, tok: Obj, i: integer): boolean
   const m, v = live.live_model, live.view
   const id = t.text(tok["id"], "id")
   const selected = tok["selected"] == true or id == v.viewer
@@ -416,7 +417,7 @@ local function figure(live: t.Live, stage: Stage, tok: Obj, i: integer): boolean
   return animated
 end
 
-function refresh(live: t.Live, stage: Stage, relight: boolean, capture: boolean?): boolean
+function refresh(live: mt.Live, stage: Stage, relight: boolean, capture: boolean?): boolean
   if relight then
     live.live_model:apply_state(live.sandbox.doors, live.sandbox.features)
     restore_sources(live)
@@ -432,7 +433,7 @@ function refresh(live: t.Live, stage: Stage, relight: boolean, capture: boolean?
   return animate
 end
 
-function report(live: t.Live, stage: Stage): Obj
+function report(live: mt.Live, stage: Stage): Obj
   const m, l, v = live.live_model, live.live_lighting, live.view
   const doors, features, supports = {} as Obj, {} as Obj, {} as {Obj}
   const visible: {string} = {}

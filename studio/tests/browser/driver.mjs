@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { decode, difference, mean } from "../../../tests/lib/png.mjs";
 import { renderer } from "../../../site/tests/host.mjs";
 
 const output = "build/verify/studio-browser";
 mkdirSync(output, { recursive: true });
+
+export const canvasOf = page => page.locator("#studio-panel canvas");
+export const inputOf = page => page.locator("#studio-panel textarea");
 
 export function chunks(bytes) {
   assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a");
@@ -51,8 +54,13 @@ export function manifest(bytes) {
   assert.fail("No map.json");
 }
 
-export const file = (name, buffer) => ({ name, buffer,
-  mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".json") ? "application/json" : "application/zip" });
+export const file = (name, buffer) => ({
+  name,
+  buffer,
+  mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".json") ? "application/json" : "application/zip",
+});
+
+export const fromPath = filePath => file(basename(filePath), readFileSync(filePath));
 
 export async function frames(page, count = 3) {
   await page.evaluate(async n => { while (n-- > 0) await new Promise(requestAnimationFrame); }, count);
@@ -63,12 +71,20 @@ export async function open(page, path) {
   await page.waitForSelector("[data-ready=true], #studio-error:not(:empty)", { timeout: 30000 });
   await healthy(page);
   assert.ok(await renderer(page));
-  return page.locator("#studio-canvas");
+  return canvasOf(page);
+}
+
+export async function openGuarded(page, path) {
+  await page.goto(path);
+  await page.waitForSelector("[data-guarded=true]", { timeout: 10000 });
+  assert.equal(await page.locator("#studio-error").textContent(), "", "Guarded page must not show startup error");
+  assert.equal(await page.locator("#map-viewport-guard").isVisible(), true);
+  assert.equal(await page.locator("[data-ready=true]").count(), 0);
 }
 
 export async function healthy(page) {
   assert.equal(await page.locator("#studio-error").textContent(), "", "Studio display error");
-  assert.equal(await page.locator("[data-studio]").getAttribute("data-ready"), "true");
+  assert.equal(await page.locator("[data-app]").getAttribute("data-ready"), "true");
 }
 
 export async function facts(page) {
@@ -89,16 +105,17 @@ export async function waitFor(page, predicate, label, timeout = 12000) {
   assert.fail(`${label}: ${JSON.stringify(info)} ${JSON.stringify(message)}`);
 }
 
-export async function pick(page, action, files) {
+export async function chooseVia(page, trigger, files) {
   const chooser = page.waitForEvent("filechooser");
-  await page.locator(`button[data-open="${action}"]`).click();
+  await trigger();
   await (await chooser).setFiles(files);
   await frames(page);
 }
 
 export async function drop(page, files) {
-  const source = files.map(({ name, buffer, mimeType }) => [name, Array.from(buffer), mimeType]);
-  await page.locator("#studio-canvas").evaluate((canvas, input) => {
+  const list = (Array.isArray(files) ? files : [files]).map(item => typeof item === "string" ? fromPath(item) : item);
+  const source = list.map(({ name, buffer, mimeType }) => [name, Array.from(buffer), mimeType]);
+  await canvasOf(page).evaluate((canvas, input) => {
     const transfer = new DataTransfer();
     for (const [name, bytes, type] of input) transfer.items.add(new File([Uint8Array.from(bytes)], name, { type }));
     const e = new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true });
@@ -108,19 +125,23 @@ export async function drop(page, files) {
 }
 
 export async function canvasClick(page, x, y, options = {}) {
-  await page.locator("#studio-canvas").click({ position: { x, y }, ...options });
+  await canvasOf(page).click({ position: { x, y }, ...options });
   await frames(page);
 }
 
 export async function pane(page, dx, y) {
-  const { width } = await page.locator("#studio-canvas").boundingBox();
+  const { width } = await canvasOf(page).boundingBox();
   await canvasClick(page, width - dx, y);
 }
 
-export async function save(page, directory, name) {
+export async function save(page, directory, name, trigger = null) {
   const pending = page.waitForEvent("download", { timeout: 30000 });
-  const { width } = await page.locator("#studio-canvas").boundingBox();
-  await pane(page, width >= 800 ? 55 : 43, 25);
+  if (trigger) {
+    await trigger();
+  } else {
+    const { width } = await canvasOf(page).boundingBox();
+    await pane(page, width >= 860 ? 55 : 46, 24);
+  }
   const download = await pending;
   const suggested = download.suggestedFilename();
   assert.ok(suggested.endsWith(name.slice(name.lastIndexOf("."))) && !/[<>:/\\]/.test(suggested), suggested);
@@ -133,10 +154,9 @@ export async function save(page, directory, name) {
 }
 
 export async function key(page, shortcut) {
-  // Return from the DOM picker/nav to the application through non-interactive chrome.
   // Never move focus if CUI already owns the keyboard, including while editing a field.
-  if (!await page.locator("#studio-input").evaluate(e => e === document.activeElement)) {
-    const { height } = await page.locator("#studio-canvas").boundingBox();
+  if (!await inputOf(page).evaluate(e => e === document.activeElement)) {
+    const { height } = await canvasOf(page).boundingBox();
     await canvasClick(page, 9, height - 16);
   }
   await page.keyboard.press(shortcut);
@@ -155,7 +175,7 @@ export function cell(info, x, y, elevation = 0) {
 
 export async function clickAt(page, pos, end, options = {}) {
   const info = await facts(page);
-  const box = await page.locator("#studio-canvas").boundingBox();
+  const box = await canvasOf(page).boundingBox();
   const a = cell(info, ...pos);
   await page.mouse.move(box.x + a.x, box.y + a.y);
   await page.mouse.down(options);
@@ -165,12 +185,12 @@ export async function clickAt(page, pos, end, options = {}) {
     await page.mouse.move(box.x + b.x, box.y + b.y, { steps: 7 });
   }
   await page.mouse.up(options);
-  await page.mouse.move(box.x + 20, box.y + 25);
+  await page.mouse.move(box.x + 20, box.y + 24);
   await frames(page);
 }
 
 export async function shot(page, label) {
-  const bytes = await page.locator("#studio-canvas").screenshot({ scale: "css", path: label ? `${output}/${label}.png` : undefined });
+  const bytes = await canvasOf(page).screenshot({ scale: "css", path: label ? `${output}/${label}.png` : undefined });
   return decode(bytes);
 }
 
@@ -186,4 +206,100 @@ export function delta(before, after, viewport) {
   assert.equal(before.height, after.height);
   const [x, y, w, h] = viewport;
   return difference(before, after, x + 4, y + 4, x + w - 4, y + h - 4);
+}
+
+/** Count pixels in [x0, y0, x1, y1) whose RGB Manhattan diff exceeds `threshold`. */
+export function changedPixels(before, after, [x0, y0, x1, y1], threshold = 8) {
+  assert.equal(before.width, after.width);
+  assert.equal(before.height, after.height);
+  let changed = 0;
+  const minY = Math.max(0, Math.round(y0)), maxY = Math.min(before.height, Math.round(y1));
+  const minX = Math.max(0, Math.round(x0)), maxX = Math.min(before.width, Math.round(x1));
+  for (let y = minY; y < maxY; y++) {
+    for (let x = minX; x < maxX; x++) {
+      const o = (y * before.width + x) * 4;
+      const d = Math.abs(before.pixels[o] - after.pixels[o])
+        + Math.abs(before.pixels[o + 1] - after.pixels[o + 1])
+        + Math.abs(before.pixels[o + 2] - after.pixels[o + 2]);
+      if (d > threshold) changed++;
+    }
+  }
+  return changed;
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Real 1-finger CDP touch swipe (`touchStart` -> interpolated `touchMove` -> `touchEnd`). */
+export async function touchSwipe(cdp, x0, y0, x1, y1, steps = 8) {
+  const sx = Math.round(x0), sy = Math.round(y0);
+  const ex = Math.round(x1), ey = Math.round(y1);
+  const n = Math.max(1, steps);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: sx, y: sy, id: 1 }],
+  });
+  await pause(18);
+  for (let i = 1; i <= n; i++) {
+    const t = i / n;
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x: Math.round(sx + (ex - sx) * t), y: Math.round(sy + (ey - sy) * t), id: 1 }],
+    });
+    await pause(18);
+  }
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await pause(24);
+}
+
+/**
+ * Real 2-finger CDP touch pinch/pan with staggered finger release:
+ * finger 2 lifts (`touchEnd` with id:2) while finger 1 remains down for >1 frame
+ * (exercising both 2-finger zoom/pan and the 1-finger post-pinch lift guard).
+ */
+export async function touchPinch(cdp, a0, b0, a1, b1, steps = 8) {
+  const [ax0, ay0] = a0.map(Math.round);
+  const [bx0, by0] = b0.map(Math.round);
+  const [ax1, ay1] = a1.map(Math.round);
+  const [bx1, by1] = b1.map(Math.round);
+  const n = Math.max(1, steps);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: ax0, y: ay0, id: 1 }],
+  });
+  await pause(20);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: ax0, y: ay0, id: 1 }, { x: bx0, y: by0, id: 2 }],
+  });
+  await pause(20);
+  for (let i = 1; i <= n; i++) {
+    const t = i / n;
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [
+        { x: Math.round(ax0 + (ax1 - ax0) * t), y: Math.round(ay0 + (ay1 - ay0) * t), id: 1 },
+        { x: Math.round(bx0 + (bx1 - bx0) * t), y: Math.round(by0 + (by1 - by0) * t), id: 2 },
+      ],
+    });
+    await pause(20);
+  }
+  // Release finger 2 only while finger 1 stays held for >1 frame.
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [{ x: bx1, y: by1, id: 2 }],
+  });
+  await pause(24);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [{ x: ax1 + 4, y: ay1 + 4, id: 1 }],
+  });
+  await pause(24);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await pause(24);
 }

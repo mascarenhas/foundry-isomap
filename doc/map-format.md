@@ -10,10 +10,9 @@ path).
 ```text
 arcane-library.zip
 ├── map.json
-└── tiles/
-    ├── stone_N.png
-    ├── stoneWall_S.png
-    └── …
+├── LICENSE.txt
+└── sheets/
+    └── kenney.png
 ```
 
 The bundle owns map geometry, materials, and lighting: tiles, layers, walls, doors, lights, and
@@ -29,18 +28,22 @@ area templates (`flags.foundry-isomap.templates.<id>`, each storing `levelId`); 
 (`FogExploration`).
 
 **Schema versions:**
-- **`"version": 1`** — Supported since v0.1.0; retains v1 semantics for backward compatibility
-  (with projection safety limits enforced on both schemas, and sibling `doorsEncoded` storage for
-  exceptional legacy door IDs).
-- **`"version": 2`** — Explicit opt-in format (introduced in v0.3.0) for multi-elevation dungeons,
+- **`"version": 1`** — Supported in the Foundry VTT runtime since v0.1.0 for backward
+  compatibility (with projection safety limits enforced on both schemas, and sibling `doorsEncoded`
+  storage for exceptional legacy door IDs). The **Isomap Map Editor** edits `version: 2` bundles
+  exclusively; convert legacy v1 archives first with
+  `isomap-editor --upgrade-v1 <input.zip> <output.zip>` (or `tools/upgrade_v1_map.titan`).
+- **`"version": 2`** — Current authoring and runtime format for multi-elevation dungeons,
   non-orthogonal geometry, emissive and additive art, secret doors, toggleable features, shared
-  tilesheets, richer terrain, and up to 5-level map mipmaps.
+  tilesheets, richer terrain, up to 5-level map mipmaps, and optional `studio` v2 semantic
+  authoring metadata. Both bundled reference maps—`module/maps/arcane-library.zip` (`24 × 24`,
+  embedding a self-describing `sheets/kenney.png` tileset) and `scifi-dungeon.zip` (`76 × 54`,
+  with 13 in-world GM switches, 10 features, 12 doors, and 29 lights)—use `version: 2`.
 
-Module **0.4.0** adds optional [point-light optics](#point-light-optics-v2) to v2. There is no
-new map version. A 0.3.4 client can open a v2 map using optics, but ignores them: a narrow beam
-becomes a full circle and a light with zero intensity can illuminate the map. Studio's **0.3.4**
-compatibility profile warns about this when validating or exporting. For a mixed-version table,
-leave `optics` out or update every client before relying on a beam to keep an area dark.
+Module **0.4.0+** adds optional [point-light optics](#point-light-optics-v2) to v2 without bumping
+the map schema version. An older 0.3.4 client ignores `optics` (treating a directional beam as a
+360° light and ignoring `intensity: 0`); update all clients to 0.4.0+ before relying on directional
+beams to keep an area dark.
 
 ---
 
@@ -918,3 +921,39 @@ px and omits floor tiles on peripheral cells for brevity:
   ]
 }
 ```
+
+---
+
+### 9. Authoring metadata (`studio` v2) and ground painter's order
+
+The **Isomap Map Editor** stores optional authoring metadata under a top-level `"studio"` object in
+`map.json` (`version: 2`). The Foundry VTT runtime ignores `"studio"` completely; all gameplay
+geometry, lights, doors, features, switches, and cell overrides are written into the standard v2
+runtime arrays so every exported `.zip` runs identically in Foundry VTT V14 (`0.4.0+`).
+
+| Field (`studio.*`) | Type | Meaning |
+|---|---|---|
+| `version` | integer | `2` (or legacy `1` on read). |
+| `elevationStep` | number | Positive elevation increment used by authoring controls (default `0.25`). |
+| `gridDistance`, `gridUnits` | number, string | Sandbox preview distance scale (defaults `5`, `"ft"`). |
+| `preview` | object | Sandbox defaults: `darkness` (`0..1`), `globalLight` (boolean), `sky` (`[r, g, b]`). |
+| `palette` | object | Map of tile name → palette display hints (`category`, `order`, `label`, `tags`, `side`, `piece`). |
+| `nextId` | integer | Monotonic counter (`>= 1`) used to mint stable `studioId` identifiers. |
+| `tileDefaults` | object | Map of tile name → imported [`foundry-isomap-tileset` v2](tileset-format.md) semantic defaults (`wall`, `door`, `prop`, `lights`, `toggle`, `floor`, `terrain`). Travels inside the `.zip` so **Reset to tileset default** works after reopening; re-importing a tileset refreshes `tileDefaults` while preserving per-instance `overrides`. |
+| `owned` | object | Map of parent `studioId` → derived child bindings (`walls`, `lights`, `overrides`, `detached`) linking a painted wall, door, or lit prop to its generated `walls[]` and `lights[]` entries. Moving, cloning, flipping, re-elevating, feature-gating, or deleting the parent updates or removes its owned children in one atomic transaction. |
+| `toggles` | object | Map of toggle `studioId` → paired ON/OFF entity record (`tile`, `feature?`, `inverted`, `offPlacement?`, `onPlacement?`, `offWalls`, `onWalls`, `offLights`, `onLights`, `switchId?`, `overrides`, `emitLights?`). Exports as standard `feature` / `invertFeature` placements, per-state `walls[]`, per-state `lights[]`, and optional `switches[]` entries, and recombines into one editable entity on reopen. |
+
+- **Open-time reconciliation and free-wall adoption:** When opening a v2 `.zip` (including
+  hand-authored or generator-built maps such as `scifi-dungeon.zip` with its 422 wall segments),
+  the Map Editor runs a deterministic, non-dirty baseline reconciliation pass. Stale `studioId`
+  references are pruned, and any single wall-art placement whose ground edge matches exactly one
+  free segment in `walls[]` within `1e-4` cells on the same `(surface, elevation)` is adopted into
+  `studio.owned` in memory—so replacing or deleting that wall tile updates its collision segment
+  without leaving duplicate or orphaned walls, while free or beveled segments remain untouched.
+- **Authoring-only ground painter's order:** On non-additive ground layers (`kind: "ground"` and
+  `blend != "additive"`), painting a new tile inserts only that tile at its canonical isometric
+  `(x + y, y, x)` draw-order position without shuffling pre-existing placements. Diagnostics emit a
+  non-blocking `painter_order` warning if a ground layer has out-of-order entries, paired with an
+  undoable `normalize_layer_order` repair action. The Foundry runtime (`sort_flats_v2` in
+  [`src/isomap/model.titan`](../src/isomap/model.titan)) is intentionally unchanged so published
+  maps preserve any deliberate art overlap.

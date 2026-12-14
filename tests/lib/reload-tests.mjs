@@ -62,7 +62,7 @@ async function reloadAndFit(page, ids, cdp) {
   return measure(page, cdp);
 }
 
-async function freshSession(browser, ids, body) {
+async function freshSession(browser, ids, body, { visitPlain = false } = {}) {
   const { page, context } = await join(browser, "Gamemaster");
   const errors = [];
   page.on("pageerror", error => {
@@ -72,12 +72,17 @@ async function freshSession(browser, ids, body) {
   try {
     const cdp = await context.newCDPSession(page);
     await settledLibrary(page, ids);
-    // Foundry can retain a burst of transient documents (10 vs 53 total) even
-    // after GC. Establish the document envelope before measurement, on the same
-    // tab and with the same interactions. Guard *all* warm-ups against the cold
-    // nodes/heap, so a leaked Stage can't be mistaken for a larger warm baseline.
+    // Foundry can retain a burst of transient documents (10 vs 53 total, e.g. SVG
+    // control icons painted on Plain) even after GC. Establish the document envelope
+    // before measurement, on the same tab and with the same interactions. Guard *all*
+    // warm-ups against the cold nodes/heap, so a leaked Stage can't slip into baseline.
     const cold = await measure(page, cdp);
     const baseline = { ...cold };
+    if (visitPlain) {
+      await leaveLibrary(page, ids);
+      await viewScene(page, ids.iso);
+      await settledLibrary(page, ids);
+    }
     for (let i = 1; i <= 3; i++) {
       const warm = await reloadAndFit(page, ids, cdp);
       checkResources(cold, warm, `warm-up ${i}`);
@@ -192,7 +197,8 @@ async function cancelledNavigation(page, ids) {
   await page.evaluate(() => {
     globalThis.librarySubmits = 0;
     Hooks.on("preUpdateScene", (_scene, changes) => {
-      if (changes.flags?.["foundry-isomap"]?.doors?.library === "open") globalThis.librarySubmits++;
+      const lid = canvas.level?.id;
+      if (lid && changes.flags?.["foundry-isomap"]?.doorStates?.[lid]?.library === "open") globalThis.librarySubmits++;
     });
   });
   await altClick(page, await cellPoint(page, 10.5, 10, 30));
@@ -204,8 +210,9 @@ async function cancelledNavigation(page, ids) {
   await settledLibrary(page, ids);
   await altClick(page, await cellPoint(page, 10.5, 10, 30));
   await waitStats(page, "s => s.doors.library === 'open'");
-  assert.equal((await sceneFlags(page)).doors.library, "open", "real server write after Leave");
-  await page.evaluate(id => canvas.scene.unsetFlag(id, "doors"), MODULE_ID);
+  const afterLeave = await sceneFlags(page);
+  assert.equal(afterLeave.doorStates?.[afterLeave.levelId]?.library, "open", "real server write after Leave");
+  await page.evaluate(id => canvas.scene.unsetFlag(id, "doorStates"), MODULE_ID);
   await waitStats(page, "s => s.doors.library === 'closed'");
 }
 
@@ -287,11 +294,13 @@ async function cancelPolicyRead(page, browser, ids) {
     const [result] = await Promise.all([Promise.allSettled([ask()]), interrupt]);
     if (result[0].status === "fulfilled") assert.equal(result[0].value.ok, false);
     await settledLibrary(page, ids);
-    assert.deepEqual((await sceneFlags(page, scene.scene)).doors, {});
+    const beforeFresh = await sceneFlags(page, scene.scene);
+    assert.deepEqual(beforeFresh.doorStates, {});
+    assert.deepEqual(beforeFresh.doors, {});
     await leaveLibrary(page, ids);
     await player.page.waitForFunction(() => !!game.users.activeGM);
     assert.equal((await ask()).ok, true, "a fresh GM page can start a new headless reader");
-    assert.equal((await sceneFlags(page, scene.scene)).doors.library, "open");
+    assert.equal((await sceneFlags(page, scene.scene)).doorStates?.[scene.levelId]?.library, "open");
   } finally {
     held.resolve();
     await page.unroute(pattern, block);
@@ -324,6 +333,6 @@ export async function runReloadTests({ run, browser, ids }) {
       await settledLibrary(page, ids);
       checkBounded(baseline, await measure(page, cdp), "subsequent reload");
       await cancelPolicyRead(page, browser, ids);
-    });
+    }, { visitPlain: true });
   });
 }

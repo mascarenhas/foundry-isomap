@@ -1,30 +1,134 @@
 # Tileset format reference
 
-A tileset describes reusable map art for Isometric Studio. It is not a map or a token. Importing one creates a [version 2 map](map-format.md) palette. The exported map bundle contains its own PNGs and tile definitions; Foundry does not need the original tileset manifest.
+A tileset describes reusable, self-describing map art for the **Isomap Map Editor**. It is not a map or a token. Importing a tileset populates a [version 2 map](map-format.md) palette and semantic tile defaults (`studio.tileDefaults`); the exported map bundle contains its own PNG sheets and tile definitions, so Foundry VTT never needs the original tileset manifest at runtime.
 
-## Sources
+## Sources and PNG text chunks
 
-- **One PNG:** Supply a companion UTF-8 JSON file, or embed the JSON in an uncompressed PNG `tEXt` chunk with keyword `isomap.tileset`. A companion takes precedence if both are present. The [token spritesheet](spritesheet-format.md) keyword `isomap` is different.
-- **Individual PNGs:** Supply the files together with one JSON manifest. Without a manifest, baking proposes one ground tile per PNG in filename order, using the filename without `.png` as its name and centering its anchor.
+- **Self-describing PNG (`isomap.tileset`):** Embed the JSON manifest directly in a tilesheet PNG using a `tEXt` chunk (or UTF-8 `iTXt` chunk) with keyword `isomap.tileset`. Dropping a single self-describing PNG into the Map Editor populates the semantic palette (`All`, `Floors`, `Walls`, `Doors`, `Props`—with light-emitting tiles grouped under `Props` with light badges) immediately with zero extra dialogs. When exporting a reusable tileset PNG, the editor rewrites only the `isomap.tileset` chunk as ASCII `\uXXXX`-escaped `tEXt` via `image.png_writer.replace_text`—preserving `IDAT` pixels, alpha, and unrelated chunks byte for byte. The [token spritesheet](spritesheet-format.md) keyword `isomap` is separate.
+- **Shared PNG + companion JSON:** Supply a companion UTF-8 `.json` manifest alongside the PNG. If both a companion JSON and an embedded `isomap.tileset` chunk are present, the companion takes precedence and the editor emits a `metadata_precedence` warning.
+- **Individual loose PNGs:** Supply individual tile PNGs with or without a JSON manifest to bake them into packed v2 tilesheet PNGs separated by 2 px transparent gutters. Without a manifest, baking creates one walkable `floor` tile per PNG in sorted filename order using the stem (filename without `.png`) and a centered anchor.
+- **Stripped-metadata fallback:** If an image optimizer stripped the `isomap.tileset` chunk from a shared PNG, the Map Editor offers assisted grid slicing (`frame`, `margin`, `gap`, skipping empty transparent cells) so you can classify and re-export it as a self-describing v2 PNG.
 
-A PNG must meet the [map image limits](map-format.md#archive-and-image-constraints): non-interlaced, 8 bits per channel, at most 8,192 pixels on either side and 16,777,216 pixels total. A batch accepts at most 256 files, 64 MiB per file and 128 MiB in total. Names refer only to files supplied together, never to URLs or other files on disk. Names are case-sensitive. Duplicate basenames are ambiguous and rejected.
+Every PNG must satisfy the [map image limits](map-format.md#archive-and-image-constraints): non-interlaced, 8 bits per channel, at most `8,192` pixels per side, and `16,777,216` pixels total. One import batch accepts at most `256` files, `64 MiB` per file, and `128 MiB` total. Image names are case-sensitive relative names referring only to files supplied in the same batch (never URLs, traversal segments, or external disk paths). Duplicate basenames are rejected.
 
-## Shared-sheet example
+## Version 2 self-describing example
 
-`dungeon.png` is at least 258 × 230 pixels. The first two tiles use a regular grid and the altar uses an independent rectangle in the same image.
+`dungeon.png` packs floors, a solid stone wall, a see-through iron grate, a paired door with its open leaf, a candle stand with a coupled warm point light, and a feature-linked ON/OFF brazier:
 
 ```json
 {
   "format": "foundry-isomap-tileset",
-  "version": 1,
-  "image": "dungeon.png",
+  "version": 2,
+  "name": "Dungeon Essentials",
   "tileWidth": 128,
   "tileHeight": 64,
   "grid": { "frame": [128, 128], "margin": [0, 0], "gap": [2, 2] },
   "tiles": [
-    { "name": "floor", "cell": [0, 0], "anchor": [64, 96], "kind": "ground", "tags": ["stone"] },
-    { "name": "wall", "cell": [1, 0], "anchor": [64, 104], "kind": "wall", "side": "ne", "twoSided": true },
-    { "name": "altar", "rect": [0, 130, 96, 100], "kind": "upright", "piece": "prop" }
+    {
+      "name": "stone_N",
+      "label": { "en": "Stone Floor", "pt-BR": "Piso de Pedra" },
+      "cell": [0, 0],
+      "anchor": [64, 96],
+      "category": "floor",
+      "floor": true,
+      "terrain": "#",
+      "tags": ["stone", "dungeon"]
+    },
+    {
+      "name": "stoneWall_S",
+      "label": { "en": "Stone Wall (S)", "pt-BR": "Parede de Pedra (S)" },
+      "cell": [1, 0],
+      "anchor": [64, 104],
+      "category": "wall",
+      "wall": { "side": "s", "twoSided": true, "move": true, "sight": true, "cutaway": true },
+      "tags": ["stone", "wall"]
+    },
+    {
+      "name": "ironGrate_S",
+      "label": { "en": "Iron Grate (S)", "pt-BR": "Grade de Ferro (S)" },
+      "cell": [2, 0],
+      "anchor": [64, 104],
+      "category": "wall",
+      "wall": { "side": "s", "twoSided": true, "move": true, "sight": false, "cutaway": true },
+      "tags": ["window", "grate"]
+    },
+    {
+      "name": "doorClosed_S",
+      "label": { "en": "Stone Door (S)", "pt-BR": "Porta de Pedra (S)" },
+      "cell": [3, 0],
+      "anchor": [64, 104],
+      "category": "door",
+      "door": {
+        "pair": "doorOpen_S",
+        "side": "s",
+        "defaultState": "closed",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": ["door"]
+    },
+    {
+      "name": "doorOpen_S",
+      "label": { "en": "Stone Door Open (S)", "pt-BR": "Porta de Pedra Aberta (S)" },
+      "cell": [4, 0],
+      "anchor": [64, 104],
+      "category": "door",
+      "role": "openLeaf"
+    },
+    {
+      "name": "candleStand_N",
+      "label": { "en": "Candle Stand", "pt-BR": "Candelabro" },
+      "rect": [0, 130, 64, 96],
+      "anchor": [32, 84],
+      "category": "prop",
+      "prop": { "piece": "prop", "footprint": [1, 1], "cutaway": false, "move": true, "sight": false },
+      "lights": [
+        {
+          "offset": [0, 0],
+          "height": 38,
+          "radius": 5.0,
+          "color": [1.0, 0.7, 0.36],
+          "flicker": true,
+          "halo": true,
+          "haloRadius": 1.0,
+          "optics": { "bright": 2.0, "intensity": 1.0, "angle": 360, "direction": 0 }
+        }
+      ],
+      "tags": ["candle", "light"]
+    },
+    {
+      "name": "brazierOff",
+      "label": { "en": "Brazier (Toggle)", "pt-BR": "Braseiro (Liga/Desliga)" },
+      "rect": [66, 130, 64, 96],
+      "anchor": [32, 84],
+      "category": "prop",
+      "prop": { "piece": "prop", "footprint": [1, 1], "cutaway": false, "move": true, "sight": false },
+      "toggle": {
+        "off": "brazierOff",
+        "on": "brazierOn",
+        "defaultState": "off",
+        "offState": { "move": true, "sight": false, "geometry": "footprint", "lights": [] },
+        "onState": {
+          "move": true,
+          "sight": false,
+          "geometry": "footprint",
+          "lights": [
+            { "offset": [0, 0], "height": 34, "radius": 6.0, "color": [1.0, 0.62, 0.25], "flicker": true, "halo": true }
+          ]
+        }
+      },
+      "tags": ["brazier", "toggle"]
+    },
+    {
+      "name": "brazierOn",
+      "label": { "en": "Brazier Lit", "pt-BR": "Braseiro Aceso" },
+      "rect": [132, 130, 64, 96],
+      "anchor": [32, 84],
+      "category": "prop",
+      "role": "toggleOn"
+    }
   ]
 }
 ```
@@ -33,47 +137,129 @@ A PNG must meet the [map image limits](map-format.md#archive-and-image-constrain
 
 | Field | Required or default | Meaning |
 |---|---|---|
-| `format` | Required | `"foundry-isomap-tileset"` |
-| `version` | Required | `1` (the tileset schema, not the map version) |
-| `tileWidth`, `tileHeight` | `128`, `64` | Width and height of the isometric ground diamond, not necessarily the dimensions of a sprite. Same projection limits as `map.json`. |
-| `image` | The only supplied PNG, if unambiguous | Default relative PNG name. Use tile-level names when sources differ. |
-| `grid` | Required for `cell` | `frame: [w,h]` gives the positive pixel width and height of each frame. Optional `margin: [left,top]` and `gap: [horizontal,vertical]` are nonnegative pixel counts; both default to `[0,0]`. |
-| `tiles` | Required | Nonempty array in palette order. |
+| `format` | Required | Must equal `"foundry-isomap-tileset"`. |
+| `version` | Required | `2` (recommended) or `1` (automatically upgraded on read to the internal v2 model). |
+| `name` | Optional | Human-readable tileset name. |
+| `tileWidth`, `tileHeight` | `128`, `64` | Width and height of the isometric ground diamond in pixels. Subject to the same projection limits as `map.json` (`tileWidth >= 8`, `tileHeight >= 4`, max `4,096` per side, area `<= 4,194,304`). |
+| `image` | Single supplied PNG, if unambiguous | Default relative PNG filename for tile items that omit `image`. |
+| `grid` | Required when any tile uses `cell` | `{ "frame": [w, h], "margin": [left, top], "gap": [horizontal, vertical] }`. `frame` entries are positive integers; `margin` and `gap` default to `[0, 0]`. |
+| `tiles` | Required | Nonempty ordered array of tile definitions. Palette order follows this array exactly. |
 
-## Tile fields
+## Tile fields (v2)
 
 | Field | Required or default | Meaning |
 |---|---|---|
-| `name` | Required | Unique nonempty tile name used by the map. |
-| `image` | Manifest default | Source PNG filename. |
-| `cell` | Optional | `[column,row]`, zero-based nonnegative integers. Requires `grid`; cannot coexist with `rect`. |
-| `rect` | Optional | `[x,y,w,h]` in source pixels. `(x,y)` is the top left; `w` and `h` are positive integers. Without `rect` or `cell`, the entire image is used. |
-| `anchor` | See below | `[ax,ay]` in pixels relative to the crop, not the whole sheet. Fractional anchors are legal. An outside anchor produces a warning. |
-| `flipX` | `false` | Mirror the tile horizontally. Specify the anchor in the **displayed** orientation. |
-| `kind` | `"ground"` | `"ground"`, `"upright"` or `"wall"`. |
-| `piece` | `"prop"` for `upright` | `prop`, `pillar`, `corner-n`, `corner-s`, `column-top`, `column-left` or `column-right`. Upright only. |
-| `side` | Required for `wall` | `n`, `e`, `s`, `w` use Kenney edges; `ne`, `nw`, `se`, `sw` use grid bevels (see [coordinates and projection](map-format.md#coordinates-and-projection)); `custom` requires `span`. |
-| `span` | Only for `side: "custom"` | Two distinct ground points `[[ax,ay],[bx,by]]` in **cells relative to the placement**, not image pixels. |
-| `twoSided` | `false` | Wall only. Use lighting from both sides of an interior partition. |
-| `tags` | Optional | Array of search strings. |
+| `name` | Required | Unique nonempty logical tile name used in `map.json`. |
+| `image` | Manifest default | Relative source PNG filename. |
+| `cell` | Optional | Zero-based `[column, row]` integer pair. Requires `grid`; mutually exclusive with `rect`. |
+| `rect` | Optional | `[x, y, w, h]` integer rectangle in source pixels (`w, h >= 1`). Without `cell` or `rect`, the full image is used. |
+| `anchor` | Ground: `[w/2, h/2]`; upright/wall: `[w/2, h]` | `[ax, ay]` in pixels relative to the crop. Fractional values are allowed; anchors outside the crop produce an `anchor_outside` warning. |
+| `flipX` | `false` | Mirror the tile horizontally. Author `anchor` in the displayed orientation. |
+| `label` | Optional | Localized display names keyed by locale, e.g. `{ "en": "Stone Wall", "pt-BR": "Parede de Pedra" }`. |
+| `category` | Inferred from semantic blocks (`door`, `wall`, `prop`/`toggle`, `lights`, else `floor`) | Semantic tile category: `"floor"`, `"wall"`, `"door"`, `"prop"`, or `"light"`. In the Map Editor's `2×3` palette (**All**, **Floors**, **Walls**, **Doors**, **Props**, **Special**), tiles with `category: "light"` or attached `lights[]` are grouped under **Props** with light badges (while standalone **Free Light Source** lives in **Special**). |
+| `role` | Optional | Helper tile marker hidden from primary paint buttons: `"openLeaf"` (paired open door sprite) or `"toggleOn"` (paired active sprite of an ON/OFF `toggle` object). |
+| `terrain` | `"#"` for floor tiles | Terrain byte applied when painting (`"#"`, `"x"`, `"~"`, `"_"`, or `"."`). |
+| `floor` | `true` for floor tiles | Whether the ground placement provides walking support (`floor: false` for decorative rugs or overlays). |
+| `wall` | Optional | Semantic wall descriptor (see below). |
+| `door` | Optional | Paired interactive door descriptor (see below). |
+| `prop` | Optional | Upright prop or architectural piece descriptor (see below). |
+| `lights` | Optional | Array of coupled point-light emitters spawned with the tile (see below). |
+| `toggle` | Optional | Feature-linked ON/OFF paired object descriptor (see below). |
+| `tags` | Optional | Array of search strings for palette filtering. |
 
-The grid cell begins at `x = left + column × (w + horizontal)` and `y = top + row × (h + vertical)`. Rectangles include their first pixel and exclude their right and bottom endpoints. Crops must fit inside the PNG. Ground anchors default to `[w/2,h/2]`; uprights and walls default to `[w/2,h]`. Anchor and flip can differ between aliases of one crop.
+Grid cells start at `x = left + column * (w + horizontal)` and `y = top + row * (h + vertical)`. Crops must lie completely inside their PNG. Anchor and `flipX` may vary across aliases that share one physical source rectangle.
 
-Wall art is not collision geometry. A `wall` preset chooses the corresponding `wall-<side>` upright; the map's independent `walls` segments control movement and sight. A custom span translates to map coordinates on placement.
+### Semantic block fields
 
-## Loose-file example and export
+#### `wall`
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `side` | string | Required | Orthogonal Kenney edge (`n`, `e`, `s`, `w`), grid-midpoint bevel (`nw`, `ne`, `sw`, `se`), or `"custom"` (requires `span`). |
+| `span` | `[[ax, ay], [bx, by]]` | Required for `side: "custom"` | Two distinct cell-relative ground endpoints. |
+| `twoSided` | boolean | `false` | Enables two-sided interior partition lighting. |
+| `move` | `true` \| `false` \| `"walk"` | `true` | Movement blocking (`true` = solid, `"walk"` = low barrier passable by jump/fly, `false` = passable curtain/foliage). |
+| `sight` | boolean | `true` | Sight and light blocking (`false` for windows, grates, and low barriers). |
+| `cutaway` | boolean | `true` | Participates in distance-based wall cutaway near selected tokens. |
+
+Independent `move` and `sight` flags cover solid walls (`true`/`true`), windows and grates (`true`/`false`), low railings (`"walk"`/`false`), curtains and foliage (`false`/`true`), and open archways (`false`/`false`).
+
+#### `door`
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `pair` | string | Required | Name of the matching open-leaf tile in the same tileset (validated on import). |
+| `side` | string | Required | Door orientation (`n`, `e`, `s`, `w`, `nw`, `ne`, `sw`, `se`, or `custom` with `span`). |
+| `span` | `[[ax, ay], [bx, by]]` | Required for `side: "custom"` | Custom cell-relative door span. |
+| `defaultState` | string | `"closed"` | Initial Foundry door state: `"closed"`, `"open"`, `"locked"`, or `"secret"`. |
+| `move` | boolean | `true` | Written as `doors[].blockMove` when placed. |
+| `sight` | boolean | `true` | Written as `doors[].blockSight` when placed. |
+| `cutaway` | boolean | `true` | Wall cutaway participation. |
+| `twoSided` | boolean | `true` | Two-sided partition lighting. |
+
+#### `prop`
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `piece` | string | `"prop"` | Upright piece kind: `prop`, `pillar`, `corner-s`, `corner-n`, `column-top`, `column-left`, or `column-right`. |
+| `footprint` | `[w, h]` | `[1, 1]` | Positive integer cell extents (`1..16` per side). |
+| `cutaway` | boolean | `false` | Wall cutaway participation. |
+| `move` | `true` \| `false` \| `"walk"` | `false` | Optional movement collision around the prop footprint. |
+| `sight` | boolean | `false` | Optional sight blocking around the prop footprint. |
+
+#### `lights[]`
+
+Each entry defines a point light spawned alongside the tile placement and aligned with [`map.json` v2 lights](map-format.md#point-light-optics-v2):
+
+| Field | Type | Default | Constraints & meaning |
+|---|---|---|---|
+| `offset` | `[dx, dy]` | `[0, 0]` | Cell-space offset from the placement center. |
+| `height` | number | `0` | Light source height in pixels above the placement elevation. |
+| `radius` | number | Required | Positive illumination radius in cells (`(0, 10000]`). |
+| `color` | `[r, g, b]` | Required | Linear RGB light color; each channel in `[0, 16]`. |
+| `flicker` | boolean | `true` | Enables torch/flame flicker animation. |
+| `halo` | boolean | `true` | Renders an additive glow billboard at the light origin. |
+| `haloRadius` | number | `1.0` | Positive halo scale multiplier (`(0, 100]`). |
+| `optics` | object | Omitted | Optional `{ "bright": 0..radius, "intensity": 0..16, "angle": (0, 360], "direction": deg }` matching `map.json` v2. |
+
+#### `toggle`
+
+Defines a single atomic ON/OFF entity paired with a map `feature`:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `off` | string | Required | Tile name rendered when the toggle is off (must exist in `tiles[]`). |
+| `on` | string | Required | Tile name rendered when the toggle is on (must exist in `tiles[]`). |
+| `defaultState` | `"off"` \| `"on"` | `"off"` | State rendered when unlinked or as the default preview state. |
+| `offState`, `onState` | object | `{ "move": false, "sight": false, "geometry": "footprint", "lights": [] }` | Per-state collision (`move`, `sight`, `geometry: "footprint" \| "wall"`) and per-state `lights[]`. Default `geometry` is `"wall"` when the tile also carries a `wall` block, else `"footprint"`. |
+
+## Version 1 compatibility (automatic upgrade on read)
+
+Existing `foundry-isomap-tileset` version `1` manifests remain readable with deterministic field mapping into the v2 model:
+
+| v1 field | Mapped v2 semantics |
+|---|---|
+| `format`, `tileWidth`, `tileHeight`, `image`, `grid`, `tiles[]` | Preserved verbatim in exact palette order; `cell` remains valid alongside `rect`. |
+| `name`, `image`, `cell`, `rect`, `anchor`, `flipX`, `tags` | Preserved verbatim. |
+| `kind: "ground"` | `category: "floor"`, `floor: true`, `terrain: "#"`. |
+| `kind: "wall"` + `side` (`n..sw` or `"custom"`) + `span?` + `twoSided?` | `category: "wall"`, `wall: { side, span?, twoSided, move: true, sight: true, cutaway: true }`. |
+| `kind: "upright"` + `piece` (all 7 piece values) | `category: "prop"`, `prop: { piece, footprint: [1, 1], cutaway: false, move: false, sight: false }`. |
+
+Exporting a reusable tileset PNG always writes a clean `version: 2` `isomap.tileset` `tEXt` chunk.
+
+## Loose-file baking and runtime atlas limits
 
 ```json
 {
   "format": "foundry-isomap-tileset",
-  "version": 1,
+  "version": 2,
   "tiles": [
-    { "name": "slab", "image": "slab.png", "tags": ["floor"] },
-    { "name": "column", "image": "column.png", "kind": "upright", "piece": "pillar", "anchor": [32, 94] }
+    { "name": "slab", "image": "slab.png", "category": "floor", "floor": true, "terrain": "#", "tags": ["floor"] },
+    { "name": "column", "image": "column.png", "category": "prop", "prop": { "piece": "pillar", "cutaway": true, "move": true, "sight": true }, "anchor": [32, 94] }
   ]
 }
 ```
 
-Shared-sheet import stores the original PNG once. Baking individual files places their crops on one or more PNG pages in descending height and width, then name order, separated by two transparent pixels. It preserves the full crop, including transparent margins, and reuses a single physical rectangle for aliases of the same source region. The exported `tiles` object maps each logical name to its archive-relative `image`, `rect`, `anchor` and optional `flipX`. Placement defaults and search tags belong to the Studio palette.
+Shared-sheet import stores the original PNG once inside the map bundle. Baking loose PNGs packs their crops onto deterministic PNG pages (`<= 4,096` px per side) sorted by descending height, descending width, then name, separated by 2 transparent pixels, reusing one physical rectangle for aliases of the same source region. Runtime `map.tiles` definitions emit only `image`, `rect`, `anchor`, and optional `flipX`; semantic defaults travel in `studio.tileDefaults` and palette hints in `studio.palette`.
 
-All pages must still fit in the map's **single** runtime atlas together with the placeholder pawns, selection ring and filtering gutters. Splitting files across pages does not increase the graphics device's texture limit.
+All sheets referenced by a map must still fit inside the map's single runtime GPU texture atlas together with the placeholder pawns, selection ring, and mipmap gutters. Splitting tiles across multiple PNG pages does not increase the graphics device's texture limit.

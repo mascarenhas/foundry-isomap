@@ -1,7 +1,7 @@
 --- Small malformed fixtures exercise import preflight without giant allocations.
 local test = import "test"
 local maps = import "studio.maps"
-local t = import "studio.types"
+local t = import "studio.core"
 local history = import "studio.history"
 local strings = import "string"
 local bytes = import "archive.bytes"

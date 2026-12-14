@@ -5,7 +5,7 @@ foreign import "string.h"
 local buf = import "archive.bytes"
 local str = import "string"
 local iter = import "iteration"
-local types = import "studio.types"
+local types = import "studio.core"
 local base64 = import "studio.base64"
 
 type Obj = types.Obj
@@ -117,7 +117,7 @@ local function Server:answer(req: Request): string?
     self.negotiated = true
     return success(id, {
       ["protocolVersion"] = protocol(params["protocolVersion"] as string),
-      ["serverInfo"] = { ["name"] = "isomap-editor", ["version"] = "0.4.0" } as Obj,
+      ["serverInfo"] = { ["name"] = "isomap-editor", ["version"] = "0.5.0" } as Obj,
       ["capabilities"] = { ["tools"] = { ["listChanged"] = false } as Obj } as Obj
     })
   end

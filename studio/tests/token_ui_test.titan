@@ -1,0 +1,381 @@
+--- Portable offscreen CUI tests for the standalone pure-titan-cui Token Editor.
+-- Runs on both native and Node browser Wasm with zero display, GPU or Worker.
+local test = import "test"
+local cui = import "cui"
+local cui_app = import "cui.app"
+local gpu = import "gpu"
+local image = import "image"
+local png_writer = import "image.png_writer"
+local math = import "math"
+local str = import "string"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local pcui = import "studio.platform_cui"
+local sv = import "studio.sheet_view"
+local token_app = import "studio.token_app"
+local type Obj = t.Obj
+
+--- Build a deterministic tagged or untagged 3x4 token spritesheet PNG with a clear character body.
+local function make_sheet_png(tagged: boolean, tile_size: float?): string
+  const fw, fh, cols, rows = 32, 48, 3, 4
+  const w, h = fw * cols, fh * rows
+  const empty_row = str.rep("\000\000\000\000", w)
+  const body_cell = str.rep("\000\000\000\000", 8) .. str.rep("\220\060\050\255", 16) .. str.rep("\000\000\000\000", 8)
+  const body_row = str.rep(body_cell, cols)
+  const frame_band = str.rep(empty_row, 10) .. str.rep(body_row, 36) .. str.rep(empty_row, 2)
+  const im = image.from_rgba(w, h, str.rep(frame_band, rows))
+  if tagged then
+    im.text["isomap"] = t.encode({
+      ["frame"] = { fw, fh } as {integer},
+      ["anchor"] = { 16.0, 48.0 } as {float},
+      ["tile_size"] = tile_size or 36.0,
+      ["facings"] = { "sw", "se", "nw", "ne" } as {string},
+      ["animations"] = {
+        ["idle"] = { ["start"] = 0, ["count"] = 2, ["fps"] = 6.0, ["loop"] = true } as Obj,
+        ["run"] = { ["start"] = 0, ["count"] = 3, ["fps"] = 10.0, ["loop"] = true } as Obj,
+        ["prone"] = { ["start"] = 2, ["count"] = 1, ["fps"] = 4.0, ["loop"] = false } as Obj,
+        ["unconscious"] = { ["start"] = 2, ["count"] = 1, ["fps"] = 4.0, ["loop"] = false } as Obj,
+        ["stun"] = { ["start"] = 1, ["count"] = 1, ["fps"] = 4.0, ["loop"] = true } as Obj
+      } as Obj
+    } as Obj)
+  end
+  return png_writer.encode(im)
+end
+
+record Harness
+  const ui: cui.Context
+  const session: sv.SheetSession
+  const app: token_app.AppState
+  saves: integer
+  last_saved_name: string
+  last_locale: string
+  last_selection: Obj
+  chooses: integer
+end
+
+local function make_harness(w: integer, h: integer): Harness
+  const ui = cui.Context.offscreen(w, h)
+  const session = sv.SheetSession()
+  const out_ref: {Harness} = {}
+  const port = t.Port {
+    attach = function (_: cui_app.App) end,
+    choose = function (_: string)
+      if #out_ref > 0 then out_ref[1].chooses = out_ref[1].chooses + 1 end
+    end,
+    take = function (): t.Batch? return nil end,
+    save = function (file: t.File, mime: string): boolean
+      test.assert(mime == "image/png", "Token Editor exports PNG")
+      if #out_ref > 0 then
+        out_ref[1].saves = out_ref[1].saves + 1
+        out_ref[1].last_saved_name = file.name
+      end
+      return true
+    end,
+    status = function (topic: string, data: Obj)
+      if #out_ref > 0 and topic == "selection" then
+        out_ref[1].last_selection = data
+      end
+    end,
+    fallback = function (): gpu.Device? return nil end,
+    close = function () end,
+    set_locale = function (lang: string)
+      if #out_ref > 0 then out_ref[1].last_locale = lang end
+    end,
+    open_url = function (_: string) end,
+    load_sample = function (_: string) end
+  }
+  const app = token_app.AppState(ui, session, port, false, nil)
+  const hr: Harness = {
+    ui = ui, session = session, app = app,
+    saves = 0, last_saved_name = "", last_locale = "", last_selection = {}, chooses = 0
+  }
+  out_ref[1] = hr
+  return hr
+end
+
+local function step(hr: Harness, count: integer?)
+  const n = count or 1
+  for _ = 1, n do
+    hr.ui:frame(function (u: cui.Context)
+      hr.app:frame(u, 0.016)
+    end)
+  end
+end
+
+local function click_at(hr: Harness, x: float, y: float)
+  hr.ui:input_mouse_move(x, y)
+  step(hr, 1)
+  hr.ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  step(hr, 1)
+  hr.ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  step(hr, 2)
+end
+
+local function drag(hr: Harness, x0: float, y0: float, x1: float, y1: float, cancel_esc: boolean?)
+  hr.ui:input_mouse_move(x0, y0)
+  step(hr, 1)
+  hr.ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  step(hr, 1)
+  hr.ui:input_mouse_move((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+  step(hr, 1)
+  hr.ui:input_mouse_move(x1, y1)
+  step(hr, 1)
+  if cancel_esc == true then
+    hr.ui:input_key(cui.KEY_ESCAPE, true)
+    hr.ui:input_key(cui.KEY_ESCAPE, false)
+    step(hr, 1)
+  end
+  hr.ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  step(hr, 2)
+end
+
+function test_safe_swipe_and_explicit_foot_handle(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true)) }))
+  step(hr, 4)
+  test.assert(hr.session.sheet ~= nil and not hr.session.sheet.raw, "tagged PNG opened cleanly")
+  test.assert(hr.app.has_handle, "explicit foot handle active on tagged sheet")
+  const rev0 = hr.session:revision()
+  const a = hr.app.stage_area
+
+  -- 1. Swiping OUTSIDE the foot handle must NEVER mutate anchor or revision.
+  drag(hr, a.x + a.w * 0.20, a.y + a.h * 0.20, a.x + a.w * 0.20, a.y + a.h * 0.72, false)
+  test.assert(hr.session:revision() == rev0, "swipe outside foot handle kept revision unchanged")
+  const sh0 = hr.session:packed().sheet
+  test.assert(sh0.anchor_x == 16.0 and sh0.anchor_y == 48.0, "anchor unchanged after outside swipe")
+
+  -- 2. Jitter < 8 pt INSIDE the foot handle must NOT mutate (dead-zone protection).
+  const hx, hy = a.x + hr.app.handle_x, a.y + hr.app.handle_y
+  drag(hr, hx, hy, hx + 4.0, hy - 3.0, false)
+  test.assert(hr.session:revision() == rev0, "sub-dead-zone jitter inside handle ignored")
+
+  -- 3. Dragging >= 8 pt INSIDE the foot handle with ESC cancels without mutating.
+  drag(hr, hx, hy, hx + 30.0, hy - 24.0, true)
+  test.assert(hr.session:revision() == rev0, "ESC cancelled foot handle drag cleanly")
+
+  -- 4. Dragging >= 8 pt INSIDE the foot handle commits anchor edit and marks dirty.
+  drag(hr, hx, hy, hx + 28.0, hy - 20.0, false)
+  test.assert(hr.session:revision() == rev0 + 1, "explicit foot handle drag committed edit")
+  test.assert(hr.session:dirty(), "foot drag marks session dirty")
+  const sh1 = hr.session:packed().sheet
+  test.assert(math.abs(sh1.anchor_x - 16.0) > 0.5 or math.abs(sh1.anchor_y - 48.0) > 0.5, "anchor moved")
+
+  -- 5. Same-frame Ctrl+Z undo restores baseline; Ctrl+Shift+Z redoes.
+  hr.ui:input_key(cui.KEY_Z, true, cui.MOD_CTRL)
+  hr.ui:input_key(cui.KEY_Z, false, cui.MOD_CTRL)
+  step(hr, 2)
+  const sh2 = hr.session:packed().sheet
+  test.assert(math.abs(sh2.anchor_x - 16.0) < 0.01 and math.abs(sh2.anchor_y - 48.0) < 0.01, "Ctrl+Z restored anchor")
+  test.assert(not hr.session:dirty(), "undo back to baseline clears dirty")
+
+  hr.ui:input_key(cui.KEY_Z, true, cui.MOD_CTRL | cui.MOD_SHIFT)
+  hr.ui:input_key(cui.KEY_Z, false, 0)
+  step(hr, 2)
+  test.assert(hr.session:dirty(), "Ctrl+Shift+Z redid foot drag")
+end
+
+function test_responsive_viewports_and_export_hit_targets(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true)) }))
+  step(hr, 4)
+
+  -- Desktop 1440x900
+  test.assert(not hr.app.compact, "1440x900 is desktop")
+  test.assert(hr.app.stage_area.w >= 700.0 and hr.app.stage_area.h >= 600.0, "desktop stage generous")
+  click_at(hr, 1440.0 - 55.0, 24.0)
+  test.assert(hr.saves == 1 and hr.last_saved_name == "hero.png", "desktop top-right Export clickable")
+
+  -- Compact portrait 390x844 (phone)
+  hr.ui:set_viewport(390, 844)
+  step(hr, 4)
+  test.assert(hr.app.compact, "390x844 switches to compact")
+  test.assert(hr.app.stage_area.w > 180.0 and hr.app.stage_area.h > 140.0, "390x844 stage bounds")
+  const rev_phone = hr.session:revision()
+  const ap = hr.app.stage_area
+  drag(hr, ap.x + ap.w * 0.20, ap.y + ap.h * 0.30, ap.x + ap.w * 0.20, ap.y + ap.h * 0.80, false)
+  test.assert(hr.session:revision() == rev_phone, "mobile swipe outside foot handle preserves revision")
+  click_at(hr, 390.0 - 46.0, 24.0)
+  test.assert(hr.saves == 2, "390x844 top-right Export clickable at driver coordinate")
+
+  -- Compact portrait 390x664 (phone with mobile browser chrome)
+  hr.ui:set_viewport(390, 664)
+  step(hr, 4)
+  test.assert(hr.app.compact, "390x664 stays compact")
+  test.assert(hr.app.stage_area.w > 180.0 and hr.app.stage_area.h > 140.0, "390x664 stage bounds")
+
+  -- Compact landscape 844x390 (side-by-side split)
+  hr.ui:set_viewport(844, 390)
+  step(hr, 4)
+  test.assert(hr.app.compact, "844x390 stays compact")
+  test.assert(hr.app.stage_area.w > 180.0 and hr.app.stage_area.w < 460.0, "844x390 uses side-by-side split")
+  test.assert(hr.app.stage_area.h > 140.0, "844x390 stage height fits cleanly")
+  click_at(hr, 844.0 - 46.0, 24.0)
+  test.assert(hr.saves == 3, "844x390 top-right Export clickable")
+
+  -- Back to Desktop 1440x900 keeping document state intact.
+  hr.ui:set_viewport(1440, 900)
+  step(hr, 4)
+  test.assert(not hr.app.compact and hr.session:revision() == rev_phone, "resize back to desktop keeps state")
+end
+
+function test_live_i18n_icon_chips_stage_pill_and_raw_onboarding(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  -- 1. Raw PNG onboarding blocks export until confirmed.
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-mob.png", make_sheet_png(false)) }))
+  step(hr, 4)
+  test.assert(hr.session.sheet ~= nil and hr.session.sheet.raw, "untagged PNG enters raw onboarding")
+  click_at(hr, 1440.0 - 55.0, 24.0)
+  test.assert(hr.saves == 0, "raw PNG cannot export before confirmation")
+
+  -- Confirm raw onboarding via session action (mirrors raw.confirm button).
+  const confirm_reply = hr.session:perform(t.Op("sheet_edit", { ["candidate"] = 0 }, {}))
+  test.assert(confirm_reply:ok() and not hr.session.sheet.raw, "raw PNG confirmed")
+  step(hr, 3)
+
+  -- 2. Icon-based Animation & Condition chips + localized Stage Pill + live EN <-> PT-BR toggle.
+  hr.session.view.animation = "teleport"
+  hr.session.view.condition = "unconscious"
+  hr.session.view.facing = "nw"
+  const rev_before_lang = hr.session:revision()
+  step(hr, 2)
+  const en_pill = hr.session:stage_label("en")
+  test.assert(str.find(en_pill, "Teleport") ~= nil and str.find(en_pill, "Unconscious") ~= nil,
+              "English stage pill: " .. en_pill)
+
+  hr.app:toggle_lang(hr.ui)
+  step(hr, 3)
+  test.assert(i18n.lang() == "pt-BR" and hr.last_locale == "pt-BR", "live toggle switched to pt-BR")
+  test.assert(hr.session.view.animation == "teleport" and hr.session.view.condition == "unconscious"
+              and hr.session.view.facing == "nw" and hr.session:revision() == rev_before_lang,
+              "live locale toggle preserved all editor state")
+  const pt_pill = hr.session:stage_label("pt-BR")
+  test.assert(str.find(pt_pill, "Teleporte") ~= nil and str.find(pt_pill, "Inconsciente") ~= nil,
+              "Portuguese stage pill: " .. pt_pill)
+
+  -- 3. Defeated · Splat condition disables foot handle and renders bloodsplat stage label.
+  hr.session.view.condition = "splat"
+  step(hr, 3)
+  test.assert(not hr.app.has_handle, "foot handle hidden during Defeated · Splat preview")
+
+  -- 4. Neutral telemetry matches boot.mjs allowlist and never exposes file names.
+  const facts = token_app.selection_facts(hr.session, hr.app.stage_area, hr.app.compact,
+                                          hr.app.handle_x, hr.app.handle_y, hr.app.has_handle)
+  test.assert(facts["mode"] == "token" and facts["lang"] == "pt-BR" and facts["facing"] == "nw",
+              "neutral selection enum fields aligned with boot.mjs")
+  test.assert(facts["scale"] ~= nil and facts["raw"] == false and facts["compact"] == false,
+              "neutral numeric/bool fields aligned with boot.mjs")
+  test.assert(str.find(t.encode(facts), "raw-mob") == nil, "filenames never leak in selection telemetry")
+
+  -- Restore English locale for clean subsequent tests.
+  hr.app:toggle_lang(hr.ui)
+  step(hr, 2)
+  test.assert(i18n.lang() == "en", "restored English locale")
+end
+
+function test_unmodified_open_stays_clean_for_fractional_scale(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  -- Non-0.05-multiple initial scale (36 / 57 = 0.6315789..., matching kenney-adventurer.png's fractional scale).
+  hr.app:receive_batch(t.Batch("sheet", { t.File("kenney-like.png", make_sheet_png(true, 57.0)) }))
+  const rev0 = hr.session:revision()
+  step(hr, 5)
+  test.assert(hr.session.sheet ~= nil and not hr.session.sheet.raw, "fractional-scale PNG opened")
+  test.assert(not hr.session:dirty(), "zero-input open must never mark document dirty")
+  test.assert(hr.session:revision() == rev0, "zero-input frames must not mutate revision")
+  test.assert(hr.session.sheet:at_file_metadata(), "scale slider must not quantize initial tile_size")
+
+  -- Resizing live to compact and back with zero input also keeps document clean.
+  hr.ui:set_viewport(390, 844)
+  step(hr, 4)
+  test.assert(not hr.session:dirty() and hr.session:revision() == rev0, "compact resize stays clean")
+  hr.ui:set_viewport(1440, 900)
+  step(hr, 3)
+  test.assert(not hr.session:dirty() and hr.session:revision() == rev0, "desktop restore stays clean")
+end
+
+function test_touch_pinch_cooldown_and_foot_handle(_: test.Context)
+  defer pcui.reset_pinch()
+  i18n.set_lang("en")
+  const hr = make_harness(390, 844)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true, 57.0)) }))
+  step(hr, 4)
+  test.assert(hr.app.compact and hr.app.has_handle, "compact 390x844 primed with foot handle")
+  const rev0 = hr.session:revision()
+  const zoom0 = hr.session.view.zoom
+  const a = hr.app.stage_area
+
+  -- 1. 1-finger touch swipe OUTSIDE amber foot handle leaves anchor & revision untouched.
+  const sx, sy = a.x + 28.0, a.y + 64.0
+  hr.ui:input_touch(1, true, sx, sy)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, sx, sy + 110.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, sx, sy + 110.0)
+  step(hr, 2)
+  test.assert(hr.session:revision() == rev0 and not hr.session:dirty(),
+              "1-finger touch swipe outside foot handle must not mutate anchor")
+
+  -- 2. 2-finger pinch zooms the stage, cancels any in-flight drag, and staggered release
+  --    (finger 2 lifts 1 frame before finger 1 while finger 1 shifts on the handle!) stays clean.
+  const hx, hy = a.x + hr.app.handle_x, a.y + hr.app.handle_y
+  -- Start finger 1 directly on the amber foot handle, drag slightly, then land finger 2 to pinch.
+  hr.ui:input_touch(1, true, hx, hy)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx + 12.0, hy)
+  step(hr, 1)
+  hr.ui:input_touch(2, true, hx + 72.0, hy)
+  step(hr, 1)
+  -- Expand 2 fingers apart -> zooms in and cancels the in-flight drag.
+  hr.ui:input_touch_move(1, hx - 20.0, hy)
+  hr.ui:input_touch_move(2, hx + 112.0, hy)
+  step(hr, 1)
+  test.assert(hr.session.view.zoom > zoom0 * 1.3,
+              str.format("2-finger pinch zoomed stage (%.2f -> %.2f)", zoom0, hr.session.view.zoom))
+  -- Staggered lift: finger 2 lifts 1 frame BEFORE finger 1 while finger 1 shifts near the handle.
+  hr.ui:input_touch(2, false, hx + 112.0, hy)
+  hr.ui:input_touch_move(1, hx + 18.0, hy - 14.0)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx + 30.0, hy - 22.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, hx + 30.0, hy - 22.0)
+  step(hr, 2)
+  test.assert(hr.session:revision() == rev0 and not hr.session:dirty(),
+              "staggered 2-finger pinch release must never mutate anchor or dirty state")
+  const sh_mid = hr.session:packed().sheet
+  test.assert(math.abs(sh_mid.anchor_x - 16.0) < 0.01 and math.abs(sh_mid.anchor_y - 48.0) < 0.01,
+              "anchor untouched after cancelled drag + staggered pinch lift")
+
+  -- 3. After all fingers lift, a fresh 1-finger touch drag ON the amber foot handle moves anchor cleanly.
+  const hx2, hy2 = a.x + hr.app.handle_x, a.y + hr.app.handle_y
+  hr.ui:input_touch(1, true, hx2, hy2)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx2 + 16.0, hy2 - 12.0)
+  step(hr, 1)
+  hr.ui:input_touch_move(1, hx2 + 32.0, hy2 - 24.0)
+  step(hr, 1)
+  hr.ui:input_touch(1, false, hx2 + 32.0, hy2 - 24.0)
+  step(hr, 2)
+  test.assert(hr.session:revision() == rev0 + 1 and hr.session:dirty(),
+              "fresh 1-finger touch drag on amber foot handle commits edit")
+  const sh_end = hr.session:packed().sheet
+  test.assert(math.abs(sh_end.anchor_x - 16.0) > 0.5 or math.abs(sh_end.anchor_y - 48.0) > 0.5,
+              "touch foot drag moved anchor")
+end

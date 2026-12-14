@@ -1,0 +1,70 @@
+--- Native locale preference persistence (~/.config/foundry-isomap/prefs.json)
+-- and environment resolution: CLI --lang > prefs.json > LC_ALL > LC_MESSAGES > LANG > "en".
+local fs = import "fs"
+local json = import "json"
+local os = import "os"
+local path = import "path"
+local str = import "string"
+local i18n = import "studio.i18n"
+
+local function config_file(): string?
+  const xdg? = os.getenv("XDG_CONFIG_HOME")
+  if xdg ~= nil and xdg ~= "" then return path.join(xdg, "foundry-isomap", "prefs.json") end
+  const home = os.homedir()
+  if home == "" then return nil end
+  return path.join(home, ".config", "foundry-isomap", "prefs.json")
+end
+
+function load_saved(): string?
+  const file? = config_file()
+  if file == nil then return nil end
+  const text = fs.read_file(file)
+  const raw = json.decode(text)
+  if raw ~= nil and raw is {string: value} then
+    const obj = raw as {string: value}
+    const lang = obj["lang"]
+    if lang ~= nil and lang is string then return i18n.normalize(lang as string) end
+  end
+  return nil
+catch
+  return nil
+end
+
+local function ensure_dir(dir: string)
+  const st? = fs.stat(dir)
+  if st ~= nil then return end
+  const parent = path.dirname(dir)
+  if parent ~= dir then ensure_dir(parent) end
+  fs.mkdir(dir)
+end
+
+function save_lang(lang: string)
+  const file? = config_file()
+  if file == nil then return end
+  ensure_dir(path.dirname(file))
+  const normalized = i18n.normalize(lang)
+  fs.write_file(file, json.encode({ ["lang"] = normalized } as {string: value}) .. "\n")
+catch
+  return
+end
+
+local function env_lang(): string?
+  const vars: const {string} = { "LC_ALL", "LC_MESSAGES", "LANG" }
+  for i = 1, #vars do
+    const v? = os.getenv(vars[i])
+    if v ~= nil and v ~= "" then
+      const lower = str.lower(v)
+      if lower ~= "c" and lower ~= "posix" then return i18n.normalize(v) end
+    end
+  end
+  return nil
+end
+
+function resolve_lang(cli_lang: string?): string
+  if cli_lang ~= nil and cli_lang ~= "" then return i18n.normalize(cli_lang) end
+  const saved? = load_saved()
+  if saved ~= nil then return saved end
+  const env? = env_lang()
+  if env ~= nil then return env end
+  return "en"
+end

@@ -13,7 +13,7 @@ import {
   cellPoint, notifications, settle, stageState, viewScene, waitStage, waitStats,
 } from "./harness.mjs";
 import { count, decode as decodeShot, difference } from "./png.mjs";
-import { diamondSized, publish, spritesheet, v2Bundle } from "./bundle.mjs";
+import { diamondSized, mapBundle, publish, spritesheet, v2Bundle } from "./bundle.mjs";
 import { dataPath, repo } from "./foundry-data.mjs";
 import { sharedTilesheetFixture } from "./v2-fixtures.mjs";
 import { MODULE_ID, SPRITESHEET } from "./world.mjs";
@@ -233,11 +233,13 @@ export async function runCacheTests({ run, browser, ids }) {
   // ---------------------------------------------------------------------------
   // 46. Cold miss -> persist -> zero pawn flash -> warm reload & scene-switch (v1 & v2)
   // ---------------------------------------------------------------------------
-  await run("46. OPFS cold miss -> zero pawn flash -> warm reload & scene-switch hits (v1 Arcane Library & v2 shared tilesheet + context loss)", async () => {
+  await run("46. OPFS cold miss -> zero pawn flash -> warm reload & scene-switch hits (v2 Arcane Library, dedicated v1 bundle & v2 shared tilesheet + context loss)", async () => {
     const gm = await join(browser, "Gamemaster");
     const page = gm.page;
     const sharedRel = "isomap-tests/cache-shared-rescaled.png";
+    const v1Rel = "isomap-tests/cache-v1.zip";
     const v2Rel = "isomap-tests/cache-shared-v2.zip";
+    let v1SceneId = null;
     let v2SceneId = null;
     try {
       // Distinctive 2-facing, 2-frame rescaled sheet (`tile_size: 64` -> 2x upscale on 128px map):
@@ -280,24 +282,26 @@ export async function runCacheTests({ run, browser, ids }) {
       const onReq = req => { if (req.url().includes(sharedRel)) sheetGets++; };
       page.on("request", onReq);
 
-      // --- V1 COLD MOUNT ---
+      // --- ARCANE LIBRARY (V2 SINGLE-SHEET) COLD MOUNT ---
       await viewScene(page, ids.iso);
       await waitStage(page, ids.iso);
       await waitStats(page, "s => s.cachePending === 0 && s.cacheWrites >= 2", 15000);
       await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
       await settle(page);
 
-      const v1Cold = await stageState(page);
-      assert.equal(v1Cold.stats.cachePersistent, true, "v1 cold mount has persistent OPFS cache");
+      const arcaneCold = await stageState(page);
+      assert.equal(arcaneCold.map.version, 2, "Arcane Library sample is v2");
+      assert.equal(arcaneCold.map.mipLevels, 5, "v2 Arcane Library builds 5-level mip chain");
+      assert.equal(arcaneCold.stats.cachePersistent, true, "Arcane Library cold mount has persistent OPFS cache");
       assert.equal(sheetGets, 1, `two visible tokens sharing one URL perform exactly 1 GET (got ${sheetGets})`);
-      assert.equal(v1Cold.stats.sheetCacheMisses, 1, "shared sheet decoded/missed exactly once");
-      assert.equal(v1Cold.stats.sheetCacheHits, 0, "cold sheet has 0 hits");
-      assert.equal(v1Cold.stats.mapCacheMisses, 1, "cold v1 map missed once");
-      assert.equal(v1Cold.stats.mapCacheHits, 0, "cold v1 map has 0 hits");
-      assert.equal(v1Cold.stats.firstFramePendingPawns, 0, "zero pawn flash on Frame 1 (cold preload)");
-      assert.ok(v1Cold.stats.firstFrameSheetCount >= 2, `both tokens rendered sheets on Frame 1 (${v1Cold.stats.firstFrameSheetCount})`);
-      assert.ok(v1Cold.stats.cacheBytes > 0, `OPFS cache recorded persisted bytes (${v1Cold.stats.cacheBytes})`);
-      assert.equal(typeof v1Cold.initMs, "number", "stage records numeric initMs");
+      assert.equal(arcaneCold.stats.sheetCacheMisses, 1, "shared sheet decoded/missed exactly once");
+      assert.equal(arcaneCold.stats.sheetCacheHits, 0, "cold sheet has 0 hits");
+      assert.equal(arcaneCold.stats.mapCacheMisses, 1, "cold Arcane Library map missed once");
+      assert.equal(arcaneCold.stats.mapCacheHits, 0, "cold Arcane Library map has 0 hits");
+      assert.equal(arcaneCold.stats.firstFramePendingPawns, 0, "zero pawn flash on Frame 1 (cold preload)");
+      assert.ok(arcaneCold.stats.firstFrameSheetCount >= 2, `both tokens rendered sheets on Frame 1 (${arcaneCold.stats.firstFrameSheetCount})`);
+      assert.ok(arcaneCold.stats.cacheBytes > 0, `OPFS cache recorded persisted bytes (${arcaneCold.stats.cacheBytes})`);
+      assert.equal(typeof arcaneCold.initMs, "number", "stage records numeric initMs");
 
       // Frame 1 non-pawn pixel probe at Hero (5,5) and Goblin (3,6) -> bright magenta rescaled sprites!
       const coldImg = decodeShot(await page.screenshot());
@@ -307,37 +311,37 @@ export async function runCacheTests({ run, browser, ids }) {
       const gobMag = count(coldImg, gp.x - 28, gp.y - 28, gp.x + 28, gp.y + 28, isMagenta);
       assert.ok(heroMag > 25 && gobMag > 25, `cold Frame 1 shows real magenta rescaled sprites (hero=${heroMag}, goblin=${gobMag})`);
 
-      // --- V1 WARM SCENE-SWITCH ---
+      // --- ARCANE LIBRARY WARM SCENE-SWITCH ---
       sheetGets = 0;
       await waitPlain(page, ids.plain);
       await viewScene(page, ids.iso);
       await waitStage(page, ids.iso);
       await waitStats(page, "s => s.cachePending === 0", 10000);
-      const v1WarmSwitch = await stageState(page);
-      assert.equal(v1WarmSwitch.stats.cachePersistent, true);
-      assert.equal(v1WarmSwitch.stats.mapCacheHits, 1, "v1 scene-switch map warm hit");
-      assert.equal(v1WarmSwitch.stats.mapCacheMisses, 0, "v1 scene-switch 0 map misses");
-      assert.equal(v1WarmSwitch.stats.sheetCacheHits, 1, "v1 scene-switch sheet warm hit");
-      assert.equal(v1WarmSwitch.stats.sheetCacheMisses, 0, "v1 scene-switch 0 sheet misses");
-      assert.equal(v1WarmSwitch.stats.firstFramePendingPawns, 0, "v1 scene-switch zero pawn flash");
-      assert.ok(v1WarmSwitch.stats.firstFrameSheetCount >= 2);
-      assert.equal(v1WarmSwitch.stats.cacheWrites, 0, "unchanged v1 warm switch performs 0 writes");
+      const arcaneWarmSwitch = await stageState(page);
+      assert.equal(arcaneWarmSwitch.stats.cachePersistent, true);
+      assert.equal(arcaneWarmSwitch.stats.mapCacheHits, 1, "Arcane Library scene-switch map warm hit");
+      assert.equal(arcaneWarmSwitch.stats.mapCacheMisses, 0, "Arcane Library scene-switch 0 map misses");
+      assert.equal(arcaneWarmSwitch.stats.sheetCacheHits, 1, "Arcane Library scene-switch sheet warm hit");
+      assert.equal(arcaneWarmSwitch.stats.sheetCacheMisses, 0, "Arcane Library scene-switch 0 sheet misses");
+      assert.equal(arcaneWarmSwitch.stats.firstFramePendingPawns, 0, "Arcane Library scene-switch zero pawn flash");
+      assert.ok(arcaneWarmSwitch.stats.firstFrameSheetCount >= 2);
+      assert.equal(arcaneWarmSwitch.stats.cacheWrites, 0, "unchanged Arcane Library warm switch performs 0 writes");
       assert.equal(sheetGets, 1, "warm mount still fetches current PNG bytes before content-hash lookup");
 
-      // --- V1 WARM FULL PAGE RELOAD + FACING + CONTEXT LOSS ---
+      // --- ARCANE LIBRARY WARM FULL PAGE RELOAD + FACING + CONTEXT LOSS ---
       await page.reload();
       await page.waitForFunction(() => globalThis.game?.ready === true, null, { timeout: 60000 });
       await waitStage(page, ids.iso);
       await waitStats(page, "s => s.cachePending === 0", 10000);
-      const v1WarmReload = await stageState(page);
-      assert.equal(v1WarmReload.stats.cachePersistent, true);
-      assert.equal(v1WarmReload.stats.mapCacheHits, 1, "v1 reload map warm hit");
-      assert.equal(v1WarmReload.stats.mapCacheMisses, 0, "v1 reload 0 map misses");
-      assert.equal(v1WarmReload.stats.sheetCacheHits, 1, "v1 reload sheet warm hit");
-      assert.equal(v1WarmReload.stats.sheetCacheMisses, 0, "v1 reload 0 sheet misses");
-      assert.equal(v1WarmReload.stats.firstFramePendingPawns, 0, "v1 reload zero pawn flash");
-      assert.ok(v1WarmReload.stats.firstFrameSheetCount >= 2);
-      assert.equal(v1WarmReload.stats.cacheWrites, 0, "unchanged v1 reload performs 0 writes");
+      const arcaneWarmReload = await stageState(page);
+      assert.equal(arcaneWarmReload.stats.cachePersistent, true);
+      assert.equal(arcaneWarmReload.stats.mapCacheHits, 1, "Arcane Library reload map warm hit");
+      assert.equal(arcaneWarmReload.stats.mapCacheMisses, 0, "Arcane Library reload 0 map misses");
+      assert.equal(arcaneWarmReload.stats.sheetCacheHits, 1, "Arcane Library reload sheet warm hit");
+      assert.equal(arcaneWarmReload.stats.sheetCacheMisses, 0, "Arcane Library reload 0 sheet misses");
+      assert.equal(arcaneWarmReload.stats.firstFramePendingPawns, 0, "Arcane Library reload zero pawn flash");
+      assert.ok(arcaneWarmReload.stats.firstFrameSheetCount >= 2);
+      assert.equal(arcaneWarmReload.stats.cacheWrites, 0, "unchanged Arcane Library reload performs 0 writes");
 
       // Verify warm-restored facing change ("s" -> "e" = gold) and WebGL context-loss recovery!
       await page.evaluate(id => canvas.scene.tokens.get(id).update({ rotation: 270 }, { animate: false }), ids.tokens.Hero);
@@ -351,8 +355,82 @@ export async function runCacheTests({ run, browser, ids }) {
       await loseAndRestoreContext(page);
       const goldAfterLoss = decodeShot(await page.screenshot());
       const goldRecovered = count(goldAfterLoss, hp2.x - 28, hp2.y - 28, hp2.x + 28, hp2.y + 28, isGold);
-      assert.ok(goldRecovered > 25, `warm-cached v1 map & sheet recover after WebGL context loss (gold=${goldRecovered})`);
+      assert.ok(goldRecovered > 25, `warm-cached Arcane Library map & sheet recover after WebGL context loss (gold=${goldRecovered})`);
       page.off("request", onReq);
+
+      // --- DEDICATED LEGACY V1 BUNDLE COLD -> WARM SCENE-SWITCH & RELOAD + CONTEXT LOSS ---
+      const v1Floor = [];
+      for (let y = 1; y < 7; y++) {
+        for (let x = 1; x < 7; x++) v1Floor.push({ x, y, tile: (x === 5 && y === 4) ? "accent" : "stone" });
+      }
+      publish(dataPath, v1Rel, mapBundle({
+        name: "Cache V1 Legacy",
+        cols: 8,
+        rows: 8,
+        tiles: {
+          stone: diamondSized(128, 64, [135, 130, 120, 255]),
+          accent: diamondSized(128, 64, [60, 175, 195, 255]),
+        },
+        floor: v1Floor,
+      }));
+      const v1 = await createScene(page, {
+        name: "Cache V1 Legacy",
+        relPath: v1Rel,
+        cols: 8,
+        rows: 8,
+        globalLight: true,
+        darkness: 0,
+        tokens: [{ key: "h", actorId: ids.hero, x: 3, y: 4, rotation: 0, sheet: sharedRel }],
+      });
+      v1SceneId = v1.sceneId;
+
+      await viewScene(page, v1SceneId);
+      await waitStage(page, v1SceneId);
+      await waitStats(page, "s => s.cachePending === 0 && s.cacheWrites >= 1", 15000);
+      await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
+      await settle(page);
+      const v1Cold = await stageState(page);
+      assert.equal(v1Cold.map.version, 1, "dedicated v1 bundle reports version 1");
+      assert.equal(v1Cold.map.mipLevels, 3, "dedicated v1 bundle retains 3-level mip chain");
+      assert.equal(v1Cold.stats.cachePersistent, true);
+      assert.equal(v1Cold.stats.mapCacheMisses, 1, "dedicated v1 cold map missed once");
+      assert.equal(v1Cold.stats.mapCacheHits, 0);
+      assert.equal(v1Cold.stats.sheetCacheHits, 1, "shared sheet warm-cached from Arcane Library mount");
+      assert.equal(v1Cold.stats.sheetCacheMisses, 0);
+      assert.equal(v1Cold.stats.cacheWrites, 1, "dedicated v1 cold mount writes 1 map entry");
+      assert.equal(v1Cold.stats.firstFramePendingPawns, 0);
+      assert.equal(v1Cold.stats.firstFrameSheetCount, 1);
+      const v1ColdImg = decodeShot(await page.screenshot());
+
+      await waitPlain(page, ids.plain);
+      await viewScene(page, v1SceneId);
+      await waitStage(page, v1SceneId);
+      await page.evaluate(id => game.scenes.get(id).activate(), v1SceneId);
+      await page.reload();
+      await page.waitForFunction(() => globalThis.game?.ready === true, null, { timeout: 60000 });
+      await waitStage(page, v1SceneId);
+      await waitStats(page, "s => s.cachePending === 0", 10000);
+      await page.evaluate(() => game.modules.get("foundry-isomap").api.stage.fitView());
+      await settle(page);
+      const v1Warm = await stageState(page);
+      assert.equal(v1Warm.map.version, 1);
+      assert.equal(v1Warm.map.mipLevels, 3);
+      assert.equal(v1Warm.stats.cachePersistent, true);
+      assert.equal(v1Warm.stats.mapCacheHits, 1, "dedicated v1 warm reload map hit");
+      assert.equal(v1Warm.stats.mapCacheMisses, 0);
+      assert.equal(v1Warm.stats.sheetCacheHits, 1);
+      assert.equal(v1Warm.stats.sheetCacheMisses, 0);
+      assert.equal(v1Warm.stats.cacheWrites, 0, "unchanged v1 warm reload performs 0 writes");
+      assert.equal(v1Warm.stats.firstFramePendingPawns, 0);
+      assert.equal(v1Warm.stats.firstFrameSheetCount, 1);
+      const v1WarmImg = decodeShot(await page.screenshot());
+      const v1AccPt = await cellPoint(page, 5, 4);
+      const v1Diff = difference(v1ColdImg, v1WarmImg, v1AccPt.x - 24, v1AccPt.y - 16, v1AccPt.x + 24, v1AccPt.y + 16);
+      assert.ok(v1Diff < 2.0, `dedicated v1 warm render matches cold render (diff=${v1Diff.toFixed(2)})`);
+      await loseAndRestoreContext(page);
+      const v1RecImg = decodeShot(await page.screenshot());
+      const v1RecDiff = difference(v1WarmImg, v1RecImg, v1AccPt.x - 24, v1AccPt.y - 16, v1AccPt.x + 24, v1AccPt.y + 16);
+      assert.ok(v1RecDiff < 2.0, `dedicated v1 warm map recovers after context loss (diff=${v1RecDiff.toFixed(2)})`);
 
       // --- V2 SHARED TILESHEET COLD -> WARM SCENE-SWITCH & RELOAD + MULTI-URL & IDENTICAL-CONTENT ALIASES ---
       // Publish 4 new distinct sheet URLs: two (`aliasARel`, `aliasBRel`) serve byte-identical PNGs
@@ -465,17 +543,21 @@ export async function runCacheTests({ run, browser, ids }) {
       const v2RecDiff = difference(v2WarmImg, v2RecoveredImg, v2RedPt.x - 28, v2RedPt.y - 28, v2RedPt.x + 28, v2RedPt.y + 28);
       assert.ok(v2RecDiff < 2.0, `v2 warm map alias recovers cleanly after context loss (diff=${v2RecDiff.toFixed(2)})`);
 
-      console.log(`     [cache-timings] v1-cold: init=${v1Cold.initMs}ms load=${v1Cold.map.loadMs.toFixed(1)}ms`
-        + ` | v1-warm-switch: init=${v1WarmSwitch.initMs}ms load=${v1WarmSwitch.map.loadMs.toFixed(1)}ms`
-        + ` | v1-warm-reload: init=${v1WarmReload.initMs}ms load=${v1WarmReload.map.loadMs.toFixed(1)}ms`
-        + ` | v2-cold: init=${v2Cold.initMs}ms load=${v2Cold.map.loadMs.toFixed(1)}ms`
-        + ` | v2-warm-reload: init=${v2Warm.initMs}ms load=${v2Warm.map.loadMs.toFixed(1)}ms`);
+      console.log(`     [cache-timings] arcane-v2-cold: init=${arcaneCold.initMs}ms load=${arcaneCold.map.loadMs.toFixed(1)}ms`
+        + ` | arcane-v2-warm-switch: init=${arcaneWarmSwitch.initMs}ms load=${arcaneWarmSwitch.map.loadMs.toFixed(1)}ms`
+        + ` | arcane-v2-warm-reload: init=${arcaneWarmReload.initMs}ms load=${arcaneWarmReload.map.loadMs.toFixed(1)}ms`
+        + ` | v1-cold: init=${v1Cold.initMs}ms load=${v1Cold.map.loadMs.toFixed(1)}ms`
+        + ` | v1-warm-reload: init=${v1Warm.initMs}ms load=${v1Warm.map.loadMs.toFixed(1)}ms`
+        + ` | v2-shared-cold: init=${v2Cold.initMs}ms load=${v2Cold.map.loadMs.toFixed(1)}ms`
+        + ` | v2-shared-warm-reload: init=${v2Warm.initMs}ms load=${v2Warm.map.loadMs.toFixed(1)}ms`);
     } finally {
       await restoreIsoDefaults(page, ids).catch(() => {});
-      if (v2SceneId) {
+      if (v1SceneId || v2SceneId) {
         await page.evaluate(id => game.scenes.get(id)?.activate(), ids.iso).catch(() => {});
         await viewScene(page, ids.iso).catch(() => {});
-        await page.evaluate(async sid => { await game.scenes.get(sid)?.delete(); }, v2SceneId).catch(() => {});
+        for (const sid of [v1SceneId, v2SceneId]) {
+          if (sid) await page.evaluate(async id => { await game.scenes.get(id)?.delete(); }, sid).catch(() => {});
+        }
       }
       await gm.context.close();
     }

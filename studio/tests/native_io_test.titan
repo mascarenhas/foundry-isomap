@@ -12,7 +12,7 @@ local codec = import "studio.base64"
 local headless = import "studio.headless"
 local nativeio = import "studio.nativeio"
 local mcp = import "studio.mcp"
-local types = import "studio.types"
+local types = import "studio.core"
 local type Obj = types.Obj
 
 local function bad_encoding(s: string): boolean
@@ -100,6 +100,15 @@ function test_pinned_files(ctx: test.Context)
   end
   test.assert(#fs.list(dir) == n and #fs.list(dir .. "/.hidden") == 0, "no leaked temp/output")
   test.assert(fs.read_file(outside) == "not in root" and fs.lstat(dir .. "/alias.png").kind == "symlink")
+  -- read_path / save_path share the same pinned-parent safeio contract.
+  test.assert(nativeio.read_path(dir .. "/exports/sprite.png") == "revision")
+  test.assert(rejects(function () nativeio.read_path(dir .. "/alias.png") end))
+  nativeio.save_path(dir .. "/exports/copied.zip", types.File("map.zip", "PK\003\004"), false)
+  ctx:cleanup(function () fs.unlink(dir .. "/exports/copied.zip") end)
+  test.assert(nativeio.read_path(dir .. "/exports/copied.zip") == "PK\003\004")
+  test.assert(rejects(function () nativeio.save_path(dir .. "/exports/copied.zip", types.File("map.zip", "nope"), false) end))
+  nativeio.save_path(dir .. "/exports/copied.zip", types.File("map.zip", "PK\005\006"), true)
+  test.assert(nativeio.read_path(dir .. "/exports/copied.zip") == "PK\005\006")
   root:close()
   test.assert(rejects(function () root:read("ordinary") end))
 end
@@ -131,7 +140,10 @@ function test_framing_and_negotiation(_: test.Context)
   test.assert(#rows == 3)
   server:feed(str.sub(init, 34) .. "\r\n" .. initialized .. "\n" .. request .. "\n" .. cancel .. "\n", emit)
   test.assert(#rows == 5 and rows[4]["id"] == 0 and code(rows[5]) == -32800 and calls == 0)
-  test.assert(types.object(rows[4]["result"], "result")["protocolVersion"] == "2025-06-18")
+  const init_res = types.object(rows[4]["result"], "result")
+  test.assert(init_res["protocolVersion"] == "2025-06-18")
+  const info = types.object(init_res["serverInfo"], "serverInfo")
+  test.assert(info["name"] == "isomap-editor" and info["version"] == "0.5.0")
   server:feed([[{"jsonrpc":"2.0","id":2,"method":"unknown"}]] .. "\n", emit)
   server:feed([[{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"absent"}}]] .. "\n", emit)
   server:feed([[{"jsonrpc":"2.0","id":4,"method":"tools/list"}]] .. "\n", emit)

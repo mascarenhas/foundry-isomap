@@ -1,0 +1,83 @@
+--- Standalone native Token Editor executable (`isomap-token-editor`).
+-- Supports live desktop (>= 860 pt) <-> compact/mobile (< 860 pt) window resize.
+-- Strictly TOKEN_FORBIDDEN-clean: zero map/zip/visibility/MCP/Foundry imports.
+local cui_app = import "cui.app"
+local gpu = import "gpu"
+local str = import "string"
+local t = import "studio.core"
+local i18n = import "studio.i18n"
+local nativeio = import "studio.nativeio"
+local prefs = import "studio.prefs"
+local sv = import "studio.sheet_view"
+local token_app = import "studio.token_app"
+
+local const USAGE = "Usage: isomap-token-editor [--lang <en|pt-BR>] [sheet.png]"
+
+local function parse_args(args: {string}): (string?, string?)
+  local cli_lang: string? = nil
+  local file_path: string? = nil
+  local i = 1
+  while i <= #args do
+    const a = args[i]
+    if a == "--lang" then
+      if i + 1 > #args or args[i + 1] == "" then raise USAGE end
+      cli_lang = args[i + 1]
+      i = i + 2
+    elseif str.sub(a, 1, 7) == "--lang=" then
+      cli_lang = str.sub(a, 8)
+      if cli_lang == "" then raise USAGE end
+      i = i + 1
+    elseif str.sub(a, 1, 1) == "-" then
+      raise USAGE
+    elseif file_path == nil then
+      file_path = a
+      i = i + 1
+    else
+      raise USAGE
+    end
+  end
+  return cli_lang, file_path
+end
+
+local function token_port(initial_path: string?): t.Port
+  const base = nativeio.port(initial_path)
+  local window: cui_app.App? = nil
+  local dirty = false
+  const sync_title = function ()
+    if window ~= nil then
+      window:set_title((dirty and "* " or "") .. i18n.t("app.token.title"))
+    end
+  end
+  return t.Port {
+    attach = function (w: cui_app.App)
+      window = w
+      base.attach(w)
+      sync_title()
+    end,
+    choose = base.choose,
+    take = base.take,
+    save = base.save,
+    status = function (topic: string, data: t.Obj)
+      if topic == "dirty" then
+        dirty = data["dirty"] == true
+        sync_title()
+      elseif topic == "ready" then
+        sync_title()
+      end
+    end,
+    fallback = function (): gpu.Device? return base.fallback() end,
+    close = function () base.close(); window = nil end,
+    set_locale = function (lang: string)
+      prefs.save_lang(lang)
+      sync_title()
+    end,
+    open_url = nil,
+    load_sample = nil
+  }
+end
+
+function main(args: {string}): integer
+  const cli_lang?, file_path? = parse_args(args)
+  i18n.set_lang(prefs.resolve_lang(cli_lang))
+  return token_app.run(sv.SheetSession(), token_port(file_path), true)
+end

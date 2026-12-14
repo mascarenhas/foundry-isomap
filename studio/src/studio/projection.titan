@@ -1,9 +1,9 @@
---- Shared editor, capture and pointer transforms. All screen coordinates are local
+--- Shared map editor, capture and pointer transforms. All screen coordinates are local
 -- logical points. A high-DPI target changes sampling, never the projection.
 local math = import "math"
 local model = import "isomap.model"
-local sheets = import "isomap.sheet"
-local types = import "studio.types"
+local types = import "studio.core"
+local mt = import "studio.types"
 
 record Camera
   const x: float
@@ -51,7 +51,7 @@ end
 
 -- Remember the exact iso-plane anchor for local slides. Re-resolving the height
 -- on every pointer event would make the camera jump when crossing a deck edge.
-function set_camera(live: types.Live, cx: float, cy: float, zoom: float)
+function set_camera(live: mt.Live, cx: float, cy: float, zoom: float)
   if not (zoom > 0.0 and zoom - zoom == 0.0) then types.invalid("view.zoom", "Expected positive zoom") end
   const gx, gy = live.live_model:ground(cx, cy)
   live.view.center = { gx, gy, 0.0 }
@@ -70,7 +70,7 @@ local function Bounds:extend(x: float, y: float, w: float, h: float)
   self.x1, self.y1 = math.max(self.x1, x + w), math.max(self.y1, y + h)
 end
 
-local function Bounds:tile(live: types.Live, tile: integer, x: integer, y: integer, dx: float, dy: float,
+local function Bounds:tile(live: mt.Live, tile: integer, x: integer, y: integer, dx: float, dy: float,
                            lift: float, flip: boolean)
   const m = live.live_model
   const t = m.tiles[tile]
@@ -82,7 +82,7 @@ end
 
 -- Fit is based on the authored grid (including empty cells), plus art overhang.
 -- Keep the static part separate so playback does not rescan a large map every frame.
-local function bounds(live: types.Live, cap: integer, x: integer, y: integer, w: integer, h: integer): Bounds
+local function bounds(live: mt.Live, cap: integer, x: integer, y: integer, w: integer, h: integer): Bounds
   const m = live.live_model
   const right, bottom = x + w, y + h
   const box = Bounds((x - bottom) * m.half_w, (x + y - 1) * m.half_h,
@@ -106,7 +106,7 @@ local function bounds(live: types.Live, cap: integer, x: integer, y: integer, w:
   return box
 end
 
-local function fit(live: types.Live, base: Bounds, cap: integer, x: integer, y: integer, w: integer, h: integer): Camera
+local function fit(live: mt.Live, base: Bounds, cap: integer, x: integer, y: integer, w: integer, h: integer): Camera
   const m, v = live.live_model, live.view
   const box = Bounds(base.x0, base.y0, base.x1, base.y1)
   for i = 1, #live.figures do
@@ -122,7 +122,7 @@ local function fit(live: types.Live, base: Bounds, cap: integer, x: integer, y: 
 end
 
 --- Fit an integer rectangle of cells, including its visible elevated artwork.
-function region(live: types.Live, x: integer, y: integer, w: integer, h: integer): Camera
+function region(live: mt.Live, x: integer, y: integer, w: integer, h: integer): Camera
   const m = live.live_model
   if x < 0 or y < 0 or w < 1 or h < 1 or x > m.cols - w or y > m.rows - h then
     types.invalid("region", "Expected a positive rectangle within the map")
@@ -142,7 +142,7 @@ function Fitter.new(): Fitter
   return { map = nil, revision = -1, cap = -1, box = nil }
 end
 
-function camera(live: types.Live, cache: Fitter?): Camera
+function camera(live: mt.Live, cache: Fitter?): Camera
   const m, v = live.live_model, live.view
   const cap = plane(m, v.plane)
   const c? = v.center
@@ -166,79 +166,4 @@ function camera(live: types.Live, cache: Fitter?): Camera
   end
   const px, py = m:iso(gx, gy)
   return Camera(px, py - lift, v.zoom, v.width, v.height, cap)
-end
-
-local const FACES: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
-
-function facing(name: string): integer
-  for i = 1, #FACES do if name == FACES[i] then return i end end
-  types.invalid("view.facing", "Unknown facing: " .. name)
-  return 0
-end
-
---- Clockwise from the requested facing, emitting each actual source row once.
-function contact_frames(sheet: sheets.Sheet, view: types.SheetView): {integer}
-  const count = sheet:count_of(view.animation)
-  if count < 1 then types.invalid("view.animation", "Unknown animation: " .. view.animation) end
-  if view.frame < 0 or view.frame >= count then types.invalid("view.frame", "Frame outside animation") end
-  local f = facing(view.facing)
-  const frames: {integer} = {}
-  for i = 1, 8 do
-    const frame = sheet:frame_of(view.animation, f, 0.0) + view.frame
-    if i > 1 and frame == frames[1] then break end
-    frames[i] = frame
-    if not view.contact then break end
-    f = sheet:turn(f, 1)
-  end
-  return frames
-end
-
---- Map contacts by canonical facing, not physical row index: reordering rows is
--- itself a tuneable property. A missing old animation has no valid comparison.
-function reference_frames(before: sheets.Sheet, after: sheets.Sheet, view: types.SheetView,
-                          count: integer): {integer}?
-  if before:count_of(view.animation) <= view.frame then return nil end
-  local f = facing(view.facing)
-  const frames: {integer} = {}
-  for i = 1, count do
-    frames[i] = before:frame_of(view.animation, f, 0.0) + view.frame
-    f = after:turn(f, 1)
-  end
-  return frames
-end
-
-record SheetLayout
-  --- First diamond's foot point, packed-image multiplier and pitch between facings.
-  const x: float
-  const y: float
-  const scale: float
-  const tile: float
-  const pitch: float
-  const frames: {integer}
-  --- Logical points per unscaled source pixel, accounting for integer resampling.
-  const source_x: float
-  const source_y: float
-end
-
-function sheet(packed: types.SheetPreview, view: types.SheetView): SheetLayout
-  const s = packed.sheet
-  const frames = contact_frames(s, view)
-  const pitch = view.width / #frames
-  const sp = packed.layout.sprites[frames[1]]
-  const size = view.footprint * view.tile_width * 1.0
-  const ratio = s:draw_scale(view.tile_width * 0.5) * view.footprint
-  -- Only auto-fit contact strips; ordinary tuning must keep the floor still as
-  -- anchors and scale change, or an apparent grounding fix can be illusory.
-  local zoom = view.zoom
-  local y = view.height * 0.64
-  if view.contact then
-    const above = math.max(size * 0.25, -sp.oy * ratio)
-    const below = math.max(size * 0.25, (sp.oy + sp.h) * ratio)
-    const width = math.max(size, 2.0 * math.max(-sp.ox, sp.w + sp.ox) * ratio)
-    zoom = zoom * 0.9 * math.min(pitch / width, view.height / (above + below))
-    y = (view.height + (above - below) * zoom) * 0.5
-  end
-  const scale = zoom * ratio
-  return SheetLayout(pitch * 0.5, y, scale, size * zoom, pitch, frames,
-                     scale * sp.w / s.frame_w, scale * sp.h / s.frame_h)
 end

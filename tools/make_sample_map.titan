@@ -1,5 +1,6 @@
---- Build the Arcane Library v1 ZIP from Kenney's CC0 Dungeon and Library art.
+--- Build the Arcane Library v2 ZIP from Kenney's CC0 Dungeon and Library art.
 -- S/E denote back edges (y−½, x−½); N/W are front edges (y+½, x+½).
+-- Studio-free: links only archive, image and sample_art (`$(MEDIA_TREES)`).
 local fs = import "fs"
 local io = import "io"
 local iteration = import "iteration"
@@ -8,6 +9,7 @@ local math = import "math"
 local path = import "path"
 local strings = import "string"
 local archive = import "archive.zip_writer"
+local image = import "image"
 local png = import "image.png_writer"
 local art = import "sample_art"
 
@@ -67,7 +69,7 @@ prop bookcaseBooksLadder_S 14 5 solid tall
 prop bookcaseBooks_S 18 5 solid tall
 prop bookcaseWideBooks_S 19 5 solid tall
 prop bookcaseBooks_S 13 8 solid tall
-prop bookcaseWideBooks_S 14 8 solid tall
+prop bookcaseBooks_S 14 8 solid tall
 prop bookcaseBooksLadder_S 18 8 solid tall
 prop bookcaseBooks_S 19 8 solid tall
 rug floorCarpetEnd_E 16 3
@@ -112,8 +114,13 @@ prop barrel_N 14 19 solid
 ]]
 
 local const POST = 0.22
+local const SHEET_PATH = "sheets/kenney.png"
+local const SHEET_MAX_W = 1024
+local const SHEET_GAP = 2
 local const LICENSE = "Tile images by Kenney (www.kenney.nl): Isometric Dungeon and Isometric Library packs.\n"
    .. "License: Creative Commons Zero (CC0 1.0), http://creativecommons.org/publicdomain/zero/1.0/\n"
+
+local type Obj = {string: value}
 
 local record Region
   const floors: {string}
@@ -142,6 +149,10 @@ local record Light
   const height: float
   const color: {float}
   const radius: float
+  const flicker: boolean
+  const halo: boolean
+  const haloRadius: float
+  studioId: string?
 end
 
 local record Plan
@@ -235,7 +246,7 @@ local function Plan:line(t: {string})
     self.props[#self.props + 1] = Prop(kind, t[2], x, y, solid, tall)
   elseif kind == "light" and #t == 8 then
     self.lights[#self.lights + 1] = Light(number(t[2]), number(t[3]), number(t[4]),
-        { number(t[5]), number(t[6]), number(t[7]) }, number(t[8]))
+        { number(t[5]), number(t[6]), number(t[7]) }, number(t[8]), true, true, 1.0, nil)
   else
     raise "unknown directive or wrong field count: " .. kind
   end
@@ -277,6 +288,7 @@ local record Piece
   const kind: string
   const depth: float
   const cutaway: boolean
+  studioId: string?
 end
 
 local record Wall
@@ -284,6 +296,7 @@ local record Wall
   const b: {float}
   const move: boolean
   const sight: boolean
+  const studioId: string?
 end
 
 local record Door
@@ -298,20 +311,22 @@ local record Door
   const kind: string
   const depth: float
   const cutaway: boolean
+  const studioId: string?
 end
 
--- Depth is always a whole or half cell. Append in source order within
--- buckets instead of sorting and losing the order of equal-depth pieces.
+-- Depth is always a whole or half cell. Ground layers are stably ordered by
+-- canonical `(x + y, y, x)` painter's order; uprights preserve source order per depth.
 local record Layer
   const name: string
   const kind: string
   const elevation: integer
+  const floor: boolean?
   const tiles: {value}
   local const buckets: {{value}}
 end
 
-local function layer(name: string, kind: string): Layer
-  return Layer { name = name, kind = kind, elevation = 0, tiles = {}, buckets = {} }
+local function layer(name: string, kind: string, floor: boolean?): Layer
+  return Layer { name = name, kind = kind, elevation = 0, floor = floor, tiles = {}, buckets = {} }
 end
 
 local function Layer:add(twice_depth: integer, tile: value)
@@ -321,6 +336,13 @@ local function Layer:add(twice_depth: integer, tile: value)
   self.buckets[index] = bucket
 end
 
+local function flat_before(a: Flat, b: Flat): boolean
+  const da, db = a.x + a.y, b.x + b.y
+  if da ~= db then return da < db end
+  if a.y ~= b.y then return a.y < b.y end
+  return a.x < b.x
+end
+
 local function Layer:finish()
   for i = 1, #self.buckets do
     const bucket? = self.buckets[i]
@@ -328,6 +350,206 @@ local function Layer:finish()
       for j = 1, #bucket do self.tiles[#self.tiles + 1] = bucket[j] end
     end
   end
+  if self.kind == "ground" then
+    for i = 2, #self.tiles do
+      const cur: Flat = self.tiles[i]
+      local j = i
+      while j > 1 and flat_before(cur, self.tiles[j - 1] as Flat) do
+        self.tiles[j] = self.tiles[j - 1]
+        j = j - 1
+      end
+      self.tiles[j] = cur
+    end
+  end
+end
+
+-- Semantic catalog entry for each Kenney tile in Arcane Library (shared by
+-- `isomap.tileset` v2 tEXt and `map.json` `studio.tileDefaults`).
+local record LightDefault
+  const height: float
+  const radius: float
+  const r: float
+  const g: float
+  const b: float
+end
+
+local function candle_default(name: string): LightDefault?
+  if name == "candleStand_N" then return LightDefault(38.0, 4.5, 1.0, 0.66, 0.32) end
+  if name == "candleStandDouble_N" then return LightDefault(40.0, 5.0, 1.0, 0.66, 0.32) end
+  return nil
+end
+
+local function light_default_obj(d: LightDefault): Obj
+  return {
+    ["offset"] = { 0.0, 0.0 } as {float},
+    ["height"] = d.height,
+    ["radius"] = d.radius,
+    ["color"] = { d.r, d.g, d.b } as {float},
+    ["flicker"] = true,
+    ["halo"] = true,
+    ["haloRadius"] = 1.0
+  }
+end
+
+local function floor_meta(en: string, pt: string, is_floor: boolean, tags: {string}): Obj
+  return {
+    ["category"] = "floor",
+    ["terrain"] = "#",
+    ["floor"] = is_floor,
+    ["tags"] = tags,
+    ["label"] = { ["en"] = en, ["pt-BR"] = pt } as {string: string}
+  }
+end
+
+local function wall_meta(en: string, pt: string, side: string, move: boolean, sight: boolean, tags: {string}): Obj
+  return {
+    ["category"] = "wall",
+    ["wall"] = {
+      ["side"] = side, ["twoSided"] = false, ["move"] = move, ["sight"] = sight, ["cutaway"] = true
+    } as Obj,
+    ["tags"] = tags,
+    ["label"] = { ["en"] = en, ["pt-BR"] = pt } as {string: string}
+  }
+end
+
+local function door_meta(en: string, pt: string, pair: string, side: string, state: string, tags: {string}): Obj
+  return {
+    ["category"] = "door",
+    ["door"] = {
+      ["pair"] = pair, ["side"] = side, ["defaultState"] = state,
+      ["move"] = true, ["sight"] = true, ["cutaway"] = true
+    } as Obj,
+    ["tags"] = tags,
+    ["label"] = { ["en"] = en, ["pt-BR"] = pt } as {string: string}
+  }
+end
+
+local function open_leaf_meta(en: string, pt: string, tags: {string}): Obj
+  return {
+    ["category"] = "door",
+    ["role"] = "openLeaf",
+    ["tags"] = tags,
+    ["label"] = { ["en"] = en, ["pt-BR"] = pt } as {string: string}
+  }
+end
+
+local function prop_meta(en: string, pt: string, piece: string, cutaway: boolean, move: boolean, sight: boolean,
+                         tags: {string}, light: LightDefault?): Obj
+  const m: Obj = {
+    ["category"] = "prop",
+    ["prop"] = {
+      ["piece"] = piece, ["footprint"] = { 1, 1 } as {integer},
+      ["cutaway"] = cutaway, ["move"] = move, ["sight"] = sight
+    } as Obj,
+    ["tags"] = tags,
+    ["label"] = { ["en"] = en, ["pt-BR"] = pt } as {string: string}
+  }
+  if light ~= nil then m["lights"] = { light_default_obj(light) } as {Obj} end
+  return m
+end
+
+local function catalog_entry(name: string): Obj
+  -- Floors & decorative rugs
+  if name == "dirt_N" then return floor_meta("Dirt Floor", "Piso de Terra", true, { "dirt", "dungeon" }) end
+  if name == "dirtTiles_N" then return floor_meta("Dirt Flagstones", "Lajotas na Terra", true, { "dirt", "stone" }) end
+  if name == "planks_E" then return floor_meta("Wood Planks", "Tábuas de Madeira", true, { "wood", "dungeon" }) end
+  if name == "planksBroken_N" then return floor_meta("Broken Planks", "Tábuas Quebradas", true, { "wood", "dungeon" }) end
+  if name == "stone_E" then return floor_meta("Stone Floor (E)", "Piso de Pedra (L)", true, { "stone", "dungeon" }) end
+  if name == "stone_N" then return floor_meta("Stone Floor (N)", "Piso de Pedra (N)", true, { "stone", "dungeon" }) end
+  if name == "stoneInset_N" then return floor_meta("Inset Stone Floor", "Piso de Pedra Rebaixado", true, { "stone" }) end
+  if name == "stoneMissingTiles_N" then return floor_meta("Cracked Stone Floor", "Piso de Pedra Rachado", true, { "stone" }) end
+  if name == "stoneTile_N" then return floor_meta("Tiled Stone Floor", "Piso de Pedra Ladrilhado", true, { "stone" }) end
+  if name == "stoneUneven_E" then return floor_meta("Uneven Stone (E)", "Pedra Irregular (L)", true, { "stone" }) end
+  if name == "stoneUneven_N" then return floor_meta("Uneven Stone (N)", "Pedra Irregular (N)", true, { "stone" }) end
+  if name == "floorCarpet_E" then return floor_meta("Carpet Runner", "Tapete Corrido", false, { "carpet", "library" }) end
+  if name == "floorCarpetEnd_E" then return floor_meta("Carpet End (Back)", "Ponta de Tapete (Fundo)", false, { "carpet", "library" }) end
+  if name == "floorCarpetEnd_W" then return floor_meta("Carpet End (Front)", "Ponta de Tapete (Frente)", false, { "carpet", "library" }) end
+
+  -- Walls & archways
+  if name == "stoneWall_E" then return wall_meta("Stone Wall (E)", "Parede de Pedra (L)", "e", true, true, { "stone", "wall" }) end
+  if name == "stoneWall_N" then return wall_meta("Stone Wall (N)", "Parede de Pedra (N)", "n", true, true, { "stone", "wall" }) end
+  if name == "stoneWall_S" then return wall_meta("Stone Wall (S)", "Parede de Pedra (S)", "s", true, true, { "stone", "wall" }) end
+  if name == "stoneWall_W" then return wall_meta("Stone Wall (W)", "Parede de Pedra (O)", "w", true, true, { "stone", "wall" }) end
+  if name == "stoneWallAged_E" then return wall_meta("Aged Stone Wall (E)", "Parede Antiga (L)", "e", true, true, { "stone", "wall", "aged" }) end
+  if name == "stoneWallAged_N" then return wall_meta("Aged Stone Wall (N)", "Parede Antiga (N)", "n", true, true, { "stone", "wall", "aged" }) end
+  if name == "stoneWallAged_S" then return wall_meta("Aged Stone Wall (S)", "Parede Antiga (S)", "s", true, true, { "stone", "wall", "aged" }) end
+  if name == "stoneWallAged_W" then return wall_meta("Aged Stone Wall (W)", "Parede Antiga (O)", "w", true, true, { "stone", "wall", "aged" }) end
+  if name == "wallBooks_E" then return wall_meta("Bookshelf Wall (E)", "Parede de Estantes (L)", "e", true, true, { "library", "wall", "books" }) end
+  if name == "wallBooks_S" then return wall_meta("Bookshelf Wall (S)", "Parede de Estantes (S)", "s", true, true, { "library", "wall", "books" }) end
+  if name == "stoneWallArchway_E" then return wall_meta("Stone Archway (E)", "Arco de Pedra (L)", "e", false, false, { "stone", "wall", "arch" }) end
+  if name == "stoneWallArchway_S" then return wall_meta("Stone Archway (S)", "Arco de Pedra (S)", "s", false, false, { "stone", "wall", "arch" }) end
+
+  -- Doors (paired closed primary + openLeaf)
+  if name == "stoneWallDoorClosed_E" then
+    return door_meta("Stone Door (E)", "Porta de Pedra (L)", "stoneWallDoorOpen_E", "e", "closed", { "stone", "door" })
+  end
+  if name == "stoneWallDoorClosed_S" then
+    return door_meta("Stone Door (S)", "Porta de Pedra (S)", "stoneWallDoorOpen_S", "s", "closed", { "stone", "door" })
+  end
+  if name == "stoneWallGateClosed_S" then
+    return door_meta("Iron Gate (S)", "Portão de Ferro (S)", "stoneWallGateOpen_S", "s", "locked", { "stone", "door", "gate" })
+  end
+  if name == "stoneWallDoorOpen_E" then return open_leaf_meta("Stone Door Open (E)", "Porta de Pedra Aberta (L)", { "stone", "door" }) end
+  if name == "stoneWallDoorOpen_S" then return open_leaf_meta("Stone Door Open (S)", "Porta de Pedra Aberta (S)", { "stone", "door" }) end
+  if name == "stoneWallGateOpen_S" then return open_leaf_meta("Iron Gate Open (S)", "Portão de Ferro Aberto (S)", { "stone", "door", "gate" }) end
+
+  -- Wall corners, wall columns & pillars
+  if name == "stoneWallCorner_N" then return prop_meta("Wall Corner (N)", "Canto de Parede (N)", "corner-n", true, false, false, { "stone", "wall", "corner" }, nil) end
+  if name == "stoneWallCorner_S" then return prop_meta("Wall Corner (S)", "Canto de Parede (S)", "corner-s", true, false, false, { "stone", "wall", "corner" }, nil) end
+  if name == "stoneWallColumn_E" then return prop_meta("Wall Column (Left)", "Coluna de Parede (Esq.)", "column-left", true, false, false, { "stone", "wall", "column" }, nil) end
+  if name == "stoneWallColumn_S" then return prop_meta("Wall Column (Top)", "Coluna de Parede (Topo)", "column-top", true, false, false, { "stone", "wall", "column" }, nil) end
+  if name == "stoneWallColumn_W" then return prop_meta("Wall Column (Right)", "Coluna de Parede (Dir.)", "column-right", true, false, false, { "stone", "wall", "column" }, nil) end
+  if name == "stoneColumn_N" then return prop_meta("Stone Pillar", "Pilar de Pedra", "pillar", true, true, true, { "stone", "pillar" }, nil) end
+  if name == "stoneColumnWood_N" then return prop_meta("Wood-Trimmed Pillar", "Pilar com Madeira", "pillar", true, true, true, { "stone", "wood", "pillar" }, nil) end
+
+  -- Candle stands (attached warm candlelight defaults)
+  if name == "candleStand_N" then
+    return prop_meta("Candle Stand", "Candelabro", "prop", false, true, false, { "light", "candle", "prop" }, candle_default(name))
+  end
+  if name == "candleStandDouble_N" then
+    return prop_meta("Double Candle Stand", "Candelabro Duplo", "prop", false, true, false, { "light", "candle", "prop" }, candle_default(name))
+  end
+
+  -- Tall bookcases
+  if name == "bookcaseBooks_S" then return prop_meta("Bookcase", "Estante de Livros", "prop", true, true, true, { "library", "books", "prop" }, nil) end
+  if name == "bookcaseBooksLadder_S" then return prop_meta("Bookcase with Ladder", "Estante com Escada", "prop", true, true, true, { "library", "books", "prop" }, nil) end
+  if name == "bookcaseWideBooks_S" then return prop_meta("Wide Bookcase", "Estante Larga", "prop", true, true, true, { "library", "books", "prop" }, nil) end
+
+  -- Ordinary dungeon & library props
+  if name == "barrel_N" then return prop_meta("Barrel", "Barril", "prop", false, true, false, { "dungeon", "prop" }, nil) end
+  if name == "barrels_E" then return prop_meta("Barrels (E)", "Barris (L)", "prop", false, true, false, { "dungeon", "prop" }, nil) end
+  if name == "barrels_N" then return prop_meta("Barrels (N)", "Barris (N)", "prop", false, true, false, { "dungeon", "prop" }, nil) end
+  if name == "barrelsStacked_N" then return prop_meta("Stacked Barrels", "Barris Empilhados", "prop", false, true, false, { "dungeon", "prop" }, nil) end
+  if name == "bookStand_E" then return prop_meta("Lectern (E)", "Atril de Leitura (L)", "prop", false, true, false, { "library", "prop" }, nil) end
+  if name == "bookStand_N" then return prop_meta("Lectern (N)", "Atril de Leitura (N)", "prop", false, true, false, { "library", "prop" }, nil) end
+  if name == "chestClosed_E" then return prop_meta("Closed Chest (E)", "Baú Fechado (L)", "prop", false, true, false, { "vault", "prop" }, nil) end
+  if name == "chestClosed_S" then return prop_meta("Closed Chest (S)", "Baú Fechado (S)", "prop", false, true, false, { "vault", "prop" }, nil) end
+  if name == "chestOpen_S" then return prop_meta("Open Chest (S)", "Baú Aberto (S)", "prop", false, true, false, { "vault", "prop" }, nil) end
+  if name == "displayCaseBooks_N" then return prop_meta("Book Display Case", "Vitrine de Livros", "prop", false, true, false, { "library", "prop" }, nil) end
+  if name == "displayCaseSword_E" then return prop_meta("Sword Display Case", "Vitrine da Espada", "prop", false, true, false, { "library", "prop" }, nil) end
+  if name == "libraryChair_N" then return prop_meta("Library Chair", "Cadeira da Biblioteca", "prop", false, true, false, { "library", "prop" }, nil) end
+  if name == "longTableChairs_N" then return prop_meta("Long Reading Table", "Mesa Longa de Leitura", "prop", false, true, false, { "library", "prop" }, nil) end
+  if name == "longTableDecoratedChairsBooks_N" then
+    return prop_meta("Decorated Library Table", "Mesa Decorada com Livros", "prop", false, true, false, { "library", "prop" }, nil)
+  end
+  if name == "tableRoundChairs_N" then return prop_meta("Round Table & Chairs", "Mesa Redonda com Cadeiras", "prop", false, true, false, { "hall", "prop" }, nil) end
+  if name == "woodenCrate_N" then return prop_meta("Wooden Crate", "Caixote de Madeira", "prop", false, true, false, { "vault", "prop" }, nil) end
+  if name == "woodenCrates_E" then return prop_meta("Wooden Crates (E)", "Caixotes de Madeira (L)", "prop", false, true, false, { "vault", "prop" }, nil) end
+  if name == "woodenCrates_N" then return prop_meta("Wooden Crates (N)", "Caixotes de Madeira (N)", "prop", false, true, false, { "vault", "prop" }, nil) end
+  if name == "woodenPile_N" then return prop_meta("Timber Pile", "Pilha de Madeira", "prop", false, true, false, { "vault", "prop" }, nil) end
+
+  -- Fallback for synthetic test tile names.
+  return prop_meta(name, name, "prop", false, false, false, { "custom" }, nil)
+end
+
+local function category_rank(name: string): integer
+  const entry = catalog_entry(name)
+  const cat = entry["category"] as string
+  if cat == "floor" then return entry["floor"] == false and 2 or 1 end
+  if cat == "wall" then return 3 end
+  if cat == "door" then return entry["role"] == "openLeaf" and 5 or 4 end
+  if entry["lights"] ~= nil then return 6 end
+  return 7
 end
 
 local record Layout
@@ -336,8 +558,18 @@ local record Layout
   const structure: Layer
   const walls: {Wall}
   const doors: {Door}
+  const lights: {Light}
   const cells: {string}
   const names: {string: boolean}
+  const owned: {string: Obj}
+  next_id: integer
+  local const edge_pieces: {string: Piece}
+end
+
+local function Layout:alloc_id(prefix: string): string
+  const id = self.next_id
+  self.next_id = id + 1
+  return strings.format("%s_%04d", prefix, id)
 end
 
 local function Layout:flat(target: Layer, tile: string, x: integer, y: integer)
@@ -345,54 +577,85 @@ local function Layout:flat(target: Layer, tile: string, x: integer, y: integer)
   self.names[tile] = true
 end
 
-local function Layout:piece(tile: string, kind: string, x: integer, y: integer, delta: integer, cutaway: boolean)
+local function Layout:piece(tile: string, kind: string, x: integer, y: integer, delta: integer,
+                            cutaway: boolean, studio_id: string?): Piece
   const depth = 2 * (x + y) + delta
-  self.structure:add(depth, Piece(tile, x, y, kind, depth / 2, cutaway))
+  const pc = Piece(tile, x, y, kind, depth / 2, cutaway, studio_id)
+  self.structure:add(depth, pc)
   self.names[tile] = true
+  return pc
 end
 
 local function point(x: float, y: float): {float}
   return { math.floor(x * 1000 + 0.5) / 1000, math.floor(y * 1000 + 0.5) / 1000 }
 end
 
-local function Layout:box(x: integer, y: integer, hx: float, hy: float)
+local function Layout:box(x: integer, y: integer, hx: float, hy: float): {string}
   -- Solid props already block their cell. Their four inset edges affect sight only.
   const a, b = point(x - hx, y - hy), point(x + hx, y - hy)
   const c, d = point(x + hx, y + hy), point(x - hx, y + hy)
-  self.walls[#self.walls + 1] = Wall(a, b, false, true)
-  self.walls[#self.walls + 1] = Wall(b, c, false, true)
-  self.walls[#self.walls + 1] = Wall(c, d, false, true)
-  self.walls[#self.walls + 1] = Wall(d, a, false, true)
+  const w0, w1, w2, w3 = self:alloc_id("w"), self:alloc_id("w"), self:alloc_id("w"), self:alloc_id("w")
+  self.walls[#self.walls + 1] = Wall(a, b, false, true, w0)
+  self.walls[#self.walls + 1] = Wall(b, c, false, true, w1)
+  self.walls[#self.walls + 1] = Wall(c, d, false, true, w2)
+  self.walls[#self.walls + 1] = Wall(d, a, false, true, w3)
+  return { w0, w1, w2, w3 }
 end
 
-local function Layout:opening(x: integer, y: integer, side: string, op: Opening)
+-- Returns an allocated placement studioId when the opening is an archway (whose
+-- upright piece is emitted next by Layout:side); returns nil for doors (owned on Door).
+local function Layout:opening(x: integer, y: integer, side: string, op: Opening): string?
   const dx, dy = side == "S" and 1 or 0, side == "E" and 1 or 0
   const x0, y0 = x - 0.5, y - 0.5
   const a = point(x0 + dx * POST, y0 + dy * POST)
   const b = point(x0 + dx * (1 - POST), y0 + dy * (1 - POST))
-  self.walls[#self.walls + 1] = Wall(point(x0, y0), a, true, true)
-  self.walls[#self.walls + 1] = Wall(b, point(x0 + dx, y0 + dy), true, true)
-  if op.id == "" then return end
+  const w0, w1 = self:alloc_id("w"), self:alloc_id("w")
+  self.walls[#self.walls + 1] = Wall(point(x0, y0), a, true, true, w0)
+  self.walls[#self.walls + 1] = Wall(b, point(x0 + dx, y0 + dy), true, true, w1)
+  if op.id == "" then
+    const pid = self:alloc_id("p")
+    self.owned[pid] = {
+      ["tile"] = op.family .. "_" .. side,
+      ["walls"] = { w0, w1 } as {string},
+      ["lights"] = {} as {string},
+      ["overrides"] = {} as Obj
+    }
+    return pid
+  end
   const opened, closed = op.family .. "Open_" .. side, op.family .. "Closed_" .. side
   self.names[opened], self.names[closed] = true, true
+  const did = self:alloc_id("d")
   self.doors[#self.doors + 1] = Door { id = op.id, x = x, y = y, edge = side, state = op.state, a = a, b = b,
       tiles = { ["open"] = opened, ["closed"] = closed }, kind = "wall-" .. strings.lower(side),
-      depth = x + y - 0.5, cutaway = true }
+      depth = x + y - 0.5, cutaway = true, studioId = did }
+  self.owned[did] = {
+    ["tile"] = closed,
+    ["door"] = op.id,
+    ["walls"] = { w0, w1 } as {string},
+    ["lights"] = {} as {string},
+    ["overrides"] = {} as Obj
+  }
+  return nil
 end
 
 local function stone(family: string): boolean
   return family == "stoneWall" or family == "stoneWallAged"
 end
 
+local function edge_key(side: string, x: integer, y: integer): string
+  return side .. ":" .. x .. "," .. y
+end
+
 local function Layout:side(x: integer, y: integer, suffix: string, family: string, offset: integer,
-                           hash: integer, op: Opening?)
+                           hash: integer, op: Opening?, arch_id: string?)
   if op ~= nil then
     if op.id ~= "" then return end  -- interactive door art belongs to doors[], not structure
     family = op.family
   elseif stone(family) and hash % 3 == 0 then
     family = "stoneWallAged"
   end
-  self:piece(family .. "_" .. suffix, "wall-" .. strings.lower(suffix), x, y, offset, true)
+  const pc = self:piece(family .. "_" .. suffix, "wall-" .. strings.lower(suffix), x, y, offset, true, arch_id)
+  if op == nil then self.edge_pieces[edge_key(suffix, x, y)] = pc end
 end
 
 local function Layout:cell(p: Plan, x: integer, y: integer, r: Region, horizontal: {boolean}, vertical: {boolean})
@@ -404,11 +667,13 @@ local function Layout:cell(p: Plan, x: integer, y: integer, r: Region, horizonta
   const n, w = p:at(x, y + 1) == nil, p:at(x + 1, y) == nil
   const row, col = y * p.cols + x + 1, x * p.rows + y + 1
   const south?, east? = p.south[row], p.east[row]
+  local south_arch: string? = nil
+  local east_arch: string? = nil
   if s then
-    if south ~= nil then self:opening(x, y, "S", south) else horizontal[row] = true end
+    if south ~= nil then south_arch = self:opening(x, y, "S", south) else horizontal[row] = true end
   end
   if e then
-    if east ~= nil then self:opening(x, y, "E", east) else vertical[col] = true end
+    if east ~= nil then east_arch = self:opening(x, y, "E", east) else vertical[col] = true end
   end
   if n then horizontal[row + p.cols] = true end
   if w then vertical[col + p.rows] = true end
@@ -417,19 +682,19 @@ local function Layout:cell(p: Plan, x: integer, y: integer, r: Region, horizonta
   -- walls meet: the straight tiles overhang their centerlines and overlap.
   const back_corner = s and e and south == nil and east == nil
   const front_corner = n and w and stone(r.front)
-  if back_corner then self:piece("stoneWallCorner_S", "corner-s", x, y, -1, true) end
-  if front_corner then self:piece("stoneWallCorner_N", "corner-n", x, y, 1, true) end
-  if s and not back_corner then self:side(x, y, "S", r.back, -1, h, south) end
-  if e and not back_corner then self:side(x, y, "E", r.back, -1, h, east) end
-  if n and not front_corner then self:side(x, y, "N", r.front, 1, h) end
-  if w and not front_corner then self:side(x, y, "W", r.front, 1, h) end
-  if e and n then self:piece("stoneWallColumn_E", "column-left", x, y, 0, true) end
-  if s and w then self:piece("stoneWallColumn_W", "column-right", x, y, 0, true) end
-  if s and e and not back_corner then self:piece("stoneWallColumn_S", "column-top", x, y, -2, true) end
+  if back_corner then self:piece("stoneWallCorner_S", "corner-s", x, y, -1, true, nil) end
+  if front_corner then self:piece("stoneWallCorner_N", "corner-n", x, y, 1, true, nil) end
+  if s and not back_corner then self:side(x, y, "S", r.back, -1, h, south, south_arch) end
+  if e and not back_corner then self:side(x, y, "E", r.back, -1, h, east, east_arch) end
+  if n and not front_corner then self:side(x, y, "N", r.front, 1, h, nil, nil) end
+  if w and not front_corner then self:side(x, y, "W", r.front, 1, h, nil, nil) end
+  if e and n then self:piece("stoneWallColumn_E", "column-left", x, y, 0, true, nil) end
+  if s and w then self:piece("stoneWallColumn_W", "column-right", x, y, 0, true, nil) end
+  if s and e and not back_corner then self:piece("stoneWallColumn_S", "column-top", x, y, -2, true, nil) end
 end
 
--- Merge adjacent unit edges into one maximal wall. The vertical edge mask
--- is column-major so both orientations use the same scan.
+-- Merge adjacent unit edges into one maximal wall. Single-cell runs that match
+-- one straight wall placement are owned 1:1; multi-cell merged runs stay free.
 local function Layout:runs(mask: {boolean}, length: integer, lines: integer, vertical: boolean)
   for line = 0, lines do
     local start = -1
@@ -438,17 +703,66 @@ local function Layout:runs(mask: {boolean}, length: integer, lines: integer, ver
         if start < 0 then start = k end
       elseif start >= 0 then
         const lo, hi, c = start - 0.5, k - 0.5, line - 0.5
-        if vertical then self.walls[#self.walls + 1] = Wall(point(c, lo), point(c, hi), true, true)
-        else self.walls[#self.walls + 1] = Wall(point(lo, c), point(hi, c), true, true) end
+        local wid: string? = nil
+        if k - start == 1 then
+          local pc: Piece? = nil
+          if vertical then
+            pc = self.edge_pieces[edge_key("E", line, start)]
+            if pc == nil then pc = self.edge_pieces[edge_key("W", line - 1, start)] end
+          else
+            pc = self.edge_pieces[edge_key("S", start, line)]
+            if pc == nil then pc = self.edge_pieces[edge_key("N", start, line - 1)] end
+          end
+          if pc ~= nil and pc.studioId == nil then
+            const pid = self:alloc_id("p")
+            const w_id = self:alloc_id("w")
+            pc.studioId = pid
+            wid = w_id
+            self.owned[pid] = {
+              ["tile"] = pc.tile,
+              ["walls"] = { w_id } as {string},
+              ["lights"] = {} as {string},
+              ["overrides"] = {} as Obj
+            }
+          end
+        end
+        if vertical then self.walls[#self.walls + 1] = Wall(point(c, lo), point(c, hi), true, true, wid)
+        else self.walls[#self.walls + 1] = Wall(point(lo, c), point(hi, c), true, true, wid) end
         start = -1
       end
     end
   end
 end
 
+local function light_override(l: Light, def: LightDefault): Obj
+  const delta: Obj = { ["slot"] = 0, ["enabled"] = true }
+  local changed = false
+  if math.abs(l.radius - def.radius) > 1.0e-6 then
+    delta["radius"] = l.radius
+    changed = true
+  end
+  if math.abs(l.height - def.height) > 1.0e-6 then
+    delta["height"] = l.height
+    changed = true
+  end
+  if math.abs(l.color[1] - def.r) > 1.0e-6 or math.abs(l.color[2] - def.g) > 1.0e-6
+     or math.abs(l.color[3] - def.b) > 1.0e-6 then
+    delta["color"] = { l.color[1], l.color[2], l.color[3] } as {float}
+    changed = true
+  end
+  if not changed then return {} end
+  return { ["lights"] = { delta } as {Obj} }
+end
+
 local function build(p: Plan): Layout
-  const result = Layout { floor = layer("floor", "ground"), rugs = layer("rugs", "ground"),
-      structure = layer("structure", "upright"), walls = {}, doors = {}, cells = {}, names = {} }
+  const result = Layout { floor = layer("floor", "ground", true), rugs = layer("rugs", "ground", false),
+      structure = layer("structure", "upright", nil), walls = {}, doors = {}, lights = {}, cells = {},
+      names = {}, owned = {}, next_id = 1, edge_pieces = {} }
+  for i = 1, #p.lights do
+    const l = p.lights[i]
+    result.lights[i] = Light(l.x, l.y, l.height, { l.color[1], l.color[2], l.color[3] },
+                             l.radius, l.flicker, l.halo, l.haloRadius, nil)
+  end
   const horizontal: {boolean} = {}
   const vertical: {boolean} = {}
   for y = 0, p.rows - 1 do
@@ -467,9 +781,37 @@ local function build(p: Plan): Layout
     if prop.kind == "rug" then
       result:flat(result.rugs, prop.tile, x, y)
     else
-      result:piece(prop.tile, prop.kind, x, y, 0, prop.tall)
-      if prop.kind == "pillar" then result:box(x, y, 0.17, 0.17)
-      elseif prop.tall then result:box(x, y, 0.42, 0.22) end
+      local pid: string? = nil
+      const cdef? = candle_default(prop.tile)
+      if prop.kind == "pillar" or prop.tall then
+        const id = result:alloc_id("p")
+        pid = id
+        const wids = prop.kind == "pillar" and result:box(x, y, 0.17, 0.17) or result:box(x, y, 0.42, 0.22)
+        result.owned[id] = {
+          ["tile"] = prop.tile,
+          ["walls"] = wids,
+          ["lights"] = {} as {string},
+          ["overrides"] = {} as Obj
+        }
+      elseif cdef ~= nil then
+        for li = 1, #result.lights do
+          const l = result.lights[li]
+          if l.studioId == nil and math.abs(l.x - x * 1.0) < 1.0e-4 and math.abs(l.y - y * 1.0) < 1.0e-4 then
+            const id = result:alloc_id("p")
+            const lid = result:alloc_id("l")
+            pid = id
+            l.studioId = lid
+            result.owned[id] = {
+              ["tile"] = prop.tile,
+              ["walls"] = {} as {string},
+              ["lights"] = { lid } as {string},
+              ["overrides"] = light_override(l, cdef)
+            }
+            break
+          end
+        end
+      end
+      result:piece(prop.tile, prop.kind, x, y, 0, prop.tall, pid)
       if prop.solid then blocked[p:index(x, y)] = true end
     end
   end
@@ -491,20 +833,8 @@ end
 
 local record Tile
   const image: string
+  const rect: {integer}?
   const anchor: {float}
-end
-
-local function document(p: Plan, layout: Layout, tiles: {string: Tile}): string
-  const doc: {string: value} = {
-    ["format"] = "foundry-isomap", ["version"] = 1, ["name"] = "The Arcane Library",
-    ["description"] = "A stone entrance hall, a corridor, a candlelit library, a locked vault and a reading shrine.",
-    ["credits"] = "Tiles: Kenney (www.kenney.nl), Isometric Dungeon and Isometric Library packs, CC0 1.0",
-    ["license"] = "CC0-1.0",
-    ["projection"] = { ["tileWidth"] = 128, ["tileHeight"] = 64 } as {string: integer},
-    ["grid"] = { ["cols"] = p.cols, ["rows"] = p.rows } as {string: integer},
-    ["cells"] = layout.cells, ["layers"] = { layout.floor, layout.rugs, layout.structure } as {Layer},
-    ["walls"] = layout.walls, ["doors"] = layout.doors, ["lights"] = p.lights, ["tiles"] = tiles }
-  return json.encode(doc)
 end
 
 local function sorted_names(layout: Layout): {string}
@@ -520,7 +850,136 @@ local function sorted_names(layout: Layout): {string}
   return names
 end
 
-local function tile(kenney: string, name: string): (Tile, string)
+local function palette_order(names: {string}): {string}
+  const out: {string} = {}
+  for i = 1, #names do
+    const name = names[i]
+    const rank = category_rank(name)
+    local pos = #out + 1
+    while pos > 1 do
+      const prev = out[pos - 1]
+      const prank = category_rank(prev)
+      if prank < rank or (prank == rank and prev < name) then break end
+      out[pos] = prev
+      pos = pos - 1
+    end
+    out[pos] = name
+  end
+  return out
+end
+
+--- Build the self-describing `foundry-isomap-tileset` v2 JSON embedded in `sheets/kenney.png`.
+local function tileset_manifest(names: {string}, tiles: {string: Tile}): string
+  const ordered = palette_order(names)
+  const items: {Obj} = {}
+  for i = 1, #ordered do
+    const name = ordered[i]
+    const t? = tiles[name]
+    if t == nil then raise "missing packed tile: " .. name end
+    const entry = catalog_entry(name)
+    entry["name"] = name
+    if t.rect ~= nil then entry["rect"] = t.rect end
+    entry["anchor"] = t.anchor
+    items[i] = entry
+  end
+  const manifest: Obj = {
+    ["format"] = "foundry-isomap-tileset",
+    ["version"] = 2,
+    ["name"] = "Kenney Arcane Library",
+    ["tileWidth"] = 128,
+    ["tileHeight"] = 64,
+    ["tiles"] = items
+  }
+  return json.encode(manifest)
+end
+
+local function tile_defaults(names: {string}): {string: Obj}
+  const defs: {string: Obj} = {}
+  for i = 1, #names do
+    const name = names[i]
+    defs[name] = catalog_entry(name)
+  end
+  return defs
+end
+
+local function document(p: Plan, layout: Layout, tiles: {string: Tile}): string
+  const names = sorted_names(layout)
+  const studio: Obj = {
+    ["version"] = 2,
+    ["elevationStep"] = 0.25,
+    ["gridDistance"] = 5,
+    ["gridUnits"] = "ft",
+    ["preview"] = { ["darkness"] = 0.3, ["globalLight"] = false, ["sky"] = { 1.0, 1.0, 1.0 } as {float} } as Obj,
+    ["nextId"] = layout.next_id,
+    ["tileDefaults"] = tile_defaults(names),
+    ["owned"] = layout.owned,
+    ["toggles"] = {} as Obj
+  }
+  const doc: Obj = {
+    ["format"] = "foundry-isomap", ["version"] = 2, ["name"] = "The Arcane Library",
+    ["description"] = "A stone entrance hall, a corridor, a candlelit library, a locked vault and a reading shrine.",
+    ["credits"] = "Tiles: Kenney (www.kenney.nl), Isometric Dungeon and Isometric Library packs, CC0 1.0",
+    ["license"] = "CC0-1.0",
+    ["projection"] = { ["tileWidth"] = 128, ["tileHeight"] = 64 } as {string: integer},
+    ["grid"] = { ["cols"] = p.cols, ["rows"] = p.rows } as {string: integer},
+    ["maxStep"] = 0.5,
+    ["cells"] = layout.cells, ["layers"] = { layout.floor, layout.rugs, layout.structure } as {Layer},
+    ["walls"] = layout.walls, ["doors"] = layout.doors, ["lights"] = layout.lights,
+    ["features"] = {} as Obj, ["switches"] = {} as {Obj}, ["links"] = {} as {Obj}, ["cellOverrides"] = {} as {Obj},
+    ["tiles"] = tiles, ["studio"] = studio }
+  return json.encode(doc)
+end
+
+local record Sprite
+  const name: string
+  const img: image.Image
+  const anchor: {float}
+  x: integer
+  y: integer
+end
+
+local function sprite_before(a: Sprite, b: Sprite): boolean
+  if a.img.height ~= b.img.height then return a.img.height > b.img.height end
+  if a.img.width ~= b.img.width then return a.img.width > b.img.width end
+  return a.name < b.name
+end
+
+local function pack_sheet(names: {string}, sprites: {Sprite}): ({string: Tile}, string)
+  const ordered: {Sprite} = {}
+  for i = 1, #sprites do
+    const sp = sprites[i]
+    local j = i
+    while j > 1 and sprite_before(sp, ordered[j - 1]) do
+      ordered[j] = ordered[j - 1]
+      j = j - 1
+    end
+    ordered[j] = sp
+  end
+  local w, h, x, y, shelf = 0, 0, 0, 0, 0
+  for i = 1, #ordered do
+    const sp = ordered[i]
+    const sw, sh = sp.img.width, sp.img.height
+    if x > 0 and x + sw > SHEET_MAX_W then
+      x, y, shelf = 0, y + shelf + SHEET_GAP, 0
+    end
+    sp.x, sp.y = x, y
+    w = math.imax(w, x + sw)
+    h = math.imax(h, y + sh)
+    shelf = math.imax(shelf, sh)
+    x = x + sw + SHEET_GAP
+  end
+  const canvas = image.Canvas(w, h)
+  const tiles: {string: Tile} = {}
+  for i = 1, #ordered do
+    const sp = ordered[i]
+    canvas:blit(sp.img, sp.x, sp.y)
+    tiles[sp.name] = Tile(SHEET_PATH, { sp.x, sp.y, sp.img.width, sp.img.height }, sp.anchor)
+  end
+  const meta = tileset_manifest(names, tiles)
+  return tiles, png.encode(canvas:finish({ ["isomap.tileset"] = meta }))
+end
+
+local function load_sprite(kenney: string, name: string): Sprite
   const file = name .. ".png"
   local src = path.join(kenney, "kenney_isometricDungeon", "Isometric", file)
   if fs.stat(src) == nil then src = path.join(kenney, "kenney_isometricLibrary", "Isometric", file) end
@@ -528,7 +987,7 @@ local function tile(kenney: string, name: string): (Tile, string)
   const box = art.bounds(source)
   const pixels = art.half(source, box, art.half_plan(box))
   -- Ground center in the untrimmed 256 x 512 Kenney canvas.
-  return Tile("tiles/" .. file, { (128 - box.x) / 2, (428 - box.y) / 2 }), png.encode(pixels)
+  return Sprite(name, pixels, { (128 - box.x) / 2, (428 - box.y) / 2 }, 0, 0)
 end
 
 function main(args: {string}): integer
@@ -537,16 +996,16 @@ function main(args: {string}): integer
   const p = parse(LEVEL)
   const layout = build(p)
   const names = sorted_names(layout)
-  const tiles: {string: Tile} = {}
-  const images: {string} = {}
-  for i = 1, #names do tiles[names[i]], images[i] = tile(opts.kenney, names[i]) end
+  const sprites: {Sprite} = {}
+  for i = 1, #names do sprites[i] = load_sprite(opts.kenney, names[i]) end
+  const tiles, sheet_png = pack_sheet(names, sprites)
   const zip = archive.Writer()
   zip:add("map.json", document(p, layout, tiles), 8)
-  for i = 1, #names do zip:add(tiles[names[i]].image, images[i], 0) end
+  zip:add(SHEET_PATH, sheet_png, 0)
   zip:add("LICENSE.txt", LICENSE, 8)
   const data = zip:finish()
   art.write(opts.out, data)
-  io.print(opts.out .. ": " .. #data .. " bytes, " .. #names .. " tiles, " .. #layout.walls .. " walls, "
-           .. #layout.doors .. " doors, " .. #p.lights .. " lights")
+  io.print(opts.out .. ": " .. #data .. " bytes, " .. #names .. " tiles (1 sheet), " .. #layout.walls .. " walls, "
+           .. #layout.doors .. " doors, " .. #layout.lights .. " lights")
   return 0
 end

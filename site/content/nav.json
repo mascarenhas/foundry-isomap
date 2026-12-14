@@ -1,100 +1,30 @@
 [
-  {
-    "path": "/",
-    "label": "Overview",
-    "group": "main",
-    "layout": "home",
-    "source": "index.md"
-  },
-  {
-    "path": "/install/",
-    "label": "Install",
-    "group": "main",
-    "layout": "page",
-    "source": "install.md"
-  },
-  {
-    "path": "/guide/",
-    "label": "Guide",
-    "group": "main",
-    "layout": "page",
-    "source": "guide.md"
-  },
-  {
-    "path": "/gallery/",
-    "label": "Gallery",
-    "group": "main",
-    "layout": "gallery",
-    "source": "gallery.md"
-  },
-  {
-    "path": "/samples/",
-    "label": "Samples",
-    "group": "main",
-    "layout": "page",
-    "source": "samples.md"
-  },
-  {
-    "path": "/docs/maps/",
-    "label": "Maps",
-    "group": "docs",
-    "layout": "page",
-    "source": "maps.md"
-  },
-  {
-    "path": "/docs/tilesets/",
-    "label": "Tilesets",
-    "group": "docs",
-    "layout": "page",
-    "source": "tilesets.md"
-  },
-  {
-    "path": "/docs/spritesheets/",
-    "label": "Spritesheets",
-    "group": "docs",
-    "layout": "page",
-    "source": "spritesheets.md"
-  },
-  {
-    "path": "/docs/tuning/",
-    "label": "Tuning",
-    "group": "docs",
-    "layout": "page",
-    "source": "tuning.md"
-  },
-  {
-    "path": "/docs/studio/",
-    "label": "Studio & CLI",
-    "group": "docs",
-    "layout": "page",
-    "source": "studio.md"
-  },
-  {
-    "path": "/docs/mcp/",
-    "label": "MCP",
-    "group": "docs",
-    "layout": "page",
-    "source": "mcp.md"
-  },
-  {
-    "path": "/editor/",
-    "label": "Map Editor",
-    "group": "apps",
-    "layout": "studio",
-    "source": "editor.md"
-  },
-  {
-    "path": "/tuner/",
-    "label": "Spritesheet Tuner",
-    "group": "apps",
-    "layout": "studio",
-    "source": "tuner.md"
-  },
-  {
-    "path": "/404.html",
-    "label": "Not Found",
-    "group": "hidden",
-    "layout": "404",
-    "source": "404.md"
-  }
+  { "path": "/", "lang": "en", "label": "Overview", "group": "main", "layout": "home", "source": "en/index.md" },
+  { "path": "/install/", "lang": "en", "label": "Install", "group": "main", "layout": "page", "source": "en/install.md" },
+  { "path": "/guide/", "lang": "en", "label": "Guide", "group": "main", "layout": "page", "source": "en/guide.md" },
+  { "path": "/gallery/", "lang": "en", "label": "Gallery", "group": "main", "layout": "gallery", "source": "en/gallery.md" },
+  { "path": "/samples/", "lang": "en", "label": "Samples", "group": "main", "layout": "page", "source": "en/samples.md" },
+  { "path": "/docs/maps/", "lang": "en", "label": "Maps", "group": "docs", "layout": "page", "source": "en/maps.md" },
+  { "path": "/docs/tilesets/", "lang": "en", "label": "Tilesets", "group": "docs", "layout": "page", "source": "en/tilesets.md" },
+  { "path": "/docs/spritesheets/", "lang": "en", "label": "Spritesheets", "group": "docs", "layout": "page", "source": "en/spritesheets.md" },
+  { "path": "/docs/tuning/", "lang": "en", "label": "Tuning", "group": "docs", "layout": "page", "source": "en/tuning.md" },
+  { "path": "/docs/studio/", "lang": "en", "label": "Editors & CLI", "group": "docs", "layout": "page", "source": "en/studio.md" },
+  { "path": "/docs/mcp/", "lang": "en", "label": "MCP", "group": "docs", "layout": "page", "source": "en/mcp.md" },
+  { "path": "/editor/", "lang": "en", "label": "Map Editor", "group": "apps", "layout": "app", "source": "en/editor.md" },
+  { "path": "/tokens/", "lang": "en", "label": "Token Editor", "group": "apps", "layout": "app", "source": "en/tokens.md" },
+  { "path": "/404.html", "lang": "en", "label": "Not Found", "group": "hidden", "layout": "404", "source": "en/404.md" },
+  { "path": "/pt-br/", "lang": "pt-BR", "label": "Início", "group": "main", "layout": "home", "source": "pt-br/index.md" },
+  { "path": "/pt-br/install/", "lang": "pt-BR", "label": "Instalar", "group": "main", "layout": "page", "source": "pt-br/install.md" },
+  { "path": "/pt-br/guide/", "lang": "pt-BR", "label": "Guia", "group": "main", "layout": "page", "source": "pt-br/guide.md" },
+  { "path": "/pt-br/gallery/", "lang": "pt-BR", "label": "Galeria", "group": "main", "layout": "gallery", "source": "pt-br/gallery.md" },
+  { "path": "/pt-br/samples/", "lang": "pt-BR", "label": "Amostras", "group": "main", "layout": "page", "source": "pt-br/samples.md" },
+  { "path": "/pt-br/docs/maps/", "lang": "pt-BR", "label": "Mapas", "group": "docs", "layout": "page", "source": "pt-br/maps.md" },
+  { "path": "/pt-br/docs/tilesets/", "lang": "pt-BR", "label": "Tilesets", "group": "docs", "layout": "page", "source": "pt-br/tilesets.md" },
+  { "path": "/pt-br/docs/spritesheets/", "lang": "pt-BR", "label": "Spritesheets", "group": "docs", "layout": "page", "source": "pt-br/spritesheets.md" },
+  { "path": "/pt-br/docs/tuning/", "lang": "pt-BR", "label": "Ajuste", "group": "docs", "layout": "page", "source": "pt-br/tuning.md" },
+  { "path": "/pt-br/docs/studio/", "lang": "pt-BR", "label": "Editores e CLI", "group": "docs", "layout": "page", "source": "pt-br/studio.md" },
+  { "path": "/pt-br/docs/mcp/", "lang": "pt-BR", "label": "MCP", "group": "docs", "layout": "page", "source": "pt-br/mcp.md" },
+  { "path": "/pt-br/editor/", "lang": "pt-BR", "label": "Editor de Mapas", "group": "apps", "layout": "app", "source": "pt-br/editor.md" },
+  { "path": "/pt-br/tokens/", "lang": "pt-BR", "label": "Editor de Tokens", "group": "apps", "layout": "app", "source": "pt-br/tokens.md" },
+  { "path": "/pt-br/404.html", "lang": "pt-BR", "label": "Não Encontrado", "group": "hidden", "layout": "404", "source": "pt-br/404.md" }
 ]

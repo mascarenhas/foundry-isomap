@@ -1,0 +1,71 @@
+--- Tests for studio.upgrade (v1 -> v2 bundle conversion) and v1 rejection in maps.open.
+local test = import "test"
+local upgrade = import "studio.upgrade"
+local maps = import "studio.maps"
+local t = import "studio.core"
+local zip = import "archive.zip"
+local zw = import "archive.zip_writer"
+local image = import "image"
+local pw = import "image.png_writer"
+local strings = import "string"
+
+local function sample_png(): string
+  return pw.encode(image.from_rgba(4, 2, strings.rep("\255\128\0\255", 8)))
+end
+
+local function make_v1_bundle(door_id: string): string
+  const out = zw.Writer()
+  const manifest = '{"format":"foundry-isomap","version":1,"grid":{"cols":2,"rows":2},' ..
+    '"projection":{"tileWidth":128,"tileHeight":64},' ..
+    '"tiles":{"a":{"image":"tiles/a.png","anchor":[2,1]}},' ..
+    '"cells":["#~","x_"],' ..
+    '"layers":[{"kind":"ground","name":"Floor","tiles":[{"x":1,"y":1,"tile":"a"},{"x":0,"y":0,"tile":"a"}]}],' ..
+    '"custom":{"array":[null,1,null],"opaque":null},' ..
+    '"doors":[{"id":"' .. door_id .. '","x":0,"y":0,"a":[0.5,-0.5],"b":[0.5,0.5],"kind":"wall-w","state":"closed",' ..
+    '"tiles":{"open":"a","closed":"a"}}]}'
+  out:add("map.json", manifest, 8)
+  out:add("tiles/a.png", sample_png(), 0)
+  out:add("LICENSE.txt", "CC0\n", 8)
+  return out:finish()
+end
+
+function test_v1_rejected_in_maps_open(_: test.Context)
+  const v1 = make_v1_bundle("library")
+  local code = ""
+  do
+    maps.open(v1)
+    test.assert(false, "maps.open must reject v1 bundles")
+  catch
+    test.assert(error is t.Issue)
+    code = (error as t.Issue).code
+  end
+  test.assert(code == "v1_unsupported", "expected v1_unsupported, got " .. code)
+end
+
+function test_upgrade_renames_sanitizes_and_normalizes(_: test.Context)
+  const v1 = make_v1_bundle("door.one")
+  -- Unsafe door id fails cleanly with structured unsafe_door_id issue.
+  const bad?, bad_issues = upgrade.convert(v1, nil)
+  test.assert(bad == nil and #bad_issues == 1 and bad_issues[1].code == "unsafe_door_id")
+
+  -- With rename, converts cleanly to v2, sanitizes '~' and '_' -> '.', normalizes ground order, preserves LICENSE.txt.
+  const good?, issues = upgrade.convert(v1, { ["door.one"] = "door_one" })
+  test.assert(good ~= nil)
+  local saw_norm = false
+  for i = 1, #issues do if issues[i].code == "normalized_order" then saw_norm = true end end
+  test.assert(saw_norm, "expected ground-layer normalization info issue")
+
+  const z = zip.open(good)
+  test.assert(z:read("LICENSE.txt") == "CC0\n")
+  const doc = maps.open(good)
+  test.assert(not doc.dirty and doc:projection().version == 2)
+  test.assert(doc:projection().doors[1].id == "door_one")
+  const cells = t.array(doc.source["cells"], "cells")
+  test.assert(cells[1] == "#." and cells[2] == "x.", "v1 unknown terrain sanitized to '.'")
+  const floor_tiles = t.array(t.object(t.array(doc.source["layers"], "layers")[1], "layer")["tiles"], "tiles")
+  test.assert(t.object(floor_tiles[1], "t0")["x"] == 0 and t.object(floor_tiles[2], "t1")["x"] == 1)
+  test.assert(t.encode(doc.source["custom"]) == '{"array":[null,1,null],"opaque":null}')
+  -- Already-v2 bundle returns already_v2 error cleanly.
+  const again?, again_issues = upgrade.convert(good, nil)
+  test.assert(again == nil and again_issues[1].code == "already_v2")
+end

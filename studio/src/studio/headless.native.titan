@@ -4,7 +4,7 @@ local gc = import "gc"
 local gpu = import "gpu"
 local image = import "image"
 local png = import "image.png_writer"
-local types = import "studio.types"
+local types = import "studio.core"
 
 record HeadlessGL
   local context: foreign *void

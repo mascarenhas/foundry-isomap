@@ -3,7 +3,7 @@ local math = import "math"
 local image = import "image"
 local sheets = import "isomap.sheet"
 local fit = import "isomap.sheetfit"
-local types = import "studio.types"
+local types = import "studio.core"
 local type Obj = types.Obj
 
 local const DEFAULT_ALPHA = 16
@@ -187,6 +187,50 @@ local function guess(im: image.Image, x: Axis, y: Axis, threshold: integer, scor
   end
   meta["anchor"], meta["tile_size"] = { ax, ay } as {float}, ts
   return { ["cols"] = x.count, ["rows"] = y.count, ["confidence"] = score, ["metadata"] = meta }
+end
+
+--- Measure opaque pixel height of the reference idle frame (falling back to the first
+-- non-empty frame on the sheet). Returns 0.0 when every frame is completely transparent.
+function reference_height(im: image.Image, sheet: sheets.Sheet, threshold: integer?): float
+  const idle? = sheet:anim("idle")
+  const idle_col = idle ~= nil and idle.start or 0
+  if idle_col >= 0 and idle_col < sheet.columns and sheet.lines > 0 then
+    const b? = bounds(im, sheet, idle_col, 0, threshold)
+    if b ~= nil then return b.h * 1.0 end
+  end
+  for row = 0, sheet.lines - 1 do
+    for col = 0, sheet.columns - 1 do
+      const b? = bounds(im, sheet, col, row, threshold)
+      if b ~= nil then return b.h * 1.0 end
+    end
+  end
+  return 0.0
+end
+
+--- Detect median foot point `(foot_x, foot_y)` across facing rows, preferring the idle
+-- start frame in each row. Returns nil when every frame is completely transparent.
+function detect_feet(im: image.Image, sheet: sheets.Sheet, threshold: integer?): (boolean, float, float)
+  const idle? = sheet:anim("idle")
+  const idle_col = idle ~= nil and idle.start or 0
+  const feet_x, feet_y = {} as {float}, {} as {float}
+  for row = 0, sheet.lines - 1 do
+    local found: Bounds? = nil
+    if idle_col >= 0 and idle_col < sheet.columns then
+      found = bounds(im, sheet, idle_col, row, threshold)
+    end
+    if found == nil then
+      for col = 0, sheet.columns - 1 do
+        found = bounds(im, sheet, col, row, threshold)
+        if found ~= nil then break end
+      end
+    end
+    if found ~= nil then
+      feet_x[#feet_x + 1] = found.foot_x
+      feet_y[#feet_y + 1] = found.foot_y * 1.0
+    end
+  end
+  if #feet_x == 0 then return false, 0.0, 0.0 end
+  return true, median(feet_x), median(feet_y)
 end
 
 --- Return up to three ranked suggestions. Low scores are intentional for flat/empty alpha.

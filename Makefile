@@ -31,7 +31,8 @@ LINT           := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hint
 # titanc --lint checks named modules, not all imports. main and isomap.renderer are folder modules.
 APP_MODULES    := main isomap.renderer $(addprefix isomap.,$(patsubst %.browser,%,$(basename $(notdir $(wildcard src/isomap/*.titan)))))
 PKG_MODULES    := $(foreach dir,$(PACKAGE_DIRS),$(subst /,.,$(patsubst $(dir)/src/%.titan,%,$(filter $(dir)/%,$(PACKAGE_SRC)))))
-TOOL_MODULES   := $(basename $(notdir $(wildcard tools/*.titan)))
+# upgrade_v1_map uses studio.upgrade and is linted/built under Studio's native trees, not ART_TOOLS.
+TOOL_MODULES   := $(filter-out upgrade_v1_map,$(basename $(notdir $(wildcard tools/*.titan))))
 UNIT_MODULES   := $(filter-out cache_unit_test,$(basename $(notdir $(wildcard tests/*_test.titan))))
 NATIVE         := build/native
 KENNEY_DIR     ?= $(HOME)/Downloads
@@ -156,7 +157,8 @@ package: build
 	@test -f $(RELEASE)/foundry-isomap/wasm/isomap.worker.mjs || { echo "missing wasm/isomap.worker.mjs in package"; exit 1; }
 	@bad=$$(find $(RELEASE)/foundry-isomap \( -name '*.wasm.map' -o -name '.titan-build.lock' -o -name '*.sqlite3.wasm' \
 	  -o -name '*capture.bindings.mjs' -o -name 'examples' -o -name 'tests' -o -name 'packages' -o -name 'tools' \
-	  -o -name 'studio' -o -name 'isostudio*' -o -name 'site' -o -name 'mcp' \)); \
+	  -o -name 'studio' -o -name 'isostudio*' -o -name 'map-editor*' -o -name 'token-editor*' \
+	  -o -name 'isomap-editor*' -o -name 'isomap-token-editor*' -o -name 'site' -o -name 'mcp' \)); \
 	  test -z "$$bad" || { echo "unexpected non-runtime files in package: $$bad"; exit 1; }
 	cd $(RELEASE)/foundry-isomap && zip -q -r -9 ../foundry-isomap.zip .
 	cp module/module.json $(RELEASE)/module.json
@@ -171,6 +173,7 @@ STUDIO_DIR     := build/studio
 STUDIO_NATIVE  := $(STUDIO_DIR)/native
 STUDIO_BROWSER := $(STUDIO_DIR)/browser
 STUDIO_BIN     ?= $(CURDIR)/$(STUDIO_NATIVE)/isomap-editor
+TOKEN_BIN      ?= $(CURDIR)/$(STUDIO_NATIVE)/isomap-token-editor
 STUDIO_C       := --c-source studio/native/egl.c --c-source studio/native/safeio.c
 STUDIO_BRIDGE  := studio/webio.d.ts
 STUDIO_SRC     := $(wildcard studio/src/*.titan studio/src/studio/*.titan)
@@ -185,19 +188,32 @@ PREFIX         ?= $(TITAN_ROOT_DIR)
 
 studio-gen studio-gen-check:
 	cd studio/src && titan-dts-gen -q -o . $(if $(filter studio-gen-check,$@),--check) $(STUDIO_BRIDGE)
+	node studio/scripts/gen-i18n.mjs $(if $(filter studio-gen-check,$@),--check)
 
 # Also inspect linked artifacts: direct import checks alone miss transitive dependencies.
-STUDIO_FORBIDDEN := isomap.state isomap.flags isomap.bridge isomap.authority isomap.cache isomap.presence isomap.keys
+STUDIO_FORBIDDEN := isomap.state isomap.flags isomap.pose isomap.bridge isomap.authority isomap.cache isomap.presence isomap.keys
+MAP_WEB_FORBIDDEN := $(STUDIO_FORBIDDEN) tools/list jsonrpc studio.tuner studio.analysis studio.token_app
+TOKEN_FORBIDDEN := $(STUDIO_FORBIDDEN) isomap.model isomap.terrain isomap.lighting isomap.explored isomap.renderer visibility.segments archive.zip archive.zip_writer studio.maps studio.edits studio.tilesets studio.simulation studio.diagnostics studio.map_app
+TOKEN_WEB_FORBIDDEN := $(TOKEN_FORBIDDEN) tools/list jsonrpc
 STUDIO_CHECK_IMAGE := const [file,...blocked] = process.argv.slice(1); \
   const data = require("node:fs").readFileSync(file); \
   for (const name of blocked) if (data.includes(name)) throw Error(file + ": forbidden linked symbol: " + name);
 
 STUDIO_CHECK := import fs from "node:fs"; \
+  const foundry = /^(?:main|isomap\.(?:state|pose|bridge|authority|authority_host|cache|presence|keys|flags))(?:\.|$$)/; \
+  const tokenMods = /(?:^|\/)(?:core|history|tuner|analysis|sheet_view|sheet_preview|token_app|nativeio\.native|prefs\.native|token_editor\.(?:native|browser))\.titan$$/; \
+  const mapOnly = /^(?:isomap\.(?:model|terrain|lighting|explored|renderer)|visibility|archive\.(?:zip|zip_writer)|studio\.(?:types|maps|edits|tilesets|simulation|diagnostics|projection|guides|views|preview|session|upgrade|map_))(?:\.|$$)/; \
+  const mapWebMods = /(?:^|\/)(?:map_editor\.browser|map_[^/.]+)\.titan$$/; \
+  const tokenOrNative = /^(?:studio\.(?:tuner|analysis|sheet_view|sheet_preview|token_app|tools|mcp|headless|nativeio|prefs))(?:\.|$$)/; \
+  const newUiMods = /(?:^|\/)(?:map_[^/.]+|token_app)\.titan$$/; \
   for (const file of fs.globSync("studio/src/**/*.titan")) { \
     const source = fs.readFileSync(file, "utf8"); \
-    for (const [,name] of source.matchAll(/\bimport\s*["\x27]([^"\x27]+)["\x27]/g)) \
-      if (/^(?:main|isomap\.(?:state|bridge|authority|authority_host|cache|presence|keys|flags))(?:\.|$$)/.test(name)) \
-        throw Error(file + ": forbidden Studio dependency: " + name); \
+    for (const [,name] of source.matchAll(/\bimport\s*["\x27]([^"\x27]+)["\x27]/g)) { \
+      if (foundry.test(name)) throw Error(file + ": forbidden Studio dependency: " + name); \
+      if (tokenMods.test(file) && mapOnly.test(name)) throw Error(file + ": forbidden map dependency in token/core module: " + name); \
+      if (mapWebMods.test(file) && tokenOrNative.test(name)) throw Error(file + ": forbidden token/native dependency in map UI: " + name); \
+      if (newUiMods.test(file) && name === "cui.icons") throw Error(file + ": use studio.platform_cui semantic glyph IDs, not cui.icons directly"); \
+    } \
   }
 
 studio-isolation:
@@ -206,6 +222,7 @@ studio-isolation:
 studio-lint: studio-isolation | check-sdk
 	titanc $(LINT) -I studio/native $(STUDIO_TREES) $(call STUDIO_MODS,$(filter-out %.browser.titan,$(STUDIO_SRC)))
 	$(TITAN_ENV) titanc $(LINT) -T browser $(STUDIO_TREES) $(call STUDIO_MODS,$(filter-out %.native.titan,$(STUDIO_SRC)))
+	$(if $(wildcard tools/upgrade_v1_map.titan),titanc $(LINT) -I studio/native $(STUDIO_TREES) -t tools upgrade_v1_map)
 	$(if $(STUDIO_TESTS),titanc $(LINT) --test -I studio/native $(STUDIO_TREES) -t studio/tests $(STUDIO_TESTS))
 	$(if $(STUDIO_PORTABLE),$(TITAN_ENV) titanc $(LINT) -T browser --test $(STUDIO_TREES) -t studio/tests $(STUDIO_PORTABLE))
 	@for f in $$(find studio site -type f -name '*.mjs' -not -path '*/.cloudflare/*' -not -path '*/node_modules/*' 2>/dev/null); do node --check "$$f" || exit 1; done
@@ -213,14 +230,24 @@ studio-lint: studio-isolation | check-sdk
 # Compiler-owned incremental state is isolated by target. No Studio artifacts go into module/.
 studio-native: studio-isolation
 	titanc -q --incremental --static $(STUDIO_TREES) -I studio/native $(STUDIO_C) \
-	  -o $(STUDIO_NATIVE)/obj --exe $(STUDIO_NATIVE)/isomap-editor isostudio
+	  -o $(STUDIO_NATIVE)/obj-map --exe $(STUDIO_NATIVE)/isomap-editor map_editor
 	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_NATIVE)/isomap-editor $(STUDIO_FORBIDDEN)
+	titanc -q --incremental --static $(STUDIO_TREES) -I studio/native $(STUDIO_C) \
+	  -o $(STUDIO_NATIVE)/obj-token --exe $(STUDIO_NATIVE)/isomap-token-editor token_editor
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_NATIVE)/isomap-token-editor $(TOKEN_WEB_FORBIDDEN)
+	titanc -q --incremental --static -t tools $(STUDIO_TREES) -I studio/native $(STUDIO_C) \
+	  -o $(STUDIO_NATIVE)/obj-upgrade --exe $(STUDIO_NATIVE)/upgrade_v1_map upgrade_v1_map
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_NATIVE)/upgrade_v1_map $(STUDIO_FORBIDDEN)
 
 studio-browser: studio-isolation studio-gen-check | check-sdk
 	$(TITAN_ENV) titanc -q --incremental -T browser $(STUDIO_TREES) \
-	  -o $(STUDIO_BROWSER)/obj --exe $(STUDIO_BROWSER)/isostudio.mjs isostudio
-	@test ! -e $(STUDIO_BROWSER)/isostudio.worker.mjs || { echo "Studio unexpectedly linked a Worker"; exit 1; }
-	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_BROWSER)/isostudio.wasm $(STUDIO_FORBIDDEN) tools/list jsonrpc
+	  -o $(STUDIO_BROWSER)/obj-map --exe $(STUDIO_BROWSER)/map-editor.mjs map_editor
+	@test ! -e $(STUDIO_BROWSER)/map-editor.worker.mjs || { echo "Map Editor unexpectedly linked a Worker"; exit 1; }
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_BROWSER)/map-editor.wasm $(MAP_WEB_FORBIDDEN)
+	$(TITAN_ENV) titanc -q --incremental -T browser $(STUDIO_TREES) \
+	  -o $(STUDIO_BROWSER)/obj-token --exe $(STUDIO_BROWSER)/token-editor.mjs token_editor
+	@test ! -e $(STUDIO_BROWSER)/token-editor.worker.mjs || { echo "Token Editor unexpectedly linked a Worker"; exit 1; }
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_BROWSER)/token-editor.wasm $(TOKEN_WEB_FORBIDDEN)
 
 studio-install: studio-native
 	@test -n "$(PREFIX)" || { echo "Set PREFIX to an install directory"; exit 1; }
@@ -232,6 +259,7 @@ studio-install: studio-native
 	  install -m644 "$$cui/THIRD_PARTY_NOTICES.md" "$$dest/"; \
 	  install -Dm644 -t "$$dest/licenses" "$$cui"/licenses/*.txt
 	install -Dm755 $(STUDIO_NATIVE)/isomap-editor "$(PREFIX)/bin/isomap-editor"
+	install -Dm755 $(STUDIO_NATIVE)/isomap-token-editor "$(PREFIX)/bin/isomap-token-editor"
 
 test-studio-unit: STUDIO_ROOTS = $(STUDIO_TESTS)
 test-studio-unit-browser: STUDIO_ROOTS = $(STUDIO_PORTABLE)
@@ -252,7 +280,7 @@ test-studio-mcp: studio-native
 	STUDIO_BIN="$(STUDIO_BIN)" node studio/tests/mcp.mjs
 
 test-studio-desktop: studio-native
-	STUDIO_BIN="$(STUDIO_BIN)" node studio/tests/native-desktop.mjs
+	STUDIO_BIN="$(STUDIO_BIN)" TOKEN_BIN="$(TOKEN_BIN)" node studio/tests/native-desktop.mjs
 
 site: studio-browser $(STRIPPER)
 	node site/scripts/build.mjs

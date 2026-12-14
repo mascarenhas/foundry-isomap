@@ -1,109 +1,154 @@
 import assert from "node:assert/strict";
 import { count } from "../../../tests/lib/png.mjs";
 import { strip } from "./fixtures.mjs";
-import { canvasClick, drop, facts, frames, healthy, metadata, open, pane, pick, sameArt, save, shot, waitFor } from "./driver.mjs";
+import { canvasClick, canvasOf, changedPixels, drop, facts, frames, healthy, metadata, open, pane, sameArt, save,
+  shot, touchPinch, touchSwipe, waitFor } from "./driver.mjs";
 
-// Pane-local coordinates from the wide CUI layout (94 points of chrome).
-const left = (page, x, y) => canvasClick(page, x, y + 94);
-const right = (page, x, y) => pane(page, 588 - x, y + 94);
 const red = ([r, g, b]) => r > 160 && g < 100 && b < 80;
-const blue = ([r, g, b]) => b > 170 && r < 80;
 const colors = (img, [x, y, w, h], match) => count(img, x, y, x + w, y + h, match);
 
-async function section(page, index) {
-  await right(page, 398, 140);
-  await right(page, 398, 186 + 32 * index);
-  // The closing popup still intercepts clicks on controls revealed beneath it.
-  await frames(page, 10);
-}
-
 export async function tuner(page, { dir }) {
-  await page.setViewportSize({ width: 1440, height: 1140 });
-  await open(page, "/tuner/");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "/tokens/");
   const raw = strip(false), source = strip(true);
+
+  // 1. Raw untagged PNG requires explicit grid confirmation before export.
   await drop(page, [raw]);
   await waitFor(page, f => f.raw === true, "raw sheet needs confirmation");
   await shot(page, "raw-candidates");
   const downloads = [];
   page.on("download", d => downloads.push(d));
-  await pane(page, 55, 25);
+  await pane(page, 55, 24);
   await frames(page, 3);
   assert.equal(downloads.length, 0, "no raw export without explicit confirmation");
-  await right(page, 400, 30);
-  await waitFor(page, f => f.raw === false && f.anchor, "confirmed first raw candidate");
-  const approved = await save(page, dir, "raw.png");
-  sameArt(raw.buffer, approved);
-  const rawMeta = metadata(approved);
-  assert.deepEqual(rawMeta.frame, [32, 48]);
-  assert.deepEqual(rawMeta.frameGrid, { cols: 3, rows: 4, margin: [3, 4], gap: [5, 3] });
-  assert.deepEqual(rawMeta.anchor, [16, 48]);
 
-  // New document, independent metadata but identical IDAT. The source contact
-  // grid is centered at x134 and shows all three cells of the first row.
-  await pick(page, "sheet", source);
-  await frames(page, 6);
-  const { viewport } = await facts(page);
+  // 2. Tagged PNG loads directly on the isometric diamond with exact source pixels preserved.
+  await drop(page, [source]);
+  const loaded = await waitFor(page, f => f.raw === false && f.anchor?.[0] === 16 && f.anchor[1] === 48 && f.viewport, "tagged sheet loaded");
   const initial = await shot(page, "grounding");
-  const one = colors(initial, viewport, red);
+  const one = colors(initial, loaded.viewport, red);
   assert.ok(one > 200, "real red frame visible on the isometric diamond");
-  await left(page, 134, 82);
-  await waitFor(page, f => f.frame === 1, "scrub second column");
-  const scrub = await shot(page);
-  assert.ok(colors(scrub, viewport, blue) > one * 0.6 && colors(scrub, viewport, red) < one * 0.2,
-    "blue frame replaces red, not a second sprite drawn on top");
-  await left(page, 103, 82);
-  await waitFor(page, f => f.frame === 0, "scrub back");
-  const sw = await shot(page);
-  await left(page, 196, 30);
-  const nw = await shot(page);
-  // Rows of this sheet have distinct green channels, but the whole sprite
-  // occupies less than one percent of the viewport. Measure only its pixels.
-  const orange = ([r, g, b]) => r > 160 && g > 60 && g < 100 && b < 80;
-  assert.ok(colors(sw, viewport, orange) < one * 0.1 && colors(nw, viewport, orange) > one * 0.8,
-    "next facing row changes red sprite to orange");
-  // Multi-frame clips include an extra slider between Facing and Play.
-  await left(page, 134, 547);
-  await waitFor(page, f => f.frame !== 0, "playing animation advances");
-  await left(page, 103, 82);
-  await waitFor(page, f => f.frame === 0, "contact selection pauses playback");
-  await left(page, 134, 657);
-  const two = colors(await shot(page), viewport, red);
-  await left(page, 210, 657);
-  const three = colors(await shot(page), viewport, red);
-  assert.ok(two > one * 2.5 && three > two * 1.6, `1×/2×/3× preview areas: ${one}, ${two}, ${three}`);
-  await left(page, 48, 657);
-  await right(page, 316, 30); // move art left by increasing the source anchor
-  await waitFor(page, f => f.anchor?.[0] === 17, "grounding X nudge");
-  await right(page, 540, 30);
-  await waitFor(page, f => f.anchor?.[1] === 47, "grounding Y nudge");
-  await right(page, 558, 475); // nominal width +1
-  await right(page, 400, 518);
-  await section(page, 1); // frame grid
-  await right(page, 408, 338); // left margin +1
-  await right(page, 400, 492);
-  await section(page, 2); // facing rows
-  await right(page, 380, 316); // row 0 (four rows, only one preset)
-  await right(page, 380, 362); // nw; swaps with the existing row
-  await frames(page, 10);
-  await right(page, 410, 559);
-  await section(page, 3); // animation clips
-  await right(page, 370, 273);
-  await page.keyboard.type("victory", { delay: 25 });
-  await frames(page);
-  await right(page, 400, 315);
-  await right(page, 400, 559);
+
+  // 3. Swipe outside the explicit foot handle MUST NOT mutate anchor/revision.
+  const box = await canvasOf(page).boundingBox();
+  const [vx, vy, vw, vh] = loaded.viewport;
+  const revBefore = loaded.revision;
+  await page.mouse.move(box.x + vx + vw * 0.25, box.y + vy + vh * 0.25);
+  await page.mouse.down();
+  await page.mouse.move(box.x + vx + vw * 0.25, box.y + vy + vh * 0.65, { steps: 6 });
+  await page.mouse.up();
+  await frames(page, 4);
+  const afterSwipe = await facts(page);
+  assert.equal(afterSwipe.revision, revBefore, "dragging outside foot handle must not mutate anchor");
+  assert.deepEqual(afterSwipe.anchor, [16, 48]);
+
+  // 4. Lossless export preserves all non-isomap PNG chunks and frameGrid byte-for-byte.
   await healthy(page);
   const edited = await save(page, dir, "edited.png");
   sameArt(source.buffer, edited);
   const result = metadata(edited);
-  assert.deepEqual(result.anchor, [17, 47]);
-  assert.equal(result.tile_size, 73);
-  assert.deepEqual(result.frameGrid, { cols: 3, rows: 4, margin: [4, 4], gap: [5, 3] });
-  assert.notDeepEqual(result.facings, metadata(source.buffer).facings, "facing-row edit survives export");
-  assert.equal(result.facings.length, 4);
-  assert.equal(new Set(result.facings).size, 4);
-  assert.equal(result.animations.victory.count, 1);
+  assert.deepEqual(result.frame, [32, 48]);
+  assert.deepEqual(result.frameGrid, { cols: 3, rows: 4, margin: [3, 4], gap: [5, 3] });
   assert.deepEqual(result.animations.rune, metadata(source.buffer).animations.rune, "existing custom animation is preserved");
-  await right(page, 385, 73); // Test on map
-  await waitFor(page, f => f.mode === "editor" && f.camera, "send sheet to test map");
+
+  // 5. Compact / mobile resize (< 860 pt) switches cleanly without reloading the app.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await waitFor(page, f => f.compact === true && f.viewport, "compact mobile layout on resize");
+  await shot(page, "token-compact-390");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await waitFor(page, f => f.compact === false && f.viewport, "desktop layout restored on resize");
+  await canvasClick(page, vx + vw * 0.5, vy + vh * 0.5);
+}
+
+/** Real mobile touch E2E at 390×844 (`hasTouch: true`) on titan-cui 0.4.0+. */
+export async function tunerTouch(page) {
+  // Capture clean pt-BR mobile screenshot first (dirty === false avoids beforeunload on subsequent goto).
+  await open(page, "/pt-br/tokens/?sample=kenney");
+  const ptLoaded = await waitFor(
+    page,
+    f => f.compact === true && f.raw === false && f.lang === "pt-BR" && f.handle && f.viewport,
+    "pt-BR mobile kenney loaded",
+    30000,
+  );
+  assert.equal(ptLoaded.dirty, false, "pt-BR mobile sample opens clean");
+  await shot(page, "phase-b-token-mobile-pt");
+
+  // Load English mobile Token Editor with kenney sample.
+  await open(page, "/tokens/?sample=kenney");
+  const loaded = await waitFor(
+    page,
+    f => f.compact === true && f.raw === false && f.handle && f.viewport,
+    "en mobile kenney loaded",
+    30000,
+  );
+  assert.equal(loaded.dirty, false, "en mobile sample opens clean");
+  await shot(page, "phase-b-token-mobile-en");
+
+  const box = await canvasOf(page).boundingBox();
+  const [vx, vy, vw, vh] = loaded.viewport;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // Test 1: Real vertical touch-scroll on controls panel (`token.controls.scroll`).
+    const controlsTop = Math.min(430, Math.round(vy + vh + 58));
+    const controlsRect = [4, controlsTop, Math.round(box.width) - 4, Math.round(box.height) - 8];
+    const beforeScroll = await shot(page);
+    await touchSwipe(cdp, box.x + 195, box.y + 760, box.x + 195, box.y + 440, 10);
+    await frames(page, 6);
+    const afterScroll = await shot(page);
+    const scrolledPx = changedPixels(beforeScroll, afterScroll, controlsRect);
+    assert.ok(scrolledPx > 1500, `controls panel touch-scroll must visibly scroll (changed=${scrolledPx})`);
+    const afterScrollFacts = await facts(page);
+    assert.equal(afterScrollFacts.revision, loaded.revision, "touch scroll must not mutate revision");
+    assert.deepEqual(afterScrollFacts.anchor, loaded.anchor, "touch scroll must not mutate anchor");
+    assert.equal(afterScrollFacts.dirty, false, "touch scroll must leave sheet clean");
+
+    // Test 2: Stage 1-finger touch swipe OUTSIDE amber foot handle must not mutate sheet.
+    const [hx, hy] = afterScrollFacts.handle;
+    const awayX = Math.abs((vx + 30) - hx) > 50 ? vx + 30 : vx + vw - 30;
+    const awayY0 = Math.max(vy + 24, Math.min(vy + 60, vy + vh - 130));
+    const awayY1 = Math.min(vy + vh - 16, awayY0 + 120);
+    await touchSwipe(cdp, box.x + awayX, box.y + awayY0, box.x + awayX, box.y + awayY1, 8);
+    await frames(page, 4);
+    const afterStageSwipe = await facts(page);
+    assert.equal(afterStageSwipe.revision, loaded.revision, "stage swipe outside handle must not mutate revision");
+    assert.deepEqual(afterStageSwipe.anchor, loaded.anchor, "stage swipe outside handle must not mutate anchor");
+    assert.equal(afterStageSwipe.dirty, false, "stage swipe outside handle must keep sheet clean");
+
+    // Test 3: Stage 1-finger touch drag ON amber foot handle mutates anchor & revision.
+    const [dhx, dhy] = afterStageSwipe.handle;
+    const dragDx = (dhx + 32 < vx + vw - 8) ? 28 : -28;
+    const dragDy = (dhy + 32 < vy + vh - 8) ? 28 : -28;
+    await touchSwipe(cdp, box.x + dhx, box.y + dhy, box.x + dhx + dragDx, box.y + dhy + dragDy, 8);
+    const afterHandle = await waitFor(
+      page,
+      f => f.revision > afterStageSwipe.revision,
+      "touch drag on amber foot handle must commit anchor change",
+    );
+    assert.ok(
+      afterHandle.anchor[0] !== afterStageSwipe.anchor[0] || afterHandle.anchor[1] !== afterStageSwipe.anchor[1],
+      `anchor must move after handle drag: ${JSON.stringify(afterStageSwipe.anchor)} -> ${JSON.stringify(afterHandle.anchor)}`,
+    );
+
+    // Test 4: Stage 2-finger touch pinch (with staggered lift) zooms stage without mutating anchor/revision.
+    const stageRect = [Math.round(vx) + 4, Math.round(vy) + 4, Math.round(vx + vw) - 4, Math.round(vy + vh) - 4];
+    const beforePinch = await shot(page);
+    const scx = box.x + vx + vw * 0.5;
+    const scy = box.y + vy + vh * 0.5;
+    await touchPinch(
+      cdp,
+      [scx - 36, scy - 16], [scx + 36, scy + 16],
+      [scx - 96, scy - 44], [scx + 96, scy + 44],
+      8,
+    );
+    await frames(page, 5);
+    const afterPinchImg = await shot(page);
+    const zoomedPx = changedPixels(beforePinch, afterPinchImg, stageRect);
+    assert.ok(zoomedPx > 1500, `2-finger pinch must visibly zoom stage (changed=${zoomedPx})`);
+    const afterPinch = await facts(page);
+    assert.equal(afterPinch.revision, afterHandle.revision, "2-finger pinch must not mutate revision");
+    assert.deepEqual(afterPinch.anchor, afterHandle.anchor, "2-finger pinch must not mutate anchor");
+    await healthy(page);
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
 }

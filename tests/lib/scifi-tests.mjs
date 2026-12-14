@@ -6,7 +6,7 @@ import { join } from "./browser.mjs";
 import { publish } from "./bundle.mjs";
 import { dataPath, repo } from "./foundry-data.mjs";
 import {
-  cellPoint, click, drag, moveTo, notifications, sceneFlags, settle, shot, stageState,
+  altClick, cellPoint, click, drag, moveTo, notifications, sceneFlags, settle, shot, stageState,
   tokenData, viewScene, waitStage, waitStats, waitTokenCell,
 } from "./harness.mjs";
 import { count, decode, difference, luma, mean } from "./png.mjs";
@@ -341,6 +341,17 @@ export async function runScifiTests({ run, browser, ids }) {
       await waitStats(page, "s => s.activeLights === 22");
       const overview = await capture(page, "overview");
       assert.ok(count(overview, 150, 100, 1290, 790, c => luma(c) > 15) > 20000, "dungeon is visibly rendered");
+      // Verify the 13 authored in-world GM switches work via Alt+Click after all gallery shots are captured.
+      await frame(page, 49, 35, 0.5);
+      const lever = await cellPoint(page, 49, 35);
+      await altClick(page, lever);
+      await page.waitForFunction(([module, level]) =>
+        canvas.scene.getFlag(module, "features")?.[level]?.harvester_bank_a === false, [MODULE_ID, levelId]);
+      await waitStats(page, "s => s.activeLights === 21");
+      await altClick(page, lever);
+      await page.waitForFunction(([module, level]) =>
+        canvas.scene.getFlag(module, "features")?.[level]?.harvester_bank_a === undefined, [MODULE_ID, levelId]);
+      await waitStats(page, "s => s.activeLights === 22");
     } finally {
       try {
         if (sceneId) {
