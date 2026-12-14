@@ -110,11 +110,16 @@ local function AppState:request_redraw(ui: cui.Context?)
   if ui ~= nil then ui:request_redraw() end
 end
 
+--- The window title this app wants (localized app title plus the map name). Frozen contract:
+-- the inspector slice makes this the single owner of the title, dirty mark included.
+function AppState:window_title(): string
+  const base = i18n.t("app.map.title")
+  return self.session.name ~= "" and (base .. " — " .. self.session.name) or base
+end
+
 local function AppState:sync_title()
   if self.window == nil then return end
-  const base = i18n.t("app.map.title")
-  const title = self.session.name ~= "" and (base .. " — " .. self.session.name) or base
-  self.window:set_title(title)
+  self.window:set_title(self:window_title())
 end
 
 function AppState:toggle_lang(ui: cui.Context?)
@@ -220,7 +225,7 @@ local function AppState:delete_selection()
     const it = w.selected[i]
     if it.id ~= "" and (it.kind == "placement" or it.kind == "door" or it.kind == "toggle") then
       ids[#ids + 1] = it.id
-    elseif it.kind == "floor" and it.layer >= 0 then
+    elseif it.kind == "ground" then
       ops[#ops + 1] = { ["op"] = "erase", ["layer"] = it.layer, ["at"] = { it.x, it.y } as {integer} } as Obj
     elseif it.kind == "wall" then
       ops[#ops + 1] = { ["op"] = "delete", ["collection"] = "walls", ["index"] = it.index } as Obj
@@ -248,6 +253,7 @@ end
 
 --- Collect all authoring entities at (cx, cy, surf) in natural priority order,
 -- never returning derived child wall/light segments of an owned parent.
+-- LEGACY-JOIN: replaced by `maps.stack_at`.
 local function pick_entities_at(s: session.Session, cx: integer, cy: integer, surf: string): {chrome.SelectedItem}
   const out: {chrome.SelectedItem} = {}
   const doc?, live? = s.map, s.live
@@ -377,7 +383,8 @@ local function pick_entities_at(s: session.Session, cx: integer, cy: integer, su
         const p = t.object(tiles[ti], "tiles")
         if t.whole(p["x"], "x", -999) == cx and t.whole(p["y"], "y", -999) == cy then
           ground_layer = li - 1
-          out[#out + 1] = chrome.SelectedItem("floor", "", li - 1, ti - 1, cx, cy, surf)
+          out[#out + 1] = chrome.SelectedItem("ground", "", li - 1, ti - 1, cx, cy, surf,
+                                              t.text(p["tile"], "tile", ""))
           break
         end
       end
@@ -385,7 +392,7 @@ local function pick_entities_at(s: session.Session, cx: integer, cy: integer, su
     end
   end
   if ground_layer < 0 then
-    out[#out + 1] = chrome.SelectedItem("floor", "", -1, -1, cx, cy, surf)
+    out[#out + 1] = chrome.SelectedItem("cell", "", -1, -1, cx, cy, surf)
   end
   return out
 end
@@ -516,7 +523,7 @@ function AppState:handle_gesture(g: canvas.Gesture, ui: cui.Context?)
       w:use_tool("select")
     else
       const items = pick_entities_at(s, g.x, g.y, surf)
-      if #items > 0 and items[1].kind ~= "floor" then
+      if #items > 0 and items[1].kind ~= "ground" and items[1].kind ~= "cell" then
         w:select_single(items[1])
         w.context_x, w.context_y = g.sx0, g.sy0
         w.popover = "context"
@@ -780,6 +787,8 @@ function AppState:handle_action(ui: cui.Context, action: string)
     elseif kind == "sample" and sid ~= "" and self.port.load_sample ~= nil then
       self.port.load_sample(sid)
     end
+  -- LEGACY-JOIN: `layer_prev` / `layer_next` / `toggle_inspector` / `popover:layers` give way to
+  -- the deck and panel actions of the frozen contract.
   elseif (action == "layer_prev" or action == "layer_next") and s.map ~= nil then
     const n = #edits.list(s.map.source, "layers")
     if n > 0 then
@@ -851,7 +860,7 @@ function AppState:frame(ui: cui.Context, dt: float)
   const insets = pcui.safe_area(self.window)
 
   const show_right = self.importer.active or w.inspector_open or (s.live ~= nil and s.live.view.mode == "sight")
-  const g = chrome.geometry(vw - insets.left - insets.right, w.palette_open, show_right)
+  const g = chrome.geometry(vw - insets.left - insets.right, w.palette_open, show_right, w.prefer_left)
 
   layout.begin_column {
     ui = ui, id = "map.root", width = cui.FILL, height = cui.FILL, bg = chrome.BG_APP, gap = 0.0,

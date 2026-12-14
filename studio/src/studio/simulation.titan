@@ -60,6 +60,13 @@ function viewer(box: mt.Sandbox, v: mt.View): boolean
   return v.viewer ~= "" and index(box.tokens, v.viewer) > 0
 end
 
+--- Where a test token can be placed (frozen contract; a record, not an optional multi-return).
+record SpawnCell
+  const x: integer
+  const y: integer
+  const band: integer
+end
+
 local function mode_of(action: string): integer
   const mode? = MODES[action]
   if mode == nil then t.invalid("action", "Unknown movement action: " .. action) end
@@ -91,6 +98,34 @@ local function support(m: model.Map, tok: Obj): model.Surface?
   const b = m:band_of(t.text(tok["surface"], "surface", ""))
   if b < 0 then return nil end
   return m:surface_at(ax, ay, b)
+end
+
+--- Nearest cell to (nx, ny) where a `w` x `h` token can stand in `mode`: the preferred `band`
+-- first (dry floor, then water), then any band; `band == 0` means no preference.
+-- WAVE0-SCAFFOLD: only the requested cell on the preferred band is tested; the engine slice
+-- implements the nearest-cell search. Not called yet.
+function spawn_cell(m: model.Map, nx: integer, ny: integer, band: integer, w: integer, h: integer,
+                    mode: integer): SpawnCell?
+  const x, y = math.imax(0, math.imin(m.cols - 1, nx)), math.imax(0, math.imin(m.rows - 1, ny))
+  if band < 1 or m:surface_at(x, y, band) == nil then return nil end
+  const gx, gy = x + (w - 1) * 0.5, y + (h - 1) * 0.5
+  if not m:can_stand_surface(gx, gy, band, w * 1.0, h * 1.0, mode) then return nil end
+  return SpawnCell(x, y, band)
+end
+
+--- A sight viewer must exist and, unless forced, be able to stand where it is with its own
+-- footprint and movement action. Call it on a model whose sandbox state is already applied.
+-- Not wired yet: `viewer` above still decides until the engine slice switches the call sites.
+function viewer_ok(m: model.Map, box: mt.Sandbox, v: mt.View): boolean
+  if v.viewer == "" then return false end
+  const k = index(box.tokens, v.viewer)
+  if k == 0 then return false end
+  const tok = box.tokens[k]
+  if tok["forced"] == true then return true end
+  const band = m:band_of(t.text(tok["surface"], "surface", ""))
+  if band < 0 then return false end
+  const gx, gy, w, h = center(tok)
+  return m:can_stand_surface(gx, gy, band, w, h, mode_of(t.text(tok["action"], "action", "walk")))
 end
 
 local function optics(raw: Obj)

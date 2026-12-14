@@ -25,6 +25,7 @@ const COMMANDS: const {string} = {
   "history", "session"
 }
 local const known: {string: boolean} = {}
+local const LINK_ERROR = "isomap.model: links["
 
 local record Pending
   const target: string
@@ -125,8 +126,10 @@ local function Session:activate(doc: maps.Document, box: mt.Sandbox, v: mt.View,
                                 reuse: boolean, remember: boolean)
   const previous? = self.live
   local scene = doc:projection()
-  if previous ~= nil and reuse and previous.view.hidden_layers == v.hidden_layers then scene = previous.live_model
-  else scene = views.derived(doc.source, scene, v.hidden_layers) end
+  -- Single choke point: every path that remaps hidden layers / decks or changes bands ends here.
+  v.scene_key = views.scene_key(v, scene)
+  if previous ~= nil and reuse and previous.view.scene_key == v.scene_key then scene = previous.live_model
+  else scene = views.derived(doc.source, scene, v) end
   const live = mt.Live(scene, doc.layout, doc.pawns, doc.ring, box, v, previous)
   if previous ~= nil then
     live.generation = previous.generation
@@ -368,7 +371,7 @@ local function Session:map_preview(q: Obj): t.Reply
       self.journal = history.Journal()
     else self.journal:push(snapshot(old.sandbox), snapshot(box)) end
     self:activate(doc, box, v, sim.Stage(self.limit), not rebuild, remember)
-  elseif v.hidden_layers ~= old.view.hidden_layers then
+  elseif v.scene_key ~= old.view.scene_key then
     self:activate(doc, old.sandbox, v, sim.Stage(self.limit), false, remember)
   else
     if not remember or v.viewer ~= old.view.viewer then old.live_explored = nil end
@@ -441,7 +444,7 @@ function Session:with_map_capture(args: Obj, draw: function (mt.Live): string): 
   const doc = self:document()
   const v, old = self:next_view(doc, args), self.live
   local m = old.live_model
-  if v.hidden_layers ~= old.view.hidden_layers then m = views.derived(doc.source, doc:projection(), v.hidden_layers) end
+  if v.scene_key ~= old.view.scene_key then m = views.derived(doc.source, doc:projection(), v) end
   const live = mt.Live(m, doc.layout, doc.pawns, doc.ring, old.sandbox, v, old)
   const stage = sim.Stage(self.limit)
   live.textures = old.textures
@@ -536,7 +539,12 @@ catch
     const issue: t.Issue = error
     return t.Reply { data = {}, files = {}, issues = { issue } }
   end
-  if error is string then return t.failure("invalid_input", "", error as string) end
+  if error is string then
+    const message = error as string
+    -- A link the parser rejects is an authoring mistake with its own localized explanation.
+    if str.sub(message, 1, #LINK_ERROR) == LINK_ERROR then return t.failure("invalid_link", "links", message) end
+    return t.failure("invalid_input", "", message)
+  end
   raise
 end
 

@@ -1,0 +1,25 @@
+--- Map Summary: what the right sidebar shows when nothing is selected. Editable map title,
+-- Cols x Rows resize with a shrink-impact confirmation, tile size, counts, issues and quick actions.
+-- Strictly zero cui.icons imports (all glyphs go through studio.platform_cui).
+local cui = import "cui"
+local chrome = import "studio.map_chrome"
+local session = import "studio.session"
+
+--- Edit buffers of the summary (reloaded from the document while unfocused).
+record Summary
+  local const title: cui.TextBuffer
+  local cols: integer
+  local rows: integer
+  local stamp: value
+end
+
+function Summary.new(): Summary
+  return { title = cui.TextBuffer("", 96, 256), cols = 0, rows = 0, stamp = nil }
+end
+
+--- Draws the panel and returns an action string for AppState:handle_action ("" = none).
+-- WAVE0-SCAFFOLD: draws nothing; the inspector slice implements the panel.
+function Summary:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace): string
+  if s.map == nil then self.cols, self.rows, self.stamp = 0, 0, nil end
+  return ""
+end

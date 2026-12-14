@@ -218,6 +218,7 @@ local function Panel:rebuild_catalog(s: session.Session)
     const role = t.text(def["role"], "role", "")
     -- Hide internal paired companion art (`openLeaf` / `toggleOn`) so doors & toggles appear once.
     if role ~= "openLeaf" and role ~= "toggleOn" and not (open_leaves[tile.name] == true and def["door"] == nil) then
+      -- LEGACY-JOIN: `found` / `inferred` give way to `edits.semantic_default`.
       const inferred = found[tile.name] or "ground"
       const cat = category_of(def, hint, inferred)
       const lbl = edits.field(def, "label")
@@ -280,6 +281,17 @@ function Panel:prepare(ui: cui.Context, s: session.Session)
     end
   end
   self.used = {}
+end
+
+--- Thumbnail of an atlas slot for other panels (inspector identity card, cell stack), or nil
+-- until `prepare` has created it. Call `want` every frame the thumbnail is shown.
+function Panel:thumb(slot: integer): draw.Image?
+  return self.thumbnails[slot]
+end
+
+--- Keep (or create on the next `prepare`) the thumbnail of `slot`.
+function Panel:want(slot: integer)
+  self.used[slot] = true
 end
 
 local function Panel:draw_tile_row(ui: cui.Context, row: TileEntry): boolean

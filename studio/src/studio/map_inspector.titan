@@ -12,6 +12,7 @@ local t = import "studio.core"
 local edits = import "studio.edits"
 local i18n = import "studio.i18n"
 local chrome = import "studio.map_chrome"
+local maps = import "studio.maps"
 local pcui = import "studio.platform_cui"
 local session = import "studio.session"
 local type Obj = t.Obj
@@ -636,6 +637,15 @@ local function draw_floor(ui: cui.Context, s: session.Session, w: chrome.Workspa
   end
 end
 
+--- The strings of the identity card for one stack entry (title, kind line, layer, deck, cell,
+-- elevation and its source), so tests can assert identity without reading pixels.
+-- WAVE0-SCAFFOLD: raw fields only; the inspector slice localizes and completes them.
+function identity_of(src: Obj, entry: maps.StackEntry): Obj
+  return { ["title"] = entry.tile ~= "" and entry.tile or entry.kind, ["kind"] = entry.kind,
+           ["layer"] = entry.layer_name, ["deck"] = entry.surface, ["x"] = entry.x, ["y"] = entry.y,
+           ["elevation"] = entry.elevation, ["source"] = entry.elev_src }
+end
+
 function Inspector:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean)
   ui:push_id("map.inspector")
   defer ui:pop_id()
@@ -664,7 +674,7 @@ function Inspector:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace
     draw_free_light(ui, s, w, item, touch)
   elseif item.kind == "wall" then
     draw_free_wall(ui, s, w, item)
-  elseif item.kind == "floor" then
+  elseif item.kind == "ground" or item.kind == "cell" then
     draw_floor(ui, s, w, item)
   elseif item.kind == "switch" then
     chrome.section(ui, i18n.t("inspector.switch"))

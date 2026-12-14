@@ -48,6 +48,80 @@ end
 
 function Document:projection(): model.Map return self.map end
 
+-- ================================================================================================
+-- Map Editor UX overhaul contracts (frozen record shapes and signatures; WAVE0-SCAFFOLD bodies
+-- are replaced by the engine slice).
+-- ================================================================================================
+
+--- One thing at a cell, as listed top to bottom in the inspector's "At this cell" stack.
+-- kind: door | toggle | switch | light | link | placement | wall | ground | cell.
+-- role: ground -> support | decal | effects; placement -> wall | prop; otherwise "".
+-- elev_src: tile | layer | cell | none. `surface` is the effective deck ("*" = global wall).
+record StackEntry
+  const kind: string
+  const id: string
+  const layer: integer
+  const index: integer
+  const x: integer
+  const y: integer
+  const surface: string
+  const tile: string
+  const layer_name: string
+  const role: string
+  const elevation: float
+  const elev_src: string
+  const feature: string
+  const hidden: boolean
+  const gated_off: boolean
+  const movable: boolean
+end
+
+--- Result of an isometric grid-rectangle selection on one deck: each object once, plus the
+-- cells (y * cols + x, ascending) that hold a visible ground tile or non-void Base terrain.
+record RectPick
+  const items: {StackEntry}
+  const cells: {integer}
+end
+
+record Counts
+  const layers: integer
+  const placements: integer
+  const tile_types: integer
+  const walls: integer
+  const doors: integer
+  const lights: integer
+  const features: integer
+  const switches: integer
+  const links: integer
+end
+
+--- Everything at (x, y) on every deck, top to bottom, hidden entries flagged. WAVE0-SCAFFOLD
+function stack_at(src: Obj, m: model.Map, x: integer, y: integer, hidden: mt.Hidden): {StackEntry}
+  const out: {StackEntry} = {}
+  if x < 0 or y < 0 or x >= m.cols or y >= m.rows then return out end
+  return out
+end
+
+--- Objects and floor cells of `surface` inside [x0..x1] x [y0..y1]. WAVE0-SCAFFOLD
+function select_rect(src: Obj, m: model.Map, x0: integer, y0: integer, x1: integer, y1: integer,
+                     surface: string, hidden: mt.Hidden): RectPick
+  const pick = RectPick({}, {})
+  if x1 < x0 or y1 < y0 or m:band_of(surface) < 1 then return pick end
+  return pick
+end
+
+--- Map Summary numbers, straight from the source.
+function counts(src: Obj): Counts
+  const layers = edits.list(src, "layers")
+  local placements = 0
+  for i = 1, #layers do placements = placements + #edits.list(t.object(layers[i], "layers"), "tiles") end
+  local tile_types, features = 0, 0
+  for _, _ in iter.pairs(edits.field(src, "tiles")) do tile_types = tile_types + 1 end
+  for _, _ in iter.pairs(edits.field(src, "features")) do features = features + 1 end
+  return Counts(#layers, placements, tile_types, #edits.list(src, "walls"), #edits.list(src, "doors"),
+                #edits.list(src, "lights"), features, #edits.list(src, "switches"), #edits.list(src, "links"))
+end
+
 local function sort(items: {string})
   local gap = #items // 2
   while gap > 0 do
@@ -573,7 +647,8 @@ local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Asse
     remaining = kept
   end
   if #edits_only == 0 then return source, remaining end
-  return edits.apply(source, edits_only), remaining
+  const staged, _ = edits.apply(source, edits_only)
+  return staged, remaining
 end
 
 function Draft:build(ops: const? {Obj}, limit: integer?): Document

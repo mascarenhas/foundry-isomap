@@ -11,7 +11,10 @@ local iter = import "iteration"
 local math = import "math"
 local str = import "string"
 local t = import "studio.core"
+local mt = import "studio.types"
+local edits = import "studio.edits"
 local i18n = import "studio.i18n"
+local maps = import "studio.maps"
 local pcui = import "studio.platform_cui"
 local session = import "studio.session"
 local type Obj = t.Obj
@@ -52,17 +55,22 @@ record Geometry
   const right: float
 end
 
-function geometry(w: float, show_left: boolean, show_right: boolean): Geometry
+--- When both panels do not fit, the one named by the last explicit request wins
+-- (`prefer_left`); with `prefer_left == false` the right sidebar wins, as before.
+function geometry(w: float, show_left: boolean, show_right: boolean, prefer_left: boolean): Geometry
   const left = show_left and LEFT_W or 0.0
   const right = show_right and RIGHT_W or 0.0
   if w - left - right < 300.0 then
-    if show_right then return Geometry(0.0, RIGHT_W) end
+    if show_right and not (prefer_left and show_left) then return Geometry(0.0, RIGHT_W) end
     return Geometry(left, 0.0)
   end
   return Geometry(left, right)
 end
 
 --- One selected authoring entity (never a derived child wall/light of an owned parent).
+-- kind: door | toggle | switch | light | link | placement | wall | ground | cell.
+-- "ground" is a floor / decal / effects tile (`layer >= 0`); "cell" is a bare cell without tile.
+-- `tile` is the tile name for identity and revalidation ("" when the item has none).
 record SelectedItem
   const kind: string
   const id: string
@@ -71,11 +79,47 @@ record SelectedItem
   const x: integer
   const y: integer
   const surface: string
+  const tile: string
 end
 
 function SelectedItem.new(kind: string, id: string, layer: integer, index: integer,
-                          x: integer, y: integer, surface: string): SelectedItem
-  return { kind = kind, id = id, layer = layer, index = index, x = x, y = y, surface = surface }
+                          x: integer, y: integer, surface: string, tile: string?): SelectedItem
+  return { kind = kind, id = id, layer = layer, index = index, x = x, y = y, surface = surface,
+           tile = tile or "" }
+end
+
+--- Selected floor cells of ONE deck (key = y * cols + x). Objects stay in `Workspace.selected`.
+record CellSet
+  surface: string
+  const mask: {integer: boolean}
+  count: integer
+  x0: integer
+  y0: integer
+  x1: integer
+  y1: integer
+end
+
+function CellSet.new(surface: string): CellSet
+  return { surface = surface, mask = {}, count = 0, x0 = 0, y0 = 0, x1 = -1, y1 = -1 }
+end
+
+--- Generic confirmation: `ops` are committed as one map_edit on "confirm:apply". It is dropped
+-- when the document identity or revision it was built for changes before the user answers.
+record ConfirmRequest
+  const title: string
+  const body: string
+  const confirm_label: string
+  const danger: boolean
+  const ops: {Obj}
+  const notice: string
+  const map: maps.Document
+  const revision: integer
+end
+
+--- The edit view that leaving Test Sight restores.
+record EditView
+  const plane: string
+  const lower: string
 end
 
 function same_item(a: SelectedItem, b: SelectedItem): boolean
@@ -113,6 +157,21 @@ record Workspace
   pending_fill_lights: integer
   confirm_kind: string
   pending_sample: string
+  -- Map Editor UX overhaul state (frozen contract). `surface` above is the Active Deck.
+  -- LEGACY-JOIN: `layer`, `layers_tab`, `has_cell`, `selected_x`, `selected_y` go at the join.
+  focus: boolean
+  lower: string
+  paint_elev: float
+  snap: boolean
+  layer_pin: integer
+  left_tab: integer
+  prefer_left: boolean
+  cells: CellSet
+  confirm: ConfirmRequest?
+  sight_pending: boolean
+  edit_view: EditView?
+  grid_surface: boolean
+  inspector_touched: boolean
 end
 
 function Workspace.new(): Workspace
@@ -123,7 +182,10 @@ function Workspace.new(): Workspace
     inspector_open = false, palette_open = true, popover = "", layers_tab = 1,
     context_x = 0.0, context_y = 0.0, hover = "", notice = "", issues = {}, failed = false,
     v1_notice = false, pending_fill_ops = nil, pending_fill_lights = 0,
-    confirm_kind = "", pending_sample = ""
+    confirm_kind = "", pending_sample = "",
+    focus = false, lower = "dim", paint_elev = 0.0, snap = true, layer_pin = -1, left_tab = 1,
+    prefer_left = false, cells = CellSet("base"), confirm = nil, sight_pending = false,
+    edit_view = nil, grid_surface = false, inspector_touched = false
   }
 end
 
@@ -177,6 +239,53 @@ function Workspace:feedback(reply: t.Reply, fallback_title: string)
   else
     self.notice = fallback_title
   end
+end
+
+--- Feedback for map_edit / token_edit / map_preview replies. `feedback` stays for open, import
+-- and save. WAVE0-SCAFFOLD: the workspace slice adds the localized generic sentence (edit.invalid).
+function Workspace:edit_feedback(reply: t.Reply, fallback_title: string)
+  self:feedback(reply, fallback_title)
+end
+
+--- What the author has hidden in the current view (layers and decks).
+function Workspace:hidden(s: session.Session): mt.Hidden
+  const live? = s.live
+  if live == nil then return mt.Hidden({}, {}) end
+  return mt.Hidden(live.view.hidden_layers, live.view.hidden_decks)
+end
+
+--- The paint-target resolver for the current document, feature state and hidden mask.
+-- WAVE0-SCAFFOLD: rebuilt on every call; the workspace slice caches it per revision.
+-- With no map open the index is empty and nothing lands.
+function Workspace:target(s: session.Session): edits.TargetIndex
+  const doc? = s.map
+  const live? = s.live
+  if doc == nil or live == nil then return edits.target_index({}, {}, self:hidden(s)) end
+  return edits.target_index(doc.source, live.sandbox.features, self:hidden(s))
+end
+
+--- Make `deck` the Active Deck. WAVE0-SCAFFOLD: deck default elevation and the focus plane
+-- sync come with the workspace slice.
+function Workspace:set_deck(s: session.Session, deck: string)
+  self.surface, self.layer_pin = deck, -1
+  if self.cells.surface ~= deck then self.cells = CellSet(deck) end
+end
+
+--- One map_preview for plane / lower / hiddenDecks / gridElevation / overlays. WAVE0-SCAFFOLD
+function Workspace:sync_view(s: session.Session)
+  if s.live == nil then return end
+end
+
+--- Re-resolve the selection after an edit (`before` = source prior to it, `report` = the
+-- map_edit report) or after a visibility change (`before == nil`). WAVE0-SCAFFOLD
+function Workspace:revalidate(s: session.Session, before: Obj?, report: {Obj})
+  if s.live == nil or before == nil or #report == 0 then return end
+end
+
+--- The 34 pt target bar above the canvas (deck, view, layer, elevation, snap). Returns an
+-- action string like the top bar. WAVE0-SCAFFOLD: draws nothing.
+function Workspace:options_bar(ui: cui.Context, s: session.Session, width: float, touch: boolean): string
+  return ""
 end
 
 function Workspace:use_tool(name: string)

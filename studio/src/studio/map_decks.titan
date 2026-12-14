@@ -1,0 +1,27 @@
+--- Decks & Layers tab of the Map Editor's left panel: view mode (All levels / Focus deck,
+-- lower decks Show / Dim / Hide), deck groups counted by effective deck, untruncated layer rows
+-- with inline editors, and the add / rename / reorder / delete flows.
+-- Strictly zero cui.icons imports (all glyphs go through studio.platform_cui).
+local cui = import "cui"
+local t = import "studio.core"
+local chrome = import "studio.map_chrome"
+local session = import "studio.session"
+
+--- Panel-local UI state (which deck groups are expanded, which row editor is open).
+record Panel
+  local const collapsed: {string: boolean}
+  local open_layer: integer
+  local open_deck: string
+  local const name_buf: cui.TextBuffer
+end
+
+function Panel.new(): Panel
+  return { collapsed = {}, open_layer = -1, open_deck = "", name_buf = cui.TextBuffer("", 64, 64) }
+end
+
+--- Draws the tab and returns an action string for AppState:handle_action ("" = none).
+-- WAVE0-SCAFFOLD: draws nothing; the workspace slice implements the tab.
+function Panel:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean): string
+  if s.map == nil then self.open_layer, self.open_deck = -1, "" end
+  return ""
+end

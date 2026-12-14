@@ -32,6 +32,21 @@ function Camera:pick(map: model.Map, x: float, y: float): (float, float, integer
   return gx, gy, 1, map:floor_lift(cx, cy), map:is_floor(cx, cy)
 end
 
+--- Snap-floor lookup handed to `pick_work` by the paint-target resolver: (has floor, elevation in cells).
+type FloorAt = function (integer, integer): (boolean, float)
+
+--- Cursor -> cell for the editor's tools (frozen contract for the UX overhaul).
+--   "top"   runtime pick under the view cap (Test Sight, Select click in All levels)
+--   "deck"  the supports of `band` itself, then the work plane (Select in Focus, rect anchors)
+--   "snap"  the caller's snap floors (`levels` in cells, descending, and `floor_at`), then the plane
+--   "plane" the flat work plane at `plane_lift` (iso pixels)
+-- Returns ground x, y, band, lift (iso pixels) and whether something was hit.
+-- WAVE0-SCAFFOLD: every mode still delegates to Camera:pick.
+function pick_work(cam: Camera, map: model.Map, sx: float, sy: float, mode: string, band: integer,
+                   plane_lift: float, levels: {float}?, floor_at: FloorAt?): (float, float, integer, float, boolean)
+  return cam:pick(map, sx, sy)
+end
+
 function plane(map: model.Map, name: string): integer
   if name == "top" then return 0 end
   const index = map:band_of(name)

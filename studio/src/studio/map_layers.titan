@@ -149,6 +149,7 @@ local function draw_overlays_dialog(ui: cui.Context, s: session.Session, w: chro
   if not still_open then w.popover = "" end
 end
 
+-- LEGACY-JOIN: the Layers tab of this dialog is replaced by studio.map_decks (Features stays).
 local function draw_layers_dialog(ui: cui.Context, ps: PopoverState, s: session.Session, w: chrome.Workspace)
   const open, still_open = overlay.begin_dialog {
     ui = ui, title = i18n.t("layers.tab.layers") .. " / " .. i18n.t("layers.tab.features"),

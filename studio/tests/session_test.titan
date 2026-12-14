@@ -4,6 +4,7 @@ local test = import "test"
 local t = import "studio.core"
 local mt = import "studio.types"
 local session = import "studio.session"
+local i18n = import "studio.i18n"
 local img = import "image"
 local png = import "image.png_writer"
 local zw = import "archive.zip_writer"
@@ -59,6 +60,17 @@ function test_transaction_guards(_: test.Context)
   z:add("map.json", '{"format":"foundry-isomap","version":1,"grid":{"cols":1,"rows":1},"projection":{"tileWidth":128,"tileHeight":64},"tiles":{},"cells":["#"]}', 8)
   const v1 = run(s, "map_open", '{"discardDirty":true}', { t.File("legacy.zip", z:finish()) })
   test.assert(not v1:ok() and v1.issues[1].code == "v1_unsupported")
+end
+
+function test_invalid_link_is_a_localized_issue(_: test.Context)
+  const s = fresh()
+  const before = s.map.source
+  const bad = run(s, "map_edit", '{"ops":[{"op":"add","collection":"links","value":{"from":[1,1],"to":[2,2]}}]}')
+  test.assert(not bad:ok() and bad.issues[1].code == "invalid_link", "diagonal link is classified: " .. bad.issues[1].code)
+  test.assert(s.map.source == before, "rejected link leaves the document untouched")
+  test.assert(str.find(i18n.issue(bad.issues[1], "en"), "link", 1, true) ~= nil)
+  test.assert(str.find(i18n.issue(bad.issues[1], "pt-BR"), "ligação", 1, true) ~= nil)
+  test.assert(str.find(i18n.issue(bad.issues[1], "pt-BR"), "isomap.model", 1, true) == nil, "no engine English in pt-BR")
 end
 
 function test_real_sight_and_motion(_: test.Context)

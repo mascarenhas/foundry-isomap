@@ -30,6 +30,11 @@ record Area
 end
 
 --- Completed user gesture returned by Surface:interact for map_app dispatch.
+-- Kinds: right_click, right_cancel, alt_interact, select_click, move_selection, sandbox, paint,
+-- fill, rect, and the selection rectangle. Frozen contract for the UX overhaul:
+--   "select_rect" — isometric grid rectangle, cells in x, y, ex, ey (not emitted yet).
+--   LEGACY-JOIN: "marquee" (screen-space rectangle in sx0..sy1) is removed at the join.
+-- `eband` is the band under the pointer at release; it equals `band` except for "sandbox".
 record Gesture
   const kind: string
   const x: integer
@@ -47,6 +52,16 @@ record Gesture
   const sy0: float
   const sx1: float
   const sy1: float
+  const eband: integer
+end
+
+function Gesture.new(kind: string, x: integer, y: integer, ex: integer, ey: integer, band: integer,
+                     lift: float, gx: float, gy: float, points: {{integer}}, shift: boolean,
+                     alt: boolean, sx0: float, sy0: float, sx1: float, sy1: float,
+                     eband: integer?): Gesture
+  return { kind = kind, x = x, y = y, ex = ex, ey = ey, band = band, lift = lift, gx = gx, gy = gy,
+           points = points, shift = shift, alt = alt, sx0 = sx0, sy0 = sy0, sx1 = sx1, sy1 = sy1,
+           eband = eband or band }
 end
 
 local record LeftStroke
@@ -632,6 +647,7 @@ catch
 end
 
 --- Helper to find authoring items whose cell center projects inside a marquee screen rectangle.
+-- LEGACY-JOIN: replaced by `maps.select_rect`.
 function marquee_items(s: session.Session, cam: projection.Camera,
                        x0: float, y0: float, x1: float, y1: float): {chrome.SelectedItem}
   const out: {chrome.SelectedItem} = {}

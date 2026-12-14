@@ -27,9 +27,50 @@ local function size(v: Obj, w: integer, h: integer): (integer, integer)
   return a, b
 end
 
-local const OVERLAYS: {string: boolean} = { ["grid"] = true, ["walls"] = true, ["doors"] = true,
-  ["lights"] = true, ["links"] = true, ["switches"] = true, ["toggles"] = true,
+local const OVERLAYS: {string: boolean} = { ["grid"] = true, ["grid_surface"] = true, ["walls"] = true,
+  ["doors"] = true, ["lights"] = true, ["links"] = true, ["switches"] = true, ["toggles"] = true,
   ["terrain"] = true, ["sight"] = true, ["selection"] = true }
+
+function hidden_of(v: mt.View): mt.Hidden
+  return mt.Hidden(v.hidden_layers, v.hidden_decks)
+end
+
+local function sorted_keys(ints: {integer: boolean}, names: {string: boolean}): ({integer}, {string})
+  const a: {integer} = {}
+  for k, on in iter.pairs(ints) do
+    if on then
+      local i = #a
+      while i >= 1 and a[i] > k do a[i + 1] = a[i]; i = i - 1 end
+      a[i + 1] = k
+    end
+  end
+  const b: {string} = {}
+  for k, on in iter.pairs(names) do
+    if on then
+      local i = #b
+      while i >= 1 and b[i] > k do b[i + 1] = b[i]; i = i - 1 end
+      b[i + 1] = k
+    end
+  end
+  return a, b
+end
+
+--- Canonical identity of the derived model a view needs. Empty when the published projection
+-- itself is the scene: nothing hidden, and no lower deck dimmed or hidden under a focused deck.
+function scene_key(v: mt.View, map: model.Map): string
+  const layers, decks = sorted_keys(v.hidden_layers, v.hidden_decks)
+  local focus = ""
+  if v.lower ~= "show" and v.plane ~= "top" then
+    const band = map:band_of(v.plane)
+    if band > 1 then focus = band .. ":" .. v.lower end
+  end
+  if #layers == 0 and #decks == 0 and focus == "" then return "" end
+  local out = "L:"
+  for i = 1, #layers do out = out .. (i > 1 and "," or "") .. layers[i] end
+  out = out .. "|D:"
+  for i = 1, #decks do out = out .. (i > 1 and "," or "") .. decks[i] end
+  return out .. "|F:" .. focus
+end
 
 function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.View
   const w, h = size(v, prev.width, prev.height)
@@ -70,6 +111,18 @@ function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.Vi
       hidden[k] = true
     end
   end
+  local hidden_decks = prev.hidden_decks
+  if v["hiddenDecks"] ~= nil then
+    hidden_decks = {}
+    const list = t.array(v["hiddenDecks"], "view.hiddenDecks")
+    for i = 1, #list do
+      const name = t.text(list[i], "view.hiddenDecks")
+      if map:band_of(name) < 1 then t.invalid("view.hiddenDecks", "Unknown surface") end
+      hidden_decks[name] = true
+    end
+  end
+  const lower = t.text(v["lower"], "view.lower", prev.lower)
+  if lower ~= "show" and lower ~= "dim" and lower ~= "hide" then t.invalid("view.lower", "Expected show, dim or hide") end
   const result = mt.View()
   result.width, result.height, result.fit, result.center = w, h, fit, center
   result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.00001, 64.0, "view.zoom")
@@ -81,11 +134,18 @@ function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.Vi
   result.sky, result.flicker = sky, t.flag(v["flicker"], "view.flicker", prev.flicker)
   result.time = bounded(t.number(v["time"], "view.time", prev.time), 0.0, 1.0e9, "view.time")
   result.overlays, result.hidden_layers = overlays, hidden
+  result.hidden_decks, result.lower = hidden_decks, lower
+  result.grid_elevation = bounded(t.number(v["gridElevation"], "view.gridElevation", prev.grid_elevation),
+                                  -64.0, 64.0, "view.gridElevation")
+  result.scene_key = scene_key(result, map)
   return result
 end
 
 --- v2 keeps all collision, elevation and band definitions; hiding a layer hides art only.
-function derived(source: Obj, base: model.Map, hidden: {integer: boolean}): model.Map
+-- WAVE0-SCAFFOLD: only `v.hidden_layers` is applied; hidden decks and dimmed / hidden lower decks
+-- (material alpha by effective deck) are implemented by the engine slice.
+function derived(source: Obj, base: model.Map, v: mt.View): model.Map
+  const hidden = v.hidden_layers
   local changed = false
   const original = edits.list(source, "layers")
   for k, enabled in iter.pairs(hidden) do
