@@ -414,7 +414,7 @@ function Clock:advance(view: t.SheetView, packed: t.SheetPreview, dt: float): bo
       changed = true
     else
       const total = clip_step_count(state, s)
-      const loops = is_teleport_pingpong(state) or s:loops(state.clip)
+      const loops = s:loops(state.clip)
       self.frame = self.frame + dt * view.speed * s:fps_of(state.clip)
       const steps = math.tointeger(math.floor(self.frame)) or 0
       self.frame = self.frame - steps
@@ -451,17 +451,17 @@ function Clock:next_wakeup(view: t.SheetView, packed: t.SheetPreview): float
     if state.teleport_fallback then
       delay = 0.016
     elseif state.bloodsplat then
-      if view.frame < bloodsplat.FRAMES - 1 then
-        const rate = view.speed * bloodsplat.FPS
-        if rate > 0.0 then
-          const rem = math.max(0.008, (1.0 - self.frame) / rate)
-          delay = (delay == 0.0 or rem < delay) and rem or delay
-        end
+      -- Keep waking through the final frame so `advance` transitions `view.play = false` cleanly.
+      const rate = view.speed * bloodsplat.FPS
+      if rate > 0.0 then
+        const rem = math.max(0.008, (1.0 - self.frame) / rate)
+        delay = (delay == 0.0 or rem < delay) and rem or delay
       end
     else
       const total = clip_step_count(state, s)
-      const loops = is_teleport_pingpong(state) or s:loops(state.clip)
-      if total > 1 and (loops or view.frame < total - 1) then
+      const loops = s:loops(state.clip)
+      -- Non-looping clips must wake after their final frame too so `advance` clears `view.play`.
+      if total > 0 and ((not loops) or total > 1) then
         const rate = view.speed * s:fps_of(state.clip)
         if rate > 0.0 then
           const rem = math.max(0.008, (1.0 - self.frame) / rate)

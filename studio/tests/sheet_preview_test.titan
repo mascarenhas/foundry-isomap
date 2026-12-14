@@ -302,18 +302,36 @@ function test_authored_teleport_pingpong_and_wakeup_schedule(_: test.Context)
     const cf = sv.contact_frames(sh, s.view)
     test.assert(cf[1] == base_slot + expected_offsets[step_i + 1], "contact_frames follows depart+arrive")
   end
-  -- Playback advances through all 6 steps and wraps cleanly back to 0 without stopping.
+  -- Non-looping authored teleport plays forward+reverse (0..5) once, MUST keep waking on final step 5,
+  -- and then flips view.play = false cleanly so Play/Pause reverts to Play and loop sleeps.
   s.view.frame = 0
   s.clock:reset()
   test.assert(s:next_wakeup() > 0.0 and s:next_wakeup() <= 0.11, "playing teleport schedules wakeup")
-  test.assert(s:advance(0.11) and s.view.frame == 1)
-  test.assert(s:advance(0.20) and s.view.frame == 3) -- first reverse frame (offset 2)
-  test.assert(s:advance(0.20) and s.view.frame == 5) -- final reverse frame (offset 0)
-  test.assert(s:advance(0.11) and s.view.frame == 0 and s.view.play, "authored teleport preview loops ping-pong")
+  test.assert(s:advance(0.11) and s.view.frame == 1 and s.view.play)
+  test.assert(s:advance(0.20) and s.view.frame == 3 and s.view.play) -- first reverse frame (offset 2)
+  test.assert(s:advance(0.20) and s.view.frame == 5 and s.view.play) -- final reverse frame (offset 0)
+  test.assert(s:next_wakeup() > 0.0 and s:next_wakeup() <= 0.11,
+              "non-looping clip on final frame MUST still schedule wakeup to flip play=false")
+  test.assert(s:advance(0.11) and s.view.frame == 5 and not s.view.play,
+              "non-looping authored teleport stops after reverse phase with play=false")
+  test.assert(s:next_wakeup() == 0.0, "finished non-looping clip sleeps with 0 wakeup")
+
+  -- Authored teleport with loop:true in metadata loops ping-pong continuously.
+  ok(s, "sheet_edit", '{"patch":{"animations":{"teleport":{"start":1,"count":3,"fps":10,"loop":true}}}}')
+  s.view.frame, s.view.play = 5, true
+  s.clock:reset()
+  test.assert(s:advance(0.11) and s.view.frame == 0 and s.view.play,
+              "looping authored teleport wraps step 5 -> 0")
+
+  -- Bloodsplat (non-looping) also wakes up on its final frame to clear view.play.
+  ok(s, "sheet_preview", '{"view":{"condition":"splat","play":true,"frame":6}}')
+  s.clock:reset()
+  test.assert(s:next_wakeup() > 0.0, "bloodsplat final frame schedules wakeup to flip play=false")
+  test.assert(s:advance(0.12) and s.view.frame == bloodsplat.FRAMES - 1 and not s.view.play)
+  test.assert(s:next_wakeup() == 0.0, "finished bloodsplat sleeps cleanly")
 
   -- Turntable alone schedules wakeup and turns facing without touching animation frames.
-  s.view.play = false
-  s.view.turntable = true
+  ok(s, "sheet_preview", '{"view":{"condition":"normal","animation":"idle","play":false,"turntable":true}}')
   s.clock:reset()
   const f0 = s.view.facing
   test.assert(s:next_wakeup() > 0.0 and s:next_wakeup() <= 0.25, "turntable schedules wakeup")
