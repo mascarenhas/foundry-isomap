@@ -14,9 +14,10 @@ import { connect } from "./mcp.mjs";
 const mapBin = path.resolve(process.env.STUDIO_BIN || "build/studio/native/isomap-editor");
 const tokenBin = path.resolve(process.env.TOKEN_BIN || path.join(path.dirname(mapBin), "isomap-token-editor"));
 // Desktop 1440x900 viewports:
-// - Map Editor: 48 px top bar, 268 px left palette, 26 px footer, contextual right inspector hidden when idle.
+// - Map Editor: 48 px top bar + 34 px Target bar, 268 px left panel, 280 px right sidebar (always
+//   open at >= 1120 pt, whatever is selected), 26 px footer.
 // - Token Editor: 48 px top bar, 36 px stage bar, 360 px right rail, 44 px play bar, 24 px status bar.
-const mapFrame = { x: 268, y: 48, width: 1172, height: 826 };
+const mapFrame = { x: 268, y: 82, width: 892, height: 792 };
 const tokenFrame = { x: 0, y: 84, width: 1080, height: 748 };
 const mcx = mapFrame.x + mapFrame.width / 2, mcy = mapFrame.y + mapFrame.height / 2;
 const large = 32 * 1024 * 1024;
@@ -62,11 +63,14 @@ async function headless(root) {
       assert(!response.isError, response.content[0].text);
       return decode(Buffer.from(response.content[1].data, "base64"));
     };
-    await c.call("map_open", { path: "library.zip" });
+    const opened = await c.call("map_open", { path: "library.zip" });
     const empty = await grab("map_capture", { width: mapFrame.width, height: mapFrame.height });
     await c.call("token_import", { files: ["hero.png"] });
+    // Same placement as the app's Fit-mode `--token` launch: nearest standable cell to the map centre.
+    const { cols, rows } = opened;
     const state = await c.call("token_edit", { ops: [
-      { op: "add", id: "preview", value: { x: 5, y: 5, rotation: 270, sheet: "hero" } }
+      { op: "spawn", id: "preview", near: [Math.floor(cols / 2), Math.floor(rows / 2)], surface: "top",
+        value: { rotation: 270, sheet: "hero" } }
     ] });
     assert.deepEqual(state.visible, ["preview"]);
     const party = await grab("map_capture", { width: mapFrame.width, height: mapFrame.height });
@@ -182,6 +186,16 @@ async function interactiveMap(root) {
     await runUntil(app, "undo center", () => !stone(center(viewport())));
     await sendKey("ctrl+y");
     await runUntil(app, "redo center", () => stone(center(viewport())));
+    // Selecting the painted tile never moves the canvas (F3): the map pixels away from the
+    // selection highlight stay identical.
+    const unselected = viewport();
+    await sendKey("v"); await click(mcx, mcy); move(160, 70);
+    await pause(300);
+    const selected = viewport();
+    const side = im => crop(im, { x: 8, y: 8, width: Math.floor(mapFrame.width / 4), height: mapFrame.height - 16 });
+    assert(difference(side(unselected), side(selected)) < 1, "selecting a tile must not change the map layout");
+    assert(stone(center(selected)), "the selected tile stays under the cursor");
+    await sendKey("Escape");
     // Native path export and reopen round-trip.
     await pick("ctrl+shift+s", "painted.zip");
     await runUntil(app, "new ZIP export", () => fs.existsSync(path.join(root, "painted.zip")));

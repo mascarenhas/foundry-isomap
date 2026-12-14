@@ -12,10 +12,12 @@ local str = import "string"
 local t = import "studio.core"
 local edits = import "studio.edits"
 local i18n = import "studio.i18n"
+local maps = import "studio.maps"
 local map_app = import "studio.map_app"
 local canvas = import "studio.map_canvas"
 local chrome = import "studio.map_chrome"
 local map_import = import "studio.map_import"
+local inspector_mod = import "studio.map_inspector"
 local pcui = import "studio.platform_cui"
 local projection = import "studio.projection"
 local session = import "studio.session"
@@ -184,8 +186,8 @@ function test_topbar_responsive_locale_and_shortcuts(_: test.Context)
   test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "v2 map opened cleanly")
   test.assert(not hr.session:dirty(), "opening a v2 map must remain clean across idle frames")
   const area = hr.app.surface.area
-  test.assert(area.x == 268.0 and area.y == 48.0 and area.w == 1172.0 and area.h == 826.0,
-              str.format("idle desktop map viewport must match 1172x826: %.1f %.1f %.1f %.1f", area.x, area.y, area.w, area.h))
+  test.assert(area.x == 268.0 and area.y == 82.0 and area.w == 892.0 and area.h == 792.0,
+              str.format("idle desktop map viewport must match 268,82 892x792: %.1f %.1f %.1f %.1f", area.x, area.y, area.w, area.h))
 
   -- Desktop 1440x900 top-right Export ZIP hit box at (w - 55, 24).
   click_btn(hr, cui.MOUSE_LEFT, 1440.0 - 55.0, 24.0)
@@ -216,13 +218,16 @@ function test_topbar_responsive_locale_and_shortcuts(_: test.Context)
   step(hr, 4)
   test.assert(i18n.lang() == "pt-BR" and hr.last_locale == "pt-BR", "switched live to pt-BR")
   test.assert(hr.session:revision("map") == rev_before, "locale toggle preserves map revision")
-  test.assert(hr.app.surface.area.w >= 380.0 and hr.app.surface.area.h >= 500.0, "960x600 pt-BR canvas generous")
+  test.assert(hr.app.surface.area.w == 692.0 and hr.app.surface.area.h == 492.0,
+              str.format("960x600 untouched: sidebar closed, canvas 692x492: %.1f x %.1f", hr.app.surface.area.w, hr.app.surface.area.h))
   click_btn(hr, cui.MOUSE_LEFT, 960.0 - 55.0, 24.0)
   test.assert(hr.saves == 2, "960x600 pt-BR Exportar ZIP clickable at w-55,24")
 
   -- Neutral telemetry matches boot.mjs allowlist and never leaks filenames or tile names.
   const facts = map_app.selection_facts(hr.session, hr.app.w, hr.app.surface.area, projection.Fitter())
   test.assert(facts["mode"] == "map" and facts["lang"] == "pt-BR" and facts["cols"] == 10, "neutral selection facts")
+  test.assert(facts["selectedCells"] == 0 and facts["focus"] == false and facts["elevation"] == 0.0,
+              "selection facts carry cells, focus and paint elevation")
   test.assert(str.find(t.encode(facts), "private") == nil, "no private strings in selection telemetry")
 
   i18n.set_lang("en")
@@ -262,9 +267,14 @@ function test_foundry_pointer_pan_marquee_and_delete(_: test.Context)
   test.assert(p1:ok() and #edits.list(hr.session.map.source, "walls") == 1 and #edits.list(hr.session.map.source, "lights") == 1)
   step(hr, 2)
 
-  -- Drag a marquee across the whole map canvas in Select mode.
-  drag_btn(hr, cui.MOUSE_LEFT, a.x + 20.0, a.y + 20.0, a.x + a.w - 20.0, a.y + a.h - 20.0)
-  test.assert(#hr.app.w.selected == 2, "marquee selects the 2 parent placements only (never child walls/lights)")
+  -- Drag an isometric grid rectangle between the centres of cells (0, 0) and (9, 9) in Select mode.
+  const cam_r = hr.app.surface:camera_of(hr.session.live)
+  const m_r = hr.session.live.live_model
+  const rx0, ry0 = cam_r:project(m_r, 0.0, 0.0, 0.0)
+  const rx1, ry1 = cam_r:project(m_r, 9.0, 9.0, 0.0)
+  drag_btn(hr, cui.MOUSE_LEFT, a.x + rx0, a.y + ry0, a.x + rx1, a.y + ry1)
+  test.assert(#hr.app.w.selected == 2, "grid-rect selects the 2 parent placements only (never child walls/lights)")
+  test.assert(hr.app.w.cells.count > 0, "grid-rect also selects the floor cells of the Active Deck")
 
   -- Press Delete -> deletes both placements AND their owned wall + light in one undoable transaction!
   hr.ui:input_key(cui.KEY_DELETE, true); hr.ui:input_key(cui.KEY_DELETE, false); step(hr, 2)
@@ -359,9 +369,10 @@ function test_semantic_toggle_light_guard_v1_reject_and_gl_latch(_: test.Context
   step(hr, 4)
   test.assert(not hr.session:dirty() and hr.session:revision("map") == rev_saved,
               "inspecting optics.intensity=1.25 light must not fire Frame-1 slider drift")
+  test.assert(hr.app.surface.area.w == 892.0, "a selected light keeps the 892 pt canvas")
   hr.app.w:clear_selection()
   step(hr, 2)
-  test.assert(hr.app.surface.area.w == 1172.0, "clearing selection collapses contextual inspector back to 1172")
+  test.assert(hr.app.surface.area.w == 892.0, "clearing the selection keeps the 892 pt canvas (Map Summary)")
 
   -- 3. Dropping a legacy v1 ZIP rejects with v1_unsupported, opens localized v1 notice, keeps open v2 map!
   const before_cols = hr.session.live.live_model.cols
@@ -391,7 +402,7 @@ function test_untagged_png_classify_and_import_flows(_: test.Context)
   const loose_batch = t.Batch("auto", { t.File("wave.png", blue_png), t.File("brick.png", red_png) })
   test.assert(map_import.classify(loose_batch) == "tiles", "loose untagged PNGs -> tiles")
 
-  -- 3. End-to-end loose-file import review: pane(160, 122) creates map, and (48, 383) picks 2nd tile ("brick").
+  -- 3. End-to-end loose-file import review: pane(160, 122) creates map, and (48, 423) picks 2nd tile ("brick").
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
@@ -402,8 +413,8 @@ function test_untagged_png_classify_and_import_flows(_: test.Context)
   step(hr, 4)
   test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "pane(160, 122) created map from loose PNGs")
   test.assert(hr.app.palette.selected == "wave", "incoming order puts wave first")
-  click_btn(hr, cui.MOUSE_LEFT, 48.0, 383.0)
-  test.assert(hr.app.palette.selected == "brick", "clicking (48, 383) picks second palette row (brick)")
+  click_btn(hr, cui.MOUSE_LEFT, 48.0, 423.0)
+  test.assert(hr.app.palette.selected == "brick", "clicking (48, 423) picks second palette row (brick)")
 
   -- 4. Companion-JSON rect tileset import review also succeeds cleanly.
   const hr2 = make_harness(1440, 900)
@@ -470,4 +481,375 @@ function test_touch_pinch_zoom_pan_and_staggered_lift_guard(_: test.Context)
   click_btn(hr, cui.MOUSE_LEFT, a.x + sx, a.y + sy)
   test.assert(hr.session:revision("map") == rev0 + 1 and #edits.list(hr.session.map.source, "walls") == 1,
               "normal Paint click succeeds once pinch cooldown clears")
+end
+
+-- ================================================================================================
+-- Map Editor UX overhaul (plan §8.1, slice C)
+-- ================================================================================================
+
+local function rows_of(row: string, n: integer): string
+  local out = ""
+  for i = 1, n do out = out .. (i > 1 and "," or "") .. '"' .. row .. '"' end
+  return out
+end
+
+--- Base floor at z +0.25 under a stairs decal at (2, 2), a catwalk deck tile at (5, 5), Objects layers.
+local function make_stacked_zip(cells: string?): string
+  const w = zw.Writer()
+  const rows = cells or rows_of("########", 8)
+  w:add("map.json", [[{"format":"foundry-isomap","version":2,"name":"stacked",
+    "grid":{"cols":8,"rows":8},"projection":{"tileWidth":128,"tileHeight":64},
+    "tiles":{
+      "floor_N":{"image":"f.png","anchor":[4,2]},
+      "stairs_N":{"image":"s.png","anchor":[4,2]},
+      "grate_N":{"image":"g.png","anchor":[4,2]},
+      "crate_N":{"image":"c.png","anchor":[4,4]}
+    },
+    "cells":[]] .. rows .. [[],
+    "layers":[
+      {"kind":"ground","name":"base_ground_0p25","elevation":0.25,"tiles":[{"x":2,"y":2,"tile":"floor_N"},{"x":3,"y":2,"tile":"floor_N"}]},
+      {"kind":"ground","name":"base_decals","floor":false,"tiles":[{"x":2,"y":2,"tile":"stairs_N","elevation":0.25}]},
+      {"kind":"ground","name":"catwalk_deck","passUnder":true,"surface":"catwalk","elevation":1.0,
+       "tiles":[{"x":5,"y":5,"tile":"grate_N"},{"x":6,"y":5,"tile":"grate_N"}]},
+      {"kind":"upright","name":"base_objects","tiles":[]},
+      {"kind":"upright","name":"catwalk_objects","surface":"catwalk","tiles":[]}
+    ],
+    "walls":[],"doors":[],"lights":[],"switches":[],
+    "studio":{"version":2,"nextId":1,"tileDefaults":{
+      "floor_N":{"category":"floor","terrain":"#","floor":true},
+      "stairs_N":{"category":"floor","floor":false,"label":{"en":"Stairs","pt-BR":"Escada"}},
+      "grate_N":{"category":"floor","terrain":"#","floor":true},
+      "crate_N":{"category":"prop","prop":{"piece":"prop","footprint":[1,1],"cutaway":false}}
+    },"owned":{},"toggles":{}}}]], 8)
+  w:add("f.png", solid_png(120, 125, 130), 0)
+  w:add("s.png", solid_png(90, 90, 90), 0)
+  w:add("g.png", solid_png(70, 140, 150), 0)
+  w:add("c.png", solid_png(160, 110, 60), 0)
+  return w:finish()
+end
+
+local function open_zip(hr: Harness, bytes: string)
+  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", bytes) }), hr.ui)
+  step(hr, 4)
+  test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "fixture opened")
+end
+
+local function press(hr: Harness, key: integer, mods: integer?)
+  hr.ui:input_key(key, true, mods or 0)
+  hr.ui:input_key(key, false, mods or 0)
+  hr.ui:input_key(cui.KEY_NONE, false, 0)
+  step(hr, 2)
+end
+
+local function gesture(kind: string, x: integer, y: integer, ex: integer, ey: integer, band: integer,
+                       shift: boolean?): canvas.Gesture
+  return canvas.Gesture(kind, x, y, ex, ey, band, 0.0, x * 1.0, y * 1.0, { { x, y } }, shift == true, false,
+                        0.0, 0.0, 0.0, 0.0)
+end
+
+local function area_is(hr: Harness, x: float, y: float, w: float, h: float): boolean
+  const a = hr.app.surface.area
+  return a.x == x and a.y == y and a.w == w and a.h == h
+end
+
+local function area_text(hr: Harness): string
+  const a = hr.app.surface.area
+  return str.format("%.1f,%.1f %.1fx%.1f", a.x, a.y, a.w, a.h)
+end
+
+local function entry_at(hr: Harness, x: integer, y: integer, deck: string, kind: string): maps.StackEntry?
+  const all = maps.stack_at(hr.session.map.source, hr.session.live.live_model, x, y, hr.app.w:hidden(hr.session))
+  for i = 1, #all do
+    if all[i].surface == deck and all[i].kind == kind then return all[i] end
+  end
+  return nil
+end
+
+function test_zero_layout_jump_breakpoints_and_camera_anchoring(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+
+  -- 1440 x 900: the sidebar is part of the layout whatever is selected.
+  test.assert(area_is(hr, 268.0, 82.0, 892.0, 792.0), "1440 idle: " .. area_text(hr))
+  hr.app:handle_gesture(gesture("select_click", 2, 2, 2, 2, 1), hr.ui)
+  step(hr, 2)
+  test.assert(area_is(hr, 268.0, 82.0, 892.0, 792.0), "1440 floor selected: " .. area_text(hr))
+  hr.app:handle_gesture(gesture("select_rect", 1, 1, 4, 4, 1), hr.ui)
+  step(hr, 2)
+  test.assert(area_is(hr, 268.0, 82.0, 892.0, 792.0), "1440 grid-rect: " .. area_text(hr))
+  press(hr, cui.KEY_ESCAPE)
+  test.assert(area_is(hr, 268.0, 82.0, 892.0, 792.0), "1440 after Escape: " .. area_text(hr))
+
+  -- 960 x 600, untouched: the sidebar closes with the window and selection never reopens it.
+  hr.ui:set_viewport(960, 600)
+  step(hr, 3)
+  test.assert(area_is(hr, 268.0, 82.0, 692.0, 492.0), "960 untouched: " .. area_text(hr))
+  hr.app:handle_gesture(gesture("select_click", 2, 2, 2, 2, 1), hr.ui)
+  step(hr, 2)
+  test.assert(area_is(hr, 268.0, 82.0, 692.0, 492.0), "960 selecting keeps the sidebar closed: " .. area_text(hr))
+
+  -- The chevron is an explicit right-panel request; the camera keeps the world point under the
+  -- new canvas centre where it was on screen (not in Fit mode).
+  hr.app.surface:magnify(hr.session, 1.25)
+  step(hr, 2)
+  const a0 = hr.app.surface.area
+  const cam0 = hr.app.surface:camera_of(hr.session.live)
+  hr.app:handle_action(hr.ui, "sidebar_toggle")
+  step(hr, 3)
+  test.assert(area_is(hr, 268.0, 82.0, 412.0, 492.0), "960 chevron: " .. area_text(hr))
+  const a1 = hr.app.surface.area
+  const cam1 = hr.app.surface:camera_of(hr.session.live)
+  const expect_x = cam0.x + ((a1.x + a1.w * 0.5) - (a0.x + a0.w * 0.5)) / cam0.zoom
+  test.assert(math.abs(cam1.x - expect_x) * cam1.zoom <= 1.0, "camera anchored across the sidebar toggle")
+  hr.app.w:clear_selection()
+  step(hr, 2)
+  test.assert(area_is(hr, 268.0, 82.0, 412.0, 492.0), "960 touched sidebar stays open when deselecting")
+
+  -- 768 x 500 in pt-BR: the panel named by the last explicit request wins.
+  i18n.set_lang("pt-BR")
+  hr.app.w.inspector_touched, hr.app.w.inspector_open = false, false
+  hr.ui:set_viewport(768, 500)
+  step(hr, 3)
+  test.assert(area_is(hr, 268.0, 82.0, 500.0, 392.0), "768 closed: " .. area_text(hr))
+  hr.app:handle_action(hr.ui, "sidebar_toggle")
+  step(hr, 3)
+  test.assert(area_is(hr, 0.0, 82.0, 488.0, 392.0), "768 chevron hides the left panel: " .. area_text(hr))
+  press(hr, cui.KEY_L)
+  test.assert(area_is(hr, 268.0, 82.0, 500.0, 392.0), "768 L restores the left panel: " .. area_text(hr))
+  test.assert(hr.app.w.left_tab == 2, "L opens the Decks & Layers tab")
+  i18n.set_lang("en")
+end
+
+function test_modal_confirm_blocks_shortcuts_and_drops_when_stale(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  hr.app:handle_gesture(gesture("select_click", 3, 2, 3, 2, 1), hr.ui)
+  step(hr, 2)
+  const rev = hr.session:revision("map")
+  const doc = hr.session.map
+  hr.app.w.confirm = chrome.ConfirmRequest("t", "b", "ok", true,
+    { { ["op"] = "resize", ["cols"] = 4, ["rows"] = 4, ["crop"] = true } as Obj }, "", doc, rev)
+  step(hr, 2)
+  press(hr, cui.KEY_DELETE)
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  press(hr, cui.KEY_1)
+  test.assert(hr.session:revision("map") == rev and hr.app.w.confirm ~= nil, "shortcuts are ignored behind a confirm")
+  press(hr, cui.KEY_ESCAPE)
+  test.assert(hr.app.w.confirm == nil and hr.session:revision("map") == rev, "Escape cancels the confirm")
+
+  -- A confirm built for an older revision is dropped with a localized notice.
+  hr.app.w.confirm = chrome.ConfirmRequest("t", "b", "ok", true,
+    { { ["op"] = "resize", ["cols"] = 4, ["rows"] = 4, ["crop"] = true } as Obj }, "", doc, rev)
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "properties", ["set"] = { ["name"] = "renamed" } as Obj } as Obj } }, {})):ok())
+  step(hr, 2)
+  test.assert(hr.app.w.confirm == nil and hr.app.w.notice == i18n.t("confirm.stale"), "stale confirm dropped")
+
+  -- confirm:apply commits the ops as one transaction and clears the selection for a resize.
+  const rev2 = hr.session:revision("map")
+  hr.app.w.confirm = chrome.ConfirmRequest("t", "b", "ok", true,
+    { { ["op"] = "resize", ["cols"] = 6, ["rows"] = 6, ["crop"] = true } as Obj }, "", hr.session.map, rev2)
+  hr.app:handle_action(hr.ui, "confirm:apply")
+  step(hr, 2)
+  test.assert(hr.session.live.live_model.cols == 6 and hr.session:revision("map") == rev2 + 1, "confirm applied once")
+  test.assert(#hr.app.w.selected == 0 and hr.app.w.cells.count == 0, "resize clears the selection")
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  test.assert(hr.session.live.live_model.cols == 8, "Ctrl+Z restores the size")
+end
+
+function test_window_title_has_one_owner(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_semantic_v2_zip())
+  const clean = hr.app:window_title()
+  test.assert(str.find(clean, i18n.t("app.map.title"), 1, true) ~= nil and str.find(clean, "private-map", 1, true) ~= nil
+              and str.sub(clean, 1, 2) ~= "* ", "title = app title + map name: " .. clean)
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "terrain", ["at"] = { 0, 0 } as {integer}, ["value"] = "." } as Obj } }, {})):ok())
+  step(hr, 2)
+  const dirty = hr.app:window_title()
+  test.assert(str.sub(dirty, 1, 2) == "* " and str.find(dirty, "private-map", 1, true) ~= nil, "dirty title keeps the name")
+  hr.app:toggle_lang(hr.ui)
+  step(hr, 2)
+  const pt = hr.app:window_title()
+  test.assert(str.find(pt, i18n.t("app.map.title", "pt-BR"), 1, true) ~= nil and str.find(pt, "private-map", 1, true) ~= nil,
+              "locale switch keeps the name: " .. pt)
+  i18n.set_lang("en")
+end
+
+function test_cell_stack_click_cycle_and_identity(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+
+  -- Clicking the stairs cell cycles decal -> floor -> decal.
+  hr.app:handle_gesture(gesture("select_click", 2, 2, 2, 2, 1), hr.ui)
+  test.assert(#w.selected == 1 and w.selected[1].kind == "ground" and w.selected[1].tile == "stairs_N", "first click: decal")
+  hr.app:handle_gesture(gesture("select_click", 2, 2, 2, 2, 1), hr.ui)
+  test.assert(w.selected[1].tile == "floor_N", "second click: floor under the decal")
+  hr.app:handle_gesture(gesture("select_click", 2, 2, 2, 2, 1), hr.ui)
+  test.assert(w.selected[1].tile == "stairs_N", "third click: back to the decal")
+  step(hr, 2)
+
+  -- Identity strings for both tiles, without pixels.
+  const decal? = entry_at(hr, 2, 2, "base", "ground")
+  test.assert(decal ~= nil, "stack has the decal")
+  const id = inspector_mod.identity_of(hr.session.map.source, decal)
+  test.assert(id["title"] == "Stairs" and id["name"] == "stairs_N" and id["layer"] == "base_decals"
+              and id["deck"] == i18n.t("deck.base") and id["elevation"] == "z +0.25" and id["source"] == i18n.t("inspector.elev.own"),
+              "decal identity: " .. t.encode(id))
+  test.assert(id["kind"] == i18n.t("inspector.decal"), "decal kind line")
+  i18n.set_lang("pt-BR")
+  const pt = inspector_mod.identity_of(hr.session.map.source, decal)
+  test.assert(pt["title"] == "Escada" and pt["kind"] == i18n.t("inspector.decal", "pt-BR"), "pt-BR identity: " .. t.encode(pt))
+  i18n.set_lang("en")
+
+  -- Every kind has a non-empty title.
+  const all = maps.stack_at(hr.session.map.source, hr.session.live.live_model, 2, 2, w:hidden(hr.session))
+  for i = 1, #all do
+    const each = inspector_mod.identity_of(hr.session.map.source, all[i])
+    test.assert(t.text(each["title"], "title", "") ~= "", "title for " .. all[i].kind)
+  end
+
+  -- A click on the deck tile in All levels makes catwalk the Active Deck.
+  hr.app:handle_gesture(gesture("select_click", 5, 5, 5, 5, 2), hr.ui)
+  test.assert(w.surface == "catwalk" and w.selected[1].tile == "grate_N", "deck click activates the deck")
+end
+
+function test_selection_model_shift_cells_and_one_deck(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+
+  hr.app:handle_gesture(gesture("select_click", 3, 2, 3, 2, 1), hr.ui)
+  test.assert(#w.selected == 1 and w.selected[1].kind == "ground", "single floor tile selected")
+  hr.app:handle_gesture(gesture("select_click", 4, 2, 4, 2, 1, true), hr.ui)
+  test.assert(#w.selected == 0 and w.cells.count == 2 and w.cells.surface == "base", "Shift+Click turns the tile into cells")
+  hr.app:handle_gesture(gesture("select_click", 4, 2, 4, 2, 1, true), hr.ui)
+  test.assert(#w.selected == 1 and w.selected[1].kind == "ground" and w.cells.count == 0, "back to one ground item")
+
+  -- A cell set cannot span decks.
+  hr.app:handle_gesture(gesture("select_click", 4, 2, 4, 2, 1, true), hr.ui)
+  hr.app:handle_gesture(gesture("select_click", 5, 5, 5, 5, 2, true), hr.ui)
+  test.assert(w.cells.count == 2 and w.cells.surface == "base", "other deck's floor ignored")
+  test.assert(w.notice == i18n.fmt("selection.one_deck", { ["deck"] = i18n.t("deck.base") }), "one-deck notice")
+
+  -- Grid rectangle: cells of the Active Deck in [1..6] x [1..4] (all walkable base cells).
+  hr.app:handle_gesture(gesture("select_rect", 1, 1, 6, 4, 1), hr.ui)
+  test.assert(w.cells.count == 24 and #w.selected == 0, "grid-rect cells: " .. w.cells.count)
+  -- One-cell rectangle on the floor = that floor's top entry.
+  hr.app:handle_gesture(gesture("select_rect", 3, 2, 3, 2, 1), hr.ui)
+  test.assert(#w.selected == 1 and w.selected[1].tile == "floor_N" and w.cells.count == 0, "one-cell rect = single item")
+  step(hr, 2)
+  const facts = map_app.selection_facts(hr.session, w, hr.app.surface.area, projection.Fitter())
+  test.assert(facts["selectedCount"] == 1 and facts["selectedCells"] == 0, "facts follow the selection")
+end
+
+function test_bulk_delete_hidden_layer_and_undo(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+  const added = hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "add", ["collection"] = "lights", ["value"] = {
+      ["x"] = 7.0, ["y"] = 7.0, ["surface"] = "base", ["radius"] = 3.0, ["height"] = 24.0,
+      ["color"] = { 1.0, 0.8, 0.5 } as {float}
+    } as Obj } as Obj
+  } }, {}))
+  test.assert(added:ok(), #added.issues > 0 and added.issues[1].message or "light added")
+  -- Hide the decal layer, select the room, Delete: the hidden decal and the light outside survive.
+  test.assert(hr.session:perform(t.Op("map_preview", { ["view"] = { ["hiddenLayers"] = { 1 } as {integer} } as Obj }, {})):ok())
+  step(hr, 2)
+  hr.app:handle_gesture(gesture("select_rect", 1, 1, 4, 4, 1), hr.ui)
+  const rev = hr.session:revision("map")
+  hr.app:handle_action(hr.ui, "delete_selection")
+  step(hr, 2)
+  const layers = edits.list(hr.session.map.source, "layers")
+  test.assert(hr.session:revision("map") == rev + 1, "one transaction")
+  test.assert(#edits.list(t.object(layers[1], "layers"), "tiles") == 0, "visible floors cleared")
+  test.assert(#edits.list(t.object(layers[2], "layers"), "tiles") == 1, "hidden decal untouched")
+  test.assert(#edits.list(hr.session.map.source, "lights") == 1, "unselected light untouched")
+  test.assert(#w.selected == 0 and w.cells.count == 0, "selection cleared after delete")
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  test.assert(#edits.list(t.object(edits.list(hr.session.map.source, "layers")[1], "layers"), "tiles") == 2, "one undo restores")
+end
+
+function test_paint_lands_at_paint_elevation_on_the_active_deck(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+  hr.app.palette.selected, w.tile = "floor_N", "floor_N"
+  w:use_tool("paint")
+  hr.app:handle_action(hr.ui, "elev_up")
+  hr.app:handle_action(hr.ui, "elev_up")
+  hr.app:handle_action(hr.ui, "elev_up")
+  hr.app:handle_action(hr.ui, "elev_up")
+  test.assert(w.paint_elev == 1.0, "four steps of 0.25")
+  hr.app:handle_gesture(gesture("paint", 6, 1, 6, 1, 1), hr.ui)
+  step(hr, 2)
+  const e? = entry_at(hr, 6, 1, "base", "ground")
+  test.assert(e ~= nil and e.elevation == 1.0, "a bare cell lands at the Paint Elevation, never at z 0")
+  hr.app:handle_action(hr.ui, "elev_reset")
+  test.assert(w.paint_elev == 0.0, "reset to the Base default")
+end
+
+function test_sight_one_click_spawn_pending_and_restore(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  -- (5, 5) is void; the only standable cells are the floors at (2, 2) / (3, 2) and the deck.
+  open_zip(hr, make_stacked_zip(rows_of("........", 2) .. ',"..##....",' .. rows_of("........", 5)))
+  const w = hr.app.w
+  const errors = hr.error_count
+  hr.app:handle_action(hr.ui, "toggle_sight")
+  step(hr, 3)
+  test.assert(hr.session.live.view.mode == "sight" and #hr.session.live.sandbox.tokens == 1, "one-click Test Sight")
+  test.assert(hr.error_count == errors and not w.failed, "no raw error on a void (5, 5)")
+  test.assert(hr.session.live.view.plane == "top", "Sight opens with every deck visible")
+  press(hr, cui.KEY_ESCAPE)
+  step(hr, 2)
+  test.assert(hr.session.live.view.mode == "gm" and w.edit_view == nil, "Escape leaves Sight")
+
+  -- A map with nothing to stand on: pending prompt, still editing.
+  const hr2 = make_harness(1440, 900)
+  defer hr2.ui:close()
+  defer hr2.app:close(hr2.ui)
+  open_zip(hr2, make_stacked_zip(rows_of("........", 8)))
+  test.assert(hr2.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "delete", ["collection"] = "layers", ["index"] = 2 } as Obj,
+    { ["op"] = "delete", ["collection"] = "layers", ["index"] = 0 } as Obj } }, {})):ok(), "no floors left")
+  step(hr2, 2)
+  hr2.app:handle_action(hr2.ui, "toggle_sight")
+  step(hr2, 2)
+  test.assert(hr2.app.w.sight_pending and hr2.session.live.view.mode == "gm", "pending, not Sight")
+  test.assert(not hr2.app.w.failed and hr2.app.w.notice == i18n.t("sandbox.no_spawn"), "localized prompt, no error")
+  hr2.app.palette.selected, hr2.app.w.tile = "floor_N", "floor_N"
+  hr2.app.w:use_tool("paint")
+  hr2.app:handle_gesture(gesture("paint", 4, 4, 4, 4, 1), hr2.ui)
+  step(hr2, 2)
+  hr2.app:handle_action(hr2.ui, "toggle_sight")
+  step(hr2, 2)
+  test.assert(hr2.session.live.view.mode == "sight" and not hr2.app.w.sight_pending, "Sight after painting a floor")
+  const tok = hr2.session.live.sandbox.tokens[1]
+  test.assert(tok["x"] == 4 and tok["y"] == 4, "token on the painted floor")
 end

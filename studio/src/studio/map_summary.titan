@@ -2,8 +2,23 @@
 -- Cols x Rows resize with a shrink-impact confirmation, tile size, counts, issues and quick actions.
 -- Strictly zero cui.icons imports (all glyphs go through studio.platform_cui).
 local cui = import "cui"
+local controls = import "cui.controls"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local math = import "math"
+local str = import "string"
+local t = import "studio.core"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
 local chrome = import "studio.map_chrome"
+local inspector_mod = import "studio.map_inspector"
+local maps = import "studio.maps"
 local session = import "studio.session"
+local type Obj = t.Obj
+
+local const TITLE_ID = "sum.title"
+local const MAX_SIDE = 200
+local const MAX_ISSUES = 8
 
 --- Edit buffers of the summary (reloaded from the document while unfocused).
 record Summary
@@ -11,15 +26,207 @@ record Summary
   local cols: integer
   local rows: integer
   local stamp: value
+  local map_cols: integer
+  local map_rows: integer
+  local editing: boolean
 end
 
 function Summary.new(): Summary
-  return { title = cui.TextBuffer("", 96, 256), cols = 0, rows = 0, stamp = nil }
+  return { title = cui.TextBuffer("", 96, 256), cols = 0, rows = 0, stamp = nil,
+           map_cols = 0, map_rows = 0, editing = false }
+end
+
+--- One map_edit transaction through the editor's single commit path.
+local function commit(s: session.Session, w: chrome.Workspace, ops: {Obj}, notice: string): boolean
+  return inspector_mod.commit(s, w, ops, notice):ok()
+end
+
+--- New cells copy the blank-map workflow: walkable only when every existing base cell is.
+local function fill_for(src: Obj): string
+  const rows = edits.list(src, "cells")
+  if #rows == 0 then return "." end
+  for i = 1, #rows do
+    const row = t.text(rows[i], "cells")
+    if row ~= str.rep("#", #row) then return "." end
+  end
+  return "#"
+end
+
+local function count(data: Obj, key: string): integer
+  return t.whole(data[key], key, 0)
+end
+
+local function label_value(ui: cui.Context, label: string, text: string)
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0, align = cui.ALIGN_CENTER }
+  controls.text { ui = ui, text = label, size = 12.0, color = chrome.FG_MUTED, nowrap = true, width = cui.px(52.0) }
+  controls.text { ui = ui, text = text, size = 12.0, color = chrome.FG_PLAIN, width = cui.FILL }
+  layout.end_row(ui)
+end
+
+local function Summary:draw_title(ui: cui.Context, s: session.Session, w: chrome.Workspace, src: Obj)
+  const name = edits.opt_text(src["name"], "name")
+  const focused = ui:focused_id() == ui:make_id(TITLE_ID)
+  if not focused and not self.editing and self.title:text() ~= name then self.title:set(name) end
+  const flags = inputs.input {
+    ui = ui, id = TITLE_ID, buffer = self.title, label = i18n.t("summary.title_field"),
+    placeholder = i18n.t("summary.untitled"), width = cui.FILL
+  }
+  const now_focused = ui:focused_id() == ui:make_id(TITLE_ID)
+  const submitted = (flags & cui.SUBMITTED) ~= 0
+  const blurred = (flags & cui.BLURRED) ~= 0 or (self.editing and not now_focused)
+  self.editing = now_focused and not submitted
+  if not (submitted or blurred) then return end
+  const text = self.title:text()
+  if text == name then return end
+  if text == "" then
+    commit(s, w, { { ["op"] = "properties", ["unset"] = { "name" } as {string} } as Obj }, i18n.t("summary.untitled"))
+  else
+    commit(s, w, { { ["op"] = "properties", ["set"] = { ["name"] = text } as Obj } as Obj }, text)
+  end
+end
+
+local function Summary:apply_size(s: session.Session, w: chrome.Workspace, doc_src: Obj)
+  const doc? = s.map
+  if doc == nil then return end
+  const cols, rows = self.cols, self.rows
+  const fill = fill_for(doc_src)
+  const notice = i18n.fmt("resize.done", { ["cols"] = cols, ["rows"] = rows })
+  if cols >= self.map_cols and rows >= self.map_rows then
+    if commit(s, w, { { ["op"] = "resize", ["cols"] = cols, ["rows"] = rows, ["fill"] = fill } as Obj }, notice) then
+      w:clear_selection()
+    end
+    return
+  end
+  const op: Obj = { ["op"] = "resize", ["cols"] = cols, ["rows"] = rows, ["crop"] = true, ["fill"] = fill }
+  const rep = s:perform(t.Op("map_inspect", { ["section"] = "resizeImpact", ["cols"] = cols, ["rows"] = rows }, {}))
+  if not rep:ok() then
+    w:edit_feedback(rep, "")
+    return
+  end
+  const d = rep.data
+  const tiles, walls = count(d, "tiles"), count(d, "walls") + count(d, "wallsClipped")
+  const doors, lights, cells = count(d, "doors"), count(d, "lights"), count(d, "cells")
+  const other = count(d, "links") + count(d, "switches") + count(d, "cellOverrides") + count(d, "toggles")
+  if tiles + walls + doors + lights + cells + other == 0 then
+    if commit(s, w, { op }, notice) then w:clear_selection() end
+    return
+  end
+  const dims: Obj = { ["cols"] = cols, ["rows"] = rows }
+  const body = i18n.fmt("resize.confirm.body", {
+    ["tiles"] = tiles, ["walls"] = walls, ["doors"] = doors, ["lights"] = lights,
+    ["other"] = other, ["cells"] = cells
+  })
+  w.confirm = chrome.ConfirmRequest(i18n.fmt("resize.confirm.title", dims), body, i18n.t("resize.confirm.apply"),
+                                    true, { op }, notice, doc, s:revision("map"))
+end
+
+local function Summary:draw_size(ui: cui.Context, s: session.Session, w: chrome.Workspace, src: Obj)
+  const m = s.live.live_model
+  if m.cols ~= self.map_cols or m.rows ~= self.map_rows then
+    self.map_cols, self.map_rows = m.cols, m.rows
+    self.cols, self.rows = m.cols, m.rows
+  end
+  controls.text { ui = ui, text = i18n.t("summary.size"), size = 12.0, color = chrome.FG_MUTED, nowrap = true }
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
+  const cc, nc = inputs.number {
+    ui = ui, id = "sum.cols", min = 1.0, max = MAX_SIDE * 1.0, value = self.cols * 1.0,
+    step = 1.0, decimals = 0, width = cui.FILL
+  }
+  if cc then self.cols = math.imax(1, math.imin(MAX_SIDE, math.tointeger(math.floor(nc + 0.5)) or self.cols)) end
+  controls.text { ui = ui, text = "×", size = 12.0, color = chrome.FG_MUTED, nowrap = true }
+  const cr, nr = inputs.number {
+    ui = ui, id = "sum.rows", min = 1.0, max = MAX_SIDE * 1.0, value = self.rows * 1.0,
+    step = 1.0, decimals = 0, width = cui.FILL
+  }
+  if cr then self.rows = math.imax(1, math.imin(MAX_SIDE, math.tointeger(math.floor(nr + 0.5)) or self.rows)) end
+  layout.end_row(ui)
+  const changed = self.cols ~= self.map_cols or self.rows ~= self.map_rows
+  if chrome.button(ui, "sum.size.apply", i18n.t("summary.apply"), false, not changed, changed) then
+    self:apply_size(s, w, src)
+  end
+  chrome.muted(ui, i18n.fmt("inspector.dimensions", {
+    ["cols"] = m.cols, ["rows"] = m.rows,
+    ["tw"] = math.tointeger(math.floor(m.half_w * 2.0 + 0.5)) or 128,
+    ["th"] = math.tointeger(math.floor(m.half_h * 2.0 + 0.5)) or 64
+  }))
+end
+
+local function deck_names(src: Obj): string
+  const bands = edits.band_order(src)
+  local out = ""
+  for i = 1, #bands do
+    const name = bands[i] == "base" and i18n.t("deck.base") or bands[i]
+    out = i == 1 and name or (out .. " · " .. name)
+  end
+  return out
+end
+
+local function draw_counts(ui: cui.Context, src: Obj)
+  const c = maps.counts(src)
+  label_value(ui, i18n.t("map.decks"), deck_names(src))
+  chrome.muted(ui, i18n.fmt("summary.counts.art", {
+    ["layers"] = c.layers, ["tiles"] = c.placements, ["types"] = c.tile_types
+  }))
+  chrome.muted(ui, i18n.fmt("summary.counts.geometry", {
+    ["walls"] = c.walls, ["doors"] = c.doors, ["lights"] = c.lights
+  }))
+  chrome.muted(ui, i18n.fmt("summary.counts.logic", {
+    ["features"] = c.features, ["switches"] = c.switches, ["links"] = c.links
+  }))
+end
+
+local function draw_issues(ui: cui.Context, s: session.Session, w: chrome.Workspace)
+  const issues = s.map.issues
+  chrome.section(ui, i18n.t("summary.issues"))
+  controls.text {
+    ui = ui, text = i18n.plural("issues.count", #issues), size = 12.5,
+    color = #issues > 0 and chrome.FG_AMBER or chrome.FG_OK
+  }
+  local painter = false
+  for i = 1, #issues do
+    if issues[i].code == "painter_order" then painter = true end
+    if i <= MAX_ISSUES then chrome.warn_text(ui, i18n.issue(issues[i])) end
+  end
+  if painter and chrome.button(ui, "sum.norm", i18n.t("layers.normalize_order"), false, false, true) then
+    commit(s, w, { { ["op"] = "normalize_layer_order" } as Obj }, i18n.t("layers.normalize_order"))
+  end
+end
+
+local function draw_actions(ui: cui.Context): string
+  local action = ""
+  chrome.section(ui, i18n.t("summary.actions"))
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
+  if chrome.button(ui, "sum.sight", i18n.t("map.test_sight")) then action = "toggle_sight" end
+  if chrome.button(ui, "sum.decks", i18n.t("left.tab.decks")) then action = "left_tab:decks" end
+  layout.end_row(ui)
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
+  if chrome.button(ui, "sum.fit", i18n.t("summary.fit") .. " (F)") then action = "fit" end
+  if chrome.button(ui, "sum.export", i18n.t("map.export_zip")) then action = "export" end
+  layout.end_row(ui)
+  return action
 end
 
 --- Draws the panel and returns an action string for AppState:handle_action ("" = none).
--- WAVE0-SCAFFOLD: draws nothing; the inspector slice implements the panel.
 function Summary:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace): string
-  if s.map == nil then self.cols, self.rows, self.stamp = 0, 0, nil end
-  return ""
+  ui:push_id("map.summary")
+  defer ui:pop_id()
+  chrome.section(ui, i18n.t("inspector.summary"))
+  const doc?, live? = s.map, s.live
+  if doc == nil or live == nil then
+    self.cols, self.rows, self.map_cols, self.map_rows, self.stamp, self.editing = 0, 0, 0, 0, nil, false
+    chrome.muted(ui, i18n.t("map.empty.body"))
+    return ""
+  end
+  if self.stamp ~= doc then
+    -- Another document: forget edits typed for the previous one.
+    self.stamp, self.editing, self.map_cols, self.map_rows = doc, false, 0, 0
+  end
+  const src = doc.source
+  self:draw_title(ui, s, w, src)
+  self:draw_size(ui, s, w, src)
+  draw_counts(ui, src)
+  layout.separator(ui)
+  draw_issues(ui, s, w)
+  layout.separator(ui)
+  return draw_actions(ui)
 end

@@ -21,7 +21,7 @@ export async function importArt(page, { kind, dir }) {
   await pane(page, 160, 122); // import review: Create map
   const initial = await waitFor(page, x => x.cols > 4 && x.rows > 4 && x.camera, "new palette map");
   // Loose-file review preserves the incoming order; choose brick after wave.
-  if (kind === "baked") await canvasClick(page, 48, 383);
+  if (kind === "baked") await canvasClick(page, 48, 423);
   await apply(page, "b", [3, 3]);
   assert.ok(red(await probe(page, [3, 3])), "painted brick uses the imported red pixels");
   assert.ok(!red(await probe(page, [4, 3])), "its neighbor is still empty");
@@ -57,6 +57,26 @@ async function blockedGeometry(page) {
   assert.match(await page.locator("#studio-error").textContent(), /link|neighbor|cardinal|adjacent/i);
 }
 
+/** Select drag = isometric grid rectangle on the Active Deck; the layout never moves (F3/F9). */
+async function gridRectSelection(page) {
+  const start = await facts(page);
+  assert.equal(start.tool, "select");
+  // Cells (1..2) x (1..2): four Stone floors and the free light at (2, 2).
+  await clickAt(page, [1, 1], [2, 2]);
+  const picked = await waitFor(page, f => f.selectedCells === 4, "grid-rect selects 4 floor cells");
+  assert.equal(picked.selectedCount, 1, "and the one free light inside the rectangle");
+  assert.deepEqual(picked.viewport, start.viewport, "selecting never moves the canvas");
+  assert.ok(luma(await probe(page, [1, 1])) > 20, "floor present before delete");
+  await key(page, "Delete");
+  const deleted = await waitFor(page, f => f.revision === start.revision + 1, "bulk delete is one transaction");
+  assert.equal(deleted.selectedCells + deleted.selectedCount, 0, "selection cleared");
+  assert.deepEqual(deleted.viewport, start.viewport, "deselecting never moves the canvas");
+  assert.ok(luma(await probe(page, [1, 1])) < luma(await probe(page, [0, 1])), "floor cleared");
+  await key(page, "Control+z");
+  await waitFor(page, f => f.revision > deleted.revision, "undo");
+  assert.ok(luma(await probe(page, [1, 1])) > 20, "one undo restores the whole selection");
+}
+
 export async function editor(page, { dir }) {
   await open(page, "/editor/");
   await blockedGeometry(page);
@@ -85,6 +105,7 @@ export async function editor(page, { dir }) {
   assert.ok(difference(closed, opened, leaf.x - 15, leaf.y - 28, leaf.x + 15, leaf.y) > 3, "revealed leaf opens");
   await alt(page, [4, 7]);
   assert.ok(difference(closed, await shot(page), leaf.x - 15, leaf.y - 28, leaf.x + 15, leaf.y) < 1);
+  await gridRectSelection(page);
   await drop(page, [strip(true)]);
   await waitFor(page, f => f.tokens >= 1, "drop test Token into sandbox");
   const withToken = await shot(page);
@@ -146,7 +167,7 @@ export async function editorTouch(page) {
     assert.equal(afterPinch.dirty, false, "2-finger pinch must keep map clean");
 
     // 2. 1-finger vertical touch-scroll on the left tile palette.
-    const paletteRect = [8, 308, 260, Math.round(box.height) - 32];
+    const paletteRect = [8, 348, 260, Math.round(box.height) - 32];
     const beforePalette = await shot(page);
     await touchSwipe(cdp, box.x + 130, box.y + 660, box.x + 130, box.y + 320, 10);
     await frames(page, 6);

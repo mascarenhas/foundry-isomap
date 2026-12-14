@@ -8,6 +8,40 @@ local i18n = import "studio.i18n"
 local data = import "studio.i18n_data"
 local pcui = import "studio.platform_cui"
 local iter = import "iteration"
+local str = import "string"
+
+--- Sorted `{name}` placeholders of a template, joined with commas.
+local function placeholders(text: string): string
+  const names: {string} = {}
+  local i = 1
+  while true do
+    const open? = str.find(text, "{", i)
+    if open == nil then break end
+    const close? = str.find(text, "}", open + 1)
+    if close == nil then break end
+    const name = str.sub(text, open + 1, close - 1)
+    local j = #names
+    while j >= 1 and names[j] > name do
+      names[j + 1] = names[j]
+      j = j - 1
+    end
+    names[j + 1] = name
+    i = close + 1
+  end
+  local out = ""
+  for k = 1, #names do out = out .. names[k] .. "," end
+  return out
+end
+
+local function same_placeholders(en: {string: string}, pt: {string: string}, what: string)
+  for k, text in iter.pairs(en) do
+    const other? = pt[k]
+    test.assert(other ~= nil, "missing pt-BR " .. what .. ": " .. k)
+    if other ~= nil then
+      test.assert(placeholders(text) == placeholders(other), "placeholder mismatch in " .. what .. ": " .. k)
+    end
+  end
+end
 
 function test_i18n_parity_and_plurals(_: test.Context)
   defer i18n.set_lang("en")
@@ -48,6 +82,51 @@ function test_i18n_parity_and_plurals(_: test.Context)
   test.assert(i18n.issue(iss, "pt-BR") == "O mapa excede 64 luzes ativas (70). Considere reduzir luzes para manter desempenho.")
   const unknown = core.Issue("error", "unmapped_code", "doors[0]", "Raw fallback text")
   test.assert(i18n.issue(unknown, "pt-BR") == "doors[0]: Raw fallback text")
+end
+
+function test_editor_overhaul_strings(_: test.Context)
+  defer i18n.set_lang("en")
+  -- Every string and plural form names the same placeholders in both languages.
+  same_placeholders(data.EN, data.PT, "string")
+  same_placeholders(data.EN_ZERO, data.PT_ZERO, "plural zero")
+  same_placeholders(data.EN_ONE, data.PT_ONE, "plural one")
+  same_placeholders(data.EN_OTHER, data.PT_OTHER, "plural other")
+
+  -- Generic engine failures keep their raw text for open / import errors; editing flows show the
+  -- complete localized sentence instead, which carries no engine text.
+  test.assert(data.EN["issue.invalid_argument"] == nil and data.EN["issue.invalid_input"] == nil)
+  const generic = core.Issue("error", "invalid_argument", "view.zoom", "Expected positive zoom")
+  test.assert(i18n.issue(generic, "pt-BR") == "view.zoom: Expected positive zoom")
+  test.assert(placeholders(i18n.t("edit.invalid", "en")) == "" and placeholders(i18n.t("edit.invalid", "pt-BR")) == "")
+  test.assert(i18n.t("edit.invalid", "pt-BR") == "Esta alteração não é válida para este mapa. Nada foi alterado.")
+
+  -- Palette details and the landing line.
+  test.assert(i18n.fmt("palette.detail.wall", { ["side"] = "N" }, "en") == "Wall N")
+  test.assert(i18n.fmt("palette.detail.wall", { ["side"] = "N" }, "pt-BR") == "Parede N")
+  test.assert(i18n.t("palette.detail.decal", "en") == "Decal" and i18n.t("palette.detail.decal", "pt-BR") == "Decalque")
+  test.assert(i18n.t("palette.detail.floor", "pt-BR") == "Piso" and i18n.t("palette.detail.toggle", "pt-BR") == "Liga/Desliga")
+  test.assert(i18n.t("cat.all", "pt-BR") == "Todos" and i18n.t("palette.flip", "pt-BR") == "Espelhar")
+  test.assert(i18n.fmt("palette.lands", { ["kind"] = "Piso", ["layer"] = "base_ground_0p0", ["z"] = "+0.00" }, "pt-BR")
+              == "Piso → base_ground_0p0 · z +0.00")
+
+  -- Map Summary and the shrink confirmation.
+  test.assert(i18n.t("summary.untitled", "en") == "Untitled map" and i18n.t("summary.untitled", "pt-BR") == "Mapa sem título")
+  test.assert(i18n.fmt("summary.counts.art", { ["layers"] = 30, ["tiles"] = 3803, ["types"] = 110 }, "pt-BR")
+              == "30 camadas · 3803 tiles posicionados · 110 tipos de tile")
+  test.assert(i18n.fmt("resize.confirm.title", { ["cols"] = 60, ["rows"] = 40 }, "pt-BR") == "Reduzir o mapa para 60×40?")
+  const impact: core.Obj = { ["tiles"] = 312, ["walls"] = 48, ["doors"] = 3, ["lights"] = 2, ["other"] = 2, ["cells"] = 96 }
+  test.assert(i18n.fmt("resize.confirm.body", impact, "en")
+              == "This removes 312 tiles, 48 walls, 3 doors, 2 lights, 2 other objects and 96 walkable cells outside the new size. You can undo with Ctrl+Z.")
+  test.assert(i18n.fmt("resize.confirm.body", impact, "pt-BR")
+              == "Isto remove 312 tiles, 48 paredes, 3 portas, 2 luzes, 2 outros objetos e 96 células caminháveis fora do novo tamanho. Você pode desfazer com Ctrl+Z.")
+
+  -- Count plurals use the exact zero form first in both languages.
+  i18n.set_lang("pt-BR")
+  test.assert(i18n.plural("count.walls", 0) == "Nenhuma parede")
+  test.assert(i18n.plural("count.walls", 1) == "1 parede" and i18n.plural("count.cells", 2) == "2 células")
+  test.assert(i18n.plural("multi.delete", 3) == "Excluir 3 itens selecionados")
+  i18n.set_lang("en")
+  test.assert(i18n.plural("multi.delete", 0) == "Delete" and i18n.plural("multi.delete", 1) == "Delete 1 selected item")
 end
 
 function test_stable_widget_ids_and_platform_cui(_: test.Context)

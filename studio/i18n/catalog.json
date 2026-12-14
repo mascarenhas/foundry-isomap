@@ -475,7 +475,9 @@
     "deck.show": { "en": "Show deck", "pt-BR": "Mostrar deck" },
     "deck.hide": { "en": "Hide deck", "pt-BR": "Ocultar deck" },
     "multi.cells_info": { "en": "{floors} cells have floor tiles; {bare} bare", "pt-BR": "{floors} células têm tiles de piso; {bare} vazias" },
-    "stack.off": { "en": "off", "pt-BR": "desligado" }
+    "stack.off": { "en": "off", "pt-BR": "desligado" },
+    "paint.reason.gated_floor": { "en": "a deck floor controlled by a feature is in the way", "pt-BR": "um piso de deck controlado por uma feature está no caminho" },
+    "paint.reason.surface_order": { "en": "decks must stay above the floor below them", "pt-BR": "os decks precisam ficar acima do piso abaixo deles" }
   },
   "plurals": {
     "issues.count": {
