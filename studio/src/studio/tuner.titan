@@ -38,6 +38,7 @@ record Document
   local ref_height: float
   local candidates: {Obj}?
   local threshold: integer
+  local preview_rev: integer
   local packed: types.SheetPreview?
 end
 
@@ -151,7 +152,7 @@ function open(file: types.File): Document
                     file_meta = file_meta, file_json = file_json,
                     current = history.State(meta, EMPTY_ASSETS, 0, #encoded), saved = 0,
                     saved_json = file_json, ref_height = -1.0,
-                    candidates = guesses, threshold = 16, packed = nil }
+                    candidates = guesses, threshold = 16, preview_rev = 0, packed = nil }
 end
 
 --- Opaque height (pixels) of the reference idle frame (or first non-empty frame), cached per revision.
@@ -306,8 +307,46 @@ local function Document:install(state: history.State)
   self.dirty = (state.serial ~= self.saved)
                and (self.raw or self.saved_json == "" or types.encode(state.source) ~= self.saved_json)
   self.issues = self.raw and self.initial_issues or {}
+  self.preview_rev = self.preview_rev + 1
   self.packed = nil
   self.ref_height = -1.0
+end
+
+--- Non-mutating live preview of a detected candidate or manual frame while a raw sheet
+-- is still unconfirmed. Never changes revision, dirty, raw, or undo history.
+function Document:preview_raw(candidate: integer?, facings: const {string}?,
+                              frame_w: integer?, frame_h: integer?): boolean
+  if not self.raw then return false end
+  local next_meta: Obj? = nil
+  if candidate ~= nil then
+    if self.candidates == nil then self:detect() end
+    const list = self.candidates
+    if candidate < 0 or candidate >= #list then return false end
+    const src = types.object(list[candidate + 1]["metadata"], "candidate")
+    const m = clone(src)
+    if facings ~= nil and #facings > 0 then
+      const s0 = checked(self.image, m)
+      if #facings <= s0.lines then m["facings"] = facings end
+    end
+    next_meta = m
+  elseif frame_w ~= nil and frame_h ~= nil then
+    const fw = math.imin(self.image.width, math.imax(1, frame_w))
+    const fh = math.imin(self.image.height, math.imax(1, frame_h))
+    if (self.image.width // fw) * (self.image.height // fh) > fit.MAX_FRAMES then return false end
+    next_meta = analysis.estimate_meta(self.image, fw, fh, facings, self.threshold)
+  else
+    return false
+  end
+  if next_meta == nil then return false end
+  checked(self.image, next_meta)
+  self.meta = next_meta
+  self.preview_rev = self.preview_rev + 1
+  self.packed = nil
+  self.ref_height = -1.0
+  return true
+catch
+  if error is types.Issue then return false end
+  raise
 end
 
 local function Document:commit(meta: Obj): boolean
@@ -477,7 +516,7 @@ catch
 end
 
 function Document:pack(tile_width: float, limit: integer): types.SheetPreview
-  const key = self.id .. ":" .. self.current.serial .. ":" .. tile_width .. ":" .. limit
+  const key = self.id .. ":" .. self.current.serial .. ":" .. self.preview_rev .. ":" .. tile_width .. ":" .. limit
   const existing? = self.packed
   if existing ~= nil and existing.key == key then return existing end
   const s = checked(self.image, self.meta)

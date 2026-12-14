@@ -12,15 +12,19 @@ export async function tuner(page, { dir }) {
   await open(page, "/tokens/");
   const raw = strip(false), source = strip(true);
 
-  // 1. Raw untagged PNG requires explicit grid confirmation before export.
+  // 1. Raw untagged PNG requires explicit grid confirmation before export,
+  //    and does not leave a stuck floating #studio-status banner obstructing the top bar.
   await drop(page, [raw]);
-  await waitFor(page, f => f.raw === true, "raw sheet needs confirmation");
+  const rawFacts = await waitFor(page, f => f.raw === true && f.cols >= 1 && f.rows >= 1, "raw sheet needs confirmation");
+  await frames(page, 3);
+  assert.equal(await page.locator("#studio-status").textContent(), "", "raw onboarding must not display stuck top banner");
   await shot(page, "raw-candidates");
   const downloads = [];
   page.on("download", d => downloads.push(d));
   await pane(page, 55, 24);
   await frames(page, 3);
   assert.equal(downloads.length, 0, "no raw export without explicit confirmation");
+  assert.equal(rawFacts.raw, true);
 
   // 2. Tagged PNG loads directly on the isometric diamond with exact source pixels preserved.
   await drop(page, [source]);
@@ -72,6 +76,14 @@ export async function tunerTouch(page) {
   );
   assert.equal(ptLoaded.dirty, false, "pt-BR mobile sample opens clean");
   await shot(page, "phase-b-token-mobile-pt");
+
+  // Also check zoomed narrow mobile viewport (320×690) in pt-BR: clean Exportar, pill clear of head.
+  await page.setViewportSize({ width: 320, height: 690 });
+  await waitFor(page, f => f.compact === true && f.viewport && f.viewport[2] <= 322, "zoomed 320x690 mobile pt-BR");
+  await frames(page, 4);
+  await shot(page, "phase-b-token-mobile-pt-zoomed");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await waitFor(page, f => f.compact === true && f.viewport && f.viewport[2] >= 388, "restored 390x844 mobile pt-BR");
 
   // Load English mobile Token Editor with kenney sample.
   await open(page, "/tokens/?sample=kenney");

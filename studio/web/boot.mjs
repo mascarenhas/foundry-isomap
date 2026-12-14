@@ -55,6 +55,7 @@ const { signal } = lifecycle;
 let instance, receive, lastUrl, pickerAction;
 let lang = normalizeLang(root.dataset.lang || document.documentElement.lang || "en");
 let ready = false, busy = false, dirty = false, sending = false, sequence = 0;
+let statusTimer = 0;
 
 function routeFor(code, slug = appSlug) {
   return code === "pt-BR" ? `/pt-br/${slug}/` : `/${slug}/`;
@@ -64,10 +65,26 @@ function appTitle(code = lang) {
   return titles[appKind]?.[code] || t(code, appKind === "map" ? "app.map.title" : "app.token.title");
 }
 
-function note(element, text) {
+function note(element, text, transient = false) {
+  if (element === status && statusTimer) {
+    clearTimeout(statusTimer);
+    statusTimer = 0;
+  }
   element.textContent = text;
   element.hidden = !text;
+  if (element === status && text && transient && !busy) {
+    statusTimer = setTimeout(() => {
+      statusTimer = 0;
+      if (!busy) {
+        status.textContent = "";
+        status.hidden = true;
+      }
+    }, 4000);
+  }
 }
+
+status.addEventListener("click", () => note(status, ""), { signal });
+alert.addEventListener("click", () => note(alert, ""), { signal });
 
 function showError(error) {
   if (signal.aborted && (error === signal.reason || error?.code === "TITAN_BROWSER_DISPOSED")) return;
@@ -202,10 +219,10 @@ function publishStatus(topic, json) {
       break;
     case "selection":
       selection(data);
-      if (typeof data.message === "string" && data.message) note(status, data.message);
+      if (typeof data.message === "string" && data.message) note(status, data.message, true);
       break;
     case "issues":
-      if (typeof data.message === "string" && data.message) note(status, data.message);
+      if (typeof data.message === "string") note(status, data.message, true);
       break;
   }
 }

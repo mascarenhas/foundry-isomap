@@ -58,45 +58,244 @@ local record Axis
   const score: float
 end
 
--- Compare seam cuts, empty cells and occupancy variation on just the two 1-D
--- histograms. Retain a handful of the best axes, not per-candidate image buffers.
-local function propose(out: {Axis}, counts: {integer}, size: integer, n: integer, margin: integer,
-                       gap: integer, rows: boolean, runs: integer)
+local const INNER_DIVS: const {integer} = { 2, 3, 4, 5, 7, 8, 9, 11 }
+local const MAX_AXES = 8
+local const MAX_TIGHT_COUNT = 48
+
+local function close_rgb(r0: integer, g0: integer, b0: integer,
+                         r1: integer, g1: integer, b1: integer, tol: integer): boolean
+  return (r0 - r1 <= tol and r1 - r0 <= tol)
+     and (g0 - g1 <= tol and g1 - g0 <= tol)
+     and (b0 - b1 <= tol and b1 - b0 <= tol)
+end
+
+-- Detect thin uniform-color full-span gridlines on opaque sheets (e.g. red/colored QC grids).
+local function uniform_lines(p: foreign const *unsigned char, w: integer, h: integer,
+                             horizontal: boolean): {boolean}
+  const axis_len = horizontal and h or w
+  const cross_len = horizontal and w or h
+  const step = math.imax(1, cross_len // 64)
+  const sr, sg, sb = {} as {integer}, {} as {integer}, {} as {integer}
+  const lr, lg, lb = {} as {integer}, {} as {integer}, {} as {integer}
+  const lhas = {} as {boolean}
+  for i = 0, axis_len - 1 do
+    local ns = 0
+    local j = 0
+    while j < cross_len do
+      const off = horizontal and ((i * w + j) * 4) or ((j * w + i) * 4)
+      ns = ns + 1
+      sr[ns] = p[off] as integer
+      sg[ns] = p[off + 1] as integer
+      sb[ns] = p[off + 2] as integer
+      j = j + step
+    end
+    local best_n, best_idx = 0, 0
+    if ns > 0 then
+      const p1 = math.imax(1, ns // 4)
+      const p2 = math.imax(1, ns // 2)
+      const p3 = math.imax(1, (3 * ns) // 4)
+      const probes: {integer} = { p1, p2, p3 }
+      for pi = 1, 3 do
+        const idx = probes[pi]
+        const cr, cg, cb = sr[idx], sg[idx], sb[idx]
+        local cnt = 0
+        for k = 1, ns do
+          if close_rgb(sr[k], sg[k], sb[k], cr, cg, cb, 20) then cnt = cnt + 1 end
+        end
+        if cnt > best_n then best_n, best_idx = cnt, idx end
+      end
+    end
+    if best_idx > 0 and best_n * 4 >= ns * 3 then
+      lhas[i + 1] = true
+      lr[i + 1], lg[i + 1], lb[i + 1] = sr[best_idx], sg[best_idx], sb[best_idx]
+    else
+      lhas[i + 1] = false
+      lr[i + 1], lg[i + 1], lb[i + 1] = 0, 0, 0
+    end
+  end
+  -- Reject colors that flood >= 20% of the axis (flat backgrounds, not thin gridlines).
+  const cl_r, cl_g, cl_b, cl_n = {} as {integer}, {} as {integer}, {} as {integer}, {} as {integer}
+  const line_cid = {} as {integer}
+  for i = 1, axis_len do
+    if lhas[i] then
+      local found = 0
+      for ci = 1, #cl_n do
+        if close_rgb(lr[i], lg[i], lb[i], cl_r[ci], cl_g[ci], cl_b[ci], 20) then
+          found = ci
+          cl_n[ci] = cl_n[ci] + 1
+          break
+        end
+      end
+      if found == 0 and #cl_n < 32 then
+        found = #cl_n + 1
+        cl_r[found], cl_g[found], cl_b[found], cl_n[found] = lr[i], lg[i], lb[i], 1
+      end
+      line_cid[i] = found
+    else
+      line_cid[i] = 0
+    end
+  end
+  const out = {} as {boolean}
+  for i = 1, axis_len do
+    const cid = line_cid[i]
+    out[i] = cid > 0 and cl_n[cid] * 5 < axis_len
+  end
+  return out
+end
+
+local function extract_grid_from_lines(is_line: {boolean}): (boolean, integer, integer, integer, integer)
+  const axis_len = #is_line
+  const r_start, r_stop = {} as {integer}, {} as {integer}
+  local i = 1
+  while i <= axis_len do
+    if is_line[i] then
+      const s = i - 1
+      while i <= axis_len and is_line[i] do i = i + 1 end
+      r_start[#r_start + 1] = s
+      r_stop[#r_stop + 1] = i - 2
+    else
+      i = i + 1
+    end
+  end
+  if #r_start < 3 then return false, 0, 0, 0, 0 end
+  const c_a, c_b = {} as {integer}, {} as {integer}
+  if r_start[1] >= 12 then
+    c_a[#c_a + 1], c_b[#c_b + 1] = 0, r_start[1] - 1
+  end
+  for k = 1, #r_start - 1 do
+    const a, b = r_stop[k] + 1, r_start[k + 1] - 1
+    if b >= a then c_a[#c_a + 1], c_b[#c_b + 1] = a, b end
+  end
+  if axis_len - 1 - r_stop[#r_stop] >= 12 then
+    c_a[#c_a + 1], c_b[#c_b + 1] = r_stop[#r_stop] + 1, axis_len - 1
+  end
+  if #c_a < 2 then return false, 0, 0, 0, 0 end
+  local wmin, wmax = c_b[1] - c_a[1] + 1, c_b[1] - c_a[1] + 1
+  for k = 2, #c_a do
+    const cw = c_b[k] - c_a[k] + 1
+    wmin, wmax = math.imin(wmin, cw), math.imax(wmax, cw)
+  end
+  if wmin < 12 or wmax - wmin > 4 then return false, 0, 0, 0, 0 end
+  const n = #c_a
+  -- Prefer exact full-cell division when axis_len % n == 0 to avoid cumulative drift across cells.
+  if axis_len % n == 0 then return true, n, axis_len // n, 0, 0 end
+  const m0 = c_a[1]
+  const gap_w = c_a[2] - (c_b[1] + 1)
+  if m0 >= 0 and gap_w >= 0 and m0 + n * wmin + (n - 1) * gap_w <= axis_len then
+    return true, n, wmin, m0, gap_w
+  end
+  return false, 0, 0, 0, 0
+end
+
+-- Compare seam valleys, composite-strip internal valleys, empty cells and occupancy
+-- balance on a 1-D foreground histogram. Retain the top candidates per axis.
+local function propose(out: {Axis}, counts: {integer}, total_mass: integer, mean_c: float,
+                       size: integer, n: integer, margin: integer, gap: integer,
+                       rows: boolean, runs: integer, hint_bonus: float)
+  const axis_len = #counts
   if n < 1 or n > fit.MAX_FRAMES or size < 1 or margin < 0 or gap < 0
-     or margin + n * size + (n - 1) * gap > #counts then return end
-  local cuts, mass, empty, occupied, min_width, max_width = 0, 0, 0, 0, size, 0
+     or margin + n * size + (n - 1) * gap > axis_len then return end
+  for k = 1, #out do
+    const e = out[k]
+    if e.size == size and e.count == n and e.margin == margin and e.gap == gap then return end
+  end
+  local mass, empty, min_width, max_width = 0, 0, size, 0
+  local seam_sum = 0.0
   for k = 0, n - 1 do
     const start = margin + k * (size + gap)
     local width = 0
     for i = start + 1, start + size do
-      mass = mass + counts[i]
-      if counts[i] > 0 then width = width + 1 end
+      const v = counts[i]
+      mass = mass + v
+      if v > 0 then width = width + 1 end
     end
     if width == 0 then empty = empty + 1 else
-      occupied = occupied + width
       min_width, max_width = math.imin(min_width, width), math.imax(max_width, width)
     end
-    if k > 0 then cuts = cuts + math.imin(counts[start], counts[start + 1]) end
+    if k > 0 then
+      local v_seam = math.imin(counts[start - gap], counts[start + 1])
+      if gap > 0 then
+        for gi = start - gap + 1, start do
+          v_seam = math.imin(v_seam, counts[gi])
+        end
+      end
+      seam_sum = seam_sum + v_seam * 1.0
+    end
   end
-  if mass == 0 then return end
-  local score = 0.32 + 0.24 * min_width / max_width - 0.65 * empty / n
+  if mass == 0 and hint_bonus <= 0.0 then return end
+  if total_mass > 0 and mass * 100 < total_mass * 94 then return end
+
+  local seam_ratio = 0.0
   if n > 1 then
-    score = score + 0.12 - 0.5 * cuts * occupied / (mass * (n - 1))
-    if rows and (n == 4 or n == 8) then score = score + 0.08 end
-    if n == runs then score = score + 0.22 end
+    seam_ratio = math.min(1.5, (seam_sum / (n - 1)) / mean_c)
   end
+
+  -- Penalize composite strips (e.g. 1-col or 2-col spans) hiding clean internal valleys.
+  local has_inner = false
+  if size >= 24 and n <= 16 then
+    for di = 1, #INNER_DIVS do
+      const d = INNER_DIVS[di]
+      if size // d >= 12 then
+        const step = size * 1.0 / d
+        local sv = 0.0
+        for k = 0, n - 1 do
+          const base = margin + k * (size + gap)
+          for m = 1, d - 1 do
+            const idx = base + (math.tointeger(math.floor(m * step)) or 0)
+            if idx >= 1 and idx < axis_len - 1 then
+              sv = sv + math.imin(counts[idx], math.imin(counts[idx + 1], counts[idx + 2])) * 1.0
+            end
+          end
+        end
+        if sv / (n * (d - 1)) < mean_c * 0.06 then
+          has_inner = true
+          break
+        end
+      end
+    end
+  end
+
+  local score = 0.0
+  if n == 1 then
+    score = 0.42 - (has_inner and 0.18 or 0.0)
+  else
+    const seam_q = math.max(-0.5, 0.45 - 0.80 * seam_ratio)
+    const bal = 0.12 * min_width / math.imax(1, max_width)
+    const rem = axis_len - (margin + n * size + (n - 1) * gap)
+    local exact_bonus = 0.0
+    if margin == 0 and gap == 0 and rem == 0 then exact_bonus = 0.06
+    elseif margin == 0 and gap == 0 and rem <= n then exact_bonus = 0.03
+    elseif rem <= n then exact_bonus = 0.02 end
+    local row_bonus = 0.0
+    if rows then
+      if n == 4 or n == 8 then row_bonus = 0.08
+      elseif n == 1 or n == 2 then row_bonus = 0.03 end
+    end
+    const run_bonus = n == runs and 0.14 or 0.0
+    const comp_pen = has_inner and 0.18 or 0.0
+    local tiny_pen = 0.0
+    if size < 12 and axis_len >= 64 then tiny_pen = 0.40
+    elseif size < 24 and axis_len >= 128 then tiny_pen = 0.15 end
+    score = 0.28 + seam_q + bal - 0.65 * empty / n + exact_bonus + row_bonus + run_bonus
+            - comp_pen - tiny_pen + hint_bonus
+  end
+
   local pos = 1
   while pos <= #out and out[pos].score >= score do pos = pos + 1 end
-  if pos > 6 then return end
-  for j = math.imin(#out + 1, 6), pos + 1, -1 do out[j] = out[j - 1] end
+  if pos > MAX_AXES then return end
+  for j = math.imin(#out + 1, MAX_AXES), pos + 1, -1 do out[j] = out[j - 1] end
   out[pos] = Axis(size, n, margin, gap, score)
 end
 
-local function axes(counts: {integer}, rows: boolean): {Axis}
+local function axes(counts: {integer}, rows: boolean, has_hint: boolean,
+                    hn: integer, hsz: integer, hm: integer, hgap: integer): {Axis}
+  const axis_len = #counts
   const out: {Axis} = {}
-  local runs, first, last, end_pos = 0, -1, -1, 0
-  for i = 1, #counts do
-    if counts[i] ~= 0 then
+  local total_mass, runs, first, last, end_pos = 0, 0, -1, -1, 0
+  for i = 1, axis_len do
+    const c = counts[i]
+    total_mass = total_mass + c
+    if c ~= 0 then
       if i == 1 or counts[i - 1] == 0 then
         runs = runs + 1
         if first < 0 then first = i - 1 end
@@ -105,39 +304,66 @@ local function axes(counts: {integer}, rows: boolean): {Axis}
       end_pos = i
     end
   end
-  if runs == 0 then return { Axis(#counts, 1, 0, 0, 0.0) } end
-  -- Try tight divisor grids first. Preserve frame whitespace if the pitch divides exactly.
-  for n = 1, math.imin(#counts, fit.MAX_FRAMES) do
-    if #counts % n == 0 then propose(out, counts, #counts // n, n, 0, 0, rows, runs) end
+  if runs == 0 and not has_hint then return { Axis(axis_len, 1, 0, 0, 0.0) } end
+  const mean_c = math.max(1.0, total_mass * 1.0 / math.imax(1, axis_len))
+
+  -- 1. Uniform-gridline hint (for opaque sheets with drawn cell borders).
+  if has_hint then
+    propose(out, counts, total_mass, mean_c, hsz, hn, hm, hgap, rows, runs, 0.28)
+    if axis_len % hn == 0 then
+      propose(out, counts, total_mass, mean_c, axis_len // hn, hn, 0, 0, rows, runs, 0.24)
+    end
   end
-  if runs > 1 then
-    const pitch = (last - first + (runs - 1) // 2) // (runs - 1)
-    local left, right = pitch, 0
-    -- Align all bands on the repeated pitch; keep the widest visible extent and
-    -- reject inferred gaps if inconsistent pitch would drop parts of the art.
-    for i = first, end_pos - 1 do
-      if counts[i + 1] > 0 then
-        const relative = (i - first) % pitch
-        left, right = math.imin(left, relative), math.imax(right, relative + 1)
+  -- 2. Exact full-span divisor grids.
+  for n = 1, math.imin(axis_len, fit.MAX_FRAMES) do
+    if axis_len % n == 0 then
+      propose(out, counts, total_mass, mean_c, axis_len // n, n, 0, 0, rows, runs, 0.0)
+    end
+  end
+  -- 3. Non-exact tight grids (handles e.g. 2106px wide sheets with 11 frames of 191px + 5px remainder).
+  const max_tight = math.imin(MAX_TIGHT_COUNT, axis_len // 16)
+  for n = 2, max_tight do
+    if axis_len % n ~= 0 then
+      const sz = axis_len // n
+      const rem = axis_len - n * sz
+      propose(out, counts, total_mass, mean_c, sz, n, 0, 0, rows, runs, 0.0)
+      if rem >= 2 then
+        propose(out, counts, total_mass, mean_c, sz, n, rem // 2, 0, rows, runs, 0.0)
       end
     end
-    if first + (runs - 1) * pitch + right >= end_pos and (pitch * runs ~= #counts) then
-      propose(out, counts, right - left, runs, first + left, pitch - right + left, rows, runs)
+  end
+  -- 4. Run-pitch candidate for sheets with explicit outer margins and inter-frame gaps.
+  if runs > 1 then
+    const pitch = (last - first + (runs - 1) // 2) // (runs - 1)
+    if pitch >= 1 then
+      local left, right = pitch, 0
+      for i = first, end_pos - 1 do
+        if counts[i + 1] > 0 then
+          const relative = (i - first) % pitch
+          left, right = math.imin(left, relative), math.imax(right, relative + 1)
+        end
+      end
+      if first + (runs - 1) * pitch + right >= end_pos and (pitch * runs ~= axis_len) then
+        propose(out, counts, total_mass, mean_c, right - left, runs, first + left,
+                pitch - right + left, rows, runs, 0.0)
+      end
     end
   end
+  if #out == 0 then out[1] = Axis(axis_len, 1, 0, 0, 0.0) end
   return out
 end
 
 local function profile(im: image.Image, threshold: integer): ({Axis}, {Axis}, boolean)
+  const w, h = im.width, im.height
   const xs, ys = {} as {integer}, {} as {integer}
-  for x = 1, im.width do xs[x] = 0 end
+  for x = 1, w do xs[x] = 0 end
   local total = 0
   const src: foreign const *char = im.pixels
   const p = src as foreign const *unsigned char
-  for y = 0, im.height - 1 do
+  for y = 0, h - 1 do
     local count = 0
-    for x = 0, im.width - 1 do
-      if (p[4 * (y * im.width + x) + 3] as integer) >= threshold then
+    for x = 0, w - 1 do
+      if (p[4 * (y * w + x) + 3] as integer) >= threshold then
         xs[x + 1] = xs[x + 1] + 1
         count = count + 1
       end
@@ -145,7 +371,105 @@ local function profile(im: image.Image, threshold: integer): ({Axis}, {Axis}, bo
     ys[y + 1] = count
     total = total + count
   end
-  return axes(xs, false), axes(ys, true), total == 0 or total == im.width * im.height
+  if total == 0 then
+    return { Axis(w, 1, 0, 0, 0.0) }, { Axis(h, 1, 0, 0, 0.0) }, true
+  end
+  if total < w * h then
+    return axes(xs, false, false, 0, 0, 0, 0), axes(ys, true, false, 0, 0, 0, 0), false
+  end
+
+  -- Fully opaque sheet fallback: detect uniform-color drawn gridlines + corner background
+  -- (up to 2 colors for solid or checkerboard backdrops) to recover foreground histograms.
+  const col_line = uniform_lines(p, w, h, false)
+  const row_line = uniform_lines(p, w, h, true)
+  const hx, hxn, hxsz, hxm, hxg = extract_grid_from_lines(col_line)
+  const hy, hyn, hysz, hym, hyg = extract_grid_from_lines(row_line)
+
+  const bg_r, bg_g, bg_b, bg_n = {} as {integer}, {} as {integer}, {} as {integer}, {} as {integer}
+  const cys = {} as {integer}
+  const cxs = {} as {integer}
+  const corner = 16
+  const y_lim = math.imin(corner, h)
+  const x_lim = math.imin(corner, w)
+  for y = 0, y_lim - 1 do cys[#cys + 1] = y end
+  for y = math.imax(y_lim, h - corner), h - 1 do cys[#cys + 1] = y end
+  for x = 0, x_lim - 1 do cxs[#cxs + 1] = x end
+  for x = math.imax(x_lim, w - corner), w - 1 do cxs[#cxs + 1] = x end
+  local corner_samples = 0
+  for yi = 1, #cys do
+    const cy = cys[yi]
+    if not row_line[cy + 1] then
+      for xi = 1, #cxs do
+        const cx = cxs[xi]
+        if not col_line[cx + 1] then
+          const off = (cy * w + cx) * 4
+          const r, g, b = p[off] as integer, p[off + 1] as integer, p[off + 2] as integer
+          corner_samples = corner_samples + 1
+          local found = false
+          for ci = 1, #bg_n do
+            if close_rgb(r, g, b, bg_r[ci], bg_g[ci], bg_b[ci], 6) then
+              bg_n[ci] = bg_n[ci] + 1
+              found = true
+              break
+            end
+          end
+          if not found and #bg_n < 24 then
+            const idx = #bg_n + 1
+            bg_r[idx], bg_g[idx], bg_b[idx], bg_n[idx] = r, g, b, 1
+          end
+        end
+      end
+    end
+  end
+  -- Select the dominant corner color, plus a 2nd color only when corners form a real
+  -- two-tone checkerboard (top1 < 70% and top2 >= 25% of corner samples).
+  local top1, top2 = 0, 0
+  for ci = 1, #bg_n do
+    if top1 == 0 or bg_n[ci] > bg_n[top1] then
+      top2 = top1
+      top1 = ci
+    elseif top2 == 0 or bg_n[ci] > bg_n[top2] then
+      top2 = ci
+    end
+  end
+  if top1 > 0 and top2 > 0 then
+    if bg_n[top1] * 10 >= corner_samples * 7 or bg_n[top2] * 4 < corner_samples then
+      top2 = 0
+    end
+  end
+
+  for x = 1, w do xs[x] = 0 end
+  local total_fg = 0
+  for y = 0, h - 1 do
+    if row_line[y + 1] then
+      ys[y + 1] = 0
+    else
+      local count = 0
+      const row_off = y * w * 4
+      for x = 0, w - 1 do
+        if not col_line[x + 1] then
+          const off = row_off + x * 4
+          const r, g, b = p[off] as integer, p[off + 1] as integer, p[off + 2] as integer
+          local is_bg = false
+          if top1 > 0 and close_rgb(r, g, b, bg_r[top1], bg_g[top1], bg_b[top1], 8) then
+            is_bg = true
+          elseif top2 > 0 and close_rgb(r, g, b, bg_r[top2], bg_g[top2], bg_b[top2], 8) then
+            is_bg = true
+          end
+          if not is_bg then
+            xs[x + 1] = xs[x + 1] + 1
+            count = count + 1
+          end
+        end
+      end
+      ys[y + 1] = count
+      total_fg = total_fg + count
+    end
+  end
+  if total_fg == 0 and not hx and not hy then
+    return { Axis(w, 1, 0, 0, 0.0) }, { Axis(h, 1, 0, 0, 0.0) }, true
+  end
+  return axes(xs, false, hx, hxn, hxsz, hxm, hxg), axes(ys, true, hy, hyn, hysz, hym, hyg), false
 end
 
 local function median(a: {float}): float
@@ -156,6 +480,44 @@ local function median(a: {float}): float
     a[k] = v
   end
   return 0.5 * (a[(#a + 1) // 2] + a[#a // 2 + 1])
+end
+
+--- Build a complete initial metadata object for an explicit frame size (with median foot/scale estimate).
+function estimate_meta(im: image.Image, fw: integer, fh: integer, facings: const {string}?,
+                       threshold: integer?): Obj
+  const alpha = threshold or DEFAULT_ALPHA
+  const cols = math.imax(1, im.width // math.imax(1, fw))
+  const rows = math.imax(1, im.height // math.imax(1, fh))
+  const meta: Obj = { ["frame"] = { fw, fh } as {integer}, ["animations"] = {
+    ["idle"] = { ["start"] = 0, ["count"] = 1, ["fps"] = 6, ["loop"] = true } as Obj } as Obj }
+  if facings ~= nil and #facings > 0 and #facings <= rows then
+    meta["facings"] = facings
+  elseif rows == 8 then
+    meta["facings"] = { "ne", "e", "se", "s", "sw", "w", "nw", "n" } as {string}
+  elseif rows == 4 then
+    meta["facings"] = { "sw", "se", "nw", "ne" } as {string}
+  else
+    meta["facings"] = { "s" } as {string}
+  end
+  const s = sheets.Sheet.from_meta(im.width, im.height, types.encode(meta))
+  const feet_x, feet_y, heights = {} as {float}, {} as {float}, {} as {float}
+  for row = 0, rows - 1 do
+    for col = 0, cols - 1 do
+      const b? = bounds(im, s, col, row, alpha)
+      if b ~= nil then
+        feet_x[#feet_x + 1], feet_y[#feet_y + 1] = b.foot_x, b.foot_y * 1.0
+        heights[#heights + 1] = b.h * 1.0
+        break
+      end
+    end
+  end
+  local ax, ay, ts = fw * 0.5, fh * 1.0, 128.0
+  if #feet_x > 0 then
+    ax, ay = median(feet_x), median(feet_y)
+    ts = math.max(1.0, math.floor(median(heights) * 1.5 + 0.5))
+  end
+  meta["anchor"], meta["tile_size"] = { ax, ay } as {float}, ts
+  return meta
 end
 
 local function guess(im: image.Image, x: Axis, y: Axis, threshold: integer, score: float): Obj
@@ -240,8 +602,12 @@ function detect(im: image.Image, threshold: integer?, limit: integer?): {Obj}
   if max_count < 1 or max_count > 3 then types.invalid("candidateCount", "Expected 1..3") end
   const xs, ys, ambiguous = profile(im, alpha)
   const out: {Obj} = {}
+  if ambiguous then
+    out[1] = guess(im, Axis(im.width, 1, 0, 0, 0.0), Axis(im.height, 1, 0, 0, 0.0), alpha, 0.0)
+    return out
+  end
   for _ = 1, max_count do
-    local best, left, top = -1.0, 0, 0
+    local best, left, top = -1.0e9, 0, 0
     for i = 1, #xs do
       for j = 1, #ys do
         const x, y = xs[i], ys[j]
@@ -249,14 +615,21 @@ function detect(im: image.Image, threshold: integer?, limit: integer?): {Obj}
         for k = 1, #out do
           if out[k]["cols"] == x.count and out[k]["rows"] == y.count then used = true end
         end
-        const score = (x.score + y.score) * 0.5
-        if not used and x.count * y.count <= fit.MAX_FRAMES and score > best then
-          best, left, top = score, i, j
+        const ar = x.size * 1.0 / math.imax(1, y.size)
+        const ar_sym = ar >= 1.0 and ar or (1.0 / ar)
+        local ar_adj = -0.22
+        if ar_sym <= 1.6 then ar_adj = 0.08
+        elseif ar_sym <= 2.4 then ar_adj = 0.03
+        elseif ar_sym <= 3.5 then ar_adj = -0.06 end
+        const raw_score = (x.score + y.score) * 0.5 + ar_adj
+        if not used and x.count * y.count <= fit.MAX_FRAMES and raw_score > best then
+          best, left, top = raw_score, i, j
         end
       end
     end
     if left == 0 then break end
-    out[#out + 1] = guess(im, xs[left], ys[top], alpha, ambiguous and 0.0 or best)
+    const conf = math.min(0.99, math.max(0.05, best / 1.15))
+    out[#out + 1] = guess(im, xs[left], ys[top], alpha, conf)
   end
   if #out == 0 then
     -- Highly periodic noise can suggest only pairs exceeding the frame budget.
