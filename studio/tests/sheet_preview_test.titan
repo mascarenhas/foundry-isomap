@@ -263,3 +263,59 @@ function test_layout_foot_handle_and_guides(_: test.Context)
   i18n.set_lang("en")
   test.assert(CLEAR == "\0\0\0\0")
 end
+
+function test_authored_teleport_pingpong_and_wakeup_schedule(_: test.Context)
+  -- 4x2 sheet with authored 3-frame teleport clip (cols 1..3, loop:false in metadata).
+  const c = image.Canvas(16, 12)
+  const body = image.Image(2, 4, str.rep(RED, 8))
+  for row = 0, 1 do
+    for col = 0, 3 do c:blit(body, col * 4 + 1, row * 6 + 1) end
+  end
+  const meta = [[{"frame":[4,6],"tile_size":8,"anchor":[2,5],"facings":["sw","se"],
+    "animations":{"idle":{"start":0,"count":1,"fps":6},"run":{"start":1,"count":2,"fps":10},
+    "teleport":{"start":1,"count":3,"fps":10,"loop":false}}}]]
+  const img = c:finish()
+  const f = t.File("tp-hero.png", writer.encode(image.Image(img.width, img.height, img.pixels,
+      { ["isomap"] = meta })))
+
+  const s = sv.SheetSession()
+  ok(s, "sheet_open", "{}", { f })
+
+  -- Idle with play=false and turntable=false needs no timer wakeup.
+  s.view.play, s.view.turntable = false, false
+  test.assert(s:next_wakeup() == 0.0, "stopped preview must sleep with 0 wakeup")
+
+  -- Authored teleport plays forward (0, 1, 2) then reverse (2, 1, 0) = 6 steps, looping continuously.
+  ok(s, "sheet_preview", '{"view":{"animation":"teleport","condition":"normal","play":true,"frame":0}}')
+  const sh = s:packed().sheet
+  const st = s:clip_state()
+  test.assert(sv.is_teleport_pingpong(st), "authored teleport uses ping-pong mode")
+  test.assert(sv.clip_step_count(st, sh) == 6, "3-frame teleport expands to 6 depart+arrive steps")
+  const expected_offsets: const {integer} = { 0, 1, 2, 2, 1, 0 }
+  for step_i = 0, 5 do
+    test.assert(sv.clip_frame_offset(st, sh, step_i) == expected_offsets[step_i + 1],
+                "ping-pong offset mismatch at step " .. step_i)
+  end
+  const base_slot = sh:frame_of("teleport", t.facing(s.view.facing), 0.0)
+  for step_i = 0, 5 do
+    s.view.frame = step_i
+    const cf = sv.contact_frames(sh, s.view)
+    test.assert(cf[1] == base_slot + expected_offsets[step_i + 1], "contact_frames follows depart+arrive")
+  end
+  -- Playback advances through all 6 steps and wraps cleanly back to 0 without stopping.
+  s.view.frame = 0
+  s.clock:reset()
+  test.assert(s:next_wakeup() > 0.0 and s:next_wakeup() <= 0.11, "playing teleport schedules wakeup")
+  test.assert(s:advance(0.11) and s.view.frame == 1)
+  test.assert(s:advance(0.20) and s.view.frame == 3) -- first reverse frame (offset 2)
+  test.assert(s:advance(0.20) and s.view.frame == 5) -- final reverse frame (offset 0)
+  test.assert(s:advance(0.11) and s.view.frame == 0 and s.view.play, "authored teleport preview loops ping-pong")
+
+  -- Turntable alone schedules wakeup and turns facing without touching animation frames.
+  s.view.play = false
+  s.view.turntable = true
+  s.clock:reset()
+  const f0 = s.view.facing
+  test.assert(s:next_wakeup() > 0.0 and s:next_wakeup() <= 0.25, "turntable schedules wakeup")
+  test.assert(s:advance(0.55) and s.view.facing ~= f0, "turntable advances facing")
+end
