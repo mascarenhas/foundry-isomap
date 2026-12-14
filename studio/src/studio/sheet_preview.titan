@@ -305,7 +305,8 @@ end
 -- `effect_time`: seconds elapsed for procedural teleport fallback animation.
 -- `handle_active`: highlights the amber foot handle while hovered or dragged.
 function SheetScene:render(target: gpu.Target, packed: t.SheetPreview, view: t.SheetView,
-                           dx: float?, dy: float?, effect_time: float?, handle_active: boolean?)
+                           dx: float?, dy: float?, effect_time: float?, handle_active: boolean?,
+                           scale_mul: float?)
   self:check(target)
   const pos = sv.sheet_layout(packed, view)
   const state = sv.resolve_clip(packed.sheet, view)
@@ -354,7 +355,9 @@ function SheetScene:render(target: gpu.Target, packed: t.SheetPreview, view: t.S
       end
       for i = 1, #previous do
         const sp = before.layout.sprites[previous[i]]
-        b:quad(pos.x + (i - 1) * pos.pitch + sp.ox * scale, pos.y + sp.oy * scale,
+        const gox = -before.sheet.anchor_x * (sp.w / (before.sheet.frame_w * 1.0))
+        const goy = -before.sheet.anchor_y * (sp.h / (before.sheet.frame_h * 1.0))
+        b:quad(pos.x + (i - 1) * pos.pitch + gox * scale, pos.y + goy * scale,
                sp.w * scale, sp.h * scale, sp.u0, sp.v0, sp.u1, sp.v1, 0.2, 0.52, 0.58, 0.58)
       end
     end
@@ -363,18 +366,22 @@ function SheetScene:render(target: gpu.Target, packed: t.SheetPreview, view: t.S
     if state.teleport_fallback then
       sx, sy, alpha = sv.teleport_fallback_factors(effect_time or 0.0)
     end
+    const sm = (scale_mul ~= nil and scale_mul > 0.0) and scale_mul or 1.0
+    const draw_sc = pos.scale * sm
     const x, y = pos.x + (dx or 0.0) * pos.source_x, pos.y + (dy or 0.0) * pos.source_y
     if alpha > 0.001 then
       for i = 1, #pos.frames do
         const sp = packed.layout.sprites[pos.frames[i]]
-        const qw, qh = sp.w * pos.scale * sx, sp.h * pos.scale * sy
-        const qox, qoy = sp.ox * pos.scale * sx, sp.oy * pos.scale * sy
+        const ox = -packed.sheet.anchor_x * (sp.w / (packed.sheet.frame_w * 1.0))
+        const oy = -packed.sheet.anchor_y * (sp.h / (packed.sheet.frame_h * 1.0))
+        const qw, qh = sp.w * draw_sc * sx, sp.h * draw_sc * sy
+        const qox, qoy = ox * draw_sc * sx, oy * draw_sc * sy
         b:quad(x + (i - 1) * pos.pitch + qox, y + qoy, qw, qh,
                sp.u0, sp.v0, sp.u1, sp.v1, alpha, alpha, alpha, alpha)
       end
     end
     after = b:index_count()
-    main_tex = tex:at(atlas.level_for(pos.scale * density))
+    main_tex = tex:at(atlas.level_for(draw_sc * density))
   end
 
   build_feet(b, pos, view, dx, dy, handle_active)

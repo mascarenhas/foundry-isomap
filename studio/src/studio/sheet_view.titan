@@ -242,6 +242,36 @@ function teleport_fallback_factors(effect_time: float): (float, float, float)
   return 0.3 + 0.7 * k, 1.0 + 0.25 * (1.0 - k), k
 end
 
+--- Whether `state` is an authored `"teleport"` clip that plays forward (depart) then reverse (arrive)
+-- identically to Foundry's two-phase teleport playback (`src/main/draw.titan`).
+function is_teleport_pingpong(state: ClipState): boolean
+  return state.clip == "teleport" and state.authored
+end
+
+--- Total playback steps for `state` on `sheet`:
+-- authored `"teleport"` runs `2 * count` steps (`0..count-1` depart, `count-1..0` arrive);
+-- procedural teleport fallback runs on idle frame 0 (`1` static base frame).
+function clip_step_count(state: ClipState, sheet: sheets.Sheet): integer
+  if state.bloodsplat then return bloodsplat.FRAMES end
+  if state.teleport_fallback then return 1 end
+  const c = sheet:count_of(state.clip)
+  if c < 1 then return 0 end
+  return is_teleport_pingpong(state) and (c * 2) or c
+end
+
+--- Map a playback step `step` (`0 .. clip_step_count - 1`) to its 0-based offset within `state.clip`.
+function clip_frame_offset(state: ClipState, sheet: sheets.Sheet, step: integer): integer
+  if state.teleport_fallback then return 0 end
+  const c = sheet:count_of(state.clip)
+  if c <= 1 then return 0 end
+  if is_teleport_pingpong(state) then
+    if step < c then return step end
+    const rev = 2 * c - 1 - step
+    return rev < 0 and 0 or rev
+  end
+  return step >= c and (c - 1) or step
+end
+
 --- Clockwise from the requested facing, emitting each actual source row once.
 function contact_frames(sheet: sheets.Sheet, view: t.SheetView): {integer}
   const state = resolve_clip(sheet, view)
@@ -254,13 +284,14 @@ function contact_frames(sheet: sheets.Sheet, view: t.SheetView): {integer}
   if state.condition == "normal" and not state.authored and not state.teleport_fallback then
     t.invalid("view.animation", "Unknown animation: " .. view.animation)
   end
-  const count = sheet:count_of(state.clip)
-  if count < 1 then t.invalid("view.animation", "Unknown animation: " .. view.animation) end
-  if view.frame < 0 or view.frame >= count then t.invalid("view.frame", "Frame outside animation") end
+  const total = clip_step_count(state, sheet)
+  if total < 1 then t.invalid("view.animation", "Unknown animation: " .. view.animation) end
+  if view.frame < 0 or view.frame >= total then t.invalid("view.frame", "Frame outside animation") end
+  const off = clip_frame_offset(state, sheet, view.frame)
   local f = t.facing(view.facing)
   const frames: {integer} = {}
   for i = 1, 8 do
-    const frame = sheet:frame_of(state.clip, f, 0.0) + view.frame
+    const frame = sheet:frame_of(state.clip, f, 0.0) + off
     if i > 1 and frame == frames[1] then break end
     frames[i] = frame
     if not view.contact then break end
@@ -276,11 +307,12 @@ function reference_frames(before: sheets.Sheet, after: sheets.Sheet, view: t.She
   const state = resolve_clip(after, view)
   if state.bloodsplat then return nil end
   if state.condition == "normal" and not state.authored and not state.teleport_fallback then return nil end
-  if before:count_of(state.clip) <= view.frame then return nil end
+  const off = clip_frame_offset(state, after, view.frame)
+  if before:count_of(state.clip) <= off then return nil end
   local f = t.facing(view.facing)
   const frames: {integer} = {}
   for i = 1, count do
-    frames[i] = before:frame_of(state.clip, f, 0.0) + view.frame
+    frames[i] = before:frame_of(state.clip, f, 0.0) + off
     f = after:turn(f, 1)
   end
   return frames
@@ -295,14 +327,16 @@ function sheet_layout(packed: t.SheetPreview, view: t.SheetView): SheetLayout
   const ratio = s:draw_scale(view.tile_width * 0.5) * view.footprint
   const slot = state.bloodsplat and 1 or frames[1]
   const sp = packed.layout.sprites[slot]
+  const ox = -s.anchor_x * (sp.w / (s.frame_w * 1.0))
+  const oy = -s.anchor_y * (sp.h / (s.frame_h * 1.0))
   -- Only auto-fit contact strips; ordinary tuning must keep the floor still as
   -- anchors and scale change, or an apparent grounding fix can be illusory.
   local zoom = view.zoom
   local y = view.height * 0.64
   if view.contact and not state.bloodsplat then
-    const above = math.max(size * 0.25, -sp.oy * ratio)
-    const below = math.max(size * 0.25, (sp.oy + sp.h) * ratio)
-    const width = math.max(size, 2.0 * math.max(-sp.ox, sp.w + sp.ox) * ratio)
+    const above = math.max(size * 0.25, -oy * ratio)
+    const below = math.max(size * 0.25, (oy + sp.h) * ratio)
+    const width = math.max(size, 2.0 * math.max(-ox, sp.w + ox) * ratio)
     zoom = zoom * 0.9 * math.min(pitch / width, view.height / (above + below))
     y = (view.height + (above - below) * zoom) * 0.5
   end
@@ -379,16 +413,17 @@ function Clock:advance(view: t.SheetView, packed: t.SheetPreview, dt: float): bo
       self.effect = self.effect + dt * view.speed
       changed = true
     else
-      const count = s:count_of(state.clip)
+      const total = clip_step_count(state, s)
+      const loops = is_teleport_pingpong(state) or s:loops(state.clip)
       self.frame = self.frame + dt * view.speed * s:fps_of(state.clip)
       const steps = math.tointeger(math.floor(self.frame)) or 0
       self.frame = self.frame - steps
-      if count > 0 and steps > 0 then
+      if total > 0 and steps > 0 then
         const idx = view.frame + steps
-        if not s:loops(state.clip) and idx >= count then
-          view.frame, view.play = count - 1, false
+        if not loops and idx >= total then
+          view.frame, view.play = total - 1, false
         else
-          view.frame = idx % count
+          view.frame = idx % total
         end
         changed = true
       end
@@ -404,6 +439,45 @@ function Clock:advance(view: t.SheetView, packed: t.SheetPreview, dt: float): bo
     end
   end
   return changed
+end
+
+--- Seconds until the next animation frame, procedural teleport tick, or turntable step
+-- (0.0 when nothing is animating so an event-driven CUI loop can sleep cleanly).
+function Clock:next_wakeup(view: t.SheetView, packed: t.SheetPreview): float
+  local delay = 0.0
+  const s = packed.sheet
+  const state = resolve_clip(s, view)
+  if view.play then
+    if state.teleport_fallback then
+      delay = 0.016
+    elseif state.bloodsplat then
+      if view.frame < bloodsplat.FRAMES - 1 then
+        const rate = view.speed * bloodsplat.FPS
+        if rate > 0.0 then
+          const rem = math.max(0.008, (1.0 - self.frame) / rate)
+          delay = (delay == 0.0 or rem < delay) and rem or delay
+        end
+      end
+    else
+      const total = clip_step_count(state, s)
+      const loops = is_teleport_pingpong(state) or s:loops(state.clip)
+      if total > 1 and (loops or view.frame < total - 1) then
+        const rate = view.speed * s:fps_of(state.clip)
+        if rate > 0.0 then
+          const rem = math.max(0.008, (1.0 - self.frame) / rate)
+          delay = (delay == 0.0 or rem < delay) and rem or delay
+        end
+      end
+    end
+  end
+  if view.turntable and not state.bloodsplat then
+    const rate = view.speed * 2.0
+    if rate > 0.0 then
+      const rem = math.max(0.008, (1.0 - self.turn) / rate)
+      delay = (delay == 0.0 or rem < delay) and rem or delay
+    end
+  end
+  return delay > 0.0 and math.min(0.25, delay) or 0.0
 end
 
 --- Standalone command session for Token Editor apps and native MCP composition.
@@ -495,9 +569,7 @@ function SheetSession:reference(): t.SheetPreview?
   if not self.view.compare or meta == nil or d == nil or d.raw then return nil end
   const w = self.view.tile_width
   if self.prior == nil or self.prior_width ~= w then
-    const im = d.image
-    const s = sheets.Sheet.from_meta(im.width, im.height, t.encode(meta))
-    self.prior = t.SheetPreview("reference", s, s:pack_image(im, w, self.limit))
+    self.prior = d:pack_meta(meta, "reference", w, self.limit)
     self.prior_width = w
   end
   return self.prior
@@ -521,6 +593,14 @@ function SheetSession:advance(dt: float): boolean
   const v = self.view
   if d == nil or not (v.play or v.turntable) then return false end
   return self.clock:advance(v, self:packed(), dt)
+end
+
+function SheetSession:next_wakeup(): float
+  if self.busy then return 0.0 end
+  const d? = self.sheet
+  const v = self.view
+  if d == nil or not (v.play or v.turntable) then return 0.0 end
+  return self.clock:next_wakeup(v, self:packed())
 end
 
 --- Confirm host save receipt. Returns `(saved, register_id, exported_bytes)` (empty strings
@@ -550,7 +630,7 @@ local function SheetSession:sheet_changed(): t.Reply
       v.animation = "idle"
       v.frame = 0
     else
-      if v.frame >= s:count_of(state.clip) then v.frame = 0 end
+      if v.frame >= clip_step_count(state, s) then v.frame = 0 end
     end
   end
   local issues = d.issues

@@ -212,3 +212,29 @@ function test_raw_non_divisor_opaque_and_live_preview(_: test.Context)
   test.assert(op_list[1]["cols"] == 6 and op_list[1]["rows"] == 4,
               "opaque checkerboard sheet with red gridlines must detect 6x4")
 end
+
+function test_base_atlas_reused_across_scale_and_anchor_edits(_: test.Context)
+  const doc = tuner.open(padded())
+  const p0 = doc:pack(128.0, 4096)
+
+  -- Scale change must reuse exact base atlas object (zero CPU resample, zero GPU re-upload).
+  doc:apply(obj('{"heightTiles":1.5}'))
+  const p1 = doc:pack(128.0, 4096)
+  test.assert(p1.layout == p0.layout, "scale edit must reuse cached base atlas")
+  const expected_scale = 128.0 / p1.sheet.tile_size
+  const diff = p1.sheet:draw_scale(64.0) - expected_scale
+  test.assert(diff > -1.0e-5 and diff < 1.0e-5,
+              "GPU preview draw_scale must match exact tile_size ratio")
+
+  -- Anchor offset and Compare reference pack must also reuse exact base atlas object.
+  doc:apply(obj('{"offset":[1.5,-2.0]}'))
+  const p2 = doc:pack(128.0, 4096)
+  test.assert(p2.layout == p0.layout, "anchor edit must reuse cached base atlas")
+  const ref = doc:pack_meta(obj(p0.sheet.meta_text), "reference", 128.0, 4096)
+  test.assert(ref.layout == p0.layout, "Compare reference must share base atlas")
+
+  -- Changing frame slicing geometry MUST rebuild the base atlas.
+  doc:apply(obj('{"patch":{"frame":[3,3],"frameGrid":{"cols":2,"rows":2,"margin":[0,0],"gap":[0,0]},"animations":{"idle":{"start":0,"count":1,"fps":6},"run":{"start":1,"count":1,"fps":8}},"facings":["sw","se"]}}'))
+  const p3 = doc:pack(128.0, 4096)
+  test.assert(p3.layout ~= p0.layout, "frame slicing change must rebuild base atlas")
+end

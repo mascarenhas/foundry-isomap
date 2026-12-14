@@ -11,6 +11,8 @@ local overlay = import "cui.overlay"
 local theme = import "cui.theme"
 local gpu = import "gpu"
 local gcui = import "gpu.cui"
+local image = import "image"
+local resample = import "image.resample"
 local iter = import "iteration"
 local math = import "math"
 local str = import "string"
@@ -65,6 +67,39 @@ local const COMPASS_ROWS: const {{string}} = {
 }
 local const PRESET_4_DIR: const {string} = { "sw", "se", "nw", "ne" }
 local const PRESET_8_DIR: const {string} = { "ne", "e", "se", "s", "sw", "w", "nw", "n" }
+local const CLIP_TARGETS: const {string} = {
+  "idle", "run", "walk", "jump", "fly", "swim", "teleport", "climb", "crawl", "burrow", "blink",
+  "prone", "unconscious", "stunned"
+}
+local const CLIP_COND_SET: {string: boolean} = {
+  ["prone"] = true, ["unconscious"] = true, ["stunned"] = true, ["stun"] = true
+}
+
+local record ClipDraft
+  start: integer
+  count: integer
+  fps: float
+  loop: boolean
+end
+
+local function default_clip_fps(name: string): float
+  if name == "idle" or name == "crawl" or name == "burrow" then return 6.0 end
+  if name == "run" or name == "walk" or name == "fly" then return 12.0 end
+  if name == "jump" or name == "teleport" or name == "blink" then return 10.0 end
+  if name == "swim" or name == "climb" then return 8.0 end
+  if name == "prone" or name == "unconscious" or name == "stunned" or name == "stun" then return 1.0 end
+  return 8.0
+end
+
+local function default_clip_loop(name: string): boolean
+  return name ~= "jump" and name ~= "teleport" and name ~= "blink"
+     and name ~= "prone" and name ~= "unconscious"
+end
+
+local function label_target_clip(name: string): string
+  if CLIP_COND_SET[name] == true then return sv.label_cond(name) end
+  return sv.label_anim(name)
+end
 
 record StageArea
   const x: float
@@ -241,7 +276,7 @@ local function tactile_button(ui: cui.Context, id: string, label: string, active
   local hovered = false
   const res = draw.canvas {
     ui = ui, id = id, width = cui.px(w_eff), height = cui.px(h),
-    focusable = true, component_input = false,
+    focusable = false, component_input = false,
     paint = function (dl: draw.DrawList, cw: float, ch: float)
       const bg = active and BG_DIR_ACTIVE or (hovered and BG_DIR_HOVER or (muted and BG_DIR_BORROWED or BG_DIR_IDLE))
       const border = active and BORDER_ACTIVE or BORDER_SUBTLE
@@ -259,12 +294,15 @@ end
 
 --- Safe neutral display telemetry published to host DOM (never leaks user strings or paths).
 function selection_facts(s: sv.SheetSession, area: StageArea, compact: boolean,
-                         hx: float, hy: float, has_handle: boolean): Obj
+                         hx: float, hy: float, has_handle: boolean,
+                         fullscreen: boolean?, clip_editor: boolean?): Obj
   const d: Obj = {
     ["mode"] = "token",
     ["revision"] = s:revision(),
     ["dirty"] = s:dirty(),
     ["compact"] = compact,
+    ["fullscreen"] = fullscreen == true,
+    ["clipEditor"] = clip_editor == true,
     ["lang"] = i18n.lang(),
     ["facing"] = s.view.facing,
     ["viewport"] = { area.x, area.y, area.w, area.h } as {float}
@@ -304,6 +342,25 @@ record AppState
   raw_preset: integer
   raw_manual: boolean
   adjust_feet: boolean
+  stage_fullscreen: boolean
+  clip_editor_open: boolean
+  local fit_pending: boolean
+  local scale_drag: float
+  -- Full-screen single-row 2D animation/condition range editor state.
+  local clip_row: integer
+  local clip_target_idx: integer
+  local clip_targets: {string}
+  local clip_draft: {string: ClipDraft}
+  local clip_strip_key: string
+  local clip_strip_img: draw.Image?
+  local clip_strip_tw: integer
+  local clip_strip_th: integer
+  local clip_dragging: boolean
+  local clip_drag_anchor: integer
+  local clip_drag_cur: integer
+  local clip_touch_pending: boolean
+  local clip_touch_sx: float
+  local clip_touch_sy: float
   local const host: gcui.Host
   local const viewport: gcui.Viewport
   local const keys: KeyQueue
@@ -378,6 +435,11 @@ function AppState.new(ui: cui.Context, s: sv.SheetSession, port: t.Port, native:
     handle_x = 0.0, handle_y = 0.0, has_handle = false, compact = false,
     notice = "", failed = false, adv_open = false, adv_tab = 1,
     raw_candidate = 0, raw_preset = 0, raw_manual = false, adjust_feet = false,
+    stage_fullscreen = false, clip_editor_open = false, fit_pending = false, scale_drag = -1.0,
+    clip_row = 0, clip_target_idx = 1, clip_targets = {}, clip_draft = {},
+    clip_strip_key = "", clip_strip_img = nil, clip_strip_tw = 0, clip_strip_th = 0,
+    clip_dragging = false, clip_drag_anchor = -1, clip_drag_cur = -1,
+    clip_touch_pending = false, clip_touch_sx = 0.0, clip_touch_sy = 0.0,
     host = host, viewport = host:viewport(false), keys = keys,
     scene = nil, texture = nil, target = nil, bitmap = nil,
     fallback = false, gpu_ready = false, epoch = -1, unavailable_epoch = -1,
@@ -397,7 +459,14 @@ function AppState.new(ui: cui.Context, s: sv.SheetSession, port: t.Port, native:
   }
 end
 
+local function AppState:release_clip_strip()
+  if self.clip_strip_img ~= nil then self.clip_strip_img:close(); self.clip_strip_img = nil end
+  self.clip_strip_key = ""
+  self.clip_strip_tw, self.clip_strip_th = 0, 0
+end
+
 local function AppState:release_gpu()
+  self:release_clip_strip()
   if self.scene ~= nil then self.scene:close(); self.scene = nil end
   if self.target ~= nil then self.target:close(); self.target = nil end
   if self.texture ~= nil then self.texture:close(); self.texture = nil end
@@ -531,9 +600,12 @@ local function AppState:open_batch_now(batch: t.Batch, discard: boolean)
   const r = self:perform(t.Op("sheet_open", args, batch.files), "")
   if r:ok() then
     self:cancel_drag()
+    self:release_clip_strip()
     self.pinch_active, self.pinch_cooldown = false, false
     self.raw_candidate, self.raw_preset, self.raw_manual = 0, 0, false
     self.adjust_feet = false
+    self.stage_fullscreen, self.clip_editor_open = false, false
+    self.fit_pending, self.scale_drag = false, -1.0
     self.form_rev = -1
     self:sync_forms()
   end
@@ -569,7 +641,7 @@ function AppState:export_png(ui: cui.Context)
   const saved = self.port.save(file, "image/png")
   if saved then
     self.session:mark_saved(rev)
-    self.notice = i18n.t("token.saved_notice")
+    self.notice = self.native and i18n.t("token.saved_notice") or ""
     self.failed = false
     ui:request_redraw()
   end
@@ -592,16 +664,187 @@ local function AppState:step_facing(delta: integer)
   self.session.view.facing = t.FACINGS[next_idx]
 end
 
+--- Compute stage zoom that frames the current footprint diamond + sprite cleanly without clipping.
+local function AppState:fit_zoom(): float
+  const doc? = self.session.sheet
+  if doc == nil then return 1.0 end
+  const sw, sh = self.stage_area.w, self.stage_area.h
+  if sw < 32.0 or sh < 32.0 then return 1.0 / (self.session.view.footprint * 1.0) end
+  const v = self.session.view
+  const packed = self.session:packed()
+  const sheet = packed.sheet
+  const state = sv.resolve_clip(sheet, v)
+  const size = v.footprint * v.tile_width * 1.0
+  local above = size * 0.35
+  local below = size * 0.32
+  local half_w = size * 0.60
+  if not state.bloodsplat then
+    const frames = sv.contact_frames(sheet, v)
+    const sp = packed.layout.sprites[frames[1]]
+    const ratio = sheet:draw_scale(v.tile_width * 0.5) * v.footprint
+    const ox = -sheet.anchor_x * (sp.w / (sheet.frame_w * 1.0))
+    const oy = -sheet.anchor_y * (sp.h / (sheet.frame_h * 1.0))
+    above = math.max(above, -oy * ratio * 1.06)
+    below = math.max(below, (oy + sp.h) * ratio + 14.0)
+    half_w = math.max(half_w, math.max(-ox, sp.w + ox) * ratio * 1.08)
+  end
+  const avail_w = math.max(80.0, sw - 28.0)
+  const top_pad = self.compact and 50.0 or 40.0
+  const avail_above = math.max(48.0, sh * 0.64 - top_pad)
+  const avail_below = math.max(36.0, sh * 0.36 - 20.0)
+  const z_w = avail_w / math.max(1.0, 2.0 * half_w)
+  const z_a = avail_above / math.max(1.0, above)
+  const z_b = avail_below / math.max(1.0, below)
+  const z = math.min(z_w, math.min(z_a, z_b))
+  const max_z = self.stage_fullscreen and 2.5 or 1.25
+  const clamped = clampf(z, 0.25, max_z)
+  if v.footprint == 1 and not self.stage_fullscreen and clamped >= 0.92 and clamped <= 1.25 then
+    return 1.0
+  end
+  return clamped
+end
+
 local function AppState:magnify(factor: float)
   const v = self.session.view
-  if factor == 0.0 then v.zoom = 1.0
+  if factor == 0.0 then v.zoom = self:fit_zoom()
   else v.zoom = clampf(v.zoom * factor, 0.25, 8.0) end
+end
+
+local function AppState:discard_clip_editor(ui: cui.Context)
+  self.clip_editor_open = false
+  self.clip_dragging = false
+  self.clip_touch_pending = false
+  self.clip_draft = {}
+  self:release_clip_strip()
+  ui:request_redraw()
+end
+
+function AppState:open_clip_editor(ui: cui.Context)
+  const doc? = self.session.sheet
+  if doc == nil then return end
+  const sh = self.session:packed().sheet
+  const v = self.session.view
+  self.clip_draft = {}
+  const raw_anims = doc.meta["animations"]
+  const extras: {string} = {}
+  if raw_anims ~= nil and raw_anims is Obj then
+    for name, val in iter.pairs(raw_anims as Obj) do
+      if val ~= nil and val is Obj then
+        const ao = val as Obj
+        const st = math.imin(math.imax(0, sh.columns - 1), t.whole(ao["start"], "start", 0))
+        const max_c = math.imax(1, sh.columns - st)
+        const cn = math.imin(max_c, math.imax(1, t.whole(ao["count"], "count", 1)))
+        const fps = math.max(0.5, t.number(ao["fps"], "fps", default_clip_fps(name)))
+        const lp = t.flag(ao["loop"], "loop", default_clip_loop(name))
+        self.clip_draft[name] = ClipDraft(st, cn, fps, lp)
+      end
+    end
+  end
+  if self.clip_draft["idle"] == nil then
+    self.clip_draft["idle"] = ClipDraft(0, 1, 6.0, true)
+  end
+
+  -- Build ordered dropdown list: standard animations + Foundry conditions + any custom clips.
+  const known: {string: boolean} = {}
+  self.clip_targets = {}
+  for i = 1, #CLIP_TARGETS do
+    const nm = CLIP_TARGETS[i]
+    -- Preserve existing legacy "stun" clip name instead of duplicating alongside "stunned".
+    const actual = (nm == "stunned" and self.clip_draft["stunned"] == nil and self.clip_draft["stun"] ~= nil)
+                   and "stun" or nm
+    self.clip_targets[#self.clip_targets + 1] = actual
+    known[actual] = true
+  end
+  for name, _ in iter.pairs(self.clip_draft) do
+    if known[name] ~= true then extras[#extras + 1] = name end
+  end
+  for i = 2, #extras do
+    const val = extras[i]
+    local k = i
+    while k > 1 and extras[k - 1] > val do extras[k] = extras[k - 1]; k = k - 1 end
+    extras[k] = val
+  end
+  for i = 1, #extras do self.clip_targets[#self.clip_targets + 1] = extras[i] end
+
+  -- Start on currently previewed condition/animation if valid, else idle.
+  local active_name = v.condition ~= "normal" and v.condition ~= "splat" and v.condition or v.animation
+  if active_name == "stunned" and self.clip_draft["stunned"] == nil and self.clip_draft["stun"] ~= nil then
+    active_name = "stun"
+  end
+  const found_idx = index_of(self.clip_targets, active_name)
+  self.clip_target_idx = found_idx >= 1 and found_idx or 1
+
+  -- Show the currently viewed facing row (clamped to 0 .. lines-1).
+  const cur_slot = sh:frame_of("idle", t.facing(v.facing), 0.0) - 1
+  const r_idx = sh.columns > 0 and (cur_slot // sh.columns) or 0
+  self.clip_row = math.imin(math.imax(0, sh.lines - 1), math.imax(0, r_idx))
+  self.clip_dragging = false
+  self.clip_drag_anchor, self.clip_drag_cur = -1, -1
+  self.clip_touch_pending = false
+  self.stage_fullscreen = false
+  self.clip_editor_open = true
+  self.last_selection = ""
+  ui:request_redraw()
+end
+
+function AppState:commit_clip_editor(ui: cui.Context)
+  const doc? = self.session.sheet
+  if doc == nil then self:discard_clip_editor(ui); return end
+  const anims: Obj = {}
+  for name, cd in iter.pairs(self.clip_draft) do
+    anims[name] = {
+      ["start"] = cd.start, ["count"] = cd.count, ["fps"] = cd.fps, ["loop"] = cd.loop
+    } as Obj
+  end
+  const args: Obj = {}
+  const patch: Obj = { ["animations"] = anims }
+  if doc.raw then
+    if self.raw_manual then
+      patch["frame"] = { self.f_fw, self.f_fh } as {integer}
+      const facings? = preset_facings(self.raw_preset, self.f_rows)
+      if facings ~= nil then patch["facings"] = facings end
+    else
+      args["candidate"] = self.raw_candidate
+      if self.raw_preset == 4 then patch["facings"] = PRESET_4_DIR
+      elseif self.raw_preset == 8 then patch["facings"] = PRESET_8_DIR end
+    end
+  else
+    const removed: {string} = {}
+    const existing = doc.meta["animations"]
+    if existing ~= nil and existing is Obj then
+      for name, _ in iter.pairs(existing as Obj) do
+        if self.clip_draft[name] == nil then removed[#removed + 1] = "animations." .. name end
+      end
+    end
+    if #removed > 0 then args["remove"] = removed end
+  end
+  args["patch"] = patch
+  const r = self:perform(t.Op("sheet_edit", args, {}), "")
+  if r:ok() then
+    const edited = self.clip_targets[self.clip_target_idx] or "idle"
+    const v = self.session.view
+    if self.clip_draft[edited] ~= nil then
+      if CLIP_COND_SET[edited] == true then
+        v.condition = edited == "stun" and "stunned" or edited
+      else
+        v.condition = "normal"
+        v.animation = edited
+      end
+      v.frame = 0
+      v.play = true
+      self.session.clock:reset()
+    end
+    self:sync_forms()
+    self:discard_clip_editor(ui)
+  end
 end
 
 function AppState:handle_action(ui: cui.Context, action: string)
   const s = self.session
   if action == "cancel" then
-    if self.dragging then self:cancel_drag()
+    if self.clip_editor_open then self:discard_clip_editor(ui)
+    elseif self.dragging then self:cancel_drag()
+    elseif self.stage_fullscreen then self.stage_fullscreen = false; self.fit_pending = true
     elseif self.confirm_kind ~= "" then self.confirm_kind, self.pending_batch, self.pending_sample = "", nil, ""
     elseif self.path_mode ~= "" then self.path_mode = ""
     elseif self.adjust_feet then self.adjust_feet = false end
@@ -630,8 +873,14 @@ function AppState:handle_action(ui: cui.Context, action: string)
   elseif action == "play_toggle" then
     if s.sheet ~= nil then
       s.view.play = not s.view.play
-      if s.view.play and s.view.condition == "splat" and s.view.frame >= bloodsplat.FRAMES - 1 then
-        s.view.frame = 0
+      if s.view.play then
+        const sh = s:packed().sheet
+        const st = sv.resolve_clip(sh, s.view)
+        const total = sv.clip_step_count(st, sh)
+        if total > 1 and s.view.frame >= total - 1 then
+          s.view.frame = 0
+        end
+        s.clock.frame = 0.0
       end
     end
   elseif action == "turn_ccw" then
@@ -975,7 +1224,7 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
       overlay.end_popover(ui)
     end
     const exp_short = (s:dirty() and "* " or "") .. i18n.t("map.export_short")
-    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw, doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export_png")) then
+    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw and s:dirty(), doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export_png")) then
       if doc ~= nil and not doc.raw then self:export_png(ui) end
     end
   end
@@ -987,7 +1236,7 @@ local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, t
   const v = s.view
   const sz = pcui.min_target(touch)
   if compact then
-    -- Compact top overlay row: 1x1 footprint cycle, Undo, Fit (all >= 44x44 pt).
+    -- Compact top overlay row: 1x1 footprint cycle, Undo, Fullscreen stage toggle (all >= 44x44 pt).
     layout.begin_row {
       ui = ui, id = "stage.overlay.top", width = cui.FILL, height = cui.FIT,
       pad = 4.0, gap = 4.0, align = cui.ALIGN_CENTER
@@ -996,6 +1245,7 @@ local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, t
     const fp_txt = FOOTPRINTS[v.footprint]
     if tactile_button(ui, "stage.fp", fp_txt, false, doc == nil, 48.0, 44.0) and doc ~= nil then
       v.footprint = v.footprint >= 3 and 1 or (v.footprint + 1)
+      v.zoom = self:fit_zoom()
       ui:request_redraw()
     end
     layout.spacer(ui)
@@ -1003,8 +1253,12 @@ local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, t
     if pcui.icon_button(ui, "stage.undo", "action.undo", i18n.t("app.action.undo"), false, not can_undo, 44.0, 44.0) then
       self:handle_action(ui, "undo")
     end
-    if pcui.icon_button(ui, "stage.fit", "action.fit", i18n.t("app.action.fit"), false, doc == nil, 44.0, 44.0) then
-      self:handle_action(ui, "fit")
+    const exp_glyph = self.stage_fullscreen and "action.collapse" or "action.expand"
+    const exp_tip = self.stage_fullscreen and i18n.t("token.stage.collapse") or i18n.t("token.stage.expand")
+    if pcui.icon_button(ui, "stage.expand", exp_glyph, exp_tip, self.stage_fullscreen, doc == nil, 44.0, 44.0) then
+      self.stage_fullscreen = not self.stage_fullscreen
+      self.fit_pending = true
+      ui:request_redraw()
     end
   else
     -- Desktop stage header bar: footprint segmented, Compare, Background, Zoom -/Fit/+.
@@ -1022,6 +1276,7 @@ local function AppState:draw_stage_controls(ui: cui.Context, compact: boolean, t
     ui:pop_id()
     if fp_changed and next_fp >= 1 and next_fp <= 3 then
       v.footprint = next_fp
+      v.zoom = self:fit_zoom()
       ui:request_redraw()
     end
     if pcui.icon_button(ui, "stage.compare", "play.compare", i18n.t("token.play.compare"),
@@ -1062,23 +1317,30 @@ local function AppState:draw_play_bar(ui: cui.Context, compact: boolean, touch: 
 
   local total = 1
   local fps = 6.0
+  local is_tp_fallback = false
   local clip_label = sv.label_anim(v.animation)
   if doc ~= nil then
     const sh = s:packed().sheet
     const st = sv.resolve_clip(sh, v)
+    is_tp_fallback = st.teleport_fallback
     if st.bloodsplat then
       total = bloodsplat.FRAMES
       fps = bloodsplat.FPS
       clip_label = sv.label_cond("splat")
+    elseif st.teleport_fallback then
+      total = 1
+      fps = 60.0
+      clip_label = i18n.fmt("token.stage.fallback", { ["anim"] = sv.label_anim("teleport") })
     else
-      total = math.imax(1, sh:count_of(st.clip))
+      total = math.imax(1, sv.clip_step_count(st, sh))
       fps = sh:fps_of(st.clip)
       clip_label = sv.label_anim(st.animation)
     end
   end
   const disabled = doc == nil
+  const step_disabled = disabled or is_tp_fallback or total <= 1
 
-  if pcui.icon_button(ui, "play.prev", "play.prev", nil, false, disabled, sz, sz) and doc ~= nil then
+  if pcui.icon_button(ui, "play.prev", "play.prev", nil, false, step_disabled, sz, sz) and doc ~= nil then
     v.play = false
     v.frame = (v.frame - 1 + total) % total
     ui:request_redraw()
@@ -1086,28 +1348,30 @@ local function AppState:draw_play_bar(ui: cui.Context, compact: boolean, touch: 
   if pcui.icon_button(ui, "play.toggle", v.play and "play.pause" or "play.play", nil, v.play, disabled, sz, sz) and doc ~= nil then
     self:handle_action(ui, "play_toggle")
   end
-  if pcui.icon_button(ui, "play.next", "play.next", nil, false, disabled, sz, sz) and doc ~= nil then
+  if pcui.icon_button(ui, "play.next", "play.next", nil, false, step_disabled, sz, sz) and doc ~= nil then
     v.play = false
     v.frame = (v.frame + 1) % total
     ui:request_redraw()
   end
 
   if compact then
-    const info = str.format("%s · %d/%d", clip_label, v.frame + 1, total)
+    const info = is_tp_fallback and clip_label or str.format("%s · %d/%d", clip_label, v.frame + 1, total)
     controls.text { ui = ui, text = info, size = 12.0, color = FG_MUTED, nowrap = true, width = cui.FILL }
     if pcui.icon_button(ui, "play.turntable", "play.turntable", i18n.t("token.play.turntable"),
                         v.turntable, disabled, 44.0, 44.0) and doc ~= nil then
       v.turntable = not v.turntable
+      if v.turntable then s.clock.turn = 0.0 end
       ui:request_redraw()
     end
   else
-    const info = i18n.fmt("token.play.frame", {
+    const info = is_tp_fallback and clip_label or i18n.fmt("token.play.frame", {
       ["anim"] = clip_label, ["cur"] = v.frame + 1, ["total"] = total, ["fps"] = round_int(fps)
     })
     controls.text { ui = ui, text = info, size = 12.0, color = FG_MUTED, nowrap = true, width = cui.FILL }
     if pcui.icon_button(ui, "play.turntable", "play.turntable", i18n.t("token.play.turntable"),
                         v.turntable, disabled, sz, sz) and doc ~= nil then
       v.turntable = not v.turntable
+      if v.turntable then s.clock.turn = 0.0 end
       ui:request_redraw()
     end
     local sp_idx = 2
@@ -1156,6 +1420,11 @@ local function AppState:draw_stage_pane(ui: cui.Context, compact: boolean, touch
   }
   if r.w ~= self.stage_area.w or r.h ~= self.stage_area.h or r.x ~= self.stage_area.x or r.y ~= self.stage_area.y then
     self.stage_area = StageArea(r.x, r.y, r.w, r.h)
+  end
+  if self.fit_pending and r.w > 1.0 and r.h > 1.0 then
+    self.fit_pending = false
+    self.session.view.zoom = self:fit_zoom()
+    ui:request_redraw()
   end
   const wheel? = draw.wheel_take(ui, self.wheel_id)
   self:stage_input(ui, r, wheel ~= nil and wheel.y or 0.0)
@@ -1274,6 +1543,13 @@ local function AppState:draw_raw_onboarding(ui: cui.Context, compact: boolean, t
     end
   end
 
+  ui:push_id("raw.clips")
+  if controls.button { ui = ui, label = i18n.t("token.clips.open"), variant = cui.BUTTON_SECONDARY,
+                       full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
+    self:open_clip_editor(ui)
+  end
+  ui:pop_id()
+
   ui:push_id("raw.confirm")
   if controls.button { ui = ui, label = i18n.t("token.raw.step3"), variant = cui.BUTTON_PRIMARY,
                        full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
@@ -1315,19 +1591,35 @@ local function AppState:draw_scale_section(ui: cui.Context, touch: boolean)
   end
   layout.end_row(ui)
 
-  -- Continuous slider (step = 0.0) gated on real pointer/keyboard input so non-0.05-multiple
-  -- authored scales (e.g. kenney-adventurer.png) never quantize or mark dirty on open.
-  const slider_input = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
-    or ui:touch_count() > 0 or ui:touch_released(0)
-    or ui:key_pressed(cui.KEY_LEFT) or ui:key_pressed(cui.KEY_RIGHT)
+  -- Continuous slider (step = 0.0): smooth 60 FPS GPU preview while dragging, committing ONE
+  -- atomic undoable `sheet_edit` on release (or immediately on single tap / keyboard step).
+  const pointer_held = ui:mouse_down(cui.MOUSE_LEFT) or ui:touch_count() > 0
+  const pointer_done = ui:touch_released(0)
+  const key_input = ui:key_pressed(cui.KEY_LEFT) or ui:key_pressed(cui.KEY_RIGHT)
     or ui:key_pressed(cui.KEY_UP) or ui:key_pressed(cui.KEY_DOWN)
     or ui:key_pressed(cui.KEY_HOME) or ui:key_pressed(cui.KEY_END)
+  const slider_input = pointer_held or ui:mouse_clicked(cui.MOUSE_LEFT) or pointer_done or key_input
   const interacted = slider_input or self.scale_armed
   self.scale_armed = slider_input
-  const changed, next_scale = pcui.slider(ui, "token.scale.slider", "", 0.25, 2.50, cur, 0.0, touch, "%.2fx")
-  if changed and interacted and doc:opaque_height() > 0.0 and math.abs(next_scale - cur) > 0.004 then
-    self:perform(t.Op("sheet_edit", { ["heightTiles"] = next_scale }, {}), "")
-    ui:request_redraw()
+  const display_scale = self.scale_drag > 0.0 and self.scale_drag or cur
+  const changed, next_scale = pcui.slider(ui, "token.scale.slider", "", 0.25, 2.50, display_scale, 0.0, touch, "%.2fx")
+  if changed and interacted and doc:opaque_height() > 0.0 then
+    if pointer_held then
+      self.scale_drag = next_scale
+      ui:request_redraw()
+    elseif math.abs(next_scale - cur) > 0.004 then
+      self.scale_drag = -1.0
+      self:perform(t.Op("sheet_edit", { ["heightTiles"] = next_scale }, {}), "")
+      ui:request_redraw()
+    end
+  end
+  if self.scale_drag > 0.0 and not pointer_held then
+    const committed = self.scale_drag
+    self.scale_drag = -1.0
+    if doc:opaque_height() > 0.0 and math.abs(committed - cur) > 0.004 then
+      self:perform(t.Op("sheet_edit", { ["heightTiles"] = committed }, {}), "")
+      ui:request_redraw()
+    end
   end
 
   layout.begin_row { ui = ui, id = "scale.presets", width = cui.FILL, height = cui.FIT, wrap = true, gap = 4.0 }
@@ -1352,8 +1644,16 @@ local function AppState:draw_anim_cond_sections(ui: cui.Context, touch: boolean)
   const v = s.view
   const chip_sz = touch and 44.0 or 34.0
 
-  -- Icon-based Animation chips (1-click, wrapped cleanly).
-  controls.text { ui = ui, text = i18n.t("token.section.animation"), size = 12.5, color = FG_AMBER }
+  -- Icon-based Animation chips (1-click, wrapped cleanly) + quick full-screen Clip Editor button.
+  layout.begin_row { ui = ui, width = cui.FILL, height = cui.FIT, align = cui.ALIGN_CENTER, gap = 6.0 }
+  controls.text { ui = ui, text = i18n.t("token.section.animation"), size = 12.5, color = FG_AMBER, width = cui.FILL }
+  ui:push_id("anim.edit_clips")
+  if controls.button { ui = ui, label = i18n.t("token.clips.edit_short"), variant = cui.BUTTON_GHOST,
+                       size = touch and cui.SIZE_MD or cui.SIZE_SM } then
+    self:open_clip_editor(ui)
+  end
+  ui:pop_id()
+  layout.end_row(ui)
   const anims = sv.available_animations(sh, doc.meta)
   layout.begin_row { ui = ui, id = "anim.chips", width = cui.FILL, height = cui.FIT, wrap = true, gap = 4.0 }
   for i = 1, #anims do
@@ -1391,7 +1691,8 @@ local function AppState:draw_anim_cond_sections(ui: cui.Context, touch: boolean)
       v.condition = cname
       v.frame = 0
       s.clock:reset()
-      if cname == "splat" then v.play = true end
+      const next_st = sv.resolve_clip(sh, v)
+      if cname == "splat" or sv.clip_step_count(next_st, sh) > 1 then v.play = true end
       ui:request_redraw()
     end
   end
@@ -1893,9 +2194,15 @@ local function AppState:render_gpu_inner(ui: cui.Context): boolean
   if target == nil then return false end
   const scene: sp.SheetScene = self.scene
   scene:reference(self.session:reference())
+  local scale_mul = 1.0
+  const doc? = self.session.sheet
+  if doc ~= nil and self.scale_drag > 0.0 then
+    const base_sc = doc:scale_of()
+    if base_sc > 0.0 then scale_mul = self.scale_drag / base_sc end
+  end
   scene:render(target, self.session:packed(), self.session.view,
                self.grip_dx, self.grip_dy, self.session.clock.effect,
-               self.dragging or self.handle_hovered)
+               self.dragging or self.handle_hovered, scale_mul)
   if self.fallback then
     const rgba = dev:read_pixels(target)
     if self.bitmap == nil then self.bitmap = draw.create_image(ui, pw, ph, rgba)
@@ -1950,13 +2257,359 @@ local function AppState:report_status(ui: cui.Context, good: boolean)
     end
   end
   if good then
-    const facts = selection_facts(s, self.stage_area, self.compact, self.handle_x, self.handle_y, self.has_handle)
+    const facts = selection_facts(s, self.stage_area, self.compact, self.handle_x, self.handle_y, self.has_handle,
+                                  self.stage_fullscreen, self.clip_editor_open)
     const encoded = t.encode(facts)
     if encoded ~= self.last_selection then
       self.last_selection = encoded
       self.port.status("selection", facts)
     end
   end
+end
+
+--- Build or reuse one single-row thumbnail strip `draw.Image` outside CUI paint callbacks.
+local function AppState:prepare_clip_strip(ui: cui.Context)
+  const doc? = self.session.sheet
+  if doc == nil then self:release_clip_strip(); return end
+  const sh = self.session:packed().sheet
+  const row = math.imin(math.imax(0, sh.lines - 1), math.imax(0, self.clip_row))
+  self.clip_row = row
+  const key = doc.file.name .. ":" .. doc.revision .. ":" .. sh.frame_w .. ":" .. sh.frame_h
+           .. ":" .. sh.columns .. ":" .. sh.lines .. ":" .. sh.margin_x .. ":" .. sh.margin_y
+           .. ":" .. sh.gap_x .. ":" .. sh.gap_y .. ":" .. row .. ":" .. ui:gl_epoch()
+  const existing? = self.clip_strip_img
+  if existing ~= nil and not existing:is_lost() and self.clip_strip_key == key then return end
+  self:release_clip_strip()
+
+  const cols = math.imax(1, sh.columns)
+  const fw, fh = math.imax(1, sh.frame_w), math.imax(1, sh.frame_h)
+  const max_h = 96.0
+  local scale = math.min(1.0, max_h / math.max(fw * 1.0, fh * 1.0))
+  if cols * fw * scale > 4096.0 then scale = 4096.0 / (cols * fw * 1.0) end
+  const tw = math.imax(4, round_int(fw * scale))
+  const th = math.imax(4, round_int(fh * scale))
+  const strip = image.Canvas(cols * tw, th)
+  local plan: resample.Plan? = nil
+  if tw ~= fw or th ~= fh then plan = resample.Plan(fw, fh, tw, th) end
+  for c = 0, cols - 1 do
+    const rx, ry, rw, rh = sh:frame_rect(c, row)
+    const crop = image.crop(doc.image, rx, ry, rw, rh)
+    const thumb = plan ~= nil and plan:resize(crop) or crop
+    strip:blit(thumb, c * tw, 0)
+  end
+  const rgba = image.to_rgba(strip:finish())
+  self.clip_strip_img = draw.create_image(ui, cols * tw, th, rgba)
+  self.clip_strip_key = key
+  self.clip_strip_tw, self.clip_strip_th = tw, th
+end
+
+local function clip_cell_at(lx: float, ly: float, cols: integer, grid_cols: integer,
+                            pad: float, gap: float, cell_w: float, cell_h: float): integer
+  const x = lx - pad
+  const y = ly - pad
+  if x < 0.0 or y < 0.0 then return -1 end
+  const sx, sy = cell_w + gap, cell_h + gap
+  const gc = math.tointeger(math.floor(x / sx)) or -1
+  const gr = math.tointeger(math.floor(y / sy)) or -1
+  if gc < 0 or gc >= grid_cols or gr < 0 then return -1 end
+  if (x - gc * sx) > cell_w or (y - gr * sy) > cell_h then return -1 end
+  const idx = gr * grid_cols + gc
+  return (idx >= 0 and idx < cols) and idx or -1
+end
+
+local function AppState:set_clip_range(target: string, a: integer, b: integer)
+  const lo, hi = math.imin(a, b), math.imax(a, b)
+  const count = hi - lo + 1
+  const cur? = self.clip_draft[target]
+  if cur ~= nil then
+    cur.start, cur.count = lo, count
+  else
+    self.clip_draft[target] = ClipDraft(lo, count, default_clip_fps(target), default_clip_loop(target))
+  end
+end
+
+--- Full-screen Animation & Condition single-row 2D frame-range editor (mobile + desktop).
+local function AppState:draw_clip_editor(ui: cui.Context, vw: float, vh: float,
+                                         compact: boolean, touch: boolean)
+  const doc? = self.session.sheet
+  if doc == nil then self:discard_clip_editor(ui); return end
+  self:prepare_clip_strip(ui)
+  const sh = self.session:packed().sheet
+  const cols = math.imax(1, sh.columns)
+  const btn_h = pcui.min_target(touch)
+  if self.clip_target_idx < 1 or self.clip_target_idx > #self.clip_targets then self.clip_target_idx = 1 end
+  const target = self.clip_targets[self.clip_target_idx] or "idle"
+  const cur? = self.clip_draft[target]
+
+  -- 1. Top header: target dropdown + range / row / FPS / Loop / Clear bar.
+  layout.begin_column {
+    ui = ui, id = "clip.header", width = cui.FILL, height = cui.FIT,
+    bg = BG_PANEL, border_color = BORDER_SUBTLE, border = 1.0,
+    pad = compact and 8.0 or 12.0, gap = 6.0
+  }
+  const drop_items: {string} = {}
+  for i = 1, #self.clip_targets do
+    const nm = self.clip_targets[i]
+    const lbl = label_target_clip(nm)
+    const d? = self.clip_draft[nm]
+    if d ~= nil then
+      if d.count == 1 then drop_items[i] = str.format("%s · [%d]", lbl, d.start)
+      else drop_items[i] = str.format("%s · [%d–%d]", lbl, d.start, d.start + d.count - 1) end
+    else
+      drop_items[i] = lbl .. " (—)"
+    end
+  end
+  layout.begin_row { ui = ui, id = "clip.toprow", width = cui.FILL, height = cui.FIT, gap = 6.0, align = cui.ALIGN_CENTER }
+  const sel_ch, next_idx = inputs.select {
+    ui = ui, id = "clip.target.sel", items = drop_items, index = self.clip_target_idx, width = cui.FILL
+  }
+  if sel_ch and next_idx >= 1 and next_idx <= #self.clip_targets then
+    self.clip_target_idx = next_idx
+    self.clip_dragging, self.clip_touch_pending = false, false
+    ui:request_redraw()
+  end
+  if sh.lines > 1 then
+    if pcui.icon_button(ui, "clip.row.prev", "nav.chevron_left", nil, false, false, btn_h, btn_h) then
+      self.clip_row = (self.clip_row - 1 + sh.lines) % sh.lines
+      ui:request_redraw()
+    end
+    const row_lbl = i18n.fmt("token.clips.row", { ["row"] = self.clip_row + 1 })
+    controls.text { ui = ui, text = row_lbl, size = 12.0, color = FG_MUTED, nowrap = true }
+    if pcui.icon_button(ui, "clip.row.next", "nav.chevron_right", nil, false, false, btn_h, btn_h) then
+      self.clip_row = (self.clip_row + 1) % sh.lines
+      ui:request_redraw()
+    end
+  end
+  layout.end_row(ui)
+
+  layout.begin_row { ui = ui, id = "clip.meta", width = cui.FILL, height = cui.FIT, gap = 6.0, align = cui.ALIGN_CENTER, wrap = true }
+  local range_txt = i18n.t("token.clips.unassigned")
+  if cur ~= nil then
+    if cur.count == 1 then
+      range_txt = i18n.fmt("token.clips.single", { ["a"] = cur.start })
+    else
+      range_txt = i18n.fmt("token.clips.range", { ["a"] = cur.start, ["b"] = cur.start + cur.count - 1, ["n"] = cur.count })
+    end
+  end
+  controls.text { ui = ui, text = range_txt, size = 12.5, color = cur ~= nil and FG_CYAN or FG_MUTED, nowrap = true, width = cui.FILL }
+  if cur ~= nil then
+    const fps_txt = str.format("%d fps", round_int(cur.fps))
+    if tactile_button(ui, "clip.fps", fps_txt, false, false, 60.0, compact and 36.0 or 30.0) then
+      const steps: const {float} = { 1.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0 }
+      local nxt = steps[1]
+      for k = 1, #steps do
+        if steps[k] > cur.fps + 0.25 then nxt = steps[k]; break end
+      end
+      cur.fps = nxt
+      ui:request_redraw()
+    end
+    if tactile_button(ui, "clip.loop", "Loop", cur.loop, false, 54.0, compact and 36.0 or 30.0) then
+      cur.loop = not cur.loop
+      ui:request_redraw()
+    end
+    if target ~= "idle" then
+      if tactile_button(ui, "clip.clear", i18n.t("token.clips.clear"), false, false, 0.0, compact and 36.0 or 30.0) then
+        self.clip_draft[target] = nil
+        ui:request_redraw()
+      end
+    end
+  end
+  layout.end_row(ui)
+  controls.text { ui = ui, text = i18n.t("token.clips.hint"), size = 11.5, color = FG_DIM, nowrap = true }
+  layout.end_column(ui)
+
+  -- 2. Center 2D grid displaying all `cols` frames of the chosen single row.
+  const pad = 8.0
+  const gap = 6.0
+  local grid_cols = 4
+  if vw >= 960.0 then grid_cols = math.imin(cols, 10)
+  elseif vw >= 520.0 then grid_cols = math.imin(cols, 6)
+  elseif cols > 24 then grid_cols = 5
+  else grid_cols = math.imin(cols, 4) end
+  if grid_cols < 1 then grid_cols = 1 end
+  const grid_rows = (cols + grid_cols - 1) // grid_cols
+  const avail_w = math.max(160.0, vw - 8.0)
+  const avail_h = math.max(180.0, vh - (compact and 196.0 or 184.0))
+  const cell_w = math.max(52.0, math.floor((avail_w - 2.0 * pad - (grid_cols - 1) * gap) / grid_cols))
+  local cell_h = clampf(math.floor(cell_w * (sh.frame_h * 1.0 / math.imax(1, sh.frame_w))) + 20.0, 72.0, 124.0)
+  if cols <= 30 and (grid_rows * (cell_h + gap) + 2.0 * pad) > avail_h then
+    cell_h = math.max(60.0, math.floor((avail_h - 2.0 * pad) / grid_rows) - gap)
+  end
+  const content_w = 2.0 * pad + grid_cols * cell_w + (grid_cols - 1) * gap
+  const content_h = 2.0 * pad + grid_rows * cell_h + (grid_rows - 1) * gap
+  const needs_scroll = content_h > avail_h + 2.0
+
+  -- Track which frames belong to other assigned clips for subtle occupancy markers.
+  const used_other: {boolean} = {}
+  for i = 1, cols do used_other[i] = false end
+  for nm, d in iter.pairs(self.clip_draft) do
+    if nm ~= target then
+      for c = d.start, math.imin(cols - 1, d.start + d.count - 1) do
+        used_other[c + 1] = true
+      end
+    end
+  end
+
+  local sel_a, sel_b = -1, -2
+  if self.clip_dragging and self.clip_drag_anchor >= 0 and self.clip_drag_cur >= 0 then
+    sel_a = math.imin(self.clip_drag_anchor, self.clip_drag_cur)
+    sel_b = math.imax(self.clip_drag_anchor, self.clip_drag_cur)
+  elseif cur ~= nil then
+    sel_a, sel_b = cur.start, cur.start + cur.count - 1
+  end
+
+  const strip? = self.clip_strip_img
+  const strip_tw, strip_th = self.clip_strip_tw, self.clip_strip_th
+  layout.begin_scroll {
+    ui = ui, id = "clip.grid.scroll", width = cui.FILL, height = cui.FILL,
+    pad = 0.0, gap = 0.0
+  }
+  const r = draw.canvas {
+    ui = ui, id = "clip.grid.canvas",
+    width = cui.px(math.max(avail_w, content_w)), height = cui.px(math.max(avail_h, content_h)),
+    focusable = true, component_input = true,
+    paint = function (dl: draw.DrawList, cw: float, ch: float)
+      pcui.touch_region(dl, 0.0, 0.0, cw, ch, needs_scroll)
+      for idx = 0, cols - 1 do
+        const gc, gr = idx % grid_cols, idx // grid_cols
+        const cx = pad + gc * (cell_w + gap)
+        const cy = pad + gr * (cell_h + gap)
+        const selected = idx >= sel_a and idx <= sel_b
+        const bg = selected and BG_DIR_ACTIVE or BG_PANEL
+        const bdr = selected and BORDER_ACTIVE or BORDER_SUBTLE
+        dl:rect_border(cx, cy, cell_w, cell_h, bg, bdr, selected and 2.0 or 1.0, 6.0)
+        if strip ~= nil and not strip:is_lost() and strip_tw > 0 and strip_th > 0 then
+          const img_pad = 4.0
+          const inner_w = math.max(8.0, cell_w - img_pad * 2.0)
+          const inner_h = math.max(8.0, cell_h - 22.0)
+          const sc = math.min(inner_w / strip_tw, inner_h / strip_th)
+          const dw, dh = strip_tw * sc, strip_th * sc
+          const dx = cx + (cell_w - dw) * 0.5
+          const dy = cy + 16.0 + (inner_h - dh) * 0.5
+          const u0 = idx * 1.0 / cols
+          const u1 = (idx + 1) * 1.0 / cols
+          dl:image(strip, dx, dy, dw, dh, u0, 0.0, u1, 1.0)
+        end
+        dl:text(cx + 5.0, cy + 3.0, str.format("%d", idx), selected and FG_CYAN or FG_MUTED, 10.5, cui.FONT_MONO)
+        if idx == sel_a then
+          const tag = sel_a == sel_b and "A=B" or "A"
+          dl:text(cx + cell_w - (sel_a == sel_b and 24.0 or 14.0), cy + 3.0, tag, FG_AMBER, 10.5, cui.FONT_MONO)
+        elseif idx == sel_b then
+          dl:text(cx + cell_w - 14.0, cy + 3.0, "B", FG_AMBER, 10.5, cui.FONT_MONO)
+        end
+        if used_other[idx + 1] and not selected then
+          dl:rect(cx + 6.0, cy + cell_h - 4.0, cell_w - 12.0, 2.5, FG_AMBER, 1.0)
+        end
+      end
+    end
+  }
+  layout.end_scroll(ui)
+
+  -- Drag-to-select across 2D cells (both touch and mouse; respects open select dropdown occlusion).
+  const t_pressed = ui:touch_pressed(0)
+  const t_down = ui:touch_down(0)
+  const t_released = ui:touch_released(0)
+  if t_pressed or t_down or t_released then
+    const tp = ui:touch_pos(0)
+    const lx, ly = tp.x - r.x, tp.y - r.y
+    const unobstructed = (not sel_ch) and (r.hovered or r.pressed or r.clicked)
+    if t_pressed and unobstructed then
+      const hit = clip_cell_at(lx, ly, cols, grid_cols, pad, gap, cell_w, cell_h)
+      if hit >= 0 then
+        if not needs_scroll then
+          pcui.claim_touch(ui)
+          self.clip_dragging = true
+          self.clip_drag_anchor, self.clip_drag_cur = hit, hit
+          self:set_clip_range(target, hit, hit)
+          ui:request_redraw()
+        else
+          self.clip_touch_pending = true
+          self.clip_touch_sx, self.clip_touch_sy = tp.x, tp.y
+          self.clip_drag_anchor = hit
+        end
+      end
+    elseif self.clip_touch_pending and t_down then
+      const ddx, ddy = math.abs(tp.x - self.clip_touch_sx), math.abs(tp.y - self.clip_touch_sy)
+      if ddx > 8.0 and ddx >= ddy then
+        pcui.claim_touch(ui)
+        self.clip_touch_pending = false
+        self.clip_dragging = true
+        const hit = clip_cell_at(lx, ly, cols, grid_cols, pad, gap, cell_w, cell_h)
+        self.clip_drag_cur = hit >= 0 and hit or self.clip_drag_anchor
+        self:set_clip_range(target, self.clip_drag_anchor, self.clip_drag_cur)
+        ui:request_redraw()
+      elseif ddy > 12.0 then
+        self.clip_touch_pending = false
+      end
+    elseif self.clip_dragging and t_down then
+      pcui.claim_touch(ui)
+      const hit = clip_cell_at(lx, ly, cols, grid_cols, pad, gap, cell_w, cell_h)
+      if hit >= 0 and hit ~= self.clip_drag_cur then
+        self.clip_drag_cur = hit
+        self:set_clip_range(target, self.clip_drag_anchor, hit)
+        ui:request_redraw()
+      end
+    end
+    if t_released then
+      if self.clip_touch_pending and self.clip_drag_anchor >= 0 then
+        const ddx, ddy = math.abs(tp.x - self.clip_touch_sx), math.abs(tp.y - self.clip_touch_sy)
+        if ddx < 10.0 and ddy < 10.0 then
+          self:set_clip_range(target, self.clip_drag_anchor, self.clip_drag_anchor)
+          ui:request_redraw()
+        end
+      end
+      self.clip_touch_pending = false
+      self.clip_dragging = false
+    end
+  else
+    const mp = ui:mouse_pos()
+    const lx, ly = mp.x - r.x, mp.y - r.y
+    if (not sel_ch) and r.hovered and ui:mouse_clicked(cui.MOUSE_LEFT) then
+      const hit = clip_cell_at(lx, ly, cols, grid_cols, pad, gap, cell_w, cell_h)
+      if hit >= 0 then
+        const shift = (ui:key_mods() & cui.MOD_SHIFT) ~= 0
+        if shift and cur ~= nil then
+          self.clip_dragging = true
+          self.clip_drag_anchor, self.clip_drag_cur = cur.start, hit
+          self:set_clip_range(target, cur.start, hit)
+        else
+          self.clip_dragging = true
+          self.clip_drag_anchor, self.clip_drag_cur = hit, hit
+          self:set_clip_range(target, hit, hit)
+        end
+        ui:request_redraw()
+      end
+    elseif self.clip_dragging and ui:mouse_down(cui.MOUSE_LEFT) then
+      const hit = clip_cell_at(lx, ly, cols, grid_cols, pad, gap, cell_w, cell_h)
+      if hit >= 0 and hit ~= self.clip_drag_cur then
+        self.clip_drag_cur = hit
+        self:set_clip_range(target, self.clip_drag_anchor, hit)
+        ui:request_redraw()
+      end
+    elseif self.clip_dragging and not ui:mouse_down(cui.MOUSE_LEFT) then
+      self.clip_dragging = false
+    end
+  end
+
+  -- 3. Bottom action bar: Discard & Confirm (full-width >= 44 pt touch targets).
+  layout.begin_row {
+    ui = ui, id = "clip.footer", width = cui.FILL, height = cui.px(touch and 60.0 or 52.0),
+    bg = BG_PANEL, border_color = BORDER_SUBTLE, border = 1.0,
+    pad_x = 10.0, gap = 8.0, align = cui.ALIGN_CENTER
+  }
+  ui:push_id("clip.discard")
+  if controls.button { ui = ui, label = i18n.t("token.clips.discard"), variant = cui.BUTTON_SECONDARY,
+                       size = touch and cui.SIZE_LG or cui.SIZE_MD, width = cui.FILL } then
+    self:discard_clip_editor(ui)
+  end
+  ui:pop_id()
+  ui:push_id("clip.confirm")
+  if controls.button { ui = ui, label = i18n.t("token.clips.confirm"), variant = cui.BUTTON_PRIMARY,
+                       size = touch and cui.SIZE_LG or cui.SIZE_MD, width = cui.FILL } then
+    self:commit_clip_editor(ui)
+  end
+  ui:pop_id()
+  layout.end_row(ui)
 end
 
 --- Build one complete frame (callable from both live App loop and offscreen CUI tests).
@@ -1972,7 +2625,9 @@ function AppState:frame(ui: cui.Context, dt: float)
   self.keys.count = 0
   for i = 1, count do self:handle_action(ui, self.keys.items[i]) end
 
-  if self.unavailable_epoch ~= ui:gl_epoch() and s:advance(dt) then ui:request_redraw() end
+  if not self.clip_editor_open and self.unavailable_epoch ~= ui:gl_epoch() then
+    if s:advance(dt) then ui:request_redraw() end
+  end
 
   const vp = ui:viewport_size()
   const vw, vh = vp.x, vp.y
@@ -1980,6 +2635,7 @@ function AppState:frame(ui: cui.Context, dt: float)
   const compact = vw < COMPACT_WIDTH
   const touch = compact or coarse
   self.compact = compact
+  if not compact and self.stage_fullscreen then self.stage_fullscreen = false end
   pcui.set_density(ui, touch)
   const insets = pcui.safe_area(self.window)
 
@@ -1987,6 +2643,15 @@ function AppState:frame(ui: cui.Context, dt: float)
     ui = ui, id = "token.root", width = cui.FILL, height = cui.FILL, bg = BG_APP, gap = 0.0,
     pad_top = insets.top, pad_right = insets.right, pad_bottom = insets.bottom, pad_left = insets.left
   }
+  if self.clip_editor_open then
+    self:draw_clip_editor(ui, vw - insets.left - insets.right, vh - insets.top - insets.bottom, compact, touch)
+    layout.end_column(ui)
+    self:draw_modals(ui, touch)
+    self.keys.modal = true
+    self:report_status(ui, true)
+    return
+  end
+
   self:draw_top_bar(ui, vw, compact, touch)
 
   const landscape_compact = compact and vh <= LANDSCAPE_MAX_H and vw > vh
@@ -1998,6 +2663,9 @@ function AppState:frame(ui: cui.Context, dt: float)
     self:draw_controls_panel(ui, false, touch, cui.px(rail_w), cui.FILL)
     layout.end_row(ui)
     self:draw_status_bar(ui)
+  elseif self.stage_fullscreen then
+    -- Compact fullscreen stage: hides bottom controls so the token fills the phone screen.
+    self:draw_stage_pane(ui, true, touch, cui.FILL)
   elseif landscape_compact then
     -- Compact landscape (e.g. 844x390): left 48% Stage, right 52% scrollable controls.
     const usable_w = math.max(200.0, vw - insets.left - insets.right)
@@ -2018,6 +2686,11 @@ function AppState:frame(ui: cui.Context, dt: float)
   layout.end_column(ui)
   self:draw_modals(ui, touch)
   self.keys.modal = self.confirm_kind ~= "" or self.path_mode ~= ""
+
+  if not self.clip_editor_open and self.unavailable_epoch ~= ui:gl_epoch() then
+    const wake = s:next_wakeup()
+    if wake > 0.0 then ui:request_wakeup(wake) end
+  end
 
   const good = self:render_gpu(ui)
   if self.stage_area.w <= 0.0 or self.stage_area.h <= 0.0 then ui:request_redraw(); return end
@@ -2048,7 +2721,7 @@ function run(s: sv.SheetSession, port: t.Port, native: boolean): integer
   local last = timer.monotonic_ns()
   while window:frame() do
     const now = timer.monotonic_ns()
-    app_state:frame(window:ui(), math.min(0.12, (now - last) / 1.0e9))
+    app_state:frame(window:ui(), math.min(0.5, (now - last) / 1.0e9))
     last = now
   end
   return 0

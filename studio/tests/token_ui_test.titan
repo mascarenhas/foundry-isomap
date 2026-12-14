@@ -414,3 +414,92 @@ function test_raw_onboarding_no_sticky_banner_and_clear_issues(_: test.Context)
               "live raw candidate switch updates packed preview & selection_facts")
   test.assert(hr.session:revision() == 0 and not hr.session:dirty(), "preview keeps raw clean")
 end
+
+function test_footprint_autofit_fullscreen_and_clip_editor(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(390, 844)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true, 57.0)) }))
+  step(hr, 4)
+  const stage_h0 = hr.app.stage_area.h
+  const z0 = hr.session.view.zoom
+
+  -- 1. Cycling footprint 1x1 -> 2x2 -> 3x3 auto-fits zoom so larger tokens never clip.
+  const ap = hr.app.stage_area
+  click_at(hr, ap.x + 28.0, ap.y + 26.0) -- compact top-left stage.fp button
+  step(hr, 2)
+  test.assert(hr.session.view.footprint == 2 and hr.session.view.zoom < z0,
+              str.format("2x2 footprint reduced zoom (%.2f -> %.2f)", z0, hr.session.view.zoom))
+  const z2 = hr.session.view.zoom
+  click_at(hr, ap.x + 28.0, ap.y + 26.0)
+  step(hr, 2)
+  test.assert(hr.session.view.footprint == 3 and hr.session.view.zoom < z2,
+              str.format("3x3 footprint reduced zoom further (%.2f -> %.2f)", z2, hr.session.view.zoom))
+
+  -- 2. Compact fullscreen stage toggle (top-right stage.expand button) expands stage to fill height.
+  click_at(hr, ap.x + ap.w - 26.0, ap.y + 26.0)
+  step(hr, 4)
+  test.assert(hr.app.stage_fullscreen and hr.app.stage_area.h > stage_h0 + 250.0,
+              str.format("fullscreen stage expanded height (%.0f -> %.0f)", stage_h0, hr.app.stage_area.h))
+  const sf_fs = token_app.selection_facts(hr.session, hr.app.stage_area, hr.app.compact,
+                                          hr.app.handle_x, hr.app.handle_y, hr.app.has_handle,
+                                          hr.app.stage_fullscreen, hr.app.clip_editor_open)
+  test.assert(sf_fs["fullscreen"] == true and sf_fs["clipEditor"] == false, "selection_facts publishes fullscreen")
+  -- Second tap exits fullscreen cleanly.
+  const ap_fs = hr.app.stage_area
+  click_at(hr, ap_fs.x + ap_fs.w - 26.0, ap_fs.y + 26.0)
+  step(hr, 4)
+  test.assert(not hr.app.stage_fullscreen and hr.app.stage_area.h <= stage_h0 + 10.0,
+              "second tap collapsed fullscreen stage")
+
+  -- 3. Full-screen 2D single-row Clip Range Editor: Discard preserves clean state, Confirm writes ranges.
+  const rev0 = hr.session:revision()
+  hr.app:open_clip_editor(hr.ui)
+  step(hr, 3)
+  test.assert(hr.app.clip_editor_open, "clip editor opened")
+  -- Drag across first row cells (cols 0 -> 2) in the 2D grid below the header, then click Discard.
+  drag(hr, 40.0, 175.0, 260.0, 175.0, false)
+  click_at(hr, 95.0, 814.0) -- bottom-left Discard button
+  step(hr, 3)
+  test.assert(not hr.app.clip_editor_open and hr.session:revision() == rev0 and not hr.session:dirty(),
+              "Discard exited clip editor without mutating document")
+
+  -- Reopen, edit teleport range (frames 1..2), and Confirm.
+  hr.app:open_clip_editor(hr.ui)
+  step(hr, 2)
+  -- Select "teleport" programmatically and drag cells 1..2, then click Confirm (bottom-right).
+  hr.session.view.animation = "teleport"
+  hr.app:open_clip_editor(hr.ui)
+  step(hr, 3)
+  drag(hr, 150.0, 175.0, 260.0, 175.0, false)
+  click_at(hr, 295.0, 814.0) -- bottom-right Confirm button
+  step(hr, 3)
+  test.assert(not hr.app.clip_editor_open and hr.session:revision() == rev0 + 1 and hr.session:dirty(),
+              "Confirm committed clip range and returned to stage")
+  const tp_anim? = hr.session:packed().sheet:anim("teleport")
+  test.assert(tp_anim ~= nil and tp_anim.start == 1 and tp_anim.count == 2,
+              "authored teleport clip saved with dragged frame range 1..2")
+  test.assert(hr.session.view.animation == "teleport" and hr.session.view.play,
+              "Confirm previews the newly edited animation on the live stage")
+
+  -- 4. Raw PNG -> Clip Editor -> Confirm exits raw mode with custom animations in one step.
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-clip.png", make_sheet_png(false)) }))
+  -- Receive batch opens confirm dialog because previous doc is dirty; discard dirty via open_batch directly.
+  hr.session:perform(t.Op("session", { ["reset"] = "sheet", ["discardDirty"] = true }, {}))
+  hr.app:handle_action(hr.ui, "cancel")
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-clip.png", make_sheet_png(false)) }))
+  step(hr, 4)
+  test.assert(hr.session.sheet ~= nil and hr.session.sheet.raw, "raw sheet opened")
+  hr.app:open_clip_editor(hr.ui)
+  step(hr, 3)
+  drag(hr, 40.0, 175.0, 260.0, 175.0, false) -- idle frames 0..2
+  click_at(hr, 295.0, 814.0) -- Confirm
+  step(hr, 3)
+  test.assert(not hr.app.clip_editor_open and not hr.session.sheet.raw and hr.session:dirty(),
+              "Clip Editor Confirm confirms raw PNG and writes custom range")
+  const idle_a? = hr.session:packed().sheet:anim("idle")
+  test.assert(idle_a ~= nil and idle_a.start == 0 and idle_a.count == 3,
+              "raw Clip Editor saved dragged idle range 0..2")
+end

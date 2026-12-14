@@ -9,6 +9,7 @@ local img = import "image"
 local math = import "math"
 local strings = import "string"
 local iter = import "iteration"
+local atlas = import "isomap.atlas"
 local sheets = import "isomap.sheet"
 local fit = import "isomap.sheetfit"
 local type Obj = types.Obj
@@ -36,9 +37,12 @@ record Document
   local saved: integer
   local saved_json: string
   local ref_height: float
+  local ref_key: string
   local candidates: {Obj}?
   local threshold: integer
   local preview_rev: integer
+  local base_key: string
+  local base_layout: atlas.Layout?
   local packed: types.SheetPreview?
 end
 
@@ -151,15 +155,31 @@ function open(file: types.File): Document
                     unconfirmed = raw, initial_issues = issues,
                     file_meta = file_meta, file_json = file_json,
                     current = history.State(meta, EMPTY_ASSETS, 0, #encoded), saved = 0,
-                    saved_json = file_json, ref_height = -1.0,
-                    candidates = guesses, threshold = 16, preview_rev = 0, packed = nil }
+                    saved_json = file_json, ref_height = -1.0, ref_key = "",
+                    candidates = guesses, threshold = 16, preview_rev = 0,
+                    base_key = "", base_layout = nil, packed = nil }
 end
 
---- Opaque height (pixels) of the reference idle frame (or first non-empty frame), cached per revision.
+local function grid_key(s: sheets.Sheet, limit: integer): string
+  return s.frame_w .. ":" .. s.frame_h .. ":" .. s.columns .. ":" .. s.lines
+      .. ":" .. s.margin_x .. ":" .. s.margin_y .. ":" .. s.gap_x .. ":" .. s.gap_y
+      .. ":" .. limit
+end
+
+local function ref_height_key(s: sheets.Sheet): string
+  return s.frame_w .. ":" .. s.frame_h .. ":" .. s.columns .. ":" .. s.lines
+      .. ":" .. s.margin_x .. ":" .. s.margin_y .. ":" .. s.gap_x .. ":" .. s.gap_y
+      .. ":" .. s:frame_of("idle", 4, 0.0)
+end
+
+--- Opaque height (pixels) of the reference idle frame (or first non-empty frame),
+-- cached by slicing geometry + reference frame so scale/anchor edits never re-scan pixels.
 function Document:opaque_height(): float
-  if self.ref_height < 0.0 then
-    const s = checked(self.image, self.meta)
+  const s = checked(self.image, self.meta)
+  const rk = ref_height_key(s)
+  if self.ref_height < 0.0 or self.ref_key ~= rk then
     self.ref_height = analysis.reference_height(self.image, s)
+    self.ref_key = rk
   end
   return self.ref_height
 end
@@ -241,7 +261,7 @@ local function patch_meta(meta: Obj, patch: Obj)
   end
 end
 
-local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj, file_meta: Obj?)
+local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj, file_meta: Obj?, cached_h: float?)
   const auto_feet = types.flag(args["autoFeet"], "autoFeet", false)
   const center_feet = types.flag(args["centerFeet"], "centerFeet", false)
   const reset_scale = types.flag(args["resetScaleToFile"], "resetScaleToFile", false)
@@ -290,6 +310,8 @@ local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj, file_m
         if col < 0 or col >= s.columns or row < 0 or row >= s.lines then types.invalid("heightTiles", "Invalid frame") end
         const b? = analysis.bounds(im, s, col, row)
         if b ~= nil then h = b.h * 1.0 end
+      elseif cached_h ~= nil and cached_h > 0.0 then
+        h = cached_h
       else
         h = analysis.reference_height(im, s)
       end
@@ -309,7 +331,6 @@ local function Document:install(state: history.State)
   self.issues = self.raw and self.initial_issues or {}
   self.preview_rev = self.preview_rev + 1
   self.packed = nil
-  self.ref_height = -1.0
 end
 
 --- Non-mutating live preview of a detected candidate or manual frame while a raw sheet
@@ -342,7 +363,6 @@ function Document:preview_raw(candidate: integer?, facings: const {string}?,
   self.meta = next_meta
   self.preview_rev = self.preview_rev + 1
   self.packed = nil
-  self.ref_height = -1.0
   return true
 catch
   if error is types.Issue then return false end
@@ -447,7 +467,13 @@ function Document:apply(args: Obj)
     end
     patch_meta(meta, patch)
   end
-  set_scale(self.image, meta, args, patch, self.file_meta)
+  local cached_h: float? = nil
+  if args["heightTiles"] ~= nil and args["column"] == nil and args["row"] == nil
+     and args["candidate"] == nil and patch["frame"] == nil and patch["frameGrid"] == nil
+     and patch["animations"] == nil and patch["facings"] == nil then
+    cached_h = self:opaque_height()
+  end
+  set_scale(self.image, meta, args, patch, self.file_meta, cached_h)
   self:commit(meta)
 end
 
@@ -515,12 +541,65 @@ catch
   raise
 end
 
+local function Document:base_atlas(s: sheets.Sheet, limit: integer): atlas.Layout
+  const gk = grid_key(s, limit)
+  const cached? = self.base_layout
+  if cached ~= nil and self.base_key == gk then return cached end
+  const gmeta: Obj = { ["frame"] = { s.frame_w, s.frame_h } as {integer} }
+  if s.margin_x + s.margin_y + s.gap_x + s.gap_y > 0
+     or self.image.width // s.frame_w ~= s.columns
+     or self.image.height // s.frame_h ~= s.lines then
+    gmeta["frameGrid"] = {
+      ["cols"] = s.columns, ["rows"] = s.lines,
+      ["margin"] = { s.margin_x, s.margin_y } as {integer},
+      ["gap"] = { s.gap_x, s.gap_y } as {integer}
+    } as Obj
+  end
+  const total = s.columns * s.lines
+  local layout: atlas.Layout? = nil
+  if fit.fits_pack(s.frame_w, s.frame_h, total, limit) then
+    const base_s = descriptor(self.image, gmeta)
+    layout = base_s:pack_image(self.image, 128.0, limit)
+  else
+    -- Sheet exceeds GPU atlas limit at 1:1; downscale once to fit `limit`.
+    gmeta["tile_size"] = 128.0
+    const base_s = descriptor(self.image, gmeta)
+    layout = base_s:pack_image(self.image, 128.0, limit)
+  end
+  const ready_layout = layout as atlas.Layout
+  self.base_key = gk
+  self.base_layout = ready_layout
+  return ready_layout
+end
+
+local function apply_preview_scale(s: sheets.Sheet, layout: atlas.Layout,
+                                   tile_width: float, limit: integer)
+  const sp1 = layout.sprites[1]
+  if s.tile_size > 0.0 then
+    const _, _, _, clamped = preflight(s, tile_width, limit)
+    s.rescaled = true
+    s.effective_scale = (tile_width / s.tile_size) * (s.frame_w * 1.0 / sp1.w)
+    s.clamped = clamped
+  elseif sp1.w ~= s.frame_w * 1.0 then
+    s.rescaled = true
+    s.effective_scale = (tile_width / 128.0) * (s.frame_w * 1.0 / sp1.w)
+  end
+end
+
+--- Pack arbitrary metadata against this document's immutable image, reusing the
+-- geometry-keyed pixel atlas so scale/anchor/clip/Compare updates never resample or re-upload.
+function Document:pack_meta(meta: Obj, key: string, tile_width: float, limit: integer): types.SheetPreview
+  const s = checked(self.image, meta)
+  const layout = self:base_atlas(s, limit)
+  apply_preview_scale(s, layout, tile_width, limit)
+  return types.SheetPreview(key, s, layout)
+end
+
 function Document:pack(tile_width: float, limit: integer): types.SheetPreview
   const key = self.id .. ":" .. self.current.serial .. ":" .. self.preview_rev .. ":" .. tile_width .. ":" .. limit
   const existing? = self.packed
   if existing ~= nil and existing.key == key then return existing end
-  const s = checked(self.image, self.meta)
-  const packed = types.SheetPreview(key, s, s:pack_image(self.image, tile_width, limit))
+  const packed = self:pack_meta(self.meta, key, tile_width, limit)
   self.packed = packed
   return packed
 end

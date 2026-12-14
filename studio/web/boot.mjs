@@ -56,6 +56,7 @@ let instance, receive, lastUrl, pickerAction;
 let lang = normalizeLang(root.dataset.lang || document.documentElement.lang || "en");
 let ready = false, busy = false, dirty = false, sending = false, sequence = 0;
 let statusTimer = 0;
+let saveTimer = 0;
 
 function routeFor(code, slug = appSlug) {
   return code === "pt-BR" ? `/pt-br/${slug}/` : `/${slug}/`;
@@ -83,8 +84,19 @@ function note(element, text, transient = false) {
   }
 }
 
+function hideSave() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+  save.hidden = true;
+}
+
 status.addEventListener("click", () => note(status, ""), { signal });
 alert.addEventListener("click", () => note(alert, ""), { signal });
+save.addEventListener("click", event => {
+  if (event.isTrusted) setTimeout(hideSave, 150);
+}, { signal });
 
 function showError(error) {
   if (signal.aborted && (error === signal.reason || error?.code === "TITAN_BROWSER_DISPOSED")) return;
@@ -172,7 +184,8 @@ function selection(data) {
   const facts = {};
   const bounded = n => Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
   for (const key of ["revision", "layer", "cols", "rows", "tileWidth", "tileHeight", "tokens",
-    "raw", "frame", "compact", "scale", "selectedCount", "dirty", "sandbox"]) {
+    "raw", "frame", "compact", "scale", "selectedCount", "dirty", "sandbox",
+    "fullscreen", "clipEditor"]) {
     const v = data[key];
     if (bounded(v) || typeof v === "boolean") facts[key] = v;
   }
@@ -213,6 +226,7 @@ function publishStatus(topic, json) {
       break;
     case "dirty":
       dirty = data.dirty === true;
+      if (dirty) hideSave();
       break;
     case "error":
       note(alert, data.message ?? t(lang, "boot.operation_failed"));
@@ -251,9 +265,12 @@ function saveFile(name, mime, bytes) {
   save.href = lastUrl;
   save.textContent = t(lang, "boot.save_ready");
   save.title = save.download;
+  clearTimeout(saveTimer);
   save.hidden = false;
-  // Keep a usable link if this asynchronous export no longer has user activation.
+  // Keep a usable link briefly if this asynchronous export no longer has user activation,
+  // then auto-dismiss so it never lingers after the download completes.
   save.click();
+  saveTimer = setTimeout(hideSave, 4500);
 }
 
 async function get(url) {
@@ -278,6 +295,7 @@ async function transfer(action, select) {
   const batch = String(++sequence);
   sending = true;
   note(alert, "");
+  hideSave();
   let partial = false;
   try {
     const files = await select();

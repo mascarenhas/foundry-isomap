@@ -46,10 +46,13 @@ export async function tuner(page, { dir }) {
   assert.equal(afterSwipe.revision, revBefore, "dragging outside foot handle must not mutate anchor");
   assert.deepEqual(afterSwipe.anchor, [16, 48]);
 
-  // 4. Lossless export preserves all non-isomap PNG chunks and frameGrid byte-for-byte.
+  // 4. Lossless export preserves all non-isomap PNG chunks and frameGrid byte-for-byte,
+  //    and #studio-save hides automatically when clicking or editing again.
   await healthy(page);
   const edited = await save(page, dir, "edited.png");
   sameArt(source.buffer, edited);
+  await page.locator("#studio-save").click();
+  await page.waitForFunction(() => document.getElementById("studio-save")?.hidden === true, null, { timeout: 2000 });
   const result = metadata(edited);
   assert.deepEqual(result.frame, [32, 48]);
   assert.deepEqual(result.frameGrid, { cols: 3, rows: 4, margin: [3, 4], gap: [5, 3] });
@@ -84,6 +87,82 @@ export async function tunerTouch(page) {
   await shot(page, "phase-b-token-mobile-pt-zoomed");
   await page.setViewportSize({ width: 390, height: 844 });
   await waitFor(page, f => f.compact === true && f.viewport && f.viewport[2] >= 388, "restored 390x844 mobile pt-BR");
+
+  // Real idle playback, idle turntable, and mobile fullscreen stage on multi-frame duster (22x8).
+  await open(page, "/pt-br/tokens/?sample=duster");
+  const duster = await waitFor(
+    page,
+    f => f.compact === true && f.raw === false && f.cols === 22 && f.rows === 8 && f.viewport,
+    "pt-BR mobile duster loaded",
+    30000,
+  );
+  const dBox = await canvasOf(page).boundingBox();
+  const [dvx, dvy, dvw, dvh] = duster.viewport;
+
+  // Mobile fullscreen stage button (top-right of stage) expands stage height and collapses back.
+  await canvasClick(page, dvx + dvw - 26, dvy + 26);
+  const fsFacts = await waitFor(
+    page,
+    f => f.fullscreen === true && f.viewport && f.viewport[3] > dvh + 200,
+    "mobile fullscreen stage must expand stage height",
+  );
+  await shot(page, "phase-b-token-mobile-fullscreen");
+  await canvasClick(page, fsFacts.viewport[0] + fsFacts.viewport[2] - 26, fsFacts.viewport[1] + 26);
+  await waitFor(
+    page,
+    f => f.fullscreen === false && f.viewport && f.viewport[3] <= dvh + 10,
+    "mobile fullscreen stage must collapse back",
+  );
+
+  // Idle playback (without touching the UI!) must advance multi-frame animation autonomously.
+  const playBtnY = dvy + dvh + 26;
+  await canvasClick(page, 78, playBtnY);
+  const fStart = (await facts(page)).frame;
+  const fNext = await waitFor(
+    page,
+    f => f.frame !== fStart,
+    "animation playback must advance autonomously while idle",
+    3000,
+  );
+  assert.notEqual(fNext.frame, fStart, "idle playback advanced frame");
+  await canvasClick(page, 78, playBtnY);
+
+  // Idle turntable (without touching the UI!) must rotate facing autonomously.
+  const facingStart = (await facts(page)).facing;
+  await canvasClick(page, 360, playBtnY);
+  const fTurn = await waitFor(
+    page,
+    f => f.facing !== facingStart,
+    "turntable must rotate facing autonomously while idle",
+    3000,
+  );
+  assert.notEqual(fTurn.facing, facingStart, "idle turntable rotated facing");
+  await canvasClick(page, 360, playBtnY);
+
+  // Full-screen 2D single-row Clip Range Editor opens from "Editar…", shows all 22 frames, and Discard exits cleanly.
+  await canvasClick(page, 348, 576);
+  await waitFor(page, f => f.clipEditor === true, "mobile Clip Editor must open");
+  await frames(page, 3);
+  await shot(page, "phase-b-clip-editor-mobile-pt");
+  await canvasClick(page, 95, 814);
+  await waitFor(page, f => f.clipEditor === false && f.dirty === false, "Discard exits Clip Editor cleanly");
+
+  // Fast scale preset on 22x8 4224x1792 duster must update immediately (zero atlas repack).
+  const tScale0 = Date.now();
+  await canvasClick(page, 190, 488);
+  const scaled = await waitFor(
+    page,
+    f => Math.abs(f.scale - 1.25) < 0.02,
+    "1.25x scale preset must apply cleanly on 22x8 duster",
+    3000,
+  );
+  const scaleMs = Date.now() - tScale0;
+  assert.ok(scaleMs < 1000, `scale preset on 22x8 sheet must not repack slowly (${scaleMs}ms)`);
+  assert.equal(scaled.dirty, true);
+  // Undo back to clean before navigating to next sample.
+  await canvasClick(page, dvx + dvw - 74, dvy + 26);
+  await waitFor(page, f => f.dirty === false, "undo restored clean duster before next navigation");
+  void dBox;
 
   // Load English mobile Token Editor with kenney sample.
   await open(page, "/tokens/?sample=kenney");
