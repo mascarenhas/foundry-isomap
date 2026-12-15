@@ -45,7 +45,7 @@ Argumentos com `?` são opcionais.
 | `map_validate` | `from?` — valida esquema, ativos, ordem de pintor (`painter_order`), toggles sem vínculo (`unlinked_toggle`), orçamento `> 64` luzes ativas, ligações, overrides e interruptores. |
 | `map_export` | `out`, `overwrite?` — exporta o pacote `.zip` v2 validado e determinístico. |
 | `token_import` | `files`, `names?`, `replace?` — registra PNGs de token na biblioteca do sandbox (PNGs brutos precisam primeiro ser confirmados via `sheet_edit`). |
-| `token_edit` | `ops`, `ifRevision?` — `add`, `spawn` (posiciona ou realoca na célula caminhável mais próxima de `near`), `update`, `remove`, `move`, `step`, `traverse` ou `turn` tokens de teste (`walk`, `fly`, `swim`, `jump`, `blink`, `semi-ghost`). |
+| `token_edit` | `ops`, `ifRevision?` — `add`, `spawn` (`id`, opcionais `near: [x, y]`, `surface`, `value` — posiciona ou realoca na célula caminhável mais próxima, retornando `no_spawn` se não houver piso caminhável), `update`, `remove`, `move`, `step`, `traverse` ou `turn` tokens de teste (`walk`, `fly`, `swim`, `jump`, `blink`, `semi-ghost`). |
 | `map_preview` | `view?`, `doors?`, `features?`, `switch?`, `reset?`, `applyInitial?`, `advanceSeconds?`, `explore?` — testa portas, features, interruptores, visão e movimento; apenas `applyInitial: true` grava overrides no mapa. |
 | `map_capture` | `view?`, `region?`, `out?`, `inline?`, `overwrite?` — renderiza captura PNG offscreen em GPU do sandbox do mapa. |
 

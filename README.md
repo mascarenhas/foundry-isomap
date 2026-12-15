@@ -27,7 +27,7 @@ Foundry, a server, or file uploads:
 - **[Map Editor](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi)** (`isomap-editor`
   on Linux, `/editor/` and `/pt-br/editor/` in the browser on desktop and `>= 9"` landscape
   tablets): author `version: 2` map bundles with four universal tools (`Select`, `Paint`,
-  `Flood Fill`, `Rect`), a **Target bar** (Active Deck, `All levels` / `Focus deck`, Lower decks,
+  `Fill`, `Rect`), a **Target bar** (Active Deck, `All levels` / `Focus deck`, Lower decks,
   auto/pinned target layer, Paint Elevation, `Snap to floor`), tabbed **Tiles** and **Decks &
   Layers** panels, an always-available right sidebar (**Map Summary** + grid resize, **`At this
   cell`** stack, isometric grid-rectangle multi-select bulk editor), self-describing tileset PNGs

@@ -947,8 +947,8 @@ runtime arrays so every exported `.zip` runs identically in Foundry VTT V14 (`0.
   `.zip` (including hand-authored or generator-built maps such as `scifi-dungeon.zip` with its 422
   wall segments), the Map Editor runs a deterministic, non-dirty baseline reconciliation pass:
   1. Stale `studioId` references are pruned and any single wall-art placement whose ground edge
-     matches exactly one free segment in `walls[]` within `1e-4` cells on the same
-     `(surface, elevation)` is adopted into `studio.owned` in memory—so replacing or deleting that
+     matches exactly one free segment in `walls[]` within `1e-4` cells on the same surface and
+     feature gate (`surface`, `feature`/`invertFeature`) is adopted into `studio.owned` in memory—so replacing or deleting that
      wall tile updates its collision segment without leaving duplicate or orphaned walls, while free
      or beveled segments remain untouched.
   2. Every tile in `tiles` is given an explicit `studio.tileDefaults` entry in strict precedence
