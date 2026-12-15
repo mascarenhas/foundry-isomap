@@ -12,7 +12,7 @@ Dois aplicativos independentes escritos integralmente em `titan-cui` — o **[Ed
 
 | Amostra | O que demonstra | Abrir no Navegador |
 |---|---|---|
-| **Masmorra Sci-Fi (v2)** | Mapa HiDPI `76 × 54`, passarelas elevadas sobre lago alagado, 29 luzes, 13 interruptores do Mestre no mapa, 10 features alternáveis e 12 portas dupla-face (3 dutos secretos) | [Abrir no Editor de Mapas](/pt-br/editor/?sample=scifi) |
+| **Masmorra Sci-Fi (v2)** | Mapa HiDPI `76 × 54` com tilesets autodescritivos `sheets/terrain.png` e `sheets/props.png` embutidos, passarelas elevadas sobre lago alagado, 29 luzes, 13 interruptores do Mestre no mapa, 10 features alternáveis e 12 portas dupla-face (3 dutos secretos) | [Abrir no Editor de Mapas](/pt-br/editor/?sample=scifi) |
 | **Biblioteca Arcana (v2)** | Masmorra isométrica `24 × 24` feita com arte CC0 do Kenney, tileset autodescritivo `sheets/kenney.png` embutido, portas pareadas e penumbras quentes de velas | [Abrir no Editor de Mapas](/pt-br/editor/?sample=library) |
 | **Aventureiro Kenney** | Spritesheet CC0 de 8 direções com ciclos `idle` e `run` ancorados para tiles `128 × 64` | [Abrir no Editor de Tokens](/pt-br/tokens/?sample=kenney) |
 | **Duster (8 direções)** | Spritesheet HiDPI `4224 × 1792` em 8 direções com animações `idle`, `run`, `jump`, `prone` e `unconscious` | [Abrir no Editor de Tokens](/pt-br/tokens/?sample=duster) |
@@ -31,7 +31,7 @@ Dois aplicativos independentes escritos integralmente em `titan-cui` — o **[Ed
 
 ### Dois editores dedicados e automação MCP headless
 
-- **Editor de Mapas (`/pt-br/editor/` e `isomap-editor`):** espaço não-modal para desktop e tablets paisagem (`>= 9"`) com quatro ferramentas (`Selecionar`, `Pintar`, `Preencher`, `Retângulo`), pan com botão direito, tilesets PNG autodescritivos (`isomap.tileset` v2), paredes/janelas/cortinas/portas/luzes acopladas/objetos ON-OFF semânticos, sobreposições acessíveis a daltonismo e modo **Testar Visão**.
+- **Editor de Mapas (`/pt-br/editor/` e `isomap-editor`):** espaço não-modal para desktop e tablets paisagem (`>= 9"`) com quatro ferramentas (`Selecionar`, `Pintar`, `Preencher`, `Retângulo`), barra de destino (Deck Ativo, **Todos os níveis** / **Focar deck**, **Decks inferiores**, camada automática/fixa, elevação de pintura, **Aderir ao piso**), abas **Tiles** e **Decks e Camadas**, barra lateral direita sempre acessível (**Resumo do Mapa** + redimensionamento, pilha **Nesta célula**, edição em lote por seleção em retângulo isométrico), tilesets PNG autodescritivos (`isomap.tileset` v2), sobreposições com grade **Plano** / **Seguir o piso** e **Testar Visão** em um clique.
 - **Editor de Tokens (`/pt-br/tokens/` e `isomap-token-editor`):** interface responsiva para desktop (`>= 860 pt`) e celular (`< 860 pt`) com botões de ícone para Animação e Condição (incluindo prévia procedural `Derrotado · Splat`), escala absoluta `1.00×` ao vivo com **Restaurar do arquivo**, alça âmbar explícita dos pés (`>= 44 × 44 pt`), assistente em 3 passos para PNGs brutos e exportação PNG sem perda (`tEXt`).
 - **Sem download de trace no carregamento:** os dois aplicativos carregam imagens WebAssembly isoladas (`map-editor.wasm.bin` e `token-editor.wasm.bin`) e baixam `0 B` de `.wasm.trace.bin` no carregamento inicial (`?debug=trace` sob demanda).
 - **MCP headless e migração v1 por CLI:** `isomap-editor --mcp --root ./projeto` expõe todas as 23 ferramentas de mapa, sandbox, spritesheet e captura EGL via stdio JSON-RPC 2.0. Converta pacotes v1 antigos com `isomap-editor --upgrade-v1` (ou `tools/upgrade_v1_map.titan`).

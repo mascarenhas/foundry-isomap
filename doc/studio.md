@@ -51,7 +51,7 @@ isomap-token-editor [--lang en|pt-BR] scout.png         # Open a raw or tagged P
 
 | Source | How to open | Notes |
 |---|---|---|
-| A v2 `.zip` bundle | **File → Open Map (.zip)** or drop onto the canvas. Try [Sci-Fi Dungeon](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi) or [Arcane Library](https://foundry-isomap.mascarenhas.site/editor/?sample=library). | Opening a v2 map runs deterministic, non-dirty baseline reconciliation: stale `studioId` entries are pruned and coincident free wall segments (`<= 1e-4` cells on the same `(surface, elevation)`) are adopted into `studio.owned`. |
+| A v2 `.zip` bundle | **File → Open Map (.zip)…** or drop onto the canvas. Try [Sci-Fi Dungeon](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi) or [Arcane Library](https://foundry-isomap.mascarenhas.site/editor/?sample=library). | Opening a v2 map runs deterministic, non-dirty baseline reconciliation: stale `studioId` entries are pruned, coincident free wall segments (`<= 1e-4` cells on the same surface and feature gate) are adopted into `studio.owned`, and every tile gets an explicit `studio.tileDefaults` entry (`map.json` `studio.tileDefaults` > embedded `isomap.tileset` PNG `tEXt` chunk > heuristic inference). Both bundled samples (`scifi-dungeon.zip` via `make scifi-studio` and `arcane-library.zip`) ship self-describing `isomap.tileset` v2 sheets. |
 | A self-describing tileset PNG (`isomap.tileset` v2) | Drop the PNG or use **Import Tileset / Loose Tiles…** | Populates the semantic palette (`All`, `Floors`, `Walls`, `Doors`, `Props`) immediately with zero extra dialogs, storing semantic defaults in `studio.tileDefaults` (light-emitting tiles appear under `Props` with light badges). Version 1 tileset manifests upgrade automatically on read. |
 | Loose tile PNGs (+ optional JSON) | Drop or select multiple PNGs together (or a folder on desktop) | Bakes tiles deterministically onto shared PNG sheets with 2 px transparent gutters. Re-export a single sheet with **Export Reusable Tileset PNG** to embed `isomap.tileset` v2 losslessly. |
 | Stripped tilesheet PNG (no `tEXt` chunk) | Drop the PNG into the import flow | Opens assisted grid slicing (`frame`, `margin`, `gap`, skipping empty cells) so you can classify and save it as a self-describing v2 tileset. |
@@ -59,45 +59,60 @@ isomap-token-editor [--lang en|pt-BR] scout.png         # Open a raw or tagged P
 
 Import batches accept at most `256` files, `64 MiB` per file, and `128 MiB` total. See the [Tileset Format Reference](tileset-format.md) and [Map Format Reference](map-format.md) for full schemas.
 
-### Modeless navigation & 4 universal tools
+### Modeless navigation, Target bar & 4 universal tools
 
-The Map Editor uses a single `48 pt` top bar and four tools—camera pan and erase are never separate modes:
+The Map Editor uses a single `48 pt` top bar, a `34 pt` **Target bar** directly above the canvas, a tabbed `268 pt` left panel (**Tiles** | **Decks & Layers**), and an always-available `280 pt` right sidebar (open by default on wide viewports and toggleable from the status strip). Camera pan and erase are never separate modes:
 
 - **Tools:**
-  1. **`Select` (`V` / `S`):** Click to select an authored placement or free object (repeated clicks cycle stacked elements at that cell); drag to marquee-select; `Shift+Click` / `Shift+Drag` toggles selection; drag selected items to move them atomically with their owned walls, lights, and toggles; press **`Delete` / `Backspace`** to remove selected items and their owned children in one undoable step. Derived child walls and lights are edited through their parent placement's inspector (or promoted via **Detach light**) rather than selected separately.
-  2. **`Paint` (`B`):** Click or drag to paint the active palette item with live ghost preview. Painting a semantic wall, window, curtain, door, lit prop, or ON/OFF toggle automatically spawns its exact half-grid collision geometry and attached lights, replacing coincident owned/adopted walls on the same edge without duplicates.
-  3. **`Flood Fill` (`G`):** Fill a contiguous region of matching cells. If a fill with a light-bearing tile would add more than `8` lights, the editor asks whether to keep the lights, place art only, or cancel.
-  4. **`Rectangle Fill` (`R`):** Drag an isometric rectangle on the grid (with the same `> 8` light confirmation guard).
+  1. **`Select` (`V` / `S` / `I`):** Click to select an authored placement, floor tile, or free object (repeated clicks cycle stacked elements at that cell); drag across the grid to sweep an **isometric grid-rectangle** multi-selection on the Active Deck (capturing both objects and floor cells); `Shift+Click` / `Shift+Drag` adds or toggles selection (floor selections stay on a single deck); drag selected objects to move them atomically with their owned walls, lights, and toggles; press **`Delete` / `Backspace`** to remove selected items, floor tiles, and owned children in one undoable step. Derived child walls and lights are edited through their parent placement's inspector (or promoted via **Detach light**) rather than selected separately.
+  2. **`Paint` (`B`):** Click or drag to paint the active palette item with a live landing preview on the Active Deck. Painting a semantic wall, window, curtain, door, lit prop, or ON/OFF toggle automatically spawns its exact half-grid collision geometry and attached lights, replacing coincident owned/adopted walls on the same edge without duplicates.
+  3. **`Fill` (`G`):** Flood-fill a contiguous region of matching cells on the Active Deck. If a fill with a light-bearing tile would add more than `8` lights, the editor asks whether to keep the lights, place art only, or cancel.
+  4. **`Rect` (`R`):** Drag an isometric rectangle on the Active Deck (with the same `> 8` light confirmation guard).
+- **Target bar (Edit mode):** Sits above the canvas and controls where new tiles land:
+  - **Deck** selector (`1` / `2` cycle decks) picks the Active Deck (`Base` or any walk-under deck).
+  - **View** switches between **All levels** and **Focus deck** (`A`). In **Focus deck**, you only select and paint on the focused deck.
+  - **Lower decks** (shown when focused on a walk-under deck) chooses **Show** (default), **Dim**, or **Hide** in one click.
+  - **Layer** shows **`Auto · <layer>`** (the resolved target layer for the active tile and hovered cell) or lets you pin a specific compatible layer on the Active Deck.
+  - **Elev.** sets the Paint Elevation for empty cells (`Shift+1` / `Shift+2` step by `studio.elevationStep`, default `0.25`; **`0`** resets to the deck default).
+  - **Snap to floor** (on by default) makes newly painted tiles over existing floor inherit that floor's elevation instead of using Paint Elevation.
 - **Camera & quick actions (active in every tool):**
   - **Right-drag (`>= 5 px`)** or **middle-drag** (or `Space + drag`): pan the camera (Foundry V14 parity).
   - **Right-click (`< 5 px`):** cancels an active paint stroke and returns to `Select`, opens a compact context menu over a selected item, or clears selection on empty space.
-  - **Mouse wheel:** zoom toward the cursor; **`F`** or **Fit** frames the whole map.
-  - **`Alt+Click`:** eyedropper while editing (picks the tile under the cursor into the palette); toggles doors and GM switches when in **Test Sight**.
+  - **Mouse wheel:** zoom toward the cursor; **`+` (`=`) / `-`** zoom in/out; **`F`** or **Fit** frames the whole map; **`C`** toggles wall cutaway.
+  - **`Alt+Click`:** toggles doors and GM switches in both **Test Sight** and edit mode; on any other tile while editing, acts as an **eyedropper** (picking the tile, Active Deck, and Paint Elevation).
   - **`[` / `]`:** cycle orientation variants (`N`/`E`/`S`/`W`, bevels) of the active palette family; **`X`** flips selected items horizontally (`flipX`).
 
-### Semantic palette, overlays & contextual inspector
+### Semantic palette, Decks & Layers, overlays & right sidebar
 
-- **6-category palette (`2×3` tabs):** **All**, **Floors**, **Walls**, **Doors**, **Props**, and **Special** (*Invisible Wall*, *Sight Blocker*, *Low Barrier*, *Water Zone*, *Pit / Void*, *Stair / Deck Link*, *GM Switch*, *Free Light Source*). Light-emitting tiles (including tilesets using `category: "light"`) are grouped under **Props** with light badges, while standalone **Free Light Source** lives under **Special**. Helper tiles marked `role: "openLeaf"` or `role: "toggleOn"` stay tucked behind their primary door or toggle entry.
-- **Colorblind-safe edge overlays & toggleable legend:** Six distinct line patterns + vector icons distinguish **Solid Wall** (`move: true, sight: true`), **Window / Grate** (`move: true, sight: false`), **Low Barrier** (`move: "walk", sight: false`), **Curtain / Foliage** (`move: false, sight: true`), **Invisible Wall**, and **Sight Blocker**, plus solid vs. dashed rings for attached vs. free lights. Click **Overlays** on the canvas corner to toggle visibility and open the 6-row legend.
-- **Contextual right inspector:** Displays only the properties of the active selection—human-readable terrain labels (*Walkable*, *Blocked*, *Water*, *Pit / Void*, *Empty*), elevation and surface band, wall/prop `move`/`sight`/`cutaway`, attached light controls (*Emit light*, radius/color/flicker/optics, *Reset to tileset default*, *Detach light*), door initial state (`closed`/`open`/`locked`/`secret`) and *Test Toggle Door*, or ON/OFF toggle controls (*Linked Feature*, *Feature Default: Off | On* with `Affects N objects` counter, *Invert this object*, validated *Also act as GM Switch*, and *Test Toggle Live*). With nothing selected, the inspector shows the map summary and diagnostics.
-- **Layers & Features popover:** Manage ground/upright layers, `passUnder` deck surfaces, and full `features` CRUD (create, rename, toggle default `active`, and delete with usage count).
+- **Left panel — `Tiles` tab (6-category `2×3` palette):** **All**, **Floors**, **Walls**, **Doors**, **Props**, and **Special** (*Invisible Wall*, *Sight Blocker*, *Low Barrier*, *Water Zone*, *Pit / Void*, *Stair / Deck Link*, *GM Switch*, *Free Light Source*). Light-emitting tiles (including tilesets using `category: "light"`) are grouped under **Props** with light badges, while standalone **Free Light Source** lives under **Special**. Helper tiles marked `role: "openLeaf"` or `role: "toggleOn"` stay tucked behind their primary door or toggle entry. A live landing readout (`{kind} → {layer} · z {z}`) confirms where the active tile will land.
+- **Left panel — `Decks & Layers` tab (`L`):** Replaces the legacy modal with a live virtualized list grouped by deck (**Base** plus up to **3** walk-under decks via **`+ Deck`**; `"Top"` is removed from Decks and replaced by the **All levels** / **Focus deck** view switch). Each deck row sets the Active Deck, shows default elevation and counts, toggles deck visibility, and opens inline controls to rename, edit default elevation, **Move deck up** / **Move deck down**, or **Delete deck** (with undoable confirmation). Each layer row shows its full untruncated name, eye toggle, active **`target`** chip, kind (**Floor**, **Decal**, **Effects**, **Objects**), elevation (`z`, `tiles vary`, or `tiles set z`), feature gate, and cross-deck object count, with inline rename, elevation, feature gate, **Move up** / **Move down**, **Pin as paint target** / **Use automatic target**, and **Delete layer** controls. Add **`+ Floor`**, **`+ Decal`**, or **`+ Objects`** directly under any deck, open **Features…** for full feature CRUD, or run **Normalize layer draw order**.
 - **Authoring-only ground painter's order:** Painting on a non-additive ground layer inserts the new tile at its canonical `(x + y, y, x)` draw-order slot without disturbing existing placements. Out-of-order layers surface a non-blocking `painter_order` warning with a one-click undoable **Normalize layer draw order** repair.
-- **Test Sight sandbox:** Switch into **Test Sight** to drop or move test tokens across rooms and stacked decks, inspect directional cones, soft shadows, cutaway, doors, and GM switches, and reset or apply tested defaults before exporting.
+- **Overlays & Flat / Follow-floor grid:** Click **Overlays** in the top bar to toggle **Grid**, **Walls & Barriers**, **Doors**, **Lights**, **Links & Switches**, and **Terrain Tint**, and view the 6-row WCAG colorblind-safe edge legend (**Solid Wall**, **Window / Grate**, **Low Barrier**, **Curtain / Foliage**, **Invisible Wall**, **Sight Blocker**) plus solid vs. dashed rings for attached vs. free lights. The **Grid** row switches between **Flat plane** (reference plane at Paint Elevation) and **Follow floor** (per-cell outlines that follow each floor tile's elevation).
+- **Right sidebar — `Map Summary` (nothing selected):** Always visible on wide viewports (or via the status strip `<` / `>` toggle). Lets you edit the map **Title**, **Size** (`Cols × Rows`, `1..200`) with **Apply** (shrinking shows an exact count of affected tiles, walls, doors, lights, other objects, and walkable cells in a confirmation dialog before **Shrink and remove**, undoable with `Ctrl+Z`), inspect deck/art/geometry/logic counts and **Issues** (including one-click **Normalize layer draw order** for `painter_order`), and trigger **Quick actions** (**Test Sight**, **Decks & Layers**, **Fit map (F)**, **Export ZIP**).
+- **Right sidebar — Single-item inspector & `At this cell` stack:** Shows the selected item's identity card (layer, deck, cell, elevation source — *own*, *from layer*, or *follows floor* — with **Reset to layer** and **Move to layer**), kind-specific controls (human-readable terrain *Walkable*, *Blocked*, *Water*, *Pit / Void*, *Empty*; wall/prop `move`/`sight`; **Attached Light** with *Emit light*, radius/color/flicker/optics, *Reset to tileset default*, *Detach light*; door initial state *Closed*, *Open*, *Locked*, *Secret*, *Cutaway near tokens*, and *Test Toggle Door*; or ON/OFF toggle controls *Linked Feature*, *Feature Default: Off | On* with `Affects N objects` counter, *Invert this object*, validated *Also act as GM Switch*, and *Test Toggle Live*), and the **`At this cell`** stack. **`At this cell`** displays the cell's **Walkable height** with `−`/`+` buttons to raise or lower everything in that cell together, lists every stacked tile and object at `(x, y)` top-to-bottom (including stacked floor tiles, stair decals, covered floors, walls, and props) with one-click select or delete, and provides **`Go`** links to jump directly to other decks occupying the same cell.
+- **Right sidebar — Multi-selection bulk editor:** Selecting multiple items or sweeping an isometric grid rectangle opens bulk controls: removable class chips (`cells`, `walls`, `props`, `doors`, `lights`, `other`), bulk **Terrain** for selected cells, bulk **Elevation** step buttons (`−2×step`, `−step`, `+step`, `+2×step`) or exact **Set** value across cells and objects, **Move objects to deck** (floors stay on their deck), **Flip X** / **Duplicate** for objects, and **Delete N selected items**.
+- **One-click `Test Sight` sandbox:** Click **Test Sight** in the top bar (or Map Summary) to auto-spawn a preview viewer token on the nearest walkable cell and enter live sight & lighting preview immediately—no manual token import needed first. (If the map has no walkable cell yet, a prompt guides you to paint one.) The Target bar switches to **View surface** caps (preventing you from hiding the viewer's deck), and the sidebar lets you **Add Token PNG…**, pick the **Viewer token** or **Token deck**, adjust **Global Light**, **Darkness**, and **Cutaway**, and **Apply as Initial State** or **Reset Sandbox**. Leaving **Test Sight** restores your previous edit view (`All levels` / `Focus deck` and **Lower decks** setting).
 
 ### Map Editor keyboard shortcuts
 
 | Action | Shortcut |
 |---|---|
-| Select, Paint, Flood Fill, Rectangle Fill | `V` (or `S`), `B`, `G`, `R` |
+| Select, Paint, Fill, Rect | `V` (or `S`, `I`), `B`, `G`, `R` |
+| Toggle Decks & Layers tab | `L` |
+| Previous / Next Active Deck | `1` / `2` |
+| Toggle All levels / Focus deck | `A` |
+| Lower / Raise Paint Elevation (`studio.elevationStep`) | `Shift+1` / `Shift+2` |
+| Reset Paint Elevation to deck default | `0` |
 | Cycle tile orientation variant / Flip X | `[` / `]`, `X` |
-| Eyedropper (edit) / Toggle door or switch (Test Sight) | `Alt` + click |
-| Delete selected items & owned children | `Delete` or `Backspace` |
+| Toggle wall cutaway | `C` |
+| Toggle door or switch / Eyedropper (edit) | `Alt` + click |
+| Delete selected items, floor tiles & owned children | `Delete` or `Backspace` |
 | Duplicate selection | `Ctrl+D` |
 | Undo, Redo | `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y` |
-| Fit map, Zoom, Pan | `F`, wheel, right-drag / middle-drag / `Space` + drag |
+| Fit map, Zoom in / out, Pan | `F`, `+` (`=`) / `-` or wheel, right-drag / middle-drag / `Space` + drag |
 | New, Open, Export ZIP | `Ctrl+N`, `Ctrl+O`, `Ctrl+S` |
 | Desktop only: Open by path, Save to path, Quit (dirty check) | `Ctrl+Shift+O`, `Ctrl+Shift+S`, `Ctrl+Q` |
-| Cancel active stroke or clear selection | `Escape` |
+| Cancel modal / stroke, exit Test Sight, return to Select, or clear selection | `Escape` |
 
 ---
 

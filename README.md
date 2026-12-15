@@ -27,10 +27,14 @@ Foundry, a server, or file uploads:
 - **[Map Editor](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi)** (`isomap-editor`
   on Linux, `/editor/` and `/pt-br/editor/` in the browser on desktop and `>= 9"` landscape
   tablets): author `version: 2` map bundles with four universal tools (`Select`, `Paint`,
-  `Flood Fill`, `Rectangle Fill`), self-describing tileset PNGs (`isomap.tileset` v2), semantic
-  walls/windows/doors/attached lights/ON-OFF toggles, colorblind-safe edge overlays, and a live
-  **Test Sight** sandbox. Convert legacy v1 map ZIPs on the CLI with
-  `isomap-editor --upgrade-v1 input.zip output.zip` (or `tools/upgrade_v1_map.titan`).
+  `Fill`, `Rect`), a **Target bar** (Active Deck, `All levels` / `Focus deck`, Lower decks,
+  auto/pinned target layer, Paint Elevation, `Snap to floor`), tabbed **Tiles** and **Decks &
+  Layers** panels, an always-available right sidebar (**Map Summary** + grid resize, **`At this
+  cell`** stack, isometric grid-rectangle multi-select bulk editor), self-describing tileset PNGs
+  (`isomap.tileset` v2, including `scifi-dungeon.zip`), colorblind-safe overlays with **Flat
+  plane** / **Follow floor** grid modes, and one-click **Test Sight** (auto-spawning a preview
+  viewer). Convert legacy v1 map ZIPs on the CLI with `isomap-editor --upgrade-v1 input.zip
+  output.zip` (or `tools/upgrade_v1_map.titan`).
 - **[Token Editor](https://foundry-isomap.mascarenhas.site/tokens/?sample=kenney)**
   (`isomap-token-editor` on Linux, `/tokens/` and `/pt-br/tokens/` in the browser on desktop and
   mobile; `/tuner/` redirects `301` to `/tokens/`): preview icon-based Animation and Foundry
