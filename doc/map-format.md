@@ -1,19 +1,29 @@
 # Map Bundle Format Reference
 
-An isometric map bundle is a single `.zip` archive containing a root `map.json` manifest and the
-PNG tile images it references (for token spritesheets, see the
+An isometric map bundle is a single **`.isomap.webp`** file—a valid RFC 9649 Extended WebP
+(`VP8X`) container holding a `map.json` manifest chunk (`ISOM`) and one or more nested tilesheet
+WebP entries (`ISOF`), plus a small cover thumbnail viewable directly in Foundry VTT's
+`FilePicker`, browsers, and OS file managers (for token spritesheets, see the
 [Token Spritesheet Format Reference](spritesheet-format.md)). A Foundry VTT Scene renders
-isometrically when the background of its viewed Level is set to `#path/to/map.zip` (the Scene
-and Level configuration forms add the `#` prefix automatically when you pick or enter a `.zip`
-path).
+isometrically when the background of its viewed Level is set to `#path/to/map.isomap.webp` (or a
+legacy `#path/to/map.zip`; the Scene and Level configuration forms add the `#` prefix
+automatically when you pick or enter a bundle path, while plain `.webp` images are not treated as
+map bundles).
 
 ```text
-arcane-library.zip
-├── map.json
-├── LICENSE.txt
-└── sheets/
-    └── kenney.png
+arcane-library.isomap.webp  (RFC 9649 Extended WebP)
+├── VP8X + [ALPH] VP8 / VP8L   informational 160 px cover thumbnail
+├── ISOM                       envelope(map.json)
+└── ISOF*                      sorted nested file entries:
+    ├── LICENSE.txt
+    └── sheets/kenney.webp     (complete standalone WebP, may carry ISOT)
 ```
+
+Legacy `.zip` map bundles (`map.json` + PNG entries, v1 and v2) remain fully readable for runtime
+play and editor/CLI import, but Studio editors and MCP write `.isomap.webp` exclusively. Because
+Foundry VTT V14 permits `.webp` uploads natively while rejecting `.zip` uploads, `.isomap.webp`
+enables direct in-Foundry map authoring and cuts bundle sizes by roughly 70–79% with lossless
+alpha.
 
 The bundle owns map geometry, materials, and lighting: tiles, layers, walls, doors, lights, and
 (in `version: 2`) stacked surfaces, links, and toggleable features. Foundry VTT remains the
@@ -27,18 +37,25 @@ overrides (`flags.foundry-isomap.features.<levelKey>`, v2); placed-token surface
 area templates (`flags.foundry-isomap.templates.<id>`, each storing `levelId`); and explored fog
 (`FogExploration`).
 
-**Schema versions:**
-- **`"version": 1`** — Supported in the Foundry VTT runtime since v0.1.0 for backward
-  compatibility (with projection safety limits enforced on both schemas, and sibling `doorsEncoded`
-  storage for exceptional legacy door IDs). The **Isomap Map Editor** edits `version: 2` bundles
-  exclusively; convert legacy v1 archives first with
-  `isomap-editor --upgrade-v1 <input.zip> <output.zip>` (or `tools/upgrade_v1_map.titan`).
+**Schema versions vs. containers:**
+The `map.json` schema (`version: 1` or `version: 2`) and the container (`.isomap.webp` or legacy
+`.zip`) are independent:
+- **`"version": 1`** — Supported in the Foundry VTT runtime (in either `.isomap.webp` or legacy
+  `.zip`) since v0.1.0 for backward compatibility (with projection safety limits enforced on both
+  schemas, and sibling `doorsEncoded` storage for exceptional legacy door IDs). `isomap-convert`
+  preserves `version: 1` when repackaging a v1 `.zip` to `.isomap.webp`. The **Isomap Map
+  Editor** (standalone or embedded) and MCP `map_open` edit `version: 2` bundles exclusively and
+  reject v1 bundles with `v1_unsupported`; upgrade legacy v1 maps explicitly with
+  `isomap-editor --upgrade-v1 <input.zip|input.isomap.webp> <output.isomap.webp>` (or
+  `tools/upgrade_v1_map.titan`), which reports any renamed door IDs and notes that v1 and v2 door
+  flags live in separate buckets.
 - **`"version": 2`** — Current authoring and runtime format for multi-elevation dungeons,
   non-orthogonal geometry, emissive and additive art, secret doors, toggleable features, shared
   tilesheets, richer terrain, up to 5-level map mipmaps, and optional `studio` v2 semantic
-  authoring metadata. Both bundled reference maps—`module/maps/arcane-library.zip` (`24 × 24`,
-  embedding a self-describing `sheets/kenney.png` tileset) and `scifi-dungeon.zip` (`76 × 54`,
-  with 13 in-world GM switches, 10 features, 12 doors, and 29 lights)—use `version: 2`.
+  authoring metadata. Both bundled reference maps—`module/maps/arcane-library.isomap.webp`
+  (`24 × 24`, embedding a self-describing `sheets/kenney.webp` tileset) and
+  `scifi-dungeon.isomap.webp` (`76 × 54`, with 13 in-world GM switches, 10 features, 12 doors,
+  and 29 lights)—use `version: 2`.
 
 Module **0.4.0+** adds optional [point-light optics](#point-light-optics-v2) to v2 without bumping
 the map schema version. An older 0.3.4 client ignores `optics` (treating a directional beam as a
@@ -47,18 +64,98 @@ beams to keep an area dark.
 
 ---
 
+## WebP container specification (RFC 9649)
+
+All `foundry-isomap` WebP containers (`.isomap.webp` maps, `.webp` tilesets, and `.webp` token
+spritesheets) are valid **RFC 9649 Extended WebP (`VP8X`)** files. Application chunks sit at the
+end of the RIFF stream after the image bitstream and after any `EXIF`/`XMP ` chunks (per RFC 9649
+§2.7.1.6), so standard decoders, browsers, and Foundry VTT's `FilePicker` display the image
+normally while ignoring unknown chunks.
+
+### Binary envelope and FourCCs
+
+Four application FourCCs share an **8-byte little-endian envelope**:
+
+```text
+off 0  u8   format    must be 1
+off 1  u8   codec     0 = stored, 1 = zlib
+off 2  u16  name_len  0 for ISOM/ISOS/ISOT; 1..1024 UTF-8 path bytes for ISOF
+off 4  u32  size      decoded byte length (checked against the role limit before inflating)
+off 8  u8[] name      UTF-8 relative POSIX path (ISOF only)
+...    u8[] body      stored bytes (length == size), or one complete zlib stream consuming all
+                      remaining payload bytes and inflating to exactly `size` bytes
+```
+
+| FourCC | Role | Payload | Decoded limit |
+|---|---|---|---|
+| `ISOM` | Map bundle manifest | UTF-8 `map.json` (no BOM), exactly one per map bundle | **16 MiB** (`16,777,216` B) |
+| `ISOF` | Map bundle nested file entry | Named entry bytes, repeatable, sorted bytewise by path | **64 MiB** (`67,108,864` B) per entry |
+| `ISOT` | Tileset metadata | UTF-8 `foundry-isomap-tileset` v2 JSON (no `image` field) | **4 MiB** (`4,194,304` B) |
+| `ISOS` | Token spritesheet metadata | UTF-8 `isomap` token spritesheet JSON | **4 MiB** (`4,194,304` B) |
+
+- **Compression rule:** Writers use zlib (`codec = 1`) whenever it saves at least 1 byte, **except**
+  for `ISOF` entries whose body begins with WebP or PNG magic, which are always stored (`codec = 0`)
+  so nested image sheets remain byte-copyable verbatim.
+- **JSON fidelity:** Every JSON rewrite preserves explicit `null` values (including at array tails)
+  and stores UTF-8 directly without ASCII escaping. Unchanged JSON chunks are copied as raw bytes.
+- **Magic sniffing and conflict rules:** Readers classify inputs by file magic (`RIFF????WEBP`,
+  `PK\x03\x04`, or `\x89PNG\r\n\x1a\n`), never by filename extension.
+  - A file containing `ISOM` is a map bundle and **must not** also contain top-level `ISOS` or
+    `ISOT`.
+  - Top-level `ISOS` and `ISOT` together are rejected as ambiguous.
+  - Duplicate `ISOM`, `ISOS`, or `ISOT` chunks are rejected.
+  - Unknown FourCCs (including other `ISO*` codes) are ignored on read and preserved in order on
+    write.
+
+### Map bundle layout (`.isomap.webp`)
+
+```text
+RIFF/WEBP
+├── VP8X                 canvas = cover size, ALPHA flag per cover
+├── [ALPH] VP8  | VP8L   informational cover thumbnail (readers never use it for tiles)
+├── ISOM                 envelope(map.json, decoded <= 16 MiB), exactly one
+├── ISOF*                envelope(name = entry path, body = entry bytes), sorted bytewise by path
+└── [unknown chunks, preserved in original order]
+```
+
+- **Cover image:** A center square crop (`min(w, h)`) of the first image entry in path order,
+  resampled in sRGB to fit `160 × 160` px and encoded lossy **q75** with lossless alpha. A blank
+  zero-sheet map uses a canonical `1 × 1` transparent lossless WebP cover. Updates preserve the
+  existing cover byte for byte unless replacing the canonical blank when an image entry is added.
+- **Nested `ISOF` entries:** Paths follow relative POSIX rules (no leading `/`, `\`, `:`, empty,
+  `.`, or `..` segments, no NUL, at most `1,024` bytes, no duplicates; `map.json` is reserved).
+  Image entries are complete standalone WebP files (readers also accept nested PNGs for
+  robustness); nested images **must not** contain `ISOM` or `ISOF` (nesting depth is strictly `1`),
+  and nested WebPs may carry an `ISOT` tileset chunk. Ancillary entries such as `LICENSE.txt` are
+  preserved byte for byte.
+- **Encoding defaults:** When encoding images from PNG or baking loose tiles, Studio and
+  `isomap-convert` default to **lossy `VP8 ` quality `90` + lossless `ALPH`** (exact alpha channel,
+  zeroed RGB on fully transparent pixels), with an optional **lossless `VP8L`** mode.
+- **Zero-reencode RIFF chunk splicing guarantees:**
+
+  | Operation | Chunks rewritten | Chunks kept byte-identical |
+  |---|---|---|
+  | Map-only edit (walls, doors, lights, switches, placements, metadata) | `ISOM` | cover chunks, all `ISOF`, unknown chunks |
+  | Token or tileset metadata edit | `ISOS` / `ISOT` | `VP8X` payload (once extended), `ALPH`, `VP8 `/`VP8L`, `EXIF`, `XMP `, unknown |
+  | Import an existing `.webp` tileset into a map | new `ISOF` (verbatim tileset bytes) + `ISOM` | cover and all other `ISOF` entries |
+  | Extract a tileset from a map | nested `ISOF` body verbatim (splicing `ISOT` only if `tileDefaults` differ) | nested image bitstream chunks |
+  | Legacy `.zip` or `.png` import/conversion | each PNG image encoded **once** on entry | ancillary entries verbatim |
+
+---
+
 ## Archive and image constraints
 
 | Asset | Supported formats | Hard limits | Unsupported |
 |---|---|---|---|
-| Map bundle (`.zip`) | Stored (method 0) or Deflate (method 8) | **64 MiB** (`67,108,864` B) uncompressed per entry | ZIP64, encryption, multi-disk archives, other compression methods |
-| Tile and spritesheet PNGs | 8-bit per channel: grayscale (0), RGB (2), palette (3), grayscale + alpha (4), RGBA (6); `tRNS` transparency for grayscale, RGB, and palette | **8,192 × 8,192** px max per side; **16,777,216** total pixels (`64 MiB` RGBA) | 1/2/4/16-bit depth, interlaced PNGs, WebP/JPEG/SVG/GIF |
+| Map bundle (`.isomap.webp`) | RFC 9649 Extended WebP (`VP8X` + `ISOM` + `ISOF*`) | **64 MiB** (`67,108,864` B) whole file; **16 MiB** `ISOM`; **64 MiB** per `ISOF`; **256 MiB** total decoded; **4,096** entries | Nested `ISOM`/`ISOF` (depth > 1), duplicate/ambiguous `ISO*` chunks, animated WebP (`ANIM`) |
+| Legacy map bundle (`.zip`, read/import only) | Stored (method 0) or Deflate (method 8) | **64 MiB** (`67,108,864` B) whole file / per entry; **256 MiB** total decoded; **4,096** entries | ZIP64, encryption, multi-disk archives, other compression methods |
+| Tile and spritesheet images | **WebP** (`VP8 ` + `ALPH`, `VP8L`, `VP8X`) and legacy **8-bit PNG** (grayscale 0, RGB 2, palette 3, grayscale + alpha 4, RGBA 6, `tRNS`) | **8,192 × 8,192** px max per side; **16,777,216** total pixels (`64 MiB` RGBA) | Animated WebP, 1/2/4/16-bit PNG, interlaced PNG, JPEG/SVG/GIF |
 | Packed texture atlas | Built at load time from unique tile rects plus placeholder pawns and selection ring | Fits within `min(GPU max_texture_size, 8,192)` px per side | Atlases exceeding device texture limits |
 
-Crop standalone tile PNGs tightly to their opaque bounds (or pack them into shared tilesheets via
+Crop standalone tile images tightly to their opaque bounds (or pack them into shared tilesheets via
 v2 `rect`). At load time, the renderer packs sprites into a mipmapped atlas with transparent
 gutters so filtering never bleeds across neighbors:
-- **`version: 1`:** reuses decoded PNGs by path but packs one physical slot per logical tile,
+- **`version: 1`:** reuses decoded images by path but packs one physical slot per logical tile,
   with 3 mip levels (`1×`, `0.5×`, `0.25×`) and 4 px grid alignment and gutters.
 - **`version: 2`:** deduplicates physical atlas slots by `(image, normalized rect)` and packs up
   to **5 mip levels** (`1×` down to `0.0625×`), preflighted with `16 px` grid alignment and
@@ -66,10 +163,10 @@ gutters so filtering never bleeds across neighbors:
   falls back to `q = 8` (4 levels) then `q = 4` (3 levels) if needed to stay within device texture
   limits.
 
-Bundles are fetched with `no-cache` conditional revalidation; `map.json` is always parsed fresh on
-load, while packed base-level map atlases cache locally in the browser's Origin Private File
-System (OPFS) keyed by exact `.zip` bytes and GPU texture limit so edited bundles rebuild
-automatically.
+Bundles are fetched with `no-cache` conditional revalidation (capped at `64 MiB` while streaming);
+`map.json` is always parsed fresh on load, while packed base-level map atlases cache locally in the
+browser's Origin Private File System (OPFS) keyed by exact bundle bytes and GPU texture limit so
+edited bundles rebuild automatically.
 
 ---
 
@@ -166,7 +263,7 @@ image pixel `(ax, ay)` that sits on a cell's ground center `(x, y)`:
 
 | Field | Type | Required | Constraints |
 |---|---|---|---|
-| `image` | string | Required | Archive-relative path to a PNG entry present in the `.zip` |
+| `image` | string | Required | Bundle-relative path to a WebP (or legacy PNG) image entry present in the bundle |
 | `anchor` | `[number, number]` | Required | `[x, y]` pixel coordinate within the tile image |
 
 ### `cells` (v1)
@@ -375,14 +472,14 @@ This block is optional; a map exported without it still uses the same tiles, geo
 
 ### 2. Tilesheet sub-rects, aliasing, and placement transforms
 
-Pack multiple sprites into shared PNG tilesheets and reuse them with zero duplicated pixels in
-the ZIP or GPU atlas.
+Pack multiple sprites into shared WebP (or legacy PNG) tilesheets and reuse them with zero
+duplicated pixels in the bundle or GPU atlas.
 
 **`tiles` definition fields (v2):**
 
 | Field | Type | Required / Default | Constraints & behavior |
 |---|---|---|---|
-| `image` | string | Required | Non-empty archive-relative PNG path. Each unique path is decoded **once** per bundle |
+| `image` | string | Required | Non-empty bundle-relative image path (`ISOF` entry in `.isomap.webp`, or member path in legacy `.zip`). Each unique path is decoded **once** per bundle |
 | `rect` | `[x, y, w, h]` | Optional (full image) | Non-negative integer top-left origin and positive size (`w <= img_w - x`, `h <= img_h - y`). A whole-image rect `[0, 0, img_w, img_h]` normalizes to the same physical slot as omitting `rect`. Identical `(image, normalized rect)` entries share one physical atlas slot |
 | `anchor` | `[ax, ay]` | Required | Pixel coordinate **in the final displayed rectangle** (after `flipX`, if set on the tile definition; the loader does **not** auto-mirror a tile definition's anchor) |
 | `flipX` | boolean | Optional (`false`) | Horizontally mirrors UVs at draw time (and alpha hit-testing) with **zero** extra atlas pixels |
@@ -396,9 +493,9 @@ the ZIP or GPU atlas.
 
 ```json
 "tiles": {
-  "wall_e": { "image": "sheets/dungeon.png", "rect": [0, 0, 128, 128], "anchor": [64, 96] },
-  "wall_s": { "image": "sheets/dungeon.png", "rect": [0, 0, 128, 128], "anchor": [64, 96], "flipX": true },
-  "crate_alt": { "image": "sheets/dungeon.png", "rect": [128, 0, 64, 64], "anchor": [32, 48] }
+  "wall_e": { "image": "sheets/dungeon.webp", "rect": [0, 0, 128, 128], "anchor": [64, 96] },
+  "wall_s": { "image": "sheets/dungeon.webp", "rect": [0, 0, 128, 128], "anchor": [64, 96], "flipX": true },
+  "crate_alt": { "image": "sheets/dungeon.webp", "rect": [128, 0, 64, 64], "anchor": [32, 48] }
 }
 ```
 
@@ -688,7 +785,7 @@ native display resolution.
     the GM **Map features** dialog / `revealDoor(id)`) transitions `secret → closed` (reveal does
     not simultaneously open the door). Gamemasters can re-conceal authored secret doors via the
     dialog or `revealDoor(id, true)`.
-  - Note: because the `.zip` bundle is downloaded by the browser to render locally, `"secret"`
+  - Note: because the map bundle is downloaded by the browser to render locally, `"secret"`
     hides gameplay/UI affordances rather than cryptographically withholding bundle files.
 - **v2 door hover calibration:** Door hover probes step vertically by `max(0.95 * half_h, 1.0)`
   from `0` through `max(tileHeight, anchor_y)` combined with transformed sprite alpha hit-testing
@@ -782,7 +879,7 @@ placements, walls, doors, lights, links, and `cellOverrides`:
 
 ### 8. Complete Version 2 example (`map.json`)
 
-This sparse illustrative manifest assumes a `sheets/mine.png` tilesheet of at least `384 × 300`
+This sparse illustrative manifest assumes a `sheets/mine.webp` tilesheet of at least `384 × 300`
 px and omits floor tiles on peripheral cells for brevity:
 
 ```json
@@ -794,16 +891,16 @@ px and omits floor tiles on peripheral cells for brevity:
   "grid": { "cols": 14, "rows": 12 },
   "projection": { "tileWidth": 128, "tileHeight": 64 },
   "tiles": {
-    "floor":      { "image": "sheets/mine.png", "rect": [0, 0, 128, 64],    "anchor": [64, 32] },
-    "water":      { "image": "sheets/mine.png", "rect": [128, 0, 128, 64],  "anchor": [64, 32] },
-    "catwalk":    { "image": "sheets/mine.png", "rect": [256, 0, 128, 64],  "anchor": [64, 32] },
-    "rail":       { "image": "sheets/mine.png", "rect": [0, 64, 68, 48],    "anchor": [34, 40] },
-    "wall_bevel": { "image": "sheets/mine.png", "rect": [68, 64, 76, 112],  "anchor": [38, 96] },
-    "partition":  { "image": "sheets/mine.png", "rect": [144, 64, 72, 112], "anchor": [36, 96] },
-    "boulder":    { "image": "sheets/mine.png", "rect": [216, 64, 168, 128],"anchor": [84, 96] },
-    "laser":      { "image": "sheets/mine.png", "rect": [0, 176, 128, 64],  "anchor": [64, 32] },
-    "vent_shut":  { "image": "sheets/mine.png", "rect": [128, 176, 68, 108],"anchor": [34, 96] },
-    "vent_open":  { "image": "sheets/mine.png", "rect": [196, 192, 28, 108],"anchor": [14, 96] }
+    "floor":      { "image": "sheets/mine.webp", "rect": [0, 0, 128, 64],    "anchor": [64, 32] },
+    "water":      { "image": "sheets/mine.webp", "rect": [128, 0, 128, 64],  "anchor": [64, 32] },
+    "catwalk":    { "image": "sheets/mine.webp", "rect": [256, 0, 128, 64],  "anchor": [64, 32] },
+    "rail":       { "image": "sheets/mine.webp", "rect": [0, 64, 68, 48],    "anchor": [34, 40] },
+    "wall_bevel": { "image": "sheets/mine.webp", "rect": [68, 64, 76, 112],  "anchor": [38, 96] },
+    "partition":  { "image": "sheets/mine.webp", "rect": [144, 64, 72, 112], "anchor": [36, 96] },
+    "boulder":    { "image": "sheets/mine.webp", "rect": [216, 64, 168, 128],"anchor": [84, 96] },
+    "laser":      { "image": "sheets/mine.webp", "rect": [0, 176, 128, 64],  "anchor": [64, 32] },
+    "vent_shut":  { "image": "sheets/mine.webp", "rect": [128, 176, 68, 108],"anchor": [34, 96] },
+    "vent_open":  { "image": "sheets/mine.webp", "rect": [196, 192, 28, 108],"anchor": [14, 96] }
   },
   "cells": [
     "..............",
@@ -929,7 +1026,7 @@ px and omits floor tiles on peripheral cells for brevity:
 The **Isomap Map Editor** stores optional authoring metadata under a top-level `"studio"` object in
 `map.json` (`version: 2`). The Foundry VTT runtime ignores `"studio"` completely; all gameplay
 geometry, lights, doors, features, switches, and cell overrides are written into the standard v2
-runtime arrays so every exported `.zip` runs identically in Foundry VTT V14 (`0.4.0+`).
+runtime arrays so every exported `.isomap.webp` runs identically in Foundry VTT V14 (`0.6.0+`).
 
 | Field (`studio.*`) | Type | Meaning |
 |---|---|---|
@@ -939,26 +1036,29 @@ runtime arrays so every exported `.zip` runs identically in Foundry VTT V14 (`0.
 | `preview` | object | Sandbox defaults: `darkness` (`0..1`), `globalLight` (boolean), `sky` (`[r, g, b]`). |
 | `palette` | object | Map of tile name → palette display hints (`category`, `order`, `label`, `tags`, `side`, `piece`). |
 | `nextId` | integer | Monotonic counter (`>= 1`) used to mint stable `studioId` identifiers. |
-| `tileDefaults` | object | Map of tile name → imported [`foundry-isomap-tileset` v2](tileset-format.md) semantic defaults (`wall`, `door`, `prop`, `lights`, `toggle`, `floor`, `terrain`). Travels inside the `.zip` so **Reset to tileset default** works after reopening; re-importing a tileset refreshes `tileDefaults` while preserving per-instance `overrides`. |
+| `tileDefaults` | object | Map of tile name → imported [`foundry-isomap-tileset` v2](tileset-format.md) semantic defaults (`wall`, `door`, `prop`, `lights`, `toggle`, `floor`, `terrain`). Travels inside the `.isomap.webp` bundle so **Reset to tileset default** works after reopening; re-importing a tileset refreshes `tileDefaults` while preserving per-instance `overrides`. |
 | `owned` | object | Map of parent `studioId` → derived child bindings (`walls`, `lights`, `overrides`, `detached`) linking a painted wall, door, or lit prop to its generated `walls[]` and `lights[]` entries. Moving, cloning, flipping, re-elevating, feature-gating, or deleting the parent updates or removes its owned children in one atomic transaction. |
 | `toggles` | object | Map of toggle `studioId` → paired ON/OFF entity record (`tile`, `feature?`, `inverted`, `offPlacement?`, `onPlacement?`, `offWalls`, `onWalls`, `offLights`, `onLights`, `switchId?`, `overrides`, `emitLights?`). Exports as standard `feature` / `invertFeature` placements, per-state `walls[]`, per-state `lights[]`, and optional `switches[]` entries, and recombines into one editable entity on reopen. |
 
 - **Open-time reconciliation, free-wall adoption, and `tileDefaults` precedence:** When opening a v2
-  `.zip` (including hand-authored or generator-built maps such as `scifi-dungeon.zip` with its 422
-  wall segments), the Map Editor runs a deterministic, non-dirty baseline reconciliation pass:
+  map bundle (`.isomap.webp` or legacy `.zip`, including generator-built maps such as
+  `scifi-dungeon.isomap.webp` with its 422 wall segments), the Map Editor runs a deterministic,
+  non-dirty baseline reconciliation pass (legacy `.zip` bundles convert once to WebP in memory and
+  open dirty):
   1. Stale `studioId` references are pruned and any single wall-art placement whose ground edge
      matches exactly one free segment in `walls[]` within `1e-4` cells on the same surface and
-     feature gate (`surface`, `feature`/`invertFeature`) is adopted into `studio.owned` in memory—so replacing or deleting that
-     wall tile updates its collision segment without leaving duplicate or orphaned walls, while free
-     or beveled segments remain untouched.
+     feature gate (`surface`, `feature`/`invertFeature`) is adopted into `studio.owned` in memory—so
+     replacing or deleting that wall tile updates its collision segment without leaving duplicate
+     or orphaned walls, while free or beveled segments remain untouched.
   2. Every tile in `tiles` is given an explicit `studio.tileDefaults` entry in strict precedence
      order: **(a)** an existing `map.json` `studio.tileDefaults` entry is kept verbatim; **(b)** the
-     embedded `isomap.tileset` `tEXt` chunk of the tile's own PNG asset inside the bundle supplies
-     explicit defaults and fills missing `studio.palette` hints; **(c)** any remaining tiles fall
-     back to heuristic inference marked `inferred: true`. Use
-     [`tools/attach_tile_defaults.titan`](../tools/attach_tile_defaults.titan) (`make scifi-studio`
-     for the Sci-Fi Dungeon sample) to write curated `studio.tileDefaults` / `studio.palette` into
-     `map.json` and losslessly embed matching `isomap.tileset` v2 chunks into a bundle's sheet PNGs.
+     embedded `ISOT` chunk (or legacy PNG `tEXt`/`iTXt` `isomap.tileset` chunk) of the tile's own
+     sheet asset inside the bundle supplies explicit defaults and fills missing `studio.palette`
+     hints; **(c)** any remaining tiles fall back to heuristic inference marked `inferred: true`.
+     Use [`tools/attach_tile_defaults.titan`](../tools/attach_tile_defaults.titan) (`make
+     scifi-studio` for the Sci-Fi Dungeon sample) to write curated `studio.tileDefaults` /
+     `studio.palette` into `map.json` and splice matching `ISOT` v2 chunks into a bundle's nested
+     WebP sheets without re-encoding pixels.
 - **Authoring-only ground painter's order:** On non-additive ground layers (`kind: "ground"` and
   `blend != "additive"`), painting a new tile inserts only that tile at its canonical isometric
   `(x + y, y, x)` draw-order position without shuffling pre-existing placements. Diagnostics emit a

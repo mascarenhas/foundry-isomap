@@ -1,6 +1,6 @@
 # Isomap MCP Server Reference
 
-The Linux `isomap-editor` executable includes a built-in **Model Context Protocol (MCP)** server over standard input and output exposing **23 tools** for both v2 isometric maps and token spritesheets. Each process owns one workspace (`Session` for maps/sandbox + `SheetSession` for token spritesheets). It never opens a desktop window, never binds a network port, and never connects to Foundry. Offscreen PNG captures initialize a surfaceless Mesa EGL device lazily on first call. Browser builds (`map-editor.wasm.bin`, `token-editor.wasm.bin`) and `isomap-token-editor` do not contain the MCP server.
+The Linux `isomap-editor` executable includes a built-in **Model Context Protocol (MCP)** server (`serverInfo.version = "0.6.0"`) over standard input and output exposing **24 tools** for both v2 isometric maps, standalone tilesets, and token spritesheets. Each process owns one workspace (`Session` for maps/sandbox + `SheetSession` for token spritesheets). It never opens a desktop window, never binds a network port, and never connects to Foundry. Offscreen PNG captures initialize a surfaceless Mesa EGL device lazily on first call. Browser builds (`map-editor.wasm.bin`, `token-editor.wasm.bin`) and `isomap-token-editor` do not contain the MCP server.
 
 ## Start the server
 
@@ -19,11 +19,11 @@ Run `isomap-editor --mcp --root ./project` (or `isomap-editor mcp --root ./proje
 }
 ```
 
-Use a dedicated `--root` folder containing only files the client should read or write. All tool paths are relative to `--root`. Absolute paths, `..` parent traversal, dot-directories, URLs, directories as input files, pipes, and **all symlinks** (even symlinks targeting files inside `--root`) are refused. Create output directories before exporting. Map outputs must end in `.zip`; sheets and captures in `.png`. Writes use an atomic same-directory temp rename and require `overwrite: true` to replace an existing file.
+Use a dedicated `--root` folder containing only files the client should read or write. All tool paths are relative to `--root`. Absolute paths, `..` parent traversal, dot-directories, URLs, directories as input files, pipes, and **all symlinks** (even symlinks targeting files inside `--root`) are refused. Create output directories before exporting. Map exports must end in **`.isomap.webp`**; tileset and token spritesheet exports in **`.webp`** (never `.isomap.webp`); offscreen captures remain **`.png`**. Writes use an atomic same-directory temp rename and require `overwrite: true` to replace an existing file.
 
-Opening a map or sheet replaces only that document (`discardDirty: true` required if unsaved edits exist). Export clears dirty state only after the file write succeeds. Unsaved state, sandbox tokens, camera state, and undo history vanish when the process exits.
+Opening a map or sheet replaces only that document (`discardDirty: true` required if unsaved edits exist). Map and sheet exports clear dirty state only after the file write succeeds (`tileset_export` never marks the map clean). Unsaved state, sandbox tokens, camera state, and undo history vanish when the process exits.
 
-> **Legacy v1 maps:** `map_open` edits `version: 2` bundles exclusively and returns a structured `v1_unsupported` error on a `version: 1` archive. Convert v1 maps first on the CLI with `isomap-editor --upgrade-v1 [--rename old=new] input.zip output.zip` (or `tools/upgrade_v1_map.titan`).
+> **Legacy v1 maps:** `map_open` edits `version: 2` bundles exclusively and returns a structured `v1_unsupported` error on a `version: 1` bundle (whether `.zip` or `.isomap.webp`). Convert v1 maps first on the CLI with `isomap-editor --upgrade-v1 [--rename old=new] <input.zip|input.isomap.webp> <output.isomap.webp>` (or `tools/upgrade_v1_map.titan`).
 
 ## Transport
 
@@ -43,22 +43,23 @@ The first content block is JSON text. Inspect `result.isError` and the returned 
 - Coordinates, rows, columns, layer indices, and animation frames are zero-based. Rectangles are `[x, y, width, height]` with positive sizes. Map positions are in cells.
 - Group related edits in one `ops` array; any invalid op rejects the transaction atomically. Pass `ifRevision` to reject stale updates.
 
-## Map and sandbox tools (13 tools)
+## Map and sandbox tools (14 tools)
 
-Arguments marked `?` are optional.
+Arguments marked `?` are optional. Encoding options (`quality` `1..100`, default `90` with lossless alpha; `lossless` boolean) are accepted **only** on non-WebP import/bake calls (`map_open` on a legacy `.zip`, `map_tileset` on a legacy `.png`, `map_bake`, and `sheet_open` on a legacy `.png`); passing them for an input that is already WebP returns `invalid_argument`, because pixels are encoded once on entry and never re-encoded on export.
 
 | Tool | Arguments and effect |
 |---|---|
-| `map_open` | `path`, `discardDirty?`, `repair?` — load a `version: 2` map bundle (runs deterministic non-dirty baseline reconciliation, free-wall adoption, and `studio.tileDefaults` materialization with `map.json` > PNG `tEXt` `isomap.tileset` > inference precedence). `repair` applies an explicit edit list before validation. Rejects v1 bundles with `v1_unsupported`. |
+| `map_open` | `path`, `discardDirty?`, `repair?`, `quality?`, `lossless?` — load a `version: 2` map bundle (`.isomap.webp` or legacy `.zip`; legacy `.zip` bundles encode to WebP once on open and start dirty). Runs deterministic baseline reconciliation, free-wall adoption, and `studio.tileDefaults` materialization with `map.json` > embedded `ISOT` / legacy `tEXt` `isomap.tileset` > inference precedence. `repair` applies an explicit edit list before validation. Rejects v1 bundles with `v1_unsupported`. |
 | `map_new` | `cols`, `rows`, `name?`, `tileWidth?`, `tileHeight?`, `terrain?`, `discardDirty?` — create a `version: 2` map with empty ground and upright layers. |
-| `map_tileset` | `png`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?` — import a shared tilesheet PNG (reading embedded `isomap.tileset` v1/v2 `tEXt`/`iTXt` or a companion JSON). `target` is `new` or `append`. |
-| `map_bake` | `files`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?` — bake individual loose tile PNGs into shared PNG sheets. |
+| `map_tileset` | `png`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?`, `quality?`, `lossless?` — import a shared `.webp` or legacy `.png` tilesheet (reading embedded `ISOT` / `isomap.tileset` v1/v2 or a companion JSON). Existing `.webp` tilesets are stored verbatim without re-encoding. `target` is `new` or `append`. |
+| `map_bake` | `files`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?`, `quality?`, `lossless?` — bake individual loose tile images (`.webp` or `.png`) once into shared WebP tilesheets (`prefix-%04d.webp`). |
 | `map_inspect` | `section?`, `id?`, `index?`, `layer?`, `rect?`, `offset?`, `limit?`, `summary?`, `cols?`, `rows?`, `tile?`, `surface?`, `x?`, `y?`, `elevation?`, `snap?`, `state?`, `hiddenLayers?`, `hiddenDecks?`, `flipX?`, `replace?`, `feature?`, `invertFeature?` — summary, source, a page of records (default limit `100`, max `1,000`), `layers` with `summary: true`, `resizeImpact`, or `landing` previews. |
 | `map_edit` | `ops`, `ifRevision?` — commit one atomic v2 map transaction (supports document, brush, cell-elevation, semantic v2, selection, and collection ops listed below). |
 | `map_pick` | `x`, `y`, `surface?`, `layer?`, `hiddenLayers?`, `hiddenDecks?` — return terrain, support elevation, placement indices, top-to-bottom cell `stack`, other occupied `decks` counts, nearby geometry, and controls at a cell. |
 | `map_validate` | `from?` — validate schema, assets, ground painter's order (`painter_order`), unlinked toggles (`unlinked_toggle`), active light budget (`> 64` lights), links, overrides, and switches. Pass `{x, y, surface}` in `from` for reachability checks. |
-| `map_export` | `out`, `overwrite?` — write a validated deterministic v2 map `.zip` with its assets. |
-| `token_import` | `files`, `names?`, `replace?` — register tagged token PNGs into the sandbox token library. Raw PNGs must first be confirmed via `sheet_edit`. |
+| `map_export` | `out`, `overwrite?` — write a validated deterministic v2 `.isomap.webp` map bundle (splicing only `ISOM` when sheet entries are unchanged). Returns `{out, bytes, sha256, spliced}`. Accepts no encoding options. |
+| `tileset_export` | `out`, `overwrite?`, `sheet?` — extract a standalone reusable `.webp` tileset (normalized v2 `ISOT` with no `image` field, zero pixel re-encoding) from the open map. `out` must end in `.webp` (not `.isomap.webp`). `sheet` selects the nested entry path and is required when the map contains multiple image entries (errors list the available candidates). Never marks the map clean. |
+| `token_import` | `files`, `names?`, `replace?` — register tagged token sheets (`.webp` or legacy `.png`) into the sandbox token library. Raw untagged images must first be confirmed via `sheet_edit`. |
 | `token_edit` | `ops`, `ifRevision?` — `add`, `spawn`, `update`, `remove`, `move`, `step`, `traverse`, or `turn` sandbox tokens; returns evaluated positions, routes, and viewer state. |
 | `map_preview` | `view?`, `doors?`, `features?`, `switch?`, `reset?`, `applyInitial?`, `advanceSeconds?`, `explore?` — preview door/feature/switch state, lighting, sight, and movement. Only `applyInitial: true` commits tested overrides into the map. |
 | `map_capture` | `view?`, `region?`, `out?`, `inline?`, `overwrite?` — render an offscreen GPU PNG of the map sandbox. `region` fits a cell rectangle `[x, y, w, h]`. |
@@ -110,14 +111,14 @@ Example atomic edit:
 
 | Tool | Arguments and effect |
 |---|---|
-| `sheet_open` | `path` or library `id`, `discardDirty?` — open one 8-bit PNG. Raw PNGs without an `isomap` chunk open with an unconfirmed auto-detected proposal. |
+| `sheet_open` | `path` or library `id`, `discardDirty?`, `quality?`, `lossless?` — open one `.webp` or legacy 8-bit `.png` spritesheet (legacy PNGs encode to WebP once on entry and start dirty). Raw sheets without `ISOS` / `isomap` metadata open with an unconfirmed auto-detected proposal. |
 | `sheet_detect` | `threshold?`, `candidateCount?` — return up to three ranked grid candidates with confidence scores without committing edits. |
 | `sheet_inspect` | `section?` (`summary`, `metadata`, `grid`, `bounds`, `animations`, `history`), `row?`, `column?`, `offset?`, `limit?`, `tileWidth?`, `footprint?` — inspect frame layout, `scaleFactor`, `opaqueHeight`, bounds, or baseline spread. |
-| `sheet_edit` | `patch?`, `remove?`, `offset?`, `scale?`, `heightTiles?`, `autoFeet?`, `centerFeet?`, `resetScaleToFile?`, `resetToFile?`, `row?`, `column?`, `candidate?`, `ifRevision?` — commit metadata edits. Confirm raw art with `candidate: 0` or supply `patch.frame` manually. `resetToFile: true` restores the opened PNG's original metadata baseline alone. |
+| `sheet_edit` | `patch?`, `remove?`, `offset?`, `scale?`, `heightTiles?`, `autoFeet?`, `centerFeet?`, `resetScaleToFile?`, `resetToFile?`, `row?`, `column?`, `candidate?`, `ifRevision?` — commit metadata edits. Confirm raw art with `candidate: 0` or supply `patch.frame` manually. `resetToFile: true` restores the opened file's original metadata baseline alone. |
 | `sheet_validate` | `tileWidth?`, `footprint?` — preflight frame bounds, anchor bounds, and `sheetfit` atlas packing limits. |
 | `sheet_preview` | `view?`, `advanceSeconds?` — select animation, Foundry condition, facing, or advance playback/turntable/effect clocks. |
 | `sheet_capture` | `view?`, `out?`, `inline?`, `overwrite?` — render one stage pose, bloodsplat preview, or multi-facing contact strip. |
-| `sheet_export` | `out`, `overwrite?`, `registerAs?` — write updated `tEXt` `isomap` metadata losslessly without re-encoding image pixels. Optional `registerAs` registers the PNG into the sandbox token library only after save succeeds. |
+| `sheet_export` | `out`, `overwrite?`, `registerAs?` — write a `.webp` spritesheet (splicing only `ISOS` on existing WebP files with zero pixel re-encoding; accepts no encoding options). Optional `registerAs` registers the saved `.webp` into the sandbox token library only after save succeeds. |
 
 `sheet_preview.view` and `sheet_capture.view` accept `width`, `height`, `tileWidth`, `footprint` (`1`, `2`, or `3`), `zoom`, `background` (`dark`, `light`, `checker`, `black`, `white`), `animation`, `condition` (`normal`, `prone`, `unconscious`, `stunned`, `splat`, or a custom status key), `frame` (0-based within the active clip), `facing`, `play`, `speed`, `turntable`, `contact`, `guides`, and `compare`.
 
@@ -133,10 +134,11 @@ Example atomic edit:
 Default capture dimensions: `1280 × 800`. Each side must be `64`–`4096` px, total pixels `<= 8,388,608`. Above `2,097,152` pixels, pass `out` with `inline: false`; smaller captures may return inline base64 PNGs. Captures exclude UI chrome and leave the active interactive camera unchanged.
 
 ```jsonl
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"map_open","arguments":{"path":"ruins.zip"}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sheet_open","arguments":{"path":"scout.png"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"map_open","arguments":{"path":"ruins.isomap.webp"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sheet_open","arguments":{"path":"scout.webp"}}}
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sheet_edit","arguments":{"offset":[0,3]}}}
-{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sheet_export","arguments":{"out":"grounded.png","registerAs":"scout"}}}
-{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"token_edit","arguments":{"ops":[{"op":"add","id":"guide","value":{"x":3,"y":3,"sheet":"scout","sight":{"range":6,"angle":90}}}]}}}
-{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"map_capture","arguments":{"view":{"mode":"sight","viewer":"guide","width":2048,"height":1536,"overlays":["sight"]},"out":"sight.png","inline":false}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sheet_export","arguments":{"out":"grounded.webp","registerAs":"scout"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"tileset_export","arguments":{"out":"terrain.webp","sheet":"sheets/terrain.webp"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"token_edit","arguments":{"ops":[{"op":"add","id":"guide","value":{"x":3,"y":3,"sheet":"scout","sight":{"range":6,"angle":90}}}]}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"map_capture","arguments":{"view":{"mode":"sight","viewer":"guide","width":2048,"height":1536,"overlays":["sight"]},"out":"sight.png","inline":false}}}
 ```

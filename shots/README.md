@@ -31,19 +31,20 @@ graphics acceleration in Chrome.
 
 ## 2. Map bundles and Scene setup
 
-A Scene whose background points to `#modules/foundry-isomap/maps/arcane-library.zip`.
+A Scene whose background points to `#modules/foundry-isomap/maps/arcane-library.isomap.webp`
+(legacy `.zip` bundles remain readable as well).
 
-![Isometric Scene rendered from the Arcane Library zip bundle](02-bundle-map.png)
+![Isometric Scene rendered from the Arcane Library map bundle](02-bundle-map.png)
 
 When a bundle cannot be fetched, a single selectable error card replaces the map with the load
 error.
 
 ![Single selectable error card for a missing map bundle](02-missing-bundle.png)
 
-Scene configuration accepts a `.zip` bundle via the cube browse button or direct typing and
-automatically prefixes `#`.
+Scene configuration accepts a `.isomap.webp` (or legacy `.zip`) bundle via the cube browse button
+or direct typing and automatically prefixes `#`.
 
-![Scene configuration background field showing the # virtual zip path and cube browse button](13-scene-config-bundle.png)
+![Scene configuration background field showing the # virtual bundle path and cube browse button](13-scene-config-bundle.png)
 
 A newly configured Scene automatically resizes to the map's grid dimensions, and Actors dropped
 from the sidebar snap to the cell under the pointer.
@@ -69,9 +70,10 @@ The same **Isometric Spritesheet** picker on an Actor's Prototype Token configur
 
 ![Isometric Spritesheet field in the Prototype Token configuration Appearance tab](03-prototype-token-field.png)
 
-The Goblin updated live after assigning the sample PNG spritesheet.
+The Goblin updated live after assigning the sample WebP spritesheet (legacy 8-bit PNG sheets
+remain supported).
 
-![Goblin rendered using the assigned isometric PNG spritesheet](03-goblin-with-spritesheet.png)
+![Goblin rendered using the assigned isometric spritesheet](03-goblin-with-spritesheet.png)
 
 ## 4. Token sight, grid units, and global illumination
 
