@@ -12,20 +12,32 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const SAVED_SUFFIX = /(?:\.(?:isomap\.webp|webp|png|zip))+$/i;
 
 /**
- * The folder the editors save into for setting `value` in world `worldId`. An invalid value (not
- * relative to Foundry's data directory) falls back to the default and is reported as `invalid`.
+ * The decoded form of a data path: Foundry's folder picker stores its URL-encoded target
+ * (`My%20Maps`), a typed value is plain, and the server decodes either before using it.
+ */
+export function decodedPath(path) {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * The folder the editors save into for setting `value` in world `worldId`, decoded. An invalid
+ * value (not relative to Foundry's data directory) falls back to the default and is reported as `invalid`.
  * @returns {{path: string, invalid: boolean}}
  */
 export function effectiveFolder(value, worldId) {
   const fallback = `worlds/${worldId}/isomap`;
   if (typeof value !== "string" || !value.trim()) return { path: fallback, invalid: false };
-  const path = value.trim().replace(/\/$/, "");
+  const path = decodedPath(value.trim()).replace(/\/+$/, "");
   const parts = path.split("/");
   const invalid = /[\\#?]/.test(path) || parts.some(part => !part || part === "." || part === "..");
   return invalid ? { path: fallback, invalid: true } : { path, invalid: false };
 }
 
-/** Every directory to create for `folder`, parents first, then its `maps/` and `tokens/`. */
+/** Every directory to create for (decoded) `folder`, parents first, then its `maps/` and `tokens/`. */
 export function folderTree(folder) {
   const parts = folder.split("/");
   const tree = parts.map((_, i) => parts.slice(0, i + 1).join("/"));
@@ -99,7 +111,7 @@ export function provisionAssetFolder() {
   provisioning = provisioning.then(async () => {
     for (const path of folderTree(folder)) {
       try {
-        await FP.createDirectory("data", path, {});
+        await FP.createDirectory("data", foundry.utils.encodeURL(path), {});
       } catch (error) {
         if (!/EEXIST/.test(String(error?.message))) throw error;
       }
@@ -112,8 +124,8 @@ export function provisionAssetFolder() {
 }
 
 /**
- * Uploads `file` into the asset folder's `sub` folder and returns the stored path as Foundry
- * reports it. Users who may only upload never create or browse directories.
+ * Uploads `file` into the asset folder's `sub` folder and returns the stored path exactly as
+ * Foundry reports it (URL-encoded). Users who may only upload never create or browse directories.
  * @param {"maps"|"tokens"} sub
  * @param {File} file
  * @returns {Promise<string>}
@@ -122,20 +134,17 @@ export async function uploadAsset(sub, file) {
   const dir = `${assetFolder()}/${sub}`;
   if (game.user.isGM) await provisioning;
   const FP = foundry.applications.apps.FilePicker.implementation;
-  const response = await FP.upload("data", dir, file, {}, { notify: false });
+  const response = await FP.upload("data", foundry.utils.encodeURL(dir), file, {}, { notify: false });
   const path = response?.path;
   if (typeof path !== "string" || !path) {
     throw new Error(game.user.isGM ? game.i18n.format("ISOMAP.Settings.AssetFolder.ProvisionFailed",
       { message: dir }) : game.i18n.localize("ISOMAP.Editor.NoFolder"));
   }
-  let stored;
-  try {
-    stored = decodeURIComponent(path);
-  } catch {
-    stored = path;
-  }
-  if (!stored.startsWith(`${dir}/`) || !stored.endsWith(file.name.slice(file.name.indexOf(".")))) {
-    throw new Error(`Unexpected upload path: ${path}`);
-  }
+  if (!storedAs(path, dir, file.name)) throw new Error(`Unexpected upload path: ${path}`);
   return path;
+}
+
+/** Whether the path Foundry returned for an upload names exactly `name` in (decoded) folder `dir`. */
+export function storedAs(path, dir, name) {
+  return decodedPath(path) === `${dir}/${name}`;
 }

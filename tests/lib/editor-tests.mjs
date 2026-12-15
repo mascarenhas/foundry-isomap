@@ -95,11 +95,15 @@ async function eraseCells(page, from, to) {
   await waitEditor(page, MAP, `f => f.revision > ${before} && f.dirty === true`, "erase cells");
 }
 
-/** Changes the token scale (a metadata-only edit) with a compact-layout preset: 1.25x, or 1.00x if already 1.25x. */
+/**
+ * Changes the token scale (a metadata-only edit) with a compact-layout preset: 1.25x, or 1.00x if
+ * already 1.25x. Once the scale differs from the file's, a "Reset to file" row moves the presets down.
+ */
 async function rescaleSheet(page) {
   const box = await page.locator(`${TOKEN} .isomap-editor-panel canvas`).boundingBox();
-  const target = Math.abs((await facts(page, TOKEN)).scale - 1.25) < 0.02 ? 1 : 1.25;
-  await page.mouse.click(box.x + (target === 1 ? 117 : 193), box.y + 472);
+  const f = await facts(page, TOKEN);
+  const target = Math.abs(f.scale - 1.25) < 0.02 ? 1 : 1.25;
+  await page.mouse.click(box.x + (target === 1 ? 117 : 193), box.y + (f.dirty ? 499 : 472));
   await waitEditor(page, TOKEN, `f => Math.abs(f.scale - ${target}) < 0.02 && f.dirty === true`, `${target}x scale preset`);
 }
 
@@ -160,6 +164,11 @@ async function save(page, scope) {
 async function saveFails(page, scope, text) {
   await page.evaluate(() => ui.notifications.clear());
   await save(page, scope);
+  await failedWith(page, scope, text);
+}
+
+/** Waits for the running save of the editor of `scope` to fail with an error notification containing `text`. */
+async function failedWith(page, scope, text) {
   await page.waitForFunction(() => document.querySelector("#notifications .notification.error"), null, { timeout: 30000 });
   const errors = await page.evaluate(() => [...document.querySelectorAll("#notifications .notification.error")]
     .map(n => n.textContent.trim()));
@@ -181,7 +190,7 @@ const tile = (r, g, b) => diamond([r, g, b, 255]);
  * cells from (4i, 0)), and the doors named in `doors` (`iris` at (3,2), `gate` at (cols-2,2)),
  * each in a wall that splits the map from top to bottom.
  */
-function labMap({ name = "Editor lab", cols, rows, bands = [], doors = [] }) {
+function labMap({ name = "Editor lab", cols, rows, bands = [], doors = [], features }) {
   const ground = Array.from({ length: cols * rows }, (_, i) => ({ tile: "floor", x: i % cols, y: Math.floor(i / cols) }));
   const layers = [{ kind: "ground", name: "Floor", tiles: ground }];
   for (const [i, band] of bands.entries()) {
@@ -203,6 +212,7 @@ function labMap({ name = "Editor lab", cols, rows, bands = [], doors = [] }) {
     ]),
     doors: doors.map(id => ({ id, kind: "wall-e", x: at[id], y: 2, a: [at[id] - 0.5, 1], b: [at[id] - 0.5, 3],
       state: "closed", tiles: { closed: "shut", open: "leaf" } })),
+    features,
   });
 }
 
@@ -350,8 +360,10 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
   const sheetPath = new RegExp(`^${FOLDER}/tokens/kenney-adventurer-[0-9a-f]{8}\\.webp$`);
   const mapPath = slug => new RegExp(`^#${FOLDER}/maps/${slug}-[0-9a-f]{8}\\.isomap\\.webp$`);
   const original = await page.evaluate(id => foundry.utils.deepClone(game.actors.get(id).prototypeToken.flags), ids.hero);
-  publish(dataPath, `${LAB}/big.zip`, labMap({ cols: 16, rows: 12, bands: ["deck", "bridge"], doors: ["iris", "gate"] }));
-  publish(dataPath, `${LAB}/small.zip`, labMap({ name: "Editor lab small", cols: 10, rows: 8, bands: ["deck"], doors: ["iris"] }));
+  publish(dataPath, `${LAB}/big.zip`, labMap({ cols: 16, rows: 12, bands: ["deck", "bridge"], doors: ["iris", "gate"],
+    features: { lift: { active: false }, bank: { active: false } } }));
+  publish(dataPath, `${LAB}/small.zip`, labMap({ name: "Editor lab small", cols: 10, rows: 8, bands: ["deck"], doors: ["iris"],
+    features: { lift: { active: false } } }));
   const small = fs.readFileSync(path.join(dataPath, "Data", LAB, "small.zip"));
   const labs = [];
   const lab = async spec => {
@@ -494,6 +506,90 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
       await page.waitForSelector(TOKEN, { state: "detached", timeout: 30000 });
       assert.equal(await sheetField(page, config), chosen, "the user's value wins");
       assert.ok((await notifications(page)).some(n => n.includes("The spritesheet field changed during the save")), "StaleInput notice");
+    });
+
+    await run("71f. a closed parent: another sheet submitted during the upload wins; a still-rendering parent or a vetoed write stores nothing", async () => {
+      const kinds = [
+        { label: "TokenConfig", open: () => tokenConfig(page, ids.tokens.Hero), hook: "preUpdateToken",
+          stored: () => page.evaluate(([id, FLAG]) => foundry.utils.getProperty(canvas.scene.tokens.get(id)._source, FLAG) ?? null, [ids.tokens.Hero, FLAG]) },
+        { label: "PrototypeTokenConfig", open: () => prototypeConfig(page, ids.hero), hook: "preUpdateActor",
+          stored: () => page.evaluate(([id, FLAG]) => foundry.utils.getProperty(game.actors.get(id)._source.prototypeToken, FLAG) ?? null, [ids.hero, FLAG]) },
+      ];
+      const opened = async kind => {
+        const config = await kind.open();
+        await setSheetField(page, config, SHEET);
+        await openTokenEditor(page, config);
+        await rescaleSheet(page);
+        return config;
+      };
+      const kept = async (kind, stored, label) => {
+        assert.equal(await kind.stored(), stored, `${kind.label} ${label}: nothing stored over it`);
+        await waitEditor(page, TOKEN, "(f, d) => f.dirty === true && !d.pending", `${kind.label} ${label}: still dirty`);
+        assert.equal(await page.locator(TOKEN).count(), 1, `${kind.label} ${label}: still open`);
+        await closeEditors(page);
+      };
+      for (const kind of kinds) {
+        await reset();
+        // The user submits and closes the parent with another sheet while the upload runs.
+        let config = await opened(kind);
+        const chosen = `${LAB}/submitted-meanwhile.webp`;
+        const release = await holdUploads(page);
+        try {
+          await page.evaluate(() => ui.notifications.clear());
+          await save(page, TOKEN);
+          await page.waitForSelector(`${root(TOKEN)}[data-pending]`);
+          await setSheetField(page, config, chosen);
+          // "Update Token" (the editor window covers the button): submit, then close.
+          await page.evaluate(id => foundry.applications.instances.get(id).form.requestSubmit(), config);
+          await page.waitForSelector(`#${config}`, { state: "detached" });
+          assert.equal(await kind.stored(), chosen, `${kind.label}: the submit stored its sheet`);
+        } finally {
+          await release();
+        }
+        await failedWith(page, TOKEN, "The spritesheet field changed during the save");
+        await kept(kind, chosen, "submitted meanwhile");
+        // The parent is still rendering when the upload finishes.
+        await reset();
+        const before = await kind.stored();
+        config = await opened(kind);
+        await page.evaluate(id => {
+          const app = foundry.applications.instances.get(id);
+          const gate = new Promise(resolve => { globalThis.isomapRenderRelease = resolve; });
+          app._renderHTML = async function (...args) {
+            await gate;
+            return Object.getPrototypeOf(this)._renderHTML.apply(this, args);
+          };
+          void app.render();
+        }, config);
+        await page.waitForFunction(id => foundry.applications.instances.get(id).state
+          === foundry.applications.api.ApplicationV2.RENDER_STATES.RENDERING, config);
+        try {
+          await saveFails(page, TOKEN, "still rendering");
+        } finally {
+          await page.evaluate(id => {
+            globalThis.isomapRenderRelease();
+            delete foundry.applications.instances.get(id)._renderHTML;
+          }, config);
+        }
+        await kept(kind, before, "rendering");
+        await page.evaluate(id => foundry.applications.instances.get(id)?.close(), config);
+        // The parent closed, and a hook vetoes the direct write; the retry stores the sheet.
+        await reset();
+        config = await opened(kind);
+        await page.evaluate(id => foundry.applications.instances.get(id).close(), config);
+        await page.waitForSelector(`#${config}`, { state: "detached" });
+        await page.evaluate(hook => { globalThis.isomapSheetVeto = Hooks.on(hook, () => false); }, kind.hook);
+        try {
+          await saveFails(page, TOKEN, "A hook prevented storing the spritesheet");
+        } finally {
+          await page.evaluate(hook => Hooks.off(hook, globalThis.isomapSheetVeto), kind.hook);
+        }
+        assert.equal(await kind.stored(), before, `${kind.label} vetoed: nothing stored`);
+        await waitEditor(page, TOKEN, "(f, d) => f.dirty === true && !d.pending", `${kind.label} vetoed: still dirty`);
+        await save(page, TOKEN);
+        await page.waitForSelector(TOKEN, { state: "detached", timeout: 30000 });
+        assert.match(await kind.stored(), sheetPath, `${kind.label}: the retry stored the sheet`);
+      }
     });
 
     await run("71e. a dirty Token Editor asks before closing, refuses while saving, and releases held keys", async () => {
@@ -712,6 +808,7 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
       const [upper] = made.levelIds;
       await page.evaluate(([id, upper, other, MODULE_ID]) => game.scenes.get(id).update({
         [`flags.${MODULE_ID}.doorStates`]: { [upper]: { iris: "open", gate: "open" }, [other]: { gate: "open" } },
+        [`flags.${MODULE_ID}.features`]: { [upper]: { lift: true, bank: true }, [other]: { bank: true } },
       }), [made.sceneId, upper, made.levelIds[1], MODULE_ID]);
       await viewScene(page, made.sceneId);
       await waitStage(page, made.sceneId);
@@ -735,6 +832,7 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
       assert.deepEqual(after.tokens.otherLevel, before.tokens.otherLevel, "another Level's Token is untouched");
       assert.equal(after.levels[made.levelIds[1]], before.levels[made.levelIds[1]], "another Level is untouched");
       assert.deepEqual(after.flags.doorStates, before.flags.doorStates, "door states are kept");
+      assert.deepEqual(after.flags.features, before.flags.features, "feature states are kept");
       // A stale entry for a removed door is ignored; the surviving door keeps its state.
       await waitStats(page, "s => s.doors?.iris === 'open' && s.doors?.gate === undefined", 20000);
     });
@@ -826,6 +924,59 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
       assert.deepEqual(await labState(page, made.sceneId), changed);
     });
 
+    await run("72o. a local v1 open keeps the dirty map (same revision, still saveable); a preload arriving after a local open is dropped", async () => {
+      const made = await lab({ name: "Editor lab 72o", cols: 16, rows: 12, levels: [{ name: "Lab", src: `#${LAB}/big.zip` }] });
+      await viewScene(page, made.sceneId);
+      await waitStage(page, made.sceneId);
+      await convertLevel(page, made.sceneId);
+      const legacy = name => fs.readFileSync(new URL(`../fixtures/legacy/${name}`, import.meta.url));
+      // Settled: the editor took the batch (or refused it) and is idle again.
+      const settledEditor = async label => {
+        await page.waitForTimeout(1000);
+        await waitEditor(page, MAP, "(f, d) => d.busy !== 'true' && !d.pending", label);
+      };
+      // A dirty v2 map, then local v1 opens: the map, its revision and dirty state stay.
+      await openFromControls(page);
+      await waitEditor(page, MAP, "f => f.cols === 16 && f.dirty === false", "converted map, clean");
+      await eraseCells(page, [2, 2], [3, 3]);
+      const edited = await facts(page, MAP);
+      for (const [name, mimeType] of [["v1-synthetic.zip", "application/zip"], ["v1-synthetic.isomap.webp", "image/webp"]]) {
+        await page.locator(`${MAP} input.isomap-editor-files`).setInputFiles({ name, mimeType, buffer: legacy(name) });
+        await settledEditor(`local ${name}`);
+        assert.equal(await page.locator(MAP).count(), 1, `${name}: the editor stays open`);
+        const now = await facts(page, MAP);
+        assert.deepEqual([now.revision, now.dirty, now.cols, now.rows], [edited.revision, true, 16, 12], `${name}: the edited map stays`);
+      }
+      assert.ok(!(await notifications(page)).some(n => n.includes("requires a v2 map")), "no preload failure");
+      await save(page, MAP);
+      await mapEditorClosed(page, made.sceneId);
+      const saved = (await labState(page, made.sceneId)).levels[made.levelIds[0]];
+      assert.match(saved, mapPath("[a-z0-9-]+"), "the kept map still saves");
+      // The Level's own bundle arrives only after the user opened a local file: the local file stays.
+      let release;
+      const held = new Promise(resolve => { release = resolve; });
+      const late = async route => {
+        await held;
+        await route.continue().catch(() => {});
+      };
+      const bundleUrl = `**/${saved.slice(1).split("/").at(-1)}`;
+      await page.route(bundleUrl, late);
+      try {
+        await openFromControls(page);
+        await page.locator(`${MAP} input.isomap-editor-files`).setInputFiles({ name: "small.zip", mimeType: "application/zip", buffer: small });
+        await waitEditor(page, MAP, "f => f.cols === 10 && f.rows === 8", "the local file opened first");
+        release();
+        await settledEditor("late preload");
+        await page.waitForTimeout(1500);
+        assert.equal(await page.locator(MAP).count(), 1, "a late preload closes nothing");
+        const f = await facts(page, MAP);
+        assert.deepEqual([f.cols, f.rows], [10, 8], "a late preload replaces nothing");
+      } finally {
+        release();
+        await page.unroute(bundleUrl, late);
+      }
+    });
+
     await run("72m. SceneConfig on a 2-Level Scene targets the viewed Level; unsaved Scene and Level fields survive the save", async () => {
       const made = await lab({
         name: "Editor lab 72m", cols: 10, rows: 8,
@@ -905,6 +1056,39 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
         } finally {
           await player.context.close();
         }
+        // Folders picked in Foundry's own folder picker, which stores them URL-encoded.
+        for (const name of ["My Maps", "Mapas Á"]) {
+          const picked = `isomap-editor-72n/${name}`;
+          fs.mkdirSync(path.join(dataPath, "Data", picked), { recursive: true });
+          const pickerId = await page.evaluate(current => {
+            const FP = foundry.applications.apps.FilePicker.implementation;
+            globalThis.isomapPicked = new Promise(resolve => {
+              const picker = new FP({ type: "folder", current, callback: resolve });
+              void picker.render({ force: true });
+              globalThis.isomapPicker = picker.id;
+            });
+            return globalThis.isomapPicker;
+          }, picked);
+          await page.waitForFunction(id => foundry.applications.instances.get(id)?.state === 2, pickerId);
+          await page.click(`#${pickerId} footer button[type="submit"]`);
+          const value = await page.evaluate(() => globalThis.isomapPicked);
+          const encoded = picked.split("/").map(encodeURIComponent).join("/");
+          assert.equal(value, encoded, `${name}: the picker gives Foundry's encoded target`);
+          await page.evaluate(([id, value]) => game.settings.set(id, "assetFolder", value), [MODULE_ID, value]);
+          const appId = await tokenConfig(page, ids.tokens.Hero);
+          await setSheetField(page, appId, SHEET);
+          await openTokenEditor(page, appId);
+          await rescaleSheet(page);
+          await save(page, TOKEN);
+          await page.waitForSelector(TOKEN, { state: "detached", timeout: 30000 });
+          const stored = await sheetField(page, appId);
+          const escaped = encoded.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          assert.match(stored, new RegExp(`^${escaped}/tokens/kenney-adventurer-[0-9a-f]{8}\\.webp$`), `${name}: Foundry's path`);
+          assert.ok(exists(decodeURIComponent(stored)), `${name}: the file is in the picked folder`);
+          for (const dir of [`${picked}/maps`, `${picked}/tokens`]) assert.ok(exists(dir), `${dir} created`);
+          assert.ok(!exists(encoded) || encoded === picked, `${name}: no folder named after the encoded text`);
+          await page.evaluate(id => foundry.applications.instances.get(id)?.close({ submit: false }), appId);
+        }
       } finally {
         await permit(page, ids, ["TOKEN_CONFIGURE", "FILES_UPLOAD"], null);
         await page.evaluate(id => game.settings.set(id, "assetFolder", ""), MODULE_ID);
@@ -954,7 +1138,7 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
       }
     });
 
-    await run("72l. navigation: a clean editor goes at once, a dirty one prompts and survives Stay, Leave remounts warm", async () => {
+    await run("72l. navigation: a clean editor goes at once, a dirty one prompts and survives Stay (still editing; saving offline downloads), Leave remounts warm", async () => {
       const gm2 = await page.evaluate(async () => (await User.create({ name: "Editor GM", role: CONST.USER_ROLES.GAMEMASTER })).id);
       const second = await join(browser, "Editor GM");
       const p = second.page;
@@ -980,8 +1164,16 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
           await waitStage(p, ids.iso);
           await waitStats(p, "s => s.mapCacheHits >= 1", 30000);
         };
-        // Headless Chromium never finishes the first render of a Handlebars window after a cancelled
-        // navigation (with or without editors), so the TokenConfig opens before any prompt.
+        // A leave prompt closes Foundry's socket transport even on Stay (engine.io closeOnBeforeunload):
+        // the retained editor keeps editing, and Save downloads the work instead of waiting forever.
+        const offlineSave = async (scope, suffix) => {
+          const download = p.waitForEvent("download", { timeout: 30000 });
+          await saveFails(p, scope, "Foundry lost its server connection");
+          assert.match((await download).suggestedFilename(), suffix, "the work was downloaded");
+          await waitEditor(p, scope, "(f, d) => f.dirty === true && !d.pending", "still dirty after the offline save");
+        };
+        // Offline after a prompt, Foundry never finishes the first render of a window whose templates
+        // it has not loaded yet (with or without editors), so the TokenConfig opens before any prompt.
         // Dirty Token Editor: the prompt appears; Stay keeps the work.
         const config = await tokenConfig(p, ids.tokens.Hero);
         await setSheetField(p, config, SHEET);
@@ -989,8 +1181,12 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
         await rescaleSheet(p);
         await prompted(false);
         await waitEditor(p, TOKEN, "f => f.dirty === true", "Token Editor kept after Stay");
+        // The retained editor takes the first click after Stay as an edit, and saves offline to a download.
+        const kept = (await facts(p, TOKEN)).scale;
+        await rescaleSheet(p);
+        assert.notEqual((await facts(p, TOKEN)).scale, kept, "edited after Stay");
+        await offlineSave(TOKEN, /^kenney-adventurer-[0-9a-f]{8}\.webp$/);
         await closeEditors(p);
-        await p.mouse.click(700, 450);
         await waitStage(p, ids.iso);
         // A clean Token Editor goes without a prompt.
         const count = dialogs.length;
@@ -1004,6 +1200,9 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
         const edited = await facts(p, MAP);
         await prompted(false);
         await waitEditor(p, MAP, `f => f.dirty === true && f.revision === ${edited.revision}`, "Stay keeps edits");
+        // The retained editor still edits, and saves offline to a download.
+        await eraseCells(p, [5, 5], [6, 6]);
+        await offlineSave(MAP, /\.isomap\.webp$/);
         // Leave: the page reloads and the Stage mounts on a warm cache (its lock was released).
         await prompted(true);
         await reloaded();

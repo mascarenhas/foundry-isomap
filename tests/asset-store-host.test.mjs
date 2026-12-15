@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assetName, downloadName, effectiveFolder, folderTree } from "../module/scripts/asset-store.mjs";
+import { assetName, downloadName, effectiveFolder, folderTree, storedAs } from "../module/scripts/asset-store.mjs";
 
 const sha = "0123456789abcdef".repeat(4);
 
@@ -15,8 +15,25 @@ test("a data-relative folder is kept, without a trailing slash", () => {
   assert.deepEqual(effectiveFolder("assets/my maps/", "w"), { path: "assets/my maps", invalid: false });
 });
 
+test("a folder picked in Foundry's picker (URL-encoded) and the same folder typed are one folder", () => {
+  assert.deepEqual(effectiveFolder("worlds/w/My%20Maps", "w"), { path: "worlds/w/My Maps", invalid: false });
+  assert.deepEqual(effectiveFolder("worlds/w/Mapas%20%C3%81/", "w"), { path: "worlds/w/Mapas Á", invalid: false });
+  assert.deepEqual(effectiveFolder("worlds/w/Mapas Á", "w"), { path: "worlds/w/Mapas Á", invalid: false });
+  assert.deepEqual(effectiveFolder("worlds/w/100% maps", "w"), { path: "worlds/w/100% maps", invalid: false });
+});
+
+test("an upload is accepted only as the exact expected file, whichever way Foundry encodes it", () => {
+  const dir = "worlds/w/Mapas Á/tokens";
+  assert.ok(storedAs("worlds/w/Mapas%20%C3%81/tokens/duster-01234567.webp", dir, "duster-01234567.webp"));
+  assert.ok(storedAs("worlds/w/Mapas Á/tokens/duster-01234567.webp", dir, "duster-01234567.webp"));
+  assert.ok(!storedAs("worlds/w/Mapas%20%C3%81/tokens/duster-01234567(1).webp", dir, "duster-01234567.webp"));
+  assert.ok(!storedAs("worlds/w/Mapas%20%C3%81/maps/duster-01234567.webp", dir, "duster-01234567.webp"));
+  assert.ok(!storedAs("worlds/w/Mapas%20%C3%81/tokens/sub/duster-01234567.webp", dir, "duster-01234567.webp"));
+});
+
 test("folders outside the data directory or with ambiguous segments fall back to the default", () => {
-  for (const value of ["/etc/isomap", "a//b", "../up", "a/../b", "a/./b", "a\\b", "maps#1", "maps?x", "./maps"]) {
+  for (const value of ["/etc/isomap", "a//b", "../up", "a/../b", "a/./b", "a\\b", "maps#1", "maps?x", "./maps",
+    "a/%2E%2E/b", "maps%23x", "a%2F..%2Fb"]) {
     assert.deepEqual(effectiveFolder(value, "w"), { path: "worlds/w/isomap", invalid: true }, value);
   }
 });

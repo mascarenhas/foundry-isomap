@@ -4,7 +4,7 @@
 // batch: Tokens the new map no longer holds move inside it, Tokens on removed surface bands lose
 // that support, and a partial write is undone.
 import { MAPS, assetName, downloadName, uploadAsset } from "./asset-store.mjs";
-import { EditorHost, fetchPreload } from "./editor-host.mjs";
+import { EditorHost, fetchPreload, serverConnected } from "./editor-host.mjs";
 import { SURFACE_FLAG } from "./map-actions.mjs";
 import { MODULE_ID, bundlePath, bundleSource } from "./scene.mjs";
 import { holdStage, markStageCommit, releaseStage, showScene } from "./stage.mjs";
@@ -205,6 +205,12 @@ class MapEditorOverlay {
     }
     try {
       if (facts?.kind !== "map") throw new Error("Unexpected export");
+      if (!serverConnected()) {
+        // Offline after a leave prompt: nothing can be stored, so the work goes to a local file.
+        const file = assetName("map", mime, name, facts.sha256);
+        this.host.download(file, mime, bytes);
+        throw new Error(game.i18n.format("ISOMAP.Editor.Offline", { name: file }));
+      }
       return { action: "save:ok", text: await this.#commit(name, mime, bytes, facts) };
     } catch (error) {
       ui.notifications.error(game.i18n.format("ISOMAP.Editor.SaveFailed", { message: errorText(error) }));

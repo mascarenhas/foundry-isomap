@@ -57,6 +57,21 @@ let current = null;
 let queue = Promise.resolve();
 let sceneGeneration = 0;
 
+/**
+ * The first deliberate interaction after a navigation prompt brings the overlay back. Input aimed
+ * at the board (Foundry's canvas, or a key with no control focused) is spent on that, so no click
+ * or key reaches the board below; input for a window, editor or field still reaches it whole.
+ * Native keys such as F5 keep working either way.
+ */
+function consumeRestoringInput(input) {
+  const target = input.target;
+  const board = !(target instanceof Element) || target.closest("#board") !== null
+    || (input.type === "keydown" && target === document.body);
+  if (!board) return;
+  input.stopImmediatePropagation();
+  if (input.type === "pointerdown") input.preventDefault();
+}
+
 // Capture only the pin, never a retired Stage, VM, or DOM tree.
 function recoveryFor(generation, sceneId, levelId, source, bundle) {
   return input => {
@@ -64,10 +79,7 @@ function recoveryFor(generation, sceneId, levelId, source, bundle) {
     if (sceneGeneration !== generation || current || !canvas.ready || scene?.id !== sceneId
         || (canvas.level?.id ?? null) !== levelId
         || (canvas.level ?? scene).background?.src !== source) return;
-    // The first deliberate interaction brings the overlay back, not a gesture on the board below.
-    input.stopImmediatePropagation();
-    // Suppress a click through to the board, but preserve native keys such as F5 and chat input.
-    if (input.type === "pointerdown") input.preventDefault();
+    consumeRestoringInput(input);
     showScene(scene, bundle);
   };
 }
@@ -156,13 +168,10 @@ function redrawn(gate, timeoutMs) {
   });
 }
 
-/** Mounts the viewed Scene if the canvas is ready; as a navigation restore, consumes the input. */
+/** Mounts the viewed Scene if the canvas is ready; as a navigation restore, spends board input on it. */
 function remount(input) {
   if (!canvas.ready) return;
-  if (input) {
-    input.stopImmediatePropagation();
-    if (input.type === "pointerdown") input.preventDefault();
-  }
+  if (input) consumeRestoringInput(input);
   showScene(canvas.scene, sceneBundle(canvas.scene));
 }
 
