@@ -57,11 +57,6 @@ local function index(tokens: Tokens, id: string): integer
   return 0
 end
 
--- LEGACY-JOIN: id-only check, superseded by `viewer_ok`; no caller is left in the engine.
-function viewer(box: mt.Sandbox, v: mt.View): boolean
-  return v.viewer ~= "" and index(box.tokens, v.viewer) > 0
-end
-
 --- Where a test token can be placed (frozen contract; a record, not an optional multi-return).
 record SpawnCell
   const x: integer

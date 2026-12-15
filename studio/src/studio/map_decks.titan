@@ -62,8 +62,20 @@ end
 -- `abc…xyz` for names wider than `limit` characters (the full name is the row's tooltip).
 local function middle(name: string, limit: integer): string
   if #name <= limit or limit < 7 then return name end
-  const head = (limit - 1) // 2
-  return str.sub(name, 1, head) .. "…" .. str.sub(name, #name - (limit - 2 - head), #name)
+  -- Byte positions that never split a UTF-8 sequence ("·", accented pt-BR letters).
+  local head = (limit - 1) // 2
+  while head > 1 do
+    const b = str.byte(name, head + 1)
+    if b < 0x80 or b >= 0xC0 then break end
+    head = head - 1
+  end
+  local tail = #name - (limit - 2 - (limit - 1) // 2)
+  while tail < #name do
+    const b = str.byte(name, tail)
+    if b < 0x80 or b >= 0xC0 then break end
+    tail = tail + 1
+  end
+  return str.sub(name, 1, head) .. "…" .. str.sub(name, tail, #name)
 end
 
 local function layer_kind(info: Obj): string
@@ -450,13 +462,9 @@ local function Panel:deck_editor(ui: cui.Context, s: session.Session, w: chrome.
       end
     end
   elseif row.kind == "delev" then
-    local defining, lname = -1, ""
-    for i = 1, #self.infos do
-      if self.infos[i]["defining"] == true and self.infos[i]["deck"] == deck then
-        defining, lname = i - 1, edits.opt_text(self.infos[i]["name"], "name")
-        break
-      end
-    end
+    const defining = edits.defining_layer(src, deck)
+    local lname = ""
+    if defining >= 0 then lname = edits.opt_text(t.object(edits.list(src, "layers")[defining + 1], "layers")["name"], "name") end
     const cur = chrome.deck_default(src, deck)
     const ch, v = chrome.number_field(ui, "decks.delev." .. deck, i18n.t("deck.elevation"), cur, -8.0, 8.0,
                                       chrome.elevation_step(src), 2)

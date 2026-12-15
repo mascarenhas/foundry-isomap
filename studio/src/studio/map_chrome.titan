@@ -131,24 +131,24 @@ function same_item(a: SelectedItem, b: SelectedItem): boolean
   return a.layer == b.layer and a.index == b.index and a.x == b.x and a.y == b.y and a.surface == b.surface
 end
 
+--- How lower decks look in Focus on a new or reopened map. D-8: Dim measured 230-245 ms for Focus
+-- and +180 ms per edit on the flagship sample in hardware Chromium (budget 150 ms), so the default
+-- is Show; Dim and Hide stay one click away in the Target bar and the Decks & Layers tab.
+local const LOWER_DEFAULT = "show"
+
 record Workspace
   tool: string
   tile: string
   special: string
   flip_x: boolean
-  layer: integer
   surface: string
   history: string
   token: string
   sheet: string
   selected: {SelectedItem}
-  selected_x: integer
-  selected_y: integer
-  has_cell: boolean
   inspector_open: boolean
   palette_open: boolean
   popover: string
-  layers_tab: integer
   context_x: float
   context_y: float
   hover: string
@@ -161,7 +161,6 @@ record Workspace
   confirm_kind: string
   pending_sample: string
   -- Map Editor UX overhaul state (frozen contract). `surface` above is the Active Deck.
-  -- LEGACY-JOIN: `layer`, `layers_tab`, `has_cell`, `selected_x`, `selected_y` go at the join.
   focus: boolean
   lower: string
   paint_elev: float
@@ -187,13 +186,13 @@ end
 function Workspace.new(): Workspace
   return {
     tool = "select", tile = "", special = "", flip_x = false,
-    layer = 0, surface = "base", history = "map", token = "", sheet = "",
-    selected = {}, selected_x = 0, selected_y = 0, has_cell = false,
-    inspector_open = false, palette_open = true, popover = "", layers_tab = 1,
+    surface = "base", history = "map", token = "", sheet = "",
+    selected = {},
+    inspector_open = false, palette_open = true, popover = "",
     context_x = 0.0, context_y = 0.0, hover = "", notice = "", issues = {}, failed = false,
     v1_notice = false, pending_fill_ops = nil, pending_fill_lights = 0,
     confirm_kind = "", pending_sample = "",
-    focus = false, lower = "dim", paint_elev = 0.0, snap = true, layer_pin = -1, left_tab = 1,
+    focus = false, lower = LOWER_DEFAULT, paint_elev = 0.0, snap = true, layer_pin = -1, left_tab = 1,
     prefer_left = false, cells = CellSet("base"), confirm = nil, sight_pending = false,
     edit_view = nil, grid_surface = false, inspector_touched = false, hover_layer = -1,
     target_doc = nil, target_features = nil, target_layers = nil, target_decks = nil, target_index = nil
@@ -209,24 +208,19 @@ end
 --- Default elevation of a deck: Base 0; a walk-under deck uses the `elevation` of its defining
 -- layer (the layer that makes the band exist), 0 when that layer has none.
 function deck_default(src: Obj, deck: string): float
-  if deck == "base" or deck == "" then return 0.0 end
-  const n = #edits.list(src, "layers")
-  for i = 0, n - 1 do
-    const info = edits.layer_info(src, i)
-    if info["defining"] == true and info["deck"] == deck then
-      return t.number(info["elevation"], "elevation", 0.0)
-    end
-  end
-  return 0.0
+  return edits.deck_elevation(src, deck)
 end
 
 --- Display name of a deck (`base` is localized; walk-under decks show their id).
 function deck_label(deck: string): string
-  return deck == "base" and i18n.t("deck.base") or deck
+  if deck == "base" then return i18n.t("deck.base") end
+  if deck == "*" then return i18n.t("stack.all_decks") end
+  return deck
 end
 
---- Signed elevation in cells as shown everywhere (`+0.25`, `-1.50`; ASCII minus).
+--- Signed elevation in cells as shown everywhere (`+0.25`, `-1.50`; ASCII minus, never `-0.00`).
 function z_text(e: float): string
+  if math.abs(e) < 0.005 then return "+0.00" end
   return str.format("%+.2f", e)
 end
 
@@ -234,7 +228,6 @@ end
 function Workspace:clear_selection()
   self.selected = {}
   self.cells = CellSet(self.surface)
-  self.has_cell = false
 end
 
 --- Selects exactly one entry. The Active Deck is not changed here: callers that select on
@@ -242,7 +235,6 @@ end
 function Workspace:select_single(item: SelectedItem)
   self.selected = { item }
   if self.cells.count > 0 then self.cells = CellSet(self.cells.surface) end
-  self.selected_x, self.selected_y, self.has_cell = item.x, item.y, true
 end
 
 function Workspace:toggle_selected(item: SelectedItem)
@@ -257,7 +249,6 @@ function Workspace:toggle_selected(item: SelectedItem)
     end
   end
   self.selected[#self.selected + 1] = item
-  self.selected_x, self.selected_y, self.has_cell = item.x, item.y, true
 end
 
 function Workspace:has_selected(item: SelectedItem): boolean
@@ -304,16 +295,16 @@ end
 function Workspace:modal(): boolean
   const p = self.popover
   return self.confirm ~= nil or self.v1_notice or self.confirm_kind ~= "" or self.pending_fill_ops ~= nil
-         or p == "new_map" or p == "add_deck" or p == "features" or p == "file" or p == "layers"
+         or p == "new_map" or p == "add_deck" or p == "features" or p == "file"
 end
 
 --- Resets the per-map view state on open, new map and sample load: Base, All levels, lower decks
--- dimmed, paint elevation 0, automatic target layer, Tiles tab, nothing selected.
+-- shown (LOWER_DEFAULT), paint elevation 0, automatic target layer, Tiles tab, nothing selected.
 function Workspace:reset_map_state(s: session.Session)
-  self.surface, self.focus, self.lower = "base", false, "dim"
-  self.paint_elev, self.layer_pin, self.left_tab, self.layer = 0.0, -1, 1, 0
+  self.surface, self.focus, self.lower = "base", false, LOWER_DEFAULT
+  self.paint_elev, self.layer_pin, self.left_tab = 0.0, -1, 1
   self.selected, self.cells, self.confirm, self.edit_view = {}, CellSet("base"), nil, nil
-  self.has_cell, self.sight_pending, self.hover_layer = false, false, -1
+  self.sight_pending, self.hover_layer = false, -1
   self:sync_view(s)
 end
 
@@ -538,7 +529,7 @@ end
 function Workspace:revalidate(s: session.Session, before: Obj?, report: {Obj}, ops: {Obj}?)
   const doc?, live? = s.map, s.live
   if doc == nil or live == nil then
-    self.selected, self.cells, self.has_cell = {}, CellSet(self.surface), false
+    self.selected, self.cells = {}, CellSet(self.surface)
     return
   end
   const src, m = doc.source, live.live_model
@@ -556,7 +547,7 @@ function Workspace:revalidate(s: session.Session, before: Obj?, report: {Obj}, o
     const ow, oh = grid_size(prev)
     const nw, nh = grid_size(src)
     if ow ~= nw or oh ~= nh or not same_bands(prev, src) then
-      self.selected, self.cells, self.has_cell = {}, CellSet(m:band_of(self.surface) >= 1 and self.surface or "base"), false
+      self.selected, self.cells = {}, CellSet(m:band_of(self.surface) >= 1 and self.surface or "base")
       return
     end
     local only = ""
@@ -626,13 +617,9 @@ function Workspace:revalidate(s: session.Session, before: Obj?, report: {Obj}, o
       if not hidden_item(out[i], hidden, focus) then kept[#kept + 1] = out[i] end
     end
     self.selected = kept
-    self.has_cell = #kept > 0
-    if #kept > 0 then self.selected_x, self.selected_y = kept[1].x, kept[1].y end
     return
   end
   self.selected = out
-  self.has_cell = #out > 0
-  if #out > 0 then self.selected_x, self.selected_y = out[1].x, out[1].y end
 end
 
 function Workspace:use_tool(name: string)
@@ -735,7 +722,14 @@ end
 --- Reusable crisp CUI form helpers (zero cui.icons imports).
 function clipped(s: string, limit: integer): string
   if #s <= limit then return s end
-  return str.sub(s, 1, math.imax(1, limit - 3)) .. "..."
+  local n = math.imax(1, limit - 3)
+  -- Never cut inside a UTF-8 sequence ("·", "—", accented pt-BR letters).
+  while n > 1 do
+    const b = str.byte(s, n + 1)
+    if b < 0x80 or b >= 0xC0 then break end
+    n = n - 1
+  end
+  return str.sub(s, 1, n) .. "..."
 end
 
 function index_of(items: const? {string}, target: string): integer

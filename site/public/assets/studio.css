@@ -26,6 +26,11 @@ body.layout-app {
   pointer-events: none;
 }
 
+/* The Map Editor has a 34 pt Target bar under its top bar: keep notices clear of its controls. */
+body[data-app="map"] .studio-notices {
+  top: calc(90px + env(safe-area-inset-top));
+}
+
 .studio-notices > * {
   pointer-events: auto;
 }

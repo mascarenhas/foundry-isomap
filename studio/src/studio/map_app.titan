@@ -103,6 +103,7 @@ record AppState
   local pick_cycle: integer
   local last_mode: string
   local last_title: string
+  local last_doc: value
   local last_left: float
   local last_right: float
   local last_width: float
@@ -125,7 +126,7 @@ function AppState.new(ui: cui.Context, s: session.Session, port: t.Port, native:
     ready = false, rendered = false, last_dirty = false,
     last_selection = "", last_notice = "", last_failed = false,
     pending_save = false, last_pick_x = -1, last_pick_y = -1, last_pick_deck = "", pick_cycle = 0,
-    last_mode = "gm", last_title = "", last_left = -1.0, last_right = -1.0, last_width = -1.0
+    last_mode = "gm", last_title = "", last_doc = nil, last_left = -1.0, last_right = -1.0, last_width = -1.0
   }
 end
 
@@ -188,20 +189,6 @@ local function feature_state(live: mt.Live): Obj
   const state: Obj = {}
   for k, v in iter.pairs(live.sandbox.features) do state[k] = v end
   return state
-end
-
---- Deck default elevation: base is 0, a deck is the elevation of its defining floor layer.
-local function deck_default(src: Obj, deck: string): float
-  if deck == "base" then return 0.0 end
-  const layers = edits.list(src, "layers")
-  for i = 1, #layers do
-    const layer = t.object(layers[i], "layers")
-    if layer["kind"] == "ground" and layer["passUnder"] == true and edits.surface(layer) == deck
-       and layer["floor"] ~= false then
-      return t.number(layer["elevation"], "elevation", 0.0)
-    end
-  end
-  return 0.0
 end
 
 -- ------------------------------------------------------------------------------------------------
@@ -292,7 +279,7 @@ local function AppState:enter_sight()
   if tok ~= nil then
     const x, y = t.number(tok["x"], "x", 0.0), t.number(tok["y"], "y", 0.0)
     notice = i18n.fmt("sandbox.spawned", { ["x"] = math.tointeger(x) or 0, ["y"] = math.tointeger(y) or 0,
-                                           ["deck"] = inspector_mod.deck_label(t.text(tok["surface"], "surface", "base")) })
+                                           ["deck"] = chrome.deck_label(t.text(tok["surface"], "surface", "base")) })
     -- Bring the viewer on screen when the camera is not fitting the whole map.
     if not live.view.fit and self.surface.area.w > 0.0 then
       const m = s.live.live_model
@@ -321,12 +308,15 @@ end
 -- Documents
 -- ------------------------------------------------------------------------------------------------
 
-local function AppState:reset_for_map()
-  const w = self.w
+--- Every document change (open, import, new map, sample, close) starts from the same per-map
+-- state; edits and undo/redo keep the document identity and never get here.
+local function AppState:track_doc()
+  const doc: value = self.session.map
+  if doc == self.last_doc then return end
+  self.last_doc = doc
   self.surface:cancel()
-  w:clear_selection()
-  w:set_deck(self.session, "base")
-  w.popover, w.confirm, w.sight_pending, w.edit_view = "", nil, false, nil
+  self.w:reset_map_state(self.session)
+  self.w.popover = ""
   self.last_mode = "gm"
   self.last_pick_x, self.last_pick_y, self.last_pick_deck = -1, -1, ""
   self:sync_title()
@@ -337,10 +327,9 @@ function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
   self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.reading") })
   defer self.port.status("busy", { ["busy"] = false })
   self.surface:cancel()
-  const before? = s.map
   const had_tokens = s.live ~= nil and #s.live.sandbox.tokens or 0
   const reply? = self.importer:offer(s, batch)
-  if s.map ~= before then self:reset_for_map() end
+  self:track_doc()
   if reply ~= nil then
     self.w:feedback(reply, "")
     if reply:ok() and batch.action == "tokens" or (reply:ok() and reply.data["sheets"] ~= nil) then
@@ -468,7 +457,7 @@ local function AppState:click_select(g: canvas.Gesture)
     self:promote_single()
     if top.kind == "ground" or top.kind == "cell" then
       if w.cells.count > 0 and w.cells.surface ~= deck then
-        w.notice, w.failed = i18n.fmt("selection.one_deck", { ["deck"] = inspector_mod.deck_label(w.cells.surface) }), false
+        w.notice, w.failed = i18n.fmt("selection.one_deck", { ["deck"] = chrome.deck_label(w.cells.surface) }), false
         return
       end
       if w.cells.count == 0 then w.cells = chrome.CellSet(deck) end
@@ -514,7 +503,7 @@ local function AppState:rect_select(g: canvas.Gesture)
   end
   if #pick.cells > 0 then
     if w.cells.count > 0 and w.cells.surface ~= deck then
-      w.notice, w.failed = i18n.fmt("selection.one_deck", { ["deck"] = inspector_mod.deck_label(w.cells.surface) }), false
+      w.notice, w.failed = i18n.fmt("selection.one_deck", { ["deck"] = chrome.deck_label(w.cells.surface) }), false
     else
       if w.cells.count == 0 then w.cells = chrome.CellSet(deck) end
       for i = 1, #pick.cells do
@@ -752,7 +741,7 @@ function AppState:handle_gesture(g: canvas.Gesture, ui: cui.Context?)
     self:rect_select(g)
   elseif g.kind == "move_selection" then
     const dx, dy = g.ex - g.x, g.ey - g.y
-    const a = inspector_mod.addressing(w)
+    const a = w:addressing()
     if #a.ids + #a.refs > 0 and (dx ~= 0 or dy ~= 0) then
       const op: Obj = { ["op"] = "move_selection", ["dx"] = dx, ["dy"] = dy }
       if #a.ids > 0 then op["ids"] = a.ids end
@@ -807,15 +796,6 @@ function AppState:handle_action(ui: cui.Context, action: string)
     elseif w.tool ~= "select" then w:use_tool("select")
     else w:clear_selection() end
     ui:focus_id(0)
-  -- LEGACY-JOIN: Wave 0 key bindings, replaced by the deck / elevation / panel actions below.
-  elseif action == "popover:layers" then
-    self:handle_action(ui, "left_tab:decks")
-  elseif action == "layer_raise" or action == "layer_lower" then
-    self:handle_action(ui, action == "layer_raise" and "elev_up" or "elev_down")
-  elseif action == "layer_prev" or action == "layer_next" then
-    self:step_deck(action == "layer_next" and 1 or -1)
-  elseif action == "toggle_inspector" then
-    self:handle_action(ui, "sidebar_toggle")
   elseif str.sub(action, 1, 5) == "tool:" then
     w:use_tool(str.sub(action, 6))
   elseif str.sub(action, 1, 8) == "popover:" then
@@ -844,10 +824,10 @@ function AppState:handle_action(ui: cui.Context, action: string)
     w.focus = not w.focus
     w:sync_view(s)
   elseif (action == "elev_up" or action == "elev_down") and s.map ~= nil then
-    const step = inspector_mod.elev_step(s.map.source)
+    const step = chrome.elevation_step(s.map.source)
     self:set_paint_elev(w.paint_elev + (action == "elev_up" and step or -step))
   elseif action == "elev_reset" and s.map ~= nil then
-    self:set_paint_elev(deck_default(s.map.source, w.surface))
+    self:set_paint_elev(chrome.deck_default(s.map.source, w.surface))
   elseif action == "confirm:apply" then
     const req? = w.confirm
     w.confirm = nil
@@ -856,6 +836,7 @@ function AppState:handle_action(ui: cui.Context, action: string)
         for i = 1, #req.ops do
           if req.ops[i]["op"] == "resize" then w:clear_selection(); break end
         end
+        w:sync_view(s)
       end
     end
   elseif action == "confirm:cancel" then
@@ -934,7 +915,7 @@ function AppState:handle_action(ui: cui.Context, action: string)
     else
       self.importer:cancel()
       w:feedback(s:perform(t.Op("session", { ["reset"] = "map", ["discardDirty"] = true }, {})), "")
-      self:reset_for_map()
+      self:track_doc()
     end
   elseif str.sub(action, 1, 16) == "confirm_discard:" then
     const kind = str.sub(action, 17)
@@ -945,7 +926,7 @@ function AppState:handle_action(ui: cui.Context, action: string)
     elseif kind == "close_map" then
       self.importer:cancel()
       w:feedback(s:perform(t.Op("session", { ["reset"] = "map", ["discardDirty"] = true }, {})), "")
-      self:reset_for_map()
+      self:track_doc()
     elseif kind == "sample" and sid ~= "" and self.port.load_sample ~= nil then
       self.port.load_sample(sid)
     end
@@ -1028,9 +1009,8 @@ end
 
 local function AppState:right_panel(ui: cui.Context, s: session.Session, w: chrome.Workspace, touch: boolean): string
   if self.importer.active then
-    const old? = s.map
     const rep? = self.importer:draw(ui, s, self.port)
-    if s.map ~= old then self:reset_for_map() end
+    self:track_doc()
     if rep ~= nil then
       w:feedback(rep, "")
       if rep:ok() and rep.data["save"] == true then self.pending_save = true end
@@ -1048,6 +1028,7 @@ end
 function AppState:frame(ui: cui.Context, dt: float)
   const batch? = self.port.take()
   if batch ~= nil then self:receive_batch(batch, ui) end
+  self:track_doc()
 
   const s, w = self.session, self.w
   pcui.set_intercept_close(self.window, s:dirty())
@@ -1146,9 +1127,10 @@ function AppState:frame(ui: cui.Context, dt: float)
   -- 4. Floating Popovers & Modals.
   const pop_act = layers_mod.draw(ui, self.popovers, s, w, self.port, self.native)
   if pop_act ~= "" then self:handle_action(ui, pop_act) end
+  self:track_doc()
 
   self.keys.modal = self.importer:entering_path() or w.confirm ~= nil or w.popover == "new_map"
-                    or w.popover == "layers" or w.popover == "features" or w.popover == "add_deck"
+                    or w.popover == "features" or w.popover == "add_deck"
                     or w.confirm_kind ~= "" or w.pending_fill_ops ~= nil or w.v1_notice
   if self.pending_save then self:export_zip(ui) end
   self:sync_title()

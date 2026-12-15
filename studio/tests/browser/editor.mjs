@@ -184,3 +184,104 @@ export async function editorTouch(page) {
     await cdp.detach().catch(() => {});
   }
 }
+
+/** Wall-clock ms from an input until the second animation frame after it has been presented. */
+async function timed(page, act) {
+  const start = performance.now();
+  await act();
+  await frames(page, 2);
+  return performance.now() - start;
+}
+
+/**
+ * Page-clock ms from an input until the app publishes facts with `key` reaching `value` (facts
+ * are published right after the frame that rendered the change).
+ */
+async function timedFacts(page, act, key, value) {
+  await page.evaluate(() => {
+    const el = document.querySelector("#studio-status");
+    window.__probeMarks = [];
+    window.__probeObserver?.disconnect();
+    window.__probeObserver = new MutationObserver(() =>
+      window.__probeMarks.push([performance.now(), el.dataset.selection || "{}"]));
+    window.__probeObserver.observe(el, { attributes: true, attributeFilter: ["data-selection"] });
+    window.__probeStart = performance.now();
+  });
+  await act();
+  await waitFor(page, f => f[key] === value, `${key} = ${value}`);
+  return page.evaluate(([k, v]) => {
+    window.__probeObserver.disconnect();
+    for (const [at, json] of window.__probeMarks) if (JSON.parse(json)[k] === v) return at - window.__probeStart;
+    return -1;
+  }, [key, value]);
+}
+
+/**
+ * Flagship sample: one-click Test Sight on a map whose (5, 5) is void, the cell stack of the
+ * stairs at (49, 13), and the D-8 lower-deck timing probe (Focus catwalk, Dim / Hide / Show, one
+ * paint while dimmed and one while shown). Numbers are logged; anything over 1 s fails.
+ */
+export async function scifiOverhaul(page) {
+  await open(page, "/editor/?sample=scifi");
+  const world = await waitFor(page, f => f.cols === 76 && f.rows === 54 && f.camera, "Sci-Fi sample", 30000);
+  assert.deepEqual(world.viewport, [268, 82, 892, 792], "1440×900 canvas with the sidebar open");
+
+  // Stairs trick: one click on the stairs selects the decal; the floor below is one more click.
+  const box = await canvasOf(page).boundingBox();
+  const stairs = cell(world, 49, 13, 0.25);
+  await page.mouse.click(box.x + stairs.x, box.y + stairs.y);
+  const picked = await waitFor(page, f => f.selectedCount === 1, "stairs selected");
+  assert.deepEqual(picked.viewport, world.viewport, "selecting never moves the canvas");
+  await key(page, "Escape");
+
+  // One-click Test Sight (top bar chip): a viewer is spawned on a standable cell.
+  await canvasClick(page, 633, 24);
+  await waitFor(page, f => f.sandbox === true && f.tokens === 1, "one-click Test Sight", 20000);
+  await healthy(page);
+  await canvasClick(page, 633, 24);
+  await waitFor(page, f => f.sandbox === false, "leave Test Sight");
+
+  // D-8: Focus catwalk, then switch lower decks Dim / Hide / Show, then paint while Dim and Show.
+  await key(page, "2");
+  await key(page, "l");
+  const focus = await timedFacts(page, () => page.keyboard.press("a"), "focus", true);
+  const lower = { dim: 133, hide: 209, show: 58 };
+  const probe = { focus };
+  for (const name of ["dim", "hide", "show"]) {
+    probe[name] = await timed(page, () => page.mouse.click(box.x + lower[name], box.y + 210));
+  }
+  const target = cell(await facts(page), 38, 27);
+  await key(page, "b");
+  for (const name of ["dim", "show"]) {
+    await page.mouse.click(box.x + lower[name], box.y + 210);
+    await frames(page, 4);
+    const before = (await facts(page)).revision;
+    probe[`paint_${name}`] = await timedFacts(page, () => page.mouse.click(box.x + target.x, box.y + target.y),
+      "revision", before + 1);
+    await key(page, "Control+z");
+    await waitFor(page, f => f.revision > before + 1, `undo the ${name} probe paint`);
+  }
+  await healthy(page);
+  console.log(`D-8 scifi lower-deck timing (ms): ${JSON.stringify(Object.fromEntries(
+    Object.entries(probe).map(([k, v]) => [k, Math.round(v)])))}`);
+  for (const [k, v] of Object.entries(probe)) assert.ok(v >= 0 && v < 1000, `D-8 ${k} took ${v.toFixed(0)} ms`);
+}
+
+/** pt-BR Decks & Layers at the minimum window: the explicitly requested panel always wins. */
+export async function decksPtBR(page) {
+  await open(page, "/pt-br/editor/?sample=scifi");
+  const start = await waitFor(page, f => f.cols === 76 && f.lang === "pt-BR" && f.camera, "pt-BR scifi", 30000);
+  assert.deepEqual(start.viewport, [268, 82, 500, 392], "768×500: palette open, sidebar closed");
+  const panel = [0, 82, 268, 470];
+  const tiles = await shot(page);
+  await key(page, "l");
+  assert.ok(changedPixels(tiles, await shot(page), panel) > 2000, "L shows the Decks & Layers tab");
+  await healthy(page);
+  // Chevron (status strip, bottom right): the sidebar wins, the left panel hides.
+  const { width, height } = await canvasOf(page).boundingBox();
+  await canvasClick(page, width - 20, height - 13);
+  await waitFor(page, f => f.viewport?.[0] === 0 && f.viewport[2] === 488, "768×500 sidebar replaces the left panel");
+  await key(page, "l");
+  await waitFor(page, f => f.viewport?.[0] === 268 && f.viewport[2] === 500, "L brings the left panel back");
+  await healthy(page);
+}

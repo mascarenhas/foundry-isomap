@@ -38,25 +38,6 @@ local const ROW_H: float = 38.0
 -- Shared, pure helpers (also used by map_app and the tests)
 -- ================================================================================================
 
---- Signed elevation in cells with ASCII sign and no "-0.00".
-function zfmt(e: float): string
-  if math.abs(e) < 0.005 then return "+0.00" end
-  return str.format("%+.2f", e)
-end
-
---- Localized deck name ("base" is the always-present ground level; "*" = every deck).
-function deck_label(deck: string): string
-  if deck == "base" then return i18n.t("deck.base") end
-  if deck == "*" then return i18n.t("stack.all_decks") end
-  return deck
-end
-
---- The document's elevation step (studio.elevationStep, default 0.25).
-function elev_step(src: Obj): float
-  const v = t.number(edits.field(src, "studio")["elevationStep"], "elevationStep", 0.25)
-  return v > 0.0 and v or 0.25
-end
-
 --- Adds the view's hidden mask to a cell / selection op so hidden layers and decks are never edited.
 function with_hidden(op: Obj, hidden: mt.Hidden): Obj
   const layers: {integer} = {}
@@ -106,56 +87,17 @@ function cell_list(cs: chrome.CellSet, cols: integer): List
   return out
 end
 
---- Index-addressed targets of the object selection (studioIds, id-less placement refs and free
--- collection indices), in `w.selected` order. Floor cells are addressed by cell, never here.
-record Addressing
-  const ids: {string}
-  const refs: {Obj}
-  const free: Obj
-  const count: integer
-end
-
-function addressing(w: chrome.Workspace): Addressing
-  const ids: {string} = {}
-  const refs: {Obj} = {}
-  const lists: {string: {integer}} = {}
-  local count = 0
+--- Objects in the selection (floor tiles and cells are addressed by cell, never by index).
+local function object_count(w: chrome.Workspace): integer
+  local n = 0
   for i = 1, #w.selected do
-    const it = w.selected[i]
-    local coll = ""
-    if it.kind == "placement" or it.kind == "toggle" or it.kind == "door" then
-      if it.id ~= "" then
-        ids[#ids + 1] = it.id
-        count = count + 1
-      elseif it.kind == "placement" and it.layer >= 0 then
-        refs[#refs + 1] = { ["layer"] = it.layer, ["index"] = it.index }
-        count = count + 1
-      elseif it.kind == "door" then
-        coll = "doors"
-      end
-    elseif it.kind == "wall" then coll = "walls"
-    elseif it.kind == "light" then coll = "lights"
-    elseif it.kind == "switch" then coll = "switches"
-    elseif it.kind == "link" then coll = "links"
-    end
-    if coll ~= "" and it.index >= 0 then
-      local lst? = lists[coll]
-      if lst == nil then
-        const fresh: {integer} = {}
-        lists[coll] = fresh
-        lst = fresh
-      end
-      lst[#lst + 1] = it.index
-      count = count + 1
-    end
+    if w.selected[i].kind ~= "ground" and w.selected[i].kind ~= "cell" then n = n + 1 end
   end
-  const free: Obj = {}
-  for k, v in iter.pairs(lists) do free[k] = v end
-  return Addressing(ids, refs, free, count)
+  return n
 end
 
 --- The index-addressed op of a bulk action: ids + refs + the allowed free collections.
-local function addressed(op: Obj, a: Addressing, colls: const {string}): Obj
+local function addressed(op: Obj, a: chrome.Addressing, colls: const {string}): Obj
   if #a.ids > 0 then op["ids"] = a.ids end
   if #a.refs > 0 then op["refs"] = a.refs end
   const free: Obj = {}
@@ -182,7 +124,7 @@ function selection_ops(s: session.Session, w: chrome.Workspace, action: string, 
   if s.map == nil or live == nil then return ops end
   const m = live.live_model
   const hidden = w:hidden(s)
-  const a = addressing(w)
+  const a = w:addressing()
   const cells = w.cells.count > 0 and cell_list(w.cells, m.cols) or {} as List
   if #w.selected == 1 and w.cells.count == 0 and w.selected[1].kind == "ground" then
     -- A single stacked tile: the only index-addressed op is the tile itself.
@@ -227,7 +169,7 @@ end
 
 local function skip_reason(code: string, deck: string): string
   if code == "gated_floor" or code == "surface_order" then return i18n.t("paint.reason." .. code) end
-  return i18n.issue(t.Issue("warning", code, "", "", { ["deck"] = deck_label(deck) }))
+  return i18n.issue(t.Issue("warning", code, "", "", { ["deck"] = chrome.deck_label(deck) }))
 end
 
 --- The single commit path for interactive map edits: one map_edit transaction, localized
@@ -241,7 +183,7 @@ function commit(s: session.Session, w: chrome.Workspace, ops: {Obj}, notice: str
   if not rep:ok() then return rep end
   w.history = "map"
   const report = edits.list(rep.data, "report")
-  w:revalidate(s, before, report)
+  w:revalidate(s, before, report, ops)
   local landed, skipped, top, top_n = 0, 0, "", 0
   const by_code: {string: integer} = {}
   for i = 1, #report do
@@ -362,9 +304,9 @@ function identity_of(src: Obj, entry: maps.StackEntry): Obj
   end
   return {
     ["title"] = title, ["name"] = entry.tile, ["kind"] = kind_line(src, entry),
-    ["layer"] = entry.layer_name, ["deck"] = deck_label(entry.surface),
+    ["layer"] = entry.layer_name, ["deck"] = chrome.deck_label(entry.surface),
     ["cell"] = str.format("(%d, %d)", entry.x, entry.y),
-    ["elevation"] = "z " .. zfmt(entry.elevation),
+    ["elevation"] = "z " .. chrome.z_text(entry.elevation),
     ["source"] = source_label(entry.elev_src, entry.layer_name),
     ["feature"] = entry.feature
   }
@@ -530,7 +472,7 @@ end
 local function Inspector:tile_elevation(ui: cui.Context, s: session.Session, w: chrome.Workspace,
                                         e: maps.StackEntry, it: chrome.SelectedItem)
   const src = s.map.source
-  const step = elev_step(src)
+  const step = chrome.elevation_step(src)
   local next_elev = e.elevation
   local reset = false
   layout.begin_row { ui = ui, id = "id.elev", width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
@@ -538,7 +480,7 @@ local function Inspector:tile_elevation(ui: cui.Context, s: session.Session, w: 
   if pcui.icon_button(ui, "id.elev.dn", "action.minus", i18n.t("inspector.elevation"), false, false, 24.0, 24.0) then
     next_elev = e.elevation - step
   end
-  controls.text { ui = ui, text = zfmt(e.elevation), size = 12.5, color = chrome.FG_PLAIN, font = cui.FONT_MONO, nowrap = true }
+  controls.text { ui = ui, text = chrome.z_text(e.elevation), size = 12.5, color = chrome.FG_PLAIN, font = cui.FONT_MONO, nowrap = true }
   if pcui.icon_button(ui, "id.elev.up", "action.plus", i18n.t("inspector.elevation"), false, false, 24.0, 24.0) then
     next_elev = e.elevation + step
   end
@@ -606,11 +548,18 @@ local function terrain_code(m: model.Map, x: integer, y: integer, deck: string):
   return "."
 end
 
+--- Compact terrain picker: Walkable / Blocked / Water on one row, Pit / Empty on the next.
 local function terrain_buttons(ui: cui.Context, cur: string, id: string): string
   local picked = ""
-  for i = 1, #TERRAIN_CODES do
-    const code = TERRAIN_CODES[i]
-    if chrome.button(ui, id .. "." .. i, i18n.t(TERRAIN_KEYS[i]), cur == code) then picked = code end
+  for row = 0, 1 do
+    layout.begin_row { ui = ui, width = cui.FILL, gap = 4.0 }
+    const first, last = row == 0 and 1 or 4, row == 0 and 3 or 5
+    const cw = row == 0 and 80.0 or 122.0
+    for i = first, last do
+      const code = TERRAIN_CODES[i]
+      if chrome.chip_button(ui, id .. "." .. i, i18n.t(TERRAIN_KEYS[i]), cur == code, cw, 26.0) then picked = code end
+    end
+    layout.end_row(ui)
   end
   return picked
 end
@@ -620,7 +569,8 @@ local function entry_delete_ops(e: maps.StackEntry): {Obj}
   if e.kind == "ground" then
     return { { ["op"] = "delete", ["collection"] = "placements", ["layer"] = e.layer, ["index"] = e.index } as Obj }
   end
-  if (e.kind == "placement" or e.kind == "toggle" or e.kind == "door") and e.id ~= "" then
+  -- A door's entry id may be its runtime `id` rather than a studioId: doors go by index.
+  if (e.kind == "placement" or e.kind == "toggle") and e.id ~= "" then
     return { { ["op"] = "delete_selection", ["ids"] = { e.id } as {string} } as Obj }
   end
   if e.kind == "placement" then
@@ -678,7 +628,7 @@ local function draw_stack(ui: cui.Context, s: session.Session, w: chrome.Workspa
   const src, m = s.map.source, s.live.live_model
   const deck = it.surface == "*" and w.surface or it.surface
   layout.separator(ui)
-  chrome.section(ui, i18n.t("stack.title") .. str.format(" · (%d, %d) · ", it.x, it.y) .. deck_label(deck))
+  chrome.section(ui, i18n.t("stack.title") .. str.format(" · (%d, %d) · ", it.x, it.y) .. chrome.deck_label(deck))
   local walk = 0.0
   local has_floor = false
   for i = 1, #entries do
@@ -686,9 +636,9 @@ local function draw_stack(ui: cui.Context, s: session.Session, w: chrome.Workspa
     if e.surface == deck and e.role == "support" and not has_floor then walk, has_floor = e.elevation, true end
   end
   if has_floor then
-    const step = elev_step(src)
+    const step = chrome.elevation_step(src)
     layout.begin_row { ui = ui, id = "stack.walk", width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
-    controls.text { ui = ui, text = i18n.t("stack.walkable") .. " · z " .. zfmt(walk), size = 11.5, color = chrome.FG_PLAIN,
+    controls.text { ui = ui, text = i18n.t("stack.walkable") .. " · z " .. chrome.z_text(walk), size = 11.5, color = chrome.FG_PLAIN,
                     nowrap = true, width = cui.FILL }
     local delta = 0.0
     if pcui.icon_button(ui, "stack.walk.dn", "action.minus", i18n.t("stack.raise_cell"), false, false, 24.0, 24.0) then delta = -step end
@@ -729,7 +679,7 @@ local function draw_stack(ui: cui.Context, s: session.Session, w: chrome.Workspa
     if k ~= nil and k > 0 then
       const key = b > here and "stack.also.above" or "stack.also.below"
       layout.begin_row { ui = ui, id = "stack.also." .. name, width = cui.FILL, gap = 6.0, align = cui.ALIGN_CENTER }
-      controls.text { ui = ui, text = i18n.fmt(key, { ["deck"] = deck_label(name) }) .. " — " .. i18n.plural("count.tiles", k),
+      controls.text { ui = ui, text = i18n.fmt(key, { ["deck"] = chrome.deck_label(name) }) .. " — " .. i18n.plural("count.tiles", k),
                       size = 11.5, color = chrome.FG_MUTED, nowrap = true, width = cui.FILL }
       if chrome.chip_button(ui, "stack.go", i18n.t("stack.go"), false, 44.0, 22.0) then
         w:set_deck(s, name)
@@ -1079,7 +1029,7 @@ local function Inspector:draw_single(ui: cui.Context, s: session.Session, w: chr
     if item.kind == "ground" or item.kind == "placement" then move_to_layer(ui, s, w, entry) end
   else
     chrome.section(ui, i18n.t("stack.empty"))
-    controls.text { ui = ui, text = str.format("(%d, %d) · %s", item.x, item.y, deck_label(item.surface)),
+    controls.text { ui = ui, text = str.format("(%d, %d) · %s", item.x, item.y, chrome.deck_label(item.surface)),
                     size = 12.0, color = chrome.FG_CYAN, font = cui.FONT_MONO }
   end
   layout.separator(ui)
@@ -1214,15 +1164,15 @@ local function Inspector:draw_bulk(ui: cui.Context, s: session.Session, w: chrom
   layout.separator(ui)
   chrome.section(ui, i18n.t("inspector.elevation"))
   if self.stat_has then
-    chrome.muted(ui, i18n.fmt("multi.elevation.now", { ["lo"] = zfmt(self.stat_lo), ["hi"] = zfmt(self.stat_hi) }))
+    chrome.muted(ui, i18n.fmt("multi.elevation.now", { ["lo"] = chrome.z_text(self.stat_lo), ["hi"] = chrome.z_text(self.stat_hi) }))
   end
-  const step = elev_step(src)
+  const step = chrome.elevation_step(src)
   layout.begin_row { ui = ui, id = "bulk.elev", width = cui.FILL, gap = 3.0, align = cui.ALIGN_CENTER }
   local delta = 0.0
-  if chrome.chip_button(ui, "bulk.dn2", zfmt(-2.0 * step), false, 46.0, 24.0) then delta = -2.0 * step end
-  if chrome.chip_button(ui, "bulk.dn1", zfmt(-step), false, 46.0, 24.0) then delta = -step end
-  if chrome.chip_button(ui, "bulk.up1", zfmt(step), false, 46.0, 24.0) then delta = step end
-  if chrome.chip_button(ui, "bulk.up2", zfmt(2.0 * step), false, 46.0, 24.0) then delta = 2.0 * step end
+  if chrome.chip_button(ui, "bulk.dn2", chrome.z_text(-2.0 * step), false, 46.0, 24.0) then delta = -2.0 * step end
+  if chrome.chip_button(ui, "bulk.dn1", chrome.z_text(-step), false, 46.0, 24.0) then delta = -step end
+  if chrome.chip_button(ui, "bulk.up1", chrome.z_text(step), false, 46.0, 24.0) then delta = step end
+  if chrome.chip_button(ui, "bulk.up2", chrome.z_text(2.0 * step), false, 46.0, 24.0) then delta = 2.0 * step end
   layout.end_row(ui)
   if delta ~= 0.0 then commit(s, w, selection_ops(s, w, "elev_delta", delta), i18n.t("inspector.elevation")) end
   layout.begin_row { ui = ui, id = "bulk.set", width = cui.FILL, gap = 4.0, align = cui.ALIGN_END }
@@ -1234,14 +1184,15 @@ local function Inspector:draw_bulk(ui: cui.Context, s: session.Session, w: chrom
   layout.end_row(ui)
 
   -- Deck transfer (objects only, D-6).
-  const a = addressing(w)
-  if a.count > 0 and s.live.live_model.band_count > 1 then
+  const a = w:addressing()
+  const n_objects = object_count(w)
+  if n_objects > 0 and s.live.live_model.band_count > 1 then
     layout.separator(ui)
-    chrome.section(ui, i18n.t("multi.deck.move") .. " · " .. i18n.plural("count.objects", a.count))
+    chrome.section(ui, i18n.t("multi.deck.move") .. " · " .. i18n.plural("count.objects", n_objects))
     const m = s.live.live_model
     const names: {string} = {}
     const labels: {string} = {}
-    for b = 1, m.band_count do names[b] = m:band_name(b); labels[b] = deck_label(m:band_name(b)) end
+    for b = 1, m.band_count do names[b] = m:band_name(b); labels[b] = chrome.deck_label(m:band_name(b)) end
     if self.deck_pick < 1 or self.deck_pick > #names then self.deck_pick = 1 end
     layout.begin_row { ui = ui, id = "bulk.deck", width = cui.FILL, gap = 4.0, align = cui.ALIGN_END }
     const dch, di = inputs.select { ui = ui, id = "bulk.deck.pick", items = labels, index = self.deck_pick, width = cui.FILL }
@@ -1264,7 +1215,7 @@ local function Inspector:draw_bulk(ui: cui.Context, s: session.Session, w: chrom
   end
 
   layout.separator(ui)
-  if chrome.button(ui, "multi.del", i18n.plural("multi.delete", self.stat_floors + a.count), false, false, false, true) then
+  if chrome.button(ui, "multi.del", i18n.plural("multi.delete", self.stat_floors + n_objects), false, false, false, true) then
     return "delete_selection"
   end
   return ""
@@ -1322,7 +1273,7 @@ local function draw_sandbox(ui: cui.Context, s: session.Session, w: chrome.Works
       const tok = tokens[tk]
       const names: {string} = {}
       const labels: {string} = {}
-      for b = 1, m.band_count do names[b] = m:band_name(b); labels[b] = deck_label(m:band_name(b)) end
+      for b = 1, m.band_count do names[b] = m:band_name(b); labels[b] = chrome.deck_label(m:band_name(b)) end
       const here = math.imax(1, chrome.index_of(names, t.text(tok["surface"], "surface", "base")))
       const dch, di = inputs.select {
         ui = ui, id = "sb.token_deck", items = labels, label = i18n.t("sandbox.token_deck"), index = here, width = cui.FILL

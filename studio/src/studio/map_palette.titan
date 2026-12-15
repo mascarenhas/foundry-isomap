@@ -163,21 +163,17 @@ local function Panel:filter_tiles()
   self.matches = out
 end
 
--- LEGACY-JOIN: the `hint` / `inferred` fallbacks give way to `edits.semantic_default`, which
--- always returns a category once the engine slice lands.
-local function category_of(def: Obj, hint: Obj, inferred: string): integer
+--- Palette category of a tile default (explicit `category` first, else its paint class).
+local function category_of(def: Obj): integer
   const cat = t.text(def["category"], "category", "")
   if cat == "floor" then return CAT_FLOOR end
   if cat == "wall" then return CAT_WALL end
   if cat == "door" then return CAT_DOOR end
   if cat == "prop" or cat == "light" then return CAT_PROP end
-  const hk = t.text(hint["kind"], "kind", "")
-  if hk == "ground" then return CAT_FLOOR end
-  if hk == "wall" then return CAT_WALL end
-  if hk == "upright" then return CAT_PROP end
-  if inferred == "door" then return CAT_DOOR end
-  if str.sub(inferred, 1, 5) == "wall-" then return CAT_WALL end
-  if inferred == "ground" then return CAT_FLOOR end
+  const cls = edits.tile_class(def)
+  if cls == "floor" or cls == "decal" then return CAT_FLOOR end
+  if cls == "wall" then return CAT_WALL end
+  if cls == "door" then return CAT_DOOR end
   return CAT_PROP
 end
 
@@ -221,20 +217,6 @@ local function Panel:rebuild_catalog(s: session.Session)
   const studio = edits.field(src, "studio")
   const hints = edits.field(studio, "palette")
 
-  -- LEGACY-JOIN: document-usage hints for tiles the Wave 0 `semantic_default` cannot classify yet.
-  const found: {string: string} = {}
-  const layers = edits.list(src, "layers")
-  for li = 1, #layers do
-    const layer = t.object(layers[li], "layers")
-    const items = edits.list(layer, "tiles")
-    for ti = 1, #items do
-      const p = t.object(items[ti], "tiles")
-      const id = t.text(p["tile"], "tile", "")
-      if id ~= "" and found[id] == nil then
-        found[id] = layer["kind"] == "ground" and "ground" or t.text(p["kind"], "kind", "prop")
-      end
-    end
-  end
   const map = doc:projection()
   const tiles = map.tiles
   const open_leaves: {string: boolean} = {}
@@ -242,8 +224,6 @@ local function Panel:rebuild_catalog(s: session.Session)
     const d = map.doors[i]
     const opened = tiles[d.open_tile].name
     const closed = tiles[d.closed_tile].name
-    if found[closed] == nil then found[closed] = "door" end
-    if found[opened] == nil then found[opened] = "door" end
     if opened ~= closed then open_leaves[opened] = true end
   end
 
@@ -256,8 +236,7 @@ local function Panel:rebuild_catalog(s: session.Session)
     const role = t.text(def["role"], "role", "")
     -- Hide internal paired companion art (`openLeaf` / `toggleOn`) so doors & toggles appear once.
     if role ~= "openLeaf" and role ~= "toggleOn" and not (open_leaves[tile.name] == true and def["door"] == nil) then
-      const inferred = found[tile.name] or "ground"
-      const cat = category_of(def, hint, inferred)
+      const cat = category_of(def)
       const lbl = edits.field(def, "label")
       const en = t.text(lbl["en"], "en", tile.name)
       const pt = t.text(lbl["pt-BR"], "pt-BR", en)
@@ -308,7 +287,7 @@ local function landing_line(s: session.Session, w: chrome.Workspace, row: TileEn
     layer = edits.opt_text(t.object(layers[land.layer + 1], "layers")["name"], "name", deck)
   end
   return i18n.fmt("palette.lands", {
-    ["kind"] = row.detail, ["layer"] = layer, ["z"] = str.format("%+.2f", math.abs(land.elevation) < 0.005 and 0.0 or land.elevation)
+    ["kind"] = row.detail, ["layer"] = layer, ["z"] = chrome.z_text(land.elevation)
   }), false
 end
 

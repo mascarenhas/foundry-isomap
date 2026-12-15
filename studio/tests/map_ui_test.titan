@@ -528,6 +528,21 @@ local function make_stacked_zip(cells: string?): string
   return w:finish()
 end
 
+--- Nothing to stand on: every cell void, one empty floor layer.
+local function make_empty_zip(): string
+  const w = zw.Writer()
+  w:add("map.json", [[{"format":"foundry-isomap","version":2,"name":"empty",
+    "grid":{"cols":8,"rows":8},"projection":{"tileWidth":128,"tileHeight":64},
+    "tiles":{"floor_N":{"image":"f.png","anchor":[4,2]}},
+    "cells":[]] .. rows_of("........", 8) .. [[],
+    "layers":[{"kind":"ground","name":"Floor","tiles":[]}],
+    "walls":[],"doors":[],"lights":[],
+    "studio":{"version":2,"nextId":1,"tileDefaults":{
+      "floor_N":{"category":"floor","terrain":"#","floor":true}},"owned":{},"toggles":{}}}]], 8)
+  w:add("f.png", solid_png(120, 125, 130), 0)
+  return w:finish()
+end
+
 local function open_zip(hr: Harness, bytes: string)
   hr.app:receive_batch(t.Batch("map", { t.File("m.zip", bytes) }), hr.ui)
   step(hr, 4)
@@ -834,11 +849,7 @@ function test_sight_one_click_spawn_pending_and_restore(_: test.Context)
   const hr2 = make_harness(1440, 900)
   defer hr2.ui:close()
   defer hr2.app:close(hr2.ui)
-  open_zip(hr2, make_stacked_zip(rows_of("........", 8)))
-  test.assert(hr2.session:perform(t.Op("map_edit", { ["ops"] = {
-    { ["op"] = "delete", ["collection"] = "layers", ["index"] = 2 } as Obj,
-    { ["op"] = "delete", ["collection"] = "layers", ["index"] = 0 } as Obj } }, {})):ok(), "no floors left")
-  step(hr2, 2)
+  open_zip(hr2, make_empty_zip())
   hr2.app:handle_action(hr2.ui, "toggle_sight")
   step(hr2, 2)
   test.assert(hr2.app.w.sight_pending and hr2.session.live.view.mode == "gm", "pending, not Sight")
