@@ -1288,9 +1288,36 @@ def infer_tile_semantics(
                 sem["category"] = "floor"
                 sem["floor"] = rinfo.get("layer", spec.get("layer")) != "floor_overlays"
 
-        explicit: dict[str, Any] = {}
-        explicit.update(spec.get("tileset", {}) if isinstance(spec.get("tileset"), dict) else {})
-        explicit.update(rinfo.get("tileset", {}) if isinstance(rinfo.get("tileset"), dict) else {})
+        base_id = rinfo.get("source", "")
+        inherited = json.loads(json.dumps(spec["tileset"])) if isinstance(spec.get("tileset"), dict) else {}
+        own = rinfo.get("tileset") if isinstance(rinfo.get("tileset"), dict) else {}
+        is_alias = tid != base_id or rinfo.get("transform", "identity") != "identity"
+        if is_alias:
+            # A flipX / anchorShift alias faces another way than its base tile: orientation fields
+            # authored on the base (side, span, door pair, toggle partners) must not leak onto it.
+            # The alias keeps what the plan shows (inferred), else its own uprightKind, and a base
+            # pair is renamed to the alias-facing sibling. Fields authored on the alias itself win.
+            hint_side = WALL_KIND_SIDE.get(rinfo.get("uprightKind"))
+            for block_key in ("wall", "door"):
+                block = inherited.get(block_key)
+                if not isinstance(block, dict):
+                    continue
+                inferred = sem.get(block_key) if isinstance(sem.get(block_key), dict) else {}
+                block.pop("span", None)
+                if "side" in inferred or hint_side:
+                    block.pop("side", None)
+                    if "side" not in inferred:
+                        block["side"] = hint_side
+                if "pair" in block:
+                    if "pair" in inferred:
+                        block.pop("pair")
+                    else:
+                        block["pair"] = _alias_sibling(block["pair"], base_id, tid, runtime_index)
+            if isinstance(inherited.get("toggle"), dict):
+                for okey in ("off", "on"):
+                    if isinstance(inherited["toggle"].get(okey), str):
+                        inherited["toggle"][okey] = _alias_sibling(inherited["toggle"][okey], base_id, tid, runtime_index)
+        explicit = _merge_tileset_blocks(inherited, own)
         structural = {"wall", "door", "prop"}
         if structural & explicit.keys() or explicit.get("category") == "floor" or explicit.get("role"):
             for k in structural - explicit.keys():
@@ -1298,12 +1325,15 @@ def infer_tile_semantics(
             if structural & explicit.keys():
                 for k in ("category", "role", "floor", "terrain"):
                     sem.pop(k, None)
-        for k, v in explicit.items():
-            if isinstance(v, dict) and isinstance(sem.get(k), dict) and k in structural | {"label"}:
-                sem[k] = {**sem[k], **v}
-            else:
-                sem[k] = v
+        sem = _merge_tileset_blocks(sem, explicit)
         label = sem.get("label")
+        if is_alias and isinstance(label, (str, dict)) and "label" not in own:
+            block = sem.get("door") if isinstance(sem.get("door"), dict) else sem.get("wall") if isinstance(sem.get("wall"), dict) else None
+            side = block.get("side") if block else None
+            if isinstance(side, str) and side != "custom":
+                # Same art, other edge: keep palette entries distinguishable in every language.
+                label = {"en": label} if isinstance(label, str) else label
+                sem["label"] = label = {lang: f"{text} ({side.upper()})" for lang, text in label.items() if isinstance(text, str)}
         if isinstance(label, str):
             sem["label"] = {"en": label}
         elif not isinstance(label, dict) or not label:
@@ -1314,6 +1344,42 @@ def infer_tile_semantics(
                 sem["tags"] = list(dict.fromkeys(tags))
         out[tid] = sem
     return out
+
+
+TILESET_MERGE_BLOCKS = ("wall", "door", "prop", "label", "toggle")
+
+
+def _merge_tileset_blocks(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """Merge tileset semantics: `wall`, `door`, `prop`, `label`, and `toggle` merge field by field
+    (toggle states one level deeper); every other key in `over` replaces the one in `base`."""
+    out = dict(base)
+    for k, v in over.items():
+        cur = out.get(k)
+        if k in TILESET_MERGE_BLOCKS and isinstance(v, dict) and isinstance(cur, dict):
+            merged = dict(cur)
+            for fk, fv in v.items():
+                if isinstance(fv, dict) and isinstance(merged.get(fk), dict):
+                    merged[fk] = {**merged[fk], **fv}
+                else:
+                    merged[fk] = fv
+            out[k] = merged
+        else:
+            out[k] = v
+    return out
+
+
+def _alias_sibling(name: Any, base_id: str, alias_id: str, known: dict[str, Any]) -> Any:
+    """Map a tile referenced by a base tile (`door_x_open_S`) to the matching alias-facing tile
+    (`door_x_open_E`) by applying the base -> alias name change; unchanged when no such tile exists."""
+    if not isinstance(name, str):
+        return name
+    prefix = os.path.commonprefix([base_id, alias_id])
+    b_suffix, a_suffix = base_id[len(prefix):], alias_id[len(prefix):]
+    if name.endswith(b_suffix):
+        candidate = name[: len(name) - len(b_suffix)] + a_suffix
+        if candidate in known:
+            return candidate
+    return name
 
 
 def _normalize_tileset_light(light: dict[str, Any], scale_factor: int) -> dict[str, Any]:
@@ -1440,6 +1506,20 @@ def build_tileset_metadata(
         notes.append(f"{missing_pt}/{len(tile_defaults)} tiles have no 'pt-BR' label (add tileset.label in tile-manifest.json)")
 
     plan_studio = gp.get("studio") if isinstance(gp.get("studio"), dict) else {}
+    # Explicit plan-level `studio.tileDefaults` / `studio.palette` entries are final tileset v2
+    # values (light heights already in sheet pixels). They merge over the inferred defaults field by
+    # field and travel into both map.json and the embedded sheet manifests.
+    plan_defaults = plan_studio.get("tileDefaults") if isinstance(plan_studio.get("tileDefaults"), dict) else {}
+    plan_palette = plan_studio.get("palette") if isinstance(plan_studio.get("palette"), dict) else {}
+    for tid in sorted(set(plan_defaults) | set(plan_palette)):
+        if tid not in tile_defaults:
+            notes.append(f"plan studio entry '{tid}' names no runtime tile; ignored")
+            continue
+        if isinstance(plan_defaults.get(tid), dict):
+            tile_defaults[tid] = _merge_tileset_blocks(tile_defaults[tid], plan_defaults[tid])
+            palette[tid] = _palette_hint(tile_defaults[tid], palette[tid]["order"])
+        if isinstance(plan_palette.get(tid), dict):
+            palette[tid] = {**palette[tid], **plan_palette[tid]}
     studio: dict[str, Any] = {"version": 2, "elevationStep": 0.25, "gridDistance": 5, "gridUnits": "ft", "nextId": 1}
     if is_strict_num(gp.get("scaleMetersPerCell")) and float(gp["scaleMetersPerCell"]) > 0:
         studio["gridDistance"], studio["gridUnits"] = gp["scaleMetersPerCell"], "m"
@@ -1840,6 +1920,7 @@ def validate_v2_bundle(
 
     img_dims: dict[str, tuple[int, int]] = {}
     tileset_chunks: dict[str, int] = {}
+    tileset_manifests: dict[str, dict[str, Any]] = {}
     if zip_path is not None:
         with zipfile.ZipFile(zip_path, "r") as z:
             infos = {zi.filename: zi for zi in z.infolist()}
@@ -1892,6 +1973,8 @@ def validate_v2_bundle(
                     except ValueError as exc:
                         errors.append(f"{img_path}: {chunk[0]} '{TILESET_KEY}' is not valid JSON: {exc}")
                     else:
+                        if isinstance(manifest, dict):
+                            tileset_manifests[img_path] = manifest
                         sheet_tiles = {n: t for n, t in tiles_def.items() if isinstance(t, dict) and t.get("image") == img_path}
                         tileset_chunks[img_path] = _validate_tileset_manifest(
                             manifest, f"{img_path}:{TILESET_KEY}", (w, h), sheet_tiles, (tw, th), errors, warnings
@@ -2428,14 +2511,14 @@ def validate_v2_bundle(
         elif has_feat:
             if not isinstance(sw["feature"], str) or sw["feature"] not in declared_features:
                 errors.append(f"{spath} ({sid}).feature references undeclared feature {sw['feature']!r}")
-        elif sw["secretDoor"] not in secret_door_ids:
+        elif not isinstance(sw["secretDoor"], str) or sw["secretDoor"] not in secret_door_ids:
             errors.append(f"{spath} ({sid}).secretDoor must name a door authored with state 'secret', got {sw['secretDoor']!r}")
         sx, sy = sw.get("x"), sw.get("y")
         if not (is_strict_int(sx) and is_strict_int(sy) and 0 <= sx < cols and 0 <= sy < rows):
             errors.append(f"{spath} ({sid}): x/y must be integer cells inside the grid, got ({sx!r},{sy!r})")
             continue
         ssurf = sw.get("surface", "base")
-        if ssurf not in band_index:
+        if not isinstance(ssurf, str) or ssurf not in band_index:
             errors.append(f"{spath} ({sid}).surface references undeclared surface {ssurf!r}")
             continue
         slot = (ssurf, sx, sy)
@@ -2444,25 +2527,63 @@ def validate_v2_bundle(
         else:
             seen_switch_slots[slot] = str(sid)
         sband = band_index[ssurf]
-        revive = any(
-            isinstance(ov, dict) and ov.get("surface", "base") == ssurf and ov.get("x") == sx and ov.get("y") == sy and ov.get("terrain") in ("#", "x", "~")
-            for ov in cell_overrides
-        )
         supports_here = cell_supports.get((sx, sy), [])
-        if sband == 1:
-            base_char = cells[sy][sx] if (sy < len(cells) and isinstance(cells[sy], str) and sx < len(cells[sy])) else "."
-            possible = base_char in ("#", "x", "~") or revive
-        else:
-            deck_terrains = [terr for b, _e, _lf, _li, _tf, _ti, terr, _sp in supports_here if b == sband]
-            possible = any(t != "_" for t in deck_terrains) or (bool(deck_terrains) and revive)
-        if not possible:
-            errors.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}': no possible support (needs #, x or ~; never void or pit)")
-        covering = sorted({
-            band_order[b - 1] for b, _e, lf, li_, tf, ti_, _tr, _sp in supports_here
-            if b > sband and _gate_active(lf, li_, tf, ti_, default_feature_state)
+        slot_overrides = [
+            ov for ov in cell_overrides
+            if isinstance(ov, dict) and ov.get("surface", "base") == ssurf and ov.get("x") == sx and ov.get("y") == sy
+        ]
+        base_char = cells[sy][sx] if (sy < len(cells) and isinstance(cells[sy], str) and sx < len(cells[sy])) else "."
+
+        def switch_state(fstate: dict[str, bool]) -> tuple[bool, list[str]]:
+            """(usable support, covering decks) for one feature assignment, resolved like the engine:
+            active supports first, then cellOverrides in declaration order (last active wins)."""
+            if sband == 1:
+                terr: str | None = base_char
+            else:
+                live = [t for b, _e, lf, li_, tf, ti_, t, _sp in supports_here if b == sband and _gate_active(lf, li_, tf, ti_, fstate)]
+                terr = live[-1] if live else None
+            for ov in slot_overrides:
+                if _gate_active(None, False, ov.get("feature"), bool(ov.get("invertFeature", False)), fstate) and (sband == 1 or terr is not None):
+                    terr = ov.get("terrain")
+            cover = sorted({
+                band_order[b - 1] for b, _e, lf, li_, tf, ti_, _tr, _sp in supports_here
+                if b > sband and _gate_active(lf, li_, tf, ti_, fstate)
+            })
+            return terr in ("#", "x", "~"), cover
+
+        # Only features that gate something on this cell can change the answer.
+        local_feats = sorted({
+            f for f in (
+                [ov.get("feature") for ov in slot_overrides]
+                + [f for _b, _e, lf, _li, tf, _ti, _t, _sp in supports_here for f in (lf, tf)]
+            ) if isinstance(f, str) and f in default_feature_state
         })
-        if covering:
-            errors.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}' is covered by upper deck {covering}; covered switches cannot be used from the Top view")
+        if len(local_feats) <= 10:
+            combos = itertools.product((False, True), repeat=len(local_feats))
+            states = [{**default_feature_state, **dict(zip(local_feats, combo))} for combo in combos]
+        else:
+            states = [dict(default_feature_state)] + [{**default_feature_state, f: not default_feature_state[f]} for f in local_feats]
+
+        def describe(fstate: dict[str, bool]) -> str:
+            return ", ".join(f"{f}={'on' if fstate[f] else 'off'}" for f in local_feats) or "every state"
+
+        results = [(st, *switch_state(st)) for st in states]
+        default_ok, default_cover = switch_state(default_feature_state)
+        if not any(ok for _st, ok, _cv in results):
+            errors.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}': no possible support in any feature state (needs #, x or ~ after cellOverrides; never void or pit)")
+        elif not default_ok:
+            warnings.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}' has no support in the initial state ({describe(default_feature_state)}); the GM cannot use it until that changes (Map Editor `inactive_switch`)")
+        else:
+            lost = next((st for st, ok, _cv in results if not ok), None)
+            if lost is not None:
+                own = " its own target removes the floor under it;" if sw.get("feature") in local_feats else ""
+                warnings.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}' loses its support when {describe(lost)};{own} stand the control on fixed ground")
+        if default_cover:
+            errors.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}' is covered by upper deck {default_cover}; covered switches cannot be used from the Top view")
+        else:
+            hidden = next(((st, cv) for st, _ok, cv in results if cv), None)
+            if hidden is not None:
+                warnings.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}' becomes covered by upper deck {hidden[1]} when {describe(hidden[0])} (Map Editor `covered_switch`)")
         if door_cells.get(slot):
             errors.append(f"{spath} ({sid}) shares cell ({sx},{sy}) on '{ssurf}' with door {door_cells[slot]}; the switch would take the door's Alt+click")
 
@@ -2511,6 +2632,43 @@ def validate_v2_bundle(
                         if name not in tile_names:
                             warnings.append(f"studio.tileDefaults.{name}: no such tile in map.json tiles")
                         _validate_tile_semantics(entry, f"studio.tileDefaults.{name}", tile_names, errors, warnings)
+            tdefs = studio.get("tileDefaults") if isinstance(studio.get("tileDefaults"), dict) else {}
+            if tdefs:
+                # Defaults must describe each tile the way this map really uses it (per alias).
+                for d in doors:
+                    dt = d.get("tiles") if isinstance(d, dict) else None
+                    if not (isinstance(dt, dict) and isinstance(dt.get("closed"), str) and isinstance(dt.get("open"), str) and dt["closed"] != dt["open"]):
+                        continue
+                    ddef = tdefs.get(dt["closed"], {}).get("door") if isinstance(tdefs.get(dt["closed"]), dict) else None
+                    dpath = f"studio.tileDefaults.{dt['closed']}"
+                    if not isinstance(ddef, dict):
+                        warnings.append(f"{dpath}: used as the closed leaf of door '{d.get('id')}' but carries no 'door' default")
+                        continue
+                    want_side = WALL_KIND_SIDE.get(d.get("kind"))
+                    if want_side and ddef.get("side") != want_side:
+                        warnings.append(f"{dpath}.door.side is {ddef.get('side')!r} but door '{d.get('id')}' is {d.get('kind')} ({want_side!r})")
+                    if ddef.get("pair") != dt["open"]:
+                        warnings.append(f"{dpath}.door.pair is {ddef.get('pair')!r} but door '{d.get('id')}' opens to '{dt['open']}'")
+                used_sides: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+                for layer in layers:
+                    if isinstance(layer, dict) and layer.get("kind") == "upright":
+                        for t in layer.get("tiles", []):
+                            if isinstance(t, dict) and isinstance(t.get("tile"), str) and t.get("kind") in WALL_KIND_SIDE:
+                                used_sides[t["tile"]][WALL_KIND_SIDE[t["kind"]]] += 1
+                for tname, sides in used_sides.items():
+                    wdef = tdefs.get(tname, {}).get("wall") if isinstance(tdefs.get(tname), dict) else None
+                    want_side = sides.most_common(1)[0][0]
+                    if isinstance(wdef, dict) and wdef.get("side") != want_side:
+                        warnings.append(f"studio.tileDefaults.{tname}.wall.side is {wdef.get('side')!r} but the map places it as {want_side!r}")
+                # A sheet chunk that lost a door pair or toggle cannot rebuild the palette on its own.
+                for img_path, manifest in tileset_manifests.items():
+                    for item in manifest.get("tiles", []) if isinstance(manifest.get("tiles"), list) else []:
+                        ref = tdefs.get(item.get("name")) if isinstance(item, dict) else None
+                        if not isinstance(ref, dict):
+                            continue
+                        for block in ("door", "toggle"):
+                            if block in ref and block not in item:
+                                warnings.append(f"{img_path}:{TILESET_KEY} tile '{item.get('name')}' lost its '{block}' (partner tile is on another sheet); keep both tiles on one sheet")
 
     # Optional data-driven multi-band BFS route & swim-under verification (from plan.qaRoutes)
     route_stats: dict[str, Any] = {}

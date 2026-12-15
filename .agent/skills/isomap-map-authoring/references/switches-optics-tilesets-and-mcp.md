@@ -36,6 +36,18 @@ The compiler copies `switches` from the plan into `map.json` and enforces:
 
 The first six are engine parse errors. The last two are playability failures the Map Editor reports as warnings (`covered_switch`) or leaves silent; the compiler fails the build on both.
 
+**Support and cover are resolved per feature state.** For each switch the validator takes every feature that gates a deck tile or a `cellOverrides` entry on that cell, tries each on/off combination, and resolves the cell the way the engine does: active supports first, then `cellOverrides` in declaration order, last active one wins.
+
+| Result | Severity |
+|---|---|
+| No combination leaves `#`, `x` or `~` (for example a `#` cell with an ungated override to `_`) | error |
+| Covered by an upper deck in the initial state | error |
+| Unsupported in the initial state, supported in another (`inactive_switch`) | warning |
+| Supported at first, unsupported in some state (the message names the state, and says so when the switch's own feature is the cause) | warning |
+| Uncovered at first, covered once a gated deck turns on | warning |
+
+A build is clean only at `0` warnings, so treat all five as failures unless the design calls for one and the cheat sheet says why.
+
 Design notes:
 
 - A switch that removes its own support (a lever standing on the bridge it retracts) strands itself. Stand the control on fixed ground.
@@ -85,7 +97,9 @@ Every compiled bundle now carries its tile semantics twice, both ignored by the 
 - **`map.json` → `studio`**: `tileDefaults` (semantic defaults per tile) and `palette` (display hints), with `version: 2`, `elevationStep`, `gridDistance`, `gridUnits`, `nextId`. The Map Editor uses them for semantic painting and **Reset to tileset default**.
 - **Each `sheets/*.png`** has one uncompressed ASCII `tEXt` chunk with keyword `isomap.tileset`: a `foundry-isomap-tileset` v2 manifest listing that sheet's tiles with `rect`, `anchor`, `flipX`, and the same semantics. The file in `build/sheets/` is byte-identical to the one in the `.zip`, so dropping `build/sheets/terrain.png` into the Map Editor populates the palette with no dialog.
 
-Pass `--no-tileset-metadata` to skip both. A plan may carry its own `studio` object; scalar keys there override the defaults.
+Pass `--no-tileset-metadata` to skip both.
+
+A plan may carry its own `studio` object. Scalar keys (`gridDistance`, `gridUnits`, `elevationStep`, `preview`) replace the defaults. `studio.tileDefaults.<tile>` and `studio.palette.<tile>` are **final** tileset v2 values (light `height` already in sheet pixels): they merge over the inferred entry field by field and reach both `map.json` and the sheet's chunk. An entry that names no runtime tile is dropped with a `[tileset]` note. Prefer `tileset` blocks in the manifest; use plan-level entries for a one-off fix to a single alias.
 
 ### What the compiler infers
 
@@ -102,7 +116,15 @@ Semantics come from how the plan uses each runtime tile:
 
 ### What you author
 
-Add a `tileset` object to a base tile (inherited by all its runtime aliases) or to one `runtimeTileIndex` entry (wins). Each key replaces the inferred one; `wall`, `door`, `prop`, and `label` merge field by field.
+Add a `tileset` object to a base tile (inherited by all its runtime aliases) or to one `runtimeTileIndex` entry (wins). Each key replaces the inferred one; `wall`, `door`, `prop`, `label` and `toggle` merge field by field, at every level: inferred, then base tile, then alias. An alias that sets only `wall.cutaway` keeps the base tile's `move` and `sight`.
+
+**Aliases face another way than their base tile**, so orientation never leaks from base to alias:
+
+- `side` comes from how the plan places the alias, else from the alias's `uprightKind`; the base tile's `side` and `span` are ignored.
+- A base `door.pair` (`door_x_open_S`) is renamed to the alias-facing sibling (`door_x_open_E`) when that tile exists; so are `toggle.off` and `toggle.on`.
+- An inherited label gets the side appended in every language (`"Timber Wall (E)"`), unless the alias authors its own.
+
+`--validate-only` then checks the result against the map: each door's closed-leaf default must have the door's own side and open leaf, and each wall tile's `side` must match how the map places it.
 
 ```json
 {
@@ -125,7 +147,8 @@ Add a `tileset` object to a base tile (inherited by all its runtime aliases) or 
 - **`tags`** feed palette search. Default: the manifest `category` and `layer`.
 - **`lights[]`** attach a point light to the tile. Author `height` at `1×` like plan lights; the compiler scales it. Ranges: `radius` `(0, 10000]`, colour channels `[0, 16]`, `haloRadius` `(0, 100]`, plus optional `optics`.
 - **`toggle`** pairs an OFF and an ON tile with per-state collision and lights (`off`, `on`, `defaultState`, `offState`, `onState`); mark the ON tile `role: "toggleOn"`.
-- **Door pairs must share a sheet.** A door `pair` and a toggle's `off`/`on` are resolved inside one tileset. If the closed and open leaves sit on different sheets the compiler exports the closed leaf as a plain wall in that sheet's chunk and prints a `[tileset]` note. Set the same `sheet` on both base tiles.
+- **Door pairs must share a sheet.** A door `pair` and a toggle's `off`/`on` are resolved inside one tileset. If the closed and open leaves sit on different sheets the sheet's chunk cannot carry the pair: the compiler writes the closed leaf as a plain wall there, prints a `[tileset]` note, and `--validate-only` raises a warning (`lost its 'door'`). Set the same `sheet` on both base tiles; never ship the downgrade.
+- **Three things that look alike are different categories:** a flat decal is a `floor` tile with `floor: false` (ground layer, no support); a corner or column is a `prop` with `piece: "corner-s" | "corner-n" | "column-*"` (not a `wall` with a `side`); a walkable cover over a hole (slats, a hatch) is a `floor` with `terrain: "#"`, while the hole itself is `terrain: "_"`.
 - Tileset `category` is one of `floor`, `wall`, `door`, `prop`, `light`; `wall.side` and `door.side` are `n e s w nw ne sw se custom` (`custom` needs a cell-relative `span`); `prop.piece` is `prop`, `pillar`, `corner-s`, `corner-n`, `column-top`, `column-left`, `column-right`; `footprint` is `1..16` per side.
 
 `--validate-only` checks `studio` and every embedded chunk: vocabulary, ranges, door and toggle cross-references, each `rect` inside its PNG, and agreement with `map.json` tiles. `studio.palette` keys must name defined tiles (the editor rejects unknown ones).
@@ -162,8 +185,16 @@ python3 scripts/verify_mcp.py map build/<slug>.zip --no-global-light --darkness 
 python3 scripts/verify_mcp.py map build/<slug>.zip --feature bridge_north=true --door gate=open \
   --plane base --capture build/qc/bridge_base.png
 
-# Walking reachability of every link from a start cell
+# Link reachability from a start cell (map_validate checks links only)
 python3 scripts/verify_mcp.py map build/<slug>.zip --reach-from 12,8,base
+
+# Real routes: place a test token and let the engine path it (walls, doors, steps, links, footprint)
+python3 scripts/verify_mcp.py map build/<slug>.zip \
+  --walk '2,8>20,9' --walk '!2,8>31,5' --walk '6,14>12,18@swim' --walk '12,18>15,18#2'
+python3 scripts/verify_mcp.py map build/<slug>.zip --feature bridge_w_cut=true --walk '!12,18>15,18'
+
+# What a token really sees
+python3 scripts/verify_mcp.py map build/<slug>.zip --viewer 9,8 --mode sight --no-global-light --region 1,1,19,13:build/qc/r1_sight.png
 
 # A self-describing sheet on its own
 python3 scripts/verify_mcp.py tileset build/sheets/terrain.png
@@ -172,7 +203,9 @@ python3 scripts/verify_mcp.py tileset build/sheets/terrain.png
 | Step | Tool | Pass criteria |
 |---|---|---|
 | Load | `map_open` | No error; `tiles`, `walls`, `doors`, `lights`, `switches`, `surfaces` match the plan. `owned` > 0 shows wall art was adopted onto its collision segments. |
-| Validate | `map_validate` | No `issues`. Codes to expect when something is wrong: `painter_order`, `unlinked_toggle`, `light_budget`, `no_support`, `blocked_link`, `unreachable`, `inactive_switch`, `covered_switch`. |
+| Validate | `map_validate` | No `issues`. Codes to expect when something is wrong: `painter_order`, `unlinked_toggle`, `light_budget`, `no_support`, `blocked_link`, `unreachable`, `inactive_switch`, `covered_switch`. `--feature` / `--door` overrides are applied first, so this validates the previewed state. |
+| Route | `token_edit` (`--walk`) | Every keyed route exists and every keyed barrier blocks, in the default state and in each feature state that changes it. `FROM>TO` must route; `!FROM>TO` must not. `@swim`, `@jump`, `@fly` pick the movement mode, `#2` a 2×2 footprint. A link does not pass a blocking wall: prove each one with a walk across it. |
+| See | `token_edit` + `map_capture` (`--viewer`, `--mode sight`) | Areas meant to be hidden from each other stay hidden. Void cells do not block sight; only `sight: true` walls do. |
 | Look | `map_capture` | Whole map with `fit`, then one region per keyed area. Check wall joins, door leaves, deck skirts over water, light colour and reach, and switch markers (`overlays: ["switches"]`). |
 | Probe | `map_preview` | Toggle each feature and door once and capture again. Nothing is written unless `applyInitial` is set. |
 | Tileset | `map_tileset` | Categories and door pairs match the manifest; only `anchor_outside` warnings. |

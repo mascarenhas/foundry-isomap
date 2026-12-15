@@ -119,6 +119,8 @@ python3 .agent/skills/isomap-map-authoring/scripts/verify_mcp.py tileset <map-di
 
 `map_validate` must return no issues (no `painter_order`, `covered_switch`, `no_support`, or `light_budget`), and every keyed area must look right in a `map_capture` region, once fully lit and once with `--no-global-light`.
 
+Prove movement with the engine, not by reading the plan: `--walk 'X,Y>X,Y'` routes a test token and must succeed, `--walk '!X,Y>X,Y'` must be blocked. Run one for every keyed route, every door, every `links[]` entry (a link skips the step limit, never a wall), and every feature that opens or closes a path (`--feature id=true --walk ...`); add `#2` for each 2×2 creature's route. Use `--viewer X,Y --mode sight` to check that areas separated only by void are also separated by a sight wall.
+
 ### Phase 6 — Deploy & Verify Live in Foundry VTT V14 (`v0.3.0+`)
 1. Copy `<map-dir>/build/<slug>.zip` into Foundry's `Data/maps/<slug>.zip`.
 2. Create or edit a Square-grid Scene, set the Level's **Background Image** to `#maps/<slug>.zip` (Foundry's virtual `#` prefix), and save — `foundry-isomap` auto-resizes the Scene to `cols × rows`.

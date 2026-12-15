@@ -2,8 +2,9 @@
 """Headless verification of map bundles, tileset PNGs and token spritesheets through the real
 `isomap-editor --mcp` server (same Titan codecs, validator and GPU renderer as Foundry VTT).
 
-  map      map_open -> map_validate (optional reachability origin) -> optional map_preview
-           feature/door overrides -> map_capture (whole map and/or cell regions)
+  map      map_open -> optional map_preview feature/door overrides -> map_validate (optional
+           link-reachability origin) -> optional token_edit route probes (--walk) ->
+           map_capture (whole map and/or cell regions)
   tileset  map_tileset on one self-describing sheet PNG (tEXt `isomap.tileset`) -> palette census
   sheet    sheet_open -> sheet_validate -> sheet_inspect -> sheet_capture (contact strip or pose)
 
@@ -16,6 +17,8 @@ Usage:
   python3 verify_mcp.py map build/keep.zip --strict --capture build/qc/full.png \
       --region 4,4,12,10:build/qc/gate.png --plane top --overlays switches,doors,lights
   python3 verify_mcp.py map build/keep.zip --feature bridge=true --mode sight --capture qc/bridge.png
+  python3 verify_mcp.py map build/keep.zip --walk '2,8>20,9' --walk '!2,8>31,5' --walk '6,14>12,18@swim'
+  python3 verify_mcp.py map build/keep.zip --feature bridge_w_cut=true --walk '!12,18>15,18#2'
   python3 verify_mcp.py tileset build/sheets/terrain.png
   python3 verify_mcp.py sheet build/guard.png --tile-width 256 --capture build/guard_contact.png
   python3 verify_mcp.py sheet build/beast.png --footprint 2 --animation run --facing sw --capture qc/beast_run.png
@@ -134,20 +137,81 @@ def issue_exit(issues: list[dict[str, Any]], strict: bool) -> int:
     return 1 if severities.get("error") or (strict and severities.get("warning")) else 0
 
 
+def parse_walk(spec: str) -> dict[str, Any]:
+    """`[!]X,Y[,SURFACE]>X,Y[,SURFACE][@ACTION][#SIZE]`; a leading `!` expects the route to be blocked."""
+    expect_ok = not spec.startswith("!")
+    body = spec.lstrip("!")
+    body, _, size = body.partition("#")
+    body, _, action = body.partition("@")
+    src, sep, dst = body.partition(">")
+
+    def cell(text: str) -> dict[str, Any]:
+        parts = text.split(",")
+        if len(parts) not in (2, 3):
+            sys.exit(f"--walk expects [!]X,Y[,SURFACE]>X,Y[,SURFACE][@ACTION][#SIZE], got {spec!r}")
+        out: dict[str, Any] = {"x": int(parts[0]), "y": int(parts[1])}
+        if len(parts) == 3:
+            out["surface"] = parts[2]
+        return out
+
+    if not sep:
+        sys.exit(f"--walk expects FROM>TO, got {spec!r}")
+    return {"spec": spec, "expect": expect_ok, "from": cell(src), "to": cell(dst), "action": action or "walk", "size": int(size or 1)}
+
+
+def run_walk(mcp: IsomapMcp, walk: dict[str, Any], index: int) -> dict[str, Any]:
+    """Place a test token and ask the engine to route it: the same supports, steps, walls, doors,
+    links and footprint rules a Foundry token obeys in the current preview state."""
+    tid = f"verify-{index}"
+    value = {**walk["from"], "action": walk["action"], "width": walk["size"], "height": walk["size"]}
+    result: dict[str, Any] = {"walk": walk["spec"], "expected": "route" if walk["expect"] else "blocked"}
+    try:
+        mcp.call("token_edit", ops=[{"op": "add", "id": tid, "value": value}])
+    except McpError as exc:
+        result.update(outcome="cannot_place", detail=str(exc))
+        result["pass"] = False
+        return result
+    try:
+        reply = mcp.call("token_edit", ops=[{"op": "move", "id": tid, "action": walk["action"], **walk["to"]}])
+        route = next((r for r in reply.get("routes", []) if r.get("id") == tid), {})
+        end = next((t for t in mcp.call("map_inspect", section="tokens").get("items", []) if t.get("id") == tid), {})
+        result.update(outcome="route", cost=route.get("cost"), steps=len(route.get("points", [])), end=[end.get("x"), end.get("y"), end.get("surface")])
+    except McpError as exc:
+        result.update(outcome="blocked", detail=str(exc))
+    finally:
+        try:
+            mcp.call("token_edit", ops=[{"op": "remove", "id": tid}])
+        except McpError:
+            pass
+    result["pass"] = (result["outcome"] == "route") == walk["expect"]
+    return result
+
+
 def run_map(mcp: IsomapMcp, name: str, args: argparse.Namespace) -> int:
     summary = mcp.call("map_open", path=name)
     issues = list(summary.pop("issues", []))
+    features = parse_bool_map(args.feature, "feature")
+    doors = dict(item.split("=", 1) for item in args.door)
+    if features or doors:
+        # Overrides first, so validation, routes and captures all see the same state.
+        mcp.call("map_preview", features=features, doors=doors)
     validate_args: dict[str, Any] = {}
     if args.reach_from:
         parts = args.reach_from.split(",")
         validate_args["from"] = {"x": int(parts[0]), "y": int(parts[1]), "surface": parts[2] if len(parts) > 2 else "base"}
     issues += [i for i in mcp.call("map_validate", **validate_args).get("issues", []) if i not in issues]
-    features = parse_bool_map(args.feature, "feature")
-    doors = dict(item.split("=", 1) for item in args.door)
-    if features or doors:
-        mcp.call("map_preview", features=features, doors=doors)
+    walks = [run_walk(mcp, parse_walk(spec), i) for i, spec in enumerate(args.walk)]
+    if args.viewer:
+        # A selected token is the viewer for `--mode sight`: captures then show real line of sight.
+        parts = args.viewer.split(",")
+        value: dict[str, Any] = {"x": int(parts[0]), "y": int(parts[1]), "selected": True}
+        if len(parts) > 2:
+            value["surface"] = parts[2]
+        mcp.call("token_edit", ops=[{"op": "add", "id": "verify-viewer", "value": value}])
     captures = []
     view = map_view(args)
+    if args.viewer and args.mode == "sight":
+        view["viewer"] = "verify-viewer"
     if args.capture:
         captures.append(capture_to(mcp, "map_capture", args.capture, view={**view, "fit": True}))
     for spec in args.region:
@@ -156,8 +220,8 @@ def run_map(mcp: IsomapMcp, name: str, args: argparse.Namespace) -> int:
         if not sep or len(nums) != 4:
             sys.exit(f"--region expects x,y,w,h:out.png, got {spec!r}")
         captures.append(capture_to(mcp, "map_capture", dest, view=view, region=nums))
-    print(json.dumps({"summary": summary, "issues": issues, "captures": captures}, indent=2))
-    return issue_exit(issues, args.strict)
+    print(json.dumps({"summary": summary, "preview": {"features": features, "doors": doors}, "issues": issues, "walks": walks, "captures": captures}, indent=2))
+    return 1 if any(not w["pass"] for w in walks) else issue_exit(issues, args.strict)
 
 
 def run_tileset(mcp: IsomapMcp, name: str, args: argparse.Namespace) -> int:
@@ -209,7 +273,10 @@ def main() -> None:
     common.add_argument("--height", type=int, default=1000)
 
     pm = sub.add_parser("map", parents=[common], help="Open, validate and capture a v2 map bundle.")
-    pm.add_argument("--reach-from", default=None, metavar="X,Y[,SURFACE]", help="Walkable origin for link reachability checks.")
+    pm.add_argument("--reach-from", default=None, metavar="X,Y[,SURFACE]", help="Walkable origin for map_validate's link reachability check (links only; use --walk to prove a route).")
+    pm.add_argument("--walk", action="append", default=[], metavar="[!]X,Y[,S]>X,Y[,S][@ACTION][#SIZE]",
+                    help="Route a test token with token_edit in the previewed state (repeatable). '!' expects no route; ACTION is walk|swim|jump|fly; SIZE is the footprint in cells.")
+    pm.add_argument("--viewer", default=None, metavar="X,Y[,SURFACE]", help="Place a selected test token before capturing; with --mode sight the captures show what it sees.")
     pm.add_argument("--capture", default=None, help="Write a whole-map capture PNG.")
     pm.add_argument("--region", action="append", default=[], metavar="X,Y,W,H:OUT.png", help="Capture a cell rectangle (repeatable).")
     pm.add_argument("--plane", default=None, help="View plane: top, base, or a deck surface name.")
