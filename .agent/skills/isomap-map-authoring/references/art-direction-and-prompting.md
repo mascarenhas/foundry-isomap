@@ -158,6 +158,7 @@ Downsampling `1024 → 512` and then scaling a cropped piece *again* softens fin
   1. Fit the top diamond width strictly to `256px` in one direct Lanczos pass from the raw crop, placing top vertex `T` at `(256, 288)`.
   2. Trim stray alpha pixels above the top `T→L` / `T→R` diamond edges (`y + 0.5 < 288 + 0.5 * |x + 0.5 - 256| - 2.0`), while preserving the full underside I-beam girders and pylon stubs below `L→B→R`!
   3. Tight-crop natively at `1:1` (`tight_crop_2x`) with `anchor = [256 - x0, 352 - y0]`.
+  4. **Raised solid ground needs a skirt as tall as its lift.** A floor at `elevation: e` is drawn `e × 128px` higher at `2×`, and only its own skirt closes the gap to the lower cell in front. Image models do not paint a skirt to a requested height (asked for a `96px` cliff skirt, one returned `220px`). Set `"skirtDrop2x": <e × 128>` on the base tile: the compiler fits the top diamond as above, then keeps exactly that many pixels below the two lower edges, cut parallel to them, without squeezing the top. The `512` canvas holds at most `96px` below `B`, so `+0.75` is the tallest single step a skirt can close; split a taller rise into terraces or front it with a wall or cliff tile. Prompt for a skirt that runs past the bottom of the picture and let the compiler cut it.
 
 ### 5.2 The `near_guide` Native `1.0×` Lock (Critical for Narrow `TB` / `NE` Bevels!)
 

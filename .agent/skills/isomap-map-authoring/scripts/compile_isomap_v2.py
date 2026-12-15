@@ -631,10 +631,25 @@ def _calibrate_catwalk(
                     cpx[x, y] = (0, 0, 0, 0)
         scale_applied = round(s_direct * (raw_im.width / 512.0), 4)
 
+    # Optional constant-depth skirt: keep only `skirtDrop2x` canvas pixels below the two lower
+    # diamond edges, so the skirt's lower edge runs parallel to them. A floor raised by
+    # `elevation` needs a drop of `elevation * 128` to meet the ground in front of it; image
+    # models rarely paint the skirt to a requested height, so the top is fitted and the rest cut.
+    drop = spec.get("skirtDrop2x")
+    if is_strict_num(drop) and drop >= 0:
+        bottom_y = GROUND_Y + 64.0 + float(drop)
+        keep = Image.new("L", (CANVAS_W, CANVAS_H), 0)
+        ImageDraw.Draw(keep).polygon(
+            [(0, 0), (CANVAS_W, 0), (CANVAS_W, bottom_y - 0.5 * (CANVAS_W - GROUND_X)), (GROUND_X, bottom_y), (0, bottom_y - 0.5 * GROUND_X)],
+            fill=255,
+        )
+        canvas = Image.composite(canvas, Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0)), keep)
+
     im_out, ax, ay = _finalize_canvas(canvas, scale_factor)
     return im_out, ax, ay, {
         "mode": f"catwalk_skirt_{scale_factor}x",
         "raw_bbox": list(bb),
+        "skirt_drop_2x": drop if is_strict_num(drop) else None,
         "scale_applied": scale_applied,
         "out_size": [im_out.width, im_out.height],
         "out_anchor": [ax, ay],
