@@ -9,7 +9,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import zlib from "node:zlib";
 import { chromium } from "playwright-core";
-import { png, spritesheet } from "./lib/bundle.mjs";
+import { png, rectPng, spritesheet, v2Bundle } from "./lib/bundle.mjs";
 
 const repo = path.resolve(import.meta.dirname, "..");
 const BIN = process.env.CONVERT_BIN || path.join(repo, "build/studio/native/isomap-convert");
@@ -398,4 +398,58 @@ test("a staged output that fails --verify is discarded: no output and no tempora
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(fs.readdirSync(nested), ["bad.webp"]);
   assert.deepEqual(leftovers(scratch), []);
+});
+
+test("--verify rejects well-formed outputs that cannot be used and never replaces the destination", () => {
+  const d = dir("unusable");
+  const out = path.join(d, "out");
+  const sheet = rectPng(64, 32, [200, 10, 10, 255]);
+  const map = (tile, images = {}) => v2Bundle({ name: "lab", cols: 2, rows: 1,
+    images: { "sheets/a.png": sheet, "notes.txt": Buffer.from("hello"), ...images },
+    tiles: { ok: { image: "sheets/a.png", rect: [0, 0, 32, 32], anchor: [16, 16] }, bad: { anchor: [16, 16], ...tile } },
+    layers: [{ name: "floor", kind: "ground", elevation: 0, tiles: [{ x: 0, y: 0, tile: "ok" }, { x: 1, y: 0, tile: "bad" }] }] });
+  // A 48 x 160 sheet: 3 x 8 frames of 16 x 20 px.
+  const tagged = meta => png(48, 160, (x, y) => pixel(0, 0, x, y), { isomap: JSON.stringify(meta) });
+  const valid = meta => tagged({ frame: [16, 20], anchor: [8, 18], facings: FACINGS,
+    animations: { idle: { start: 0, count: 1 } }, ...meta });
+  const cases = {
+    "missing.zip": [map({ image: "sheets/gone.png", rect: [0, 0, 32, 32] }), /gone\.png is not an image in the bundle/],
+    "nonimage.zip": [map({ image: "notes.txt" }), /notes\.txt is not an image in the bundle/],
+    "outside.zip": [map({ image: "sheets/a.png", rect: [48, 0, 32, 32] }), /rect lies outside sheets\/a\.webp \(64x32\)/],
+    "fake.zip": [map({ image: "sheets/a.png", rect: [0, 0, 8, 8] }, { "sheets/fake.png": Buffer.from("text") }),
+      /sheets\/fake\.png is not an image/],
+    "empty.png": [tagged({}), /unusable sheet metadata: frame/],
+    "huge.png": [valid({ frame: [500, 20] }), /unusable sheet metadata: frame: .*inside the source image/],
+    "anim.png": [valid({ animations: { run: { start: 2, count: 5, fps: 8 } } }), /unusable sheet metadata: animations\.run: .*row/],
+  };
+  for (const [name, [bytes]] of Object.entries(cases)) {
+    put(path.join(d, name), bytes);
+    const target = path.join(out, name.replace(/\.zip$/, ".isomap.webp").replace(/\.png$/, ".webp"));
+    put(target, "previous");
+  }
+  const r = convert(["--verify", "--overwrite", "-o", out, ...Object.keys(cases).map(n => path.join(d, n))]);
+  assert.equal(r.code, 1);
+  for (const [name, [, reason]] of Object.entries(cases)) {
+    const it = item(r.report, `/${name}`);
+    assert.equal(it.status, "failed", name);
+    assert.equal(it.verified, false, name);
+    assert.match(it.reason, reason, name);
+  }
+  for (const file of fs.readdirSync(out)) assert.equal(fs.readFileSync(path.join(out, file), "utf8"), "previous", file);
+  assert.deepEqual(leftovers(d), []);
+  // The same inputs convert without --verify: they are well formed, merely unusable.
+  const plain = convert(["--overwrite", "-o", out, path.join(d, "outside.zip"), path.join(d, "huge.png")]);
+  assert.equal(plain.code, 0, plain.stderr);
+});
+
+test("a named symbolic link is not followed (like links found while walking)", () => {
+  const d = dir("named-link");
+  const real = put(path.join(d, "real.png"), sheetPng());
+  fs.symlinkSync(real, path.join(d, "link.png"));
+  fs.symlinkSync(d, path.join(d, "dirlink"));
+  const r = convert(["-r", path.join(d, "link.png"), path.join(d, "dirlink")]);
+  assert.equal(r.code, 1);
+  for (const it of r.report.items) assert.match(it.reason, /symbolic link \(not followed\)/);
+  assert.ok(!fs.existsSync(path.join(d, "real.webp")) && !fs.existsSync(path.join(d, "link.webp")));
+  assert.match(convert(["--help"], { json: false }).stdout, /Symbolic links are never followed/);
 });

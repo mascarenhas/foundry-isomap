@@ -21,10 +21,10 @@ local bundle_writer = import "isomap.bundle_writer"
 local imagefile = import "isomap.imagefile"
 local imagefile_writer = import "isomap.imagefile_writer"
 local model = import "isomap.model"
-local sheets = import "isomap.sheet"
 local core = import "studio.core"
 local nativeio = import "studio.nativeio"
 local tilesets = import "studio.tilesets"
+local tuner = import "studio.tuner"
 
 local const VERSION = "0.6.0"
 local const USAGE = [[usage: isomap-convert [options] <input>...
@@ -37,15 +37,19 @@ Converts legacy foundry-isomap assets to WebP:
   <input>              a file, or a directory with --recursive
   -o, --out <path>     one input file: the output file; otherwise an output directory that
                        mirrors input-relative paths (default: beside each input)
-  -r, --recursive      walk directories (never follows symlinks; skips the --out directory)
+  -r, --recursive      walk directories (skips the --out directory)
   -q, --quality <n>    lossy quality 1..100 (default 90); alpha is always lossless
       --lossless       lossless VP8L for every image
       --hash           append -<sha8> (output SHA-256) before .isomap.webp / .webp
       --overwrite      replace existing outputs (default: that item fails)
-      --verify         re-read each staged output and check it before publishing
+      --verify         re-read each staged output and check it before publishing: pixels,
+                       metadata, and every map tile against its decoded sheet
       --json           machine-readable report on stdout; messages on stderr
   -h, --help           this text
       --version        print the version
+
+Symbolic links are never followed, whether named or found while walking: a named link
+fails and a found one is ignored.
 
 Exit status: 0 when every item converted or was skipped, 1 when any item failed,
 2 on a usage error.]]
@@ -78,7 +82,6 @@ local record Item
   sha256: string?
   verified: boolean
   reason: string?
-  data: string?
 end
 
 local function Item.of(input: string, file: string, explicit: boolean, rel: string): Item
@@ -87,11 +90,11 @@ local function Item.of(input: string, file: string, explicit: boolean, rel: stri
 end
 
 local function Item:fail(reason: string)
-  self.status, self.reason, self.data = "failed", reason, nil
+  self.status, self.reason = "failed", reason
 end
 
 local function Item:skip(reason: string)
-  self.status, self.reason, self.data = "skipped", reason, nil
+  self.status, self.reason = "skipped", reason
 end
 
 local function message_of(err: value): string
@@ -231,10 +234,10 @@ local function discover(opts: Options): {Item}
   if out ~= nil then skip = real_or_nil(out) end
   for i = 1, #opts.inputs do
     const input = opts.inputs[i]
-    const st? = fs.stat(input)
-    if st == nil then
+    const st? = fs.lstat(input)
+    if st == nil or st.kind == "symlink" then
       const item = Item.of(input, input, true, path.basename(input))
-      item:fail("no such file or directory")
+      item:fail(st == nil and "no such file or directory" or "symbolic link (not followed)")
       items[#items + 1] = item
     elseif st.kind == "directory" then
       if not opts.recursive then usage_error(input .. " is a directory (use --recursive)") end
@@ -338,43 +341,80 @@ local function check_pixels(source: image.Image, out: image.Image, lossless: boo
   end
 end
 
+local function image_name(name: string): boolean
+  const e = lower_ext(name)
+  return e == ".webp" or e == ".png"
+end
+
+-- The output bundle must be loadable as a map, not merely well framed: every entry matches its
+-- source (pixels for converted sheets, bytes otherwise), every image entry decodes, and every
+-- logical tile names a decoded image and lies inside it. One image is decoded at a time.
 local function verify_map(source: string, out: string, renames: {string: string}, lossless: boolean)
   const b = bundle.open(out)
   if b.format ~= "webp" then raise "output is not a WebP bundle" end
-  model.parse(b.manifest)
+  const map = model.parse(b.manifest)
   const src = bundle.open(source)
   const names = src:paths()
   if #b:paths() ~= #names then raise "entry count differs" end
+  const sizes: {string: {integer}} = {}
   for i = 1, #names do
     const name = names[i]
     const target = renames[name] or name
     if not b:has(target) then raise "missing entry " .. target end
     const body = src:read(name)
-    if imagefile.sniff(body) == "png" then
+    const kind = imagefile.sniff(body)
+    if kind == "png" then
       const got? = b:image(target)
       if got == nil then raise "missing image " .. target end
-      check_pixels(png.decode(body), got as image.Image, lossless, target)
-    elseif b:read(target) ~= body then
-      raise "entry " .. target .. " differs"
+      const im = got as image.Image
+      check_pixels(png.decode(body), im, lossless, target)
+      sizes[target] = { im.width, im.height }
+    else
+      const copied = b:read(target)
+      if copied ~= body then raise "entry " .. target .. " differs" end
+      if kind == "webp" then
+        const im = imagefile.decode(copied)
+        sizes[target] = { im.width, im.height }
+      elseif image_name(target) then
+        raise "entry " .. target .. " is not an image"
+      end
+    end
+  end
+  for i = 1, #map.tiles do
+    const tile = map.tiles[i]
+    const size? = sizes[tile.image]
+    if size == nil then raise "tile " .. tile.name .. ": " .. tile.image .. " is not an image in the bundle" end
+    const rect? = tile.rect
+    if rect ~= nil and (rect[1] + rect[3] > size[1] or rect[2] + rect[4] > size[2]) then
+      raise "tile " .. tile.name .. ": rect lies outside " .. tile.image .. " (" .. size[1] .. "x" .. size[2] .. ")"
     end
   end
 end
 
-local function verify_image(source: string, out: string, kind: string, lossless: boolean)
-  const src = png.decode(source)
-  const got, tagged = imagefile.decode(out)
+-- `source` is the decoded input; `out` the encoded output with `kind` metadata.
+local function verify_image(source: image.Image, out: string, kind: string, lossless: boolean)
+  const tagged = imagefile.tags(out)
   if tagged.format ~= "webp" then raise "output is not WebP" end
-  check_pixels(src, got, lossless, kind)
   if kind == "sheet" then
     const text? = tagged.sheet
-    if text == nil or text ~= src.text[imagefile.SHEET_KEY] then raise "sheet metadata differs" end
-    -- The runtime tolerates unusable metadata (one frame); a verified conversion does not.
-    const doc: value = json.decode(text as string)
-    if not (doc is Obj) then raise "sheet metadata is not a JSON object" end
-    sheets.Sheet.from_meta(got.width, got.height, text)
+    if text == nil or text ~= source.text[imagefile.SHEET_KEY] then raise "sheet metadata differs" end
+    -- The runtime tolerates unusable metadata (one frame); a verified conversion uses the
+    -- Token Editor's strict authoring checks instead.
+    const doc = tuner.open(core.File("sheet.webp", out), nil)
+    if not doc:has_file_metadata() then
+      local why = "unusable sheet metadata"
+      for i = 1, #doc.issues do
+        const issue = doc.issues[i]
+        if issue.code == "invalid_metadata" then why = why .. ": " .. issue.path .. ": " .. issue.message end
+      end
+      raise why
+    end
+    check_pixels(source, doc.image, lossless, kind)
   else
     const text? = tagged.tileset
     if text == nil or tagged.sheet ~= nil then raise "tileset metadata missing" end
+    const got = imagefile.decode(out)
+    check_pixels(source, got, lossless, kind)
     -- Normalized metadata is a fixed point: it validates against the image and names no file, so
     -- it compiles under any file name.
     if tilesets.normalize_embedded(text as string, got) ~= text then raise "tileset metadata is not normalized" end
@@ -395,19 +435,36 @@ local function ensure_dir(dir: string)
   fs.mkdir(dir)
 end
 
-local function convert(opts: Options, item: Item, source: string)
+local function read_input(file: string): string
+  const st? = fs.stat(file)
+  if st ~= nil and st.size > bundle.MAX_FILE then raise "input exceeds 64 MiB" end
+  return fs.read_file(file)
+end
+
+-- Reads the input again (only one item's bytes are live at a time); an input that no longer
+-- matches its classification fails instead of producing a differently named output.
+local function convert(opts: Options, item: Item)
   const lossless = opts.lossless
   local options: imagefile_writer.Options? = nil
   if opts.quality ~= nil or lossless then
     options = imagefile_writer.Options(opts.quality or 90, lossless)
   end
+  const source = read_input(item.file)
+  item.bytes_in = #source
   local data = ""
   local renames: {string: string} = {}
+  local decoded: image.Image? = nil
   if item.kind == "map" then
     const converted = bundle_writer.from_zip(source, options, tilesets.normalize_embedded)
     data, renames = converted.data, converted.renames
   else
-    data = imagefile_writer.from_png(source, options, tilesets.normalize_embedded)
+    const im, tagged = imagefile.decode(source)
+    const kind = tagged.sheet ~= nil and "sheet" or tagged.tileset ~= nil and "tileset" or ""
+    if tagged.format ~= "png" or kind ~= item.kind then raise "input changed during conversion" end
+    local tileset? = tagged.tileset
+    if tileset ~= nil then tileset = tilesets.normalize_embedded(tileset, im) end
+    data = imagefile_writer.write(im, tagged.sheet, tileset, options)
+    decoded = im
   end
   const sha = buf.sha256_hex(data)
   local target = item.output as string
@@ -424,7 +481,7 @@ local function convert(opts: Options, item: Item, source: string)
     if item.kind == "map" then
       verify_map(source, data, renames, lossless)
     else
-      verify_image(source, data, item.kind as string, lossless)
+      verify_image(decoded as image.Image, data, item.kind as string, lossless)
     end
     item.verified = true
   end
@@ -468,20 +525,14 @@ local function run(opts: Options): integer
     const st? = fs.stat(opts.out as string)
     if st ~= nil and st.kind ~= "directory" then usage_error("--out must be a directory for several inputs") end
   end
-  -- Read and classify, then fix every output path before anything is written.
-  const sources: {string} = {}
+  -- Classify and fix every output path before anything is written; keep only names and kinds.
   for i = 1, #items do
     const item = items[i]
     if item.status == "pending" then
-      const st? = fs.stat(item.file)
-      if st ~= nil and st.size > bundle.MAX_FILE then raise "input exceeds 64 MiB" end
-      const data = fs.read_file(item.file)
+      const data = read_input(item.file)
       item.bytes_in = #data
       classify(item, data)
-      if item.status == "pending" then
-        item.output = target_of(opts, item, single)
-        sources[i] = data
-      end
+      if item.status == "pending" then item.output = target_of(opts, item, single) end
     catch
       item:fail(message_of(error))
     end
@@ -507,10 +558,7 @@ local function run(opts: Options): integer
   local failed = false
   for i = 1, #items do
     const item = items[i]
-    if item.status == "pending" then
-      convert(opts, item, sources[i])
-      sources[i] = ""
-    end
+    if item.status == "pending" then convert(opts, item) end
     if item.status == "failed" then failed = true end
     if opts.json then os.stderr:write(human(item) .. "\n") else io.print(human(item)) end
   end
