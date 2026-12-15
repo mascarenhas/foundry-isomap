@@ -93,6 +93,11 @@ record Harness
   error_count: integer
   fallback_probes: integer
   fail_egl: boolean
+  asynchronous: boolean
+  outcome: t.SaveOutcome?
+  ticket: string
+  facts: Obj
+  events: string
 end
 
 local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
@@ -103,15 +108,27 @@ local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
     attach = function (_: cui_app.App) end,
     choose = function (_: string) end,
     take = function (): t.Batch? return nil end,
-    save = function (file: t.File, mime: string): boolean
+    take_saved = function (): t.SaveOutcome?
+      if #ref == 0 then return nil end
+      const result? = ref[1].outcome
+      ref[1].outcome = nil
+      return result
+    end,
+    save = function (file: t.File, mime: string, facts: Obj): t.SaveResult
       test.assert(mime == "application/zip" or mime == "image/png")
       if #ref > 0 then
         ref[1].saves = ref[1].saves + 1
         ref[1].last_saved = file.name
+        ref[1].facts = facts
+        ref[1].ticket = t.text(facts["kind"], "kind") .. "-" .. ref[1].saves
+        if ref[1].asynchronous then return t.SaveResult.pending(ref[1].ticket) end
       end
-      return true
+      return t.SaveResult.saved(file.name)
     end,
     status = function (topic: string, data: Obj)
+      if #ref > 0 and (topic == "dirty" or topic == "saved" or topic == "tileset-saved") then
+        ref[1].events = ref[1].events .. topic .. ";"
+      end
       if #ref > 0 and topic == "error" then
         const msg = t.text(data["message"], "message", "")
         if msg ~= "" then
@@ -138,7 +155,8 @@ local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
   const hr: Harness = {
     ui = ui, session = sess, app = app,
     saves = 0, last_saved = "", last_locale = "", last_error = "",
-    error_count = 0, fallback_probes = 0, fail_egl = fail_egl == true
+    error_count = 0, fallback_probes = 0, fail_egl = fail_egl == true,
+    asynchronous = false, outcome = nil, ticket = "", facts = {}, events = ""
   }
   ref[1] = hr
   return hr
@@ -547,6 +565,56 @@ local function open_zip(hr: Harness, bytes: string)
   hr.app:receive_batch(t.Batch("map", { t.File("m.zip", bytes) }), hr.ui)
   step(hr, 4)
   test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "fixture opened")
+end
+
+function test_host_save_outcomes_are_modal(_: test.Context)
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_empty_zip())
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "floor_N", ["at"] = {1, 1} as {integer} } as Obj
+  } }, {})):ok())
+  step(hr, 2)
+  test.assert(hr.session:dirty())
+  hr.asynchronous = true
+  hr.app:handle_action(hr.ui, "export")
+  step(hr, 1)
+  const revision, doc = hr.session:revision("map"), hr.session.map
+  const first = hr.ticket
+  test.assert(hr.facts["kind"] == "map" and hr.facts["revision"] == revision)
+  test.assert(hr.facts["version"] == 2 and hr.facts["cols"] == 8 and hr.facts["rows"] == 8)
+  const bands = t.array(t.object(t.decode(t.encode(hr.facts)), "facts")["bands"], "bands")
+  test.assert(bands[1] == "base")
+  hr.app:handle_action(hr.ui, "undo")
+  hr.app:handle_action(hr.ui, "new_map")
+  hr.app:handle_action(hr.ui, "export")
+  hr.app:receive_batch(t.Batch("map", {t.File("other.zip", make_semantic_v2_zip())}), hr.ui)
+  hr.outcome = t.SaveOutcome("unknown", t.SaveResult.saved("wrong.zip"))
+  step(hr, 1)
+  test.assert(hr.saves == 1 and hr.session.map == doc and hr.session:revision("map") == revision)
+  test.assert(hr.session:dirty() and hr.app.w.popover ~= "new_map")
+  hr.outcome = t.SaveOutcome(first, t.SaveResult.failed("Upload failed"))
+  step(hr, 1)
+  test.assert(hr.session:dirty() and hr.app.w.failed)
+  hr.app:handle_action(hr.ui, "export")
+  step(hr, 1)
+  test.assert(hr.saves == 2 and hr.ticket ~= first)
+  hr.events = ""
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("stored.zip"))
+  step(hr, 1)
+  test.assert(not hr.session:dirty() and hr.events == "dirty;saved;", "clean status precedes saved")
+
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "floor_N", ["at"] = {2, 2} as {integer} } as Obj
+  } }, {})):ok())
+  step(hr, 1)
+  hr.app:handle_action(hr.ui, "export_tileset")
+  test.assert(hr.facts["kind"] == "tileset" and hr.facts["sheet"] == "f.png")
+  hr.events = ""
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("f.png"))
+  step(hr, 1)
+  test.assert(hr.session:dirty() and hr.events == "tileset-saved;", "tilesets never commit the map")
 end
 
 local function press(hr: Harness, key: integer, mods: integer?)

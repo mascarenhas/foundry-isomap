@@ -21,6 +21,7 @@ local resample = import "image.resample"
 local sheets = import "isomap.sheet"
 local tilesheet = import "isomap.tilesheet"
 local zip = import "archive.zip"
+local bundles = import "isomap.bundle"
 local zip_writer = import "archive.zip_writer"
 
 local function make_png_rgba(width: integer, height: integer, rgba: string, isomap_meta: string?): string
@@ -382,8 +383,8 @@ function test_v2_map_aliases_pawns_ring_and_blood(_: test.Context)
   bundle:add("map.json", map_json, 8)
   bundle:add("sheets/s.png", sheet_png, 0)
   const raw_zip = bundle:finish()
-  const archive = zip.open(raw_zip)
-  const map = model.parse(archive:read("map.json"))
+  const archive = bundles.open(raw_zip)
+  const map = model.parse(archive.manifest)
   const pawn_images = pawn.images()
   const ring_im = make_solid_image(128, 64, 255, 214, 120, 255)
   const lay, pawns, ring, uimg, urect = tilesheet.pack(archive, map, pawn_images, ring_im, lim)

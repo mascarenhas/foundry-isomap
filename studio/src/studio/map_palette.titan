@@ -2,6 +2,7 @@
 -- Uses studio.platform_cui exclusively for glyphs (zero cui.icons imports).
 -- Uploads visible tile thumbnails outside paint callbacks (Panel:prepare).
 local cui = import "cui"
+local bytes = import "archive.bytes"
 local controls = import "cui.controls"
 local draw = import "cui.draw"
 local inputs = import "cui.inputs"
@@ -508,10 +509,21 @@ function export_map_tileset(s: session.Session, port: t.Port): t.Reply
   const doc? = s.map
   if doc == nil then return t.failure("no_map", "map", i18n.t("issue.no_map")) end
   const file = tilesets.export_from_map(doc.source, doc.assets)
-  if not port.save(file, "image/png") then
-    return t.failure("cancelled", "", "Export cancelled")
+  local sheet = ""
+  for _, tile in iter.pairs(t.object(doc.source["tiles"], "tiles")) do
+    sheet = t.text(t.object(tile, "tile")["image"], "image")
+    break
   end
-  return t.success({ ["saved"] = file.name })
+  const facts: t.Obj = { ["kind"] = "tileset", ["sheet"] = sheet,
+                         ["sha256"] = bytes.sha256_hex(file.bytes) }
+  case port.save(file, "image/png", facts)
+  when saved(name) then
+    port.status("tileset-saved", { ["ticket"] = "", ["name"] = name })
+    return t.success({ ["saved"] = name })
+  when pending(ticket) then return t.success({ ["ticket"] = ticket })
+  when cancelled() then return t.failure("cancelled", "", "Export cancelled")
+  when failed(message) then return t.failure("save_failed", "", message)
+  end
 catch
   if error is t.Issue then
     const iss: t.Issue = error

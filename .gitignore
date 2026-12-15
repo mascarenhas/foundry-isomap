@@ -4,6 +4,10 @@ build/
 !/examples/scifi-dungeon/map/build/
 /examples/scifi-dungeon/map/build/*
 !/examples/scifi-dungeon/map/build/scifi-dungeon.zip
+!/examples/scifi-dungeon/map/build/scifi-dungeon.isomap.webp
+!/examples/scifi-dungeon/map/build/sheets/
+/examples/scifi-dungeon/map/build/sheets/*
+!/examples/scifi-dungeon/map/build/sheets/*.webp
 !/examples/scifi-dungeon/tokens/build/
 /examples/scifi-dungeon/tokens/build/*
 !/examples/scifi-dungeon/tokens/build/duster.png
@@ -13,6 +17,7 @@ build/
 !/examples/scifi-dungeon/tokens/build/preserved_mercenary.png
 !/examples/scifi-dungeon/tokens/build/smoca.png
 !/examples/scifi-dungeon/tokens/build/sparky.png
+!/examples/scifi-dungeon/tokens/build/*.webp
 .titan/
 .titan-links/
 .titan-target

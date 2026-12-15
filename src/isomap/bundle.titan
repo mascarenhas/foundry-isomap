@@ -1,0 +1,147 @@
+--- Bounded, magic-sniffed map bundles with lazy entry reads.
+local strings = import "string"
+local img = import "image"
+local webp = import "image.webp"
+local zip = import "archive.zip"
+local imagefile = import "isomap.imagefile.titan"
+
+const MAX_FILE: integer = 67108864
+const MAX_MANIFEST: integer = 16777216
+const MAX_ENTRY: integer = 67108864
+const MAX_EXPANDED: integer = 268435456
+const MAX_ENTRIES: integer = 4096
+
+record Bundle
+  const format: string
+  const manifest: string
+  local const data: string
+  local const archive: zip.Archive?
+  local const chunks: {string: webp.Chunk}
+  local const names: const {string}
+end
+
+local function check_path(path: string)
+  if #path < 1 or #path > 1024 or strings.find(path, "\0") ~= nil
+     or strings.find(path, "\\") ~= nil or strings.find(path, ":") ~= nil
+     or not imagefile.utf8(path) then raise "isomap.bundle: invalid entry path" end
+  local start = 1
+  for k = 1, #path + 1 do
+    if k > #path or strings.byte(path, k) == 47 then
+      const part = strings.sub(path, start, k - 1)
+      if part == "" or part == "." or part == ".." then raise "isomap.bundle: invalid path component" end
+      start = k + 1
+    end
+  end
+  if path == "map.json" then raise "isomap.bundle: map.json is reserved" end
+end
+
+local function sort(paths: {string})
+  local gap = #paths // 2
+  while gap > 0 do
+    for i = gap + 1, #paths do
+      const path = paths[i]
+      local j = i
+      while j > gap and paths[j - gap] > path do
+        paths[j] = paths[j - gap]
+        j = j - gap
+      end
+      paths[j] = path
+    end
+    gap = gap // 2
+  end
+end
+
+local function check_nested(data: string)
+  if imagefile.sniff(data) == "webp" then imagefile.tags(data) end
+end
+
+function open(data: string): Bundle
+  if #data > MAX_FILE then raise "isomap.bundle: file exceeds 64 MiB" end
+  const format = imagefile.sniff(data)
+  const names: {string} = {}
+  const chunks: {string: webp.Chunk} = {}
+  local total = 0
+  if format == "zip" then
+    const archive = zip.open(data)
+    const manifest? = archive:entry("map.json")
+    if manifest == nil then raise "isomap.bundle: the bundle has no map.json" end
+    if manifest.size > MAX_MANIFEST then raise "isomap.bundle: manifest exceeds limit" end
+    for i = 1, #archive.names do
+      const path = archive.names[i]
+      if path ~= "map.json" then
+        check_path(path)
+        const entry = archive:entry(path) as zip.Entry
+        if entry.size > MAX_ENTRY or total > MAX_EXPANDED - entry.size then
+          raise "isomap.bundle: decoded entries exceed limit"
+        end
+        total = total + entry.size
+        names[#names + 1] = path
+        if #names > MAX_ENTRIES then raise "isomap.bundle: too many entries" end
+      end
+    end
+    sort(names)
+    return { format = format, manifest = archive:read("map.json"), data = data,
+             archive = archive, chunks = chunks, names = names as const {string} }
+  end
+  if format ~= "webp" then raise "isomap.bundle: expected WebP or ZIP bundle" end
+  const container = webp.parse(data)
+  local manifest: string? = nil
+  -- Index and authorize every decoded size before reading entry bodies.
+  for i = 1, #container.chunks do
+    const chunk = container.chunks[i]
+    if chunk.fourcc == imagefile.ISOM then
+      if manifest ~= nil then raise "isomap.bundle: duplicate ISOM" end
+      manifest = imagefile.open_envelope(data, chunk, MAX_MANIFEST).data
+    elseif chunk.fourcc == imagefile.ISOS or chunk.fourcc == imagefile.ISOT then
+      raise "isomap.bundle: image metadata conflicts with map role"
+    elseif chunk.fourcc == imagefile.ISOF then
+      const path, size = imagefile.header(data, chunk, MAX_ENTRY)
+      check_path(path)
+      if chunks[path] ~= nil then raise "isomap.bundle: duplicate entry " .. path end
+      if total > MAX_EXPANDED - size then raise "isomap.bundle: decoded entries exceed limit" end
+      total = total + size
+      chunks[path] = chunk
+      names[#names + 1] = path
+      if #names > MAX_ENTRIES then raise "isomap.bundle: too many entries" end
+    end
+  end
+  if manifest == nil then raise "isomap.bundle: the bundle has no ISOM" end
+  for i = 1, #names do
+    const chunk = chunks[names[i]] as webp.Chunk
+    const _, size, offset, codec = imagefile.header(data, chunk, MAX_ENTRY)
+    if codec == 0 and size >= 12 and imagefile.sniff(strings.sub(data, offset + 1, offset + 12)) == "webp" then
+      check_nested(strings.sub(data, offset + 1, offset + size))
+    end
+  end
+  sort(names)
+  return { format = format, manifest = manifest, data = data, archive = nil,
+           chunks = chunks, names = names as const {string} }
+end
+
+function Bundle:paths(): {string}
+  const paths: {string} = {}
+  for i = 1, #self.names do paths[i] = self.names[i] end
+  return paths
+end
+
+function Bundle:has(path: string): boolean
+  if path == "map.json" then return false end
+  const archive? = self.archive
+  if archive ~= nil then return archive:entry(path) ~= nil end
+  return self.chunks[path] ~= nil
+end
+
+function Bundle:read(path: string): string
+  if not self:has(path) then raise "isomap.bundle: no entry " .. path end
+  const archive? = self.archive
+  local data: string
+  if archive ~= nil then data = archive:read(path)
+  else data = imagefile.open_envelope(self.data, self.chunks[path] as webp.Chunk, MAX_ENTRY).data end
+  check_nested(data)
+  return data
+end
+
+function Bundle:image(path: string, yield_ns: integer?): img.Image?
+  if not self:has(path) then return nil end
+  return (imagefile.decode(self:read(path), yield_ns))
+end

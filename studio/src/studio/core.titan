@@ -142,14 +142,26 @@ function check_size(count: integer, previous_bytes: integer, bytes: integer)
   end
 end
 
---- GUI transport, not the native MCP filesystem. Attach once after app.create;
--- choose starts a picker and take returns each finished batch once. Save returns
--- false on cancel. A missing fallback device in a browser means wait for restore.
+union SaveResult
+  saved(name: string)
+  pending(ticket: string)
+  cancelled()
+  failed(message: string)
+end
+
+record SaveOutcome
+  const ticket: string
+  const result: SaveResult
+end
+
+--- GUI transport, not the native MCP filesystem. Saves may await a host outcome.
+-- A missing fallback device in a browser means wait for restore.
 record Port
   const attach: function (app.App)
   const choose: function (string)
   const take: function (): Batch?
-  const save: function (File, string): boolean
+  const save: function (File, string, Obj): SaveResult
+  const take_saved: function (): SaveOutcome?
   const status: function (string, Obj)
   const fallback: function (): gpu.Device?
   const close: function ()

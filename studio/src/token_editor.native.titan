@@ -57,6 +57,7 @@ local function token_port(initial_path: string?): t.Port
     choose = base.choose,
     take = base.take,
     save = base.save,
+    take_saved = base.take_saved,
     status = function (topic: string, data: t.Obj)
       if topic == "dirty" then
         dirty = data["dirty"] == true

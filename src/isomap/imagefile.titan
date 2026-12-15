@@ -1,0 +1,140 @@
+--- Application metadata carried by standalone WebP and legacy PNG images.
+local strings = import "string"
+local img = import "image"
+local png = import "image.png"
+local webp = import "image.webp"
+local bytes = import "archive.bytes"
+local deflate = import "archive.deflate"
+
+const ISOM: string = "ISOM"
+const ISOF: string = "ISOF"
+const ISOT: string = "ISOT"
+const ISOS: string = "ISOS"
+const SHEET_KEY: string = "isomap"
+const TILESET_KEY: string = "isomap.tileset"
+const MAX_META: integer = 4194304
+
+function sniff(data: string): string
+  if webp.is_webp(data) then return "webp" end
+  if strings.sub(data, 1, 8) == "\x89PNG\r\n\x1a\n" then return "png" end
+  if strings.sub(data, 1, 4) == "PK\x03\x04" then return "zip" end
+  return ""
+end
+
+-- Also used for envelope paths. Reject overlong encodings, surrogates and out-of-range scalars.
+local function utf8(text: string): boolean
+  local at = 1
+  while at <= #text do
+    const b = strings.byte(text, at)
+    local n, lo, hi = 0, 128, 191
+    if b < 128 then n = 0
+    elseif b >= 194 and b <= 223 then n = 1
+    elseif b >= 224 and b <= 239 then
+      n = 2
+      if b == 224 then lo = 160 elseif b == 237 then hi = 159 end
+    elseif b >= 240 and b <= 244 then
+      n = 3
+      if b == 240 then lo = 144 elseif b == 244 then hi = 143 end
+    else return false end
+    if at + n > #text then return false end
+    for k = 1, n do
+      const c = strings.byte(text, at + k)
+      if k == 1 then
+        if c < lo or c > hi then return false end
+      elseif c < 128 or c > 191 then return false end
+    end
+    at = at + n + 1
+  end
+  return true
+end
+
+record Envelope
+  const name: string
+  const data: string
+end
+
+-- Header validation is separate so bundle indexing can remain lazy.
+local function header(data: string, chunk: webp.Chunk, limit: integer): (string, integer, integer, integer)
+  if chunk.offset < 0 or chunk.size < 8 or chunk.offset > #data - chunk.size then
+    raise "isomap.imagefile: truncated envelope"
+  end
+  const at = chunk.offset + 1
+  const format, codec, names, size = strings.unpack("<I1I1I2I4", data, at)
+  const name_len, decoded = names as integer, size as integer
+  const method = codec as integer
+  if format ~= 1 then raise "isomap.imagefile: unsupported envelope format" end
+  if method ~= 0 and method ~= 1 then raise "isomap.imagefile: unsupported envelope codec" end
+  if decoded > limit then raise "isomap.imagefile: envelope exceeds decoded limit" end
+  if name_len > chunk.size - 8 then raise "isomap.imagefile: truncated envelope name" end
+  if chunk.fourcc == ISOF then
+    if name_len < 1 or name_len > 1024 then raise "isomap.imagefile: invalid entry name length" end
+  elseif name_len ~= 0 then raise "isomap.imagefile: metadata envelope has a name" end
+  const name = strings.sub(data, at + 8, at + 7 + name_len)
+  if not utf8(name) then raise "isomap.imagefile: invalid UTF-8 entry name" end
+  const offset, length = chunk.offset + 8 + name_len, chunk.size - 8 - name_len
+  if method == 0 and length ~= decoded then raise "isomap.imagefile: stored envelope size mismatch" end
+  return name, decoded, offset, method
+end
+
+function open_envelope(data: string, chunk: webp.Chunk, limit: integer): Envelope
+  const name, size, offset, codec = header(data, chunk, limit)
+  local body: string
+  if codec == 0 then body = strings.sub(data, offset + 1, offset + size)
+  else
+    const packed = bytes.bytes_of(data, offset + 1, chunk.offset + chunk.size)
+    body = deflate.inflate_zlib(packed, 0, #packed, size) as string
+  end
+  if chunk.fourcc ~= ISOF and (not utf8(body) or strings.sub(body, 1, 3) == "\xef\xbb\xbf") then
+    raise "isomap.imagefile: invalid UTF-8 metadata"
+  end
+  return Envelope(name, body)
+end
+
+record Tagged
+  const format: string
+  const sheet: string?
+  const tileset: string?
+end
+
+local function webp_tags(data: string): Tagged
+  const c = webp.parse(data)
+  local sheet: string? = nil
+  local tileset: string? = nil
+  for i = 1, #c.chunks do
+    const chunk = c.chunks[i]
+    if chunk.fourcc == ISOM or chunk.fourcc == ISOF then
+      raise "isomap.imagefile: map chunks are not allowed in a standalone image"
+    elseif chunk.fourcc == ISOS then
+      if sheet ~= nil then raise "isomap.imagefile: duplicate ISOS" end
+      sheet = open_envelope(data, chunk, MAX_META).data
+    elseif chunk.fourcc == ISOT then
+      if tileset ~= nil then raise "isomap.imagefile: duplicate ISOT" end
+      tileset = open_envelope(data, chunk, MAX_META).data
+    end
+  end
+  if sheet ~= nil and tileset ~= nil then raise "isomap.imagefile: ambiguous image metadata" end
+  return Tagged("webp", sheet, tileset)
+end
+
+local function png_tags(im: img.Image): Tagged
+  const sheet?, tileset? = im.text[SHEET_KEY], im.text[TILESET_KEY]
+  if sheet ~= nil and #sheet > MAX_META or tileset ~= nil and #tileset > MAX_META then
+    raise "isomap.imagefile: metadata exceeds decoded limit"
+  end
+  if sheet ~= nil and tileset ~= nil then raise "isomap.imagefile: ambiguous image metadata" end
+  return Tagged("png", sheet, tileset)
+end
+
+function tags(data: string): Tagged
+  if sniff(data) == "webp" then return webp_tags(data) end
+  return png_tags(png.decode(data))
+end
+
+function decode(data: string, yield_ns: integer?): (img.Image, Tagged)
+  if sniff(data) == "webp" then
+    const tagged = webp_tags(data)
+    return webp.decode(data, yield_ns), tagged
+  end
+  const im = png.decode(data, yield_ns)
+  return im, png_tags(im)
+end

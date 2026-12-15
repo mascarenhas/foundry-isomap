@@ -1,0 +1,127 @@
+--- WebP encoding (libwebp, deterministic portable build) and lossless RIFF chunk splicing.
+-- Links libwebp's encoder (`-X …/libwebpenc.a …/libwebpdec.a`); runtime code never imports this.
+-- @module image.webp_writer
+foreign import "webp/encode.h"
+local strings = import "string"
+local image = import "image"
+local webp = import "image.webp"
+
+--- Encoder options. Lossy mode is VP8 at `quality` with lossless ALPH; `lossless` selects VP8L.
+record Options
+  const quality: integer
+  const lossless: boolean
+end
+
+--- q90 lossy with lossless alpha.
+function defaults(): Options
+  return Options(90, false)
+end
+
+--- A replacement set for one FourCC (see `splice`).
+record Edit
+  const fourcc: string
+  const payloads: {string}
+end
+
+local function fail(message: string)
+  raise "image.webp_writer: " .. message
+end
+
+--- Encodes an image to a complete WebP file holding only image chunks (simple format, or
+-- VP8X+ALPH+VP8 when lossy with alpha). Pixels are un-premultiplied first (`image.to_rgba`),
+-- so fully transparent pixels carry RGB 0.
+function encode(im: image.Image, options: Options?): string
+  const opts = options or defaults()
+  if opts.quality < 1 or opts.quality > 100 then fail("quality must be 1..100") end
+  image.pixel_count(im.width, im.height)
+  const rgba = image.to_rgba(im)
+  const p: foreign const *char = rgba
+  const src = p as foreign const *unsigned char
+  local out: foreign *unsigned char
+  local n: integer = 0
+  if opts.lossless then
+    n = ffi.WebPEncodeLosslessRGBA(src, im.width as foreign int, im.height as foreign int,
+                                   (im.width * 4) as foreign int, out) as integer
+  else
+    n = ffi.WebPEncodeRGBA(src, im.width as foreign int, im.height as foreign int, (im.width * 4) as foreign int,
+                           opts.quality as foreign float, out) as integer
+  end
+  defer ffi.WebPFree(out)
+  if n == 0 or out == nil then fail("libwebp could not encode the image") end
+  return (out as foreign *char) as string(n)
+end
+
+--- The canonical blank image: 1×1 fully transparent, lossless.
+function blank(): string
+  return encode(image.Image(1, 1, "\0\0\0\0"), Options(100, true))
+end
+
+local function write_chunk(out: strings.StringWriter, fourcc: string, payload: string)
+  out:write(fourcc)
+  out:write(strings.pack("<I4", #payload))
+  out:write(payload)
+  if #payload % 2 == 1 then out:write("\0") end
+end
+
+local const RESERVED: {string: boolean} = {
+  ["VP8X"] = true, ["VP8 "] = true, ["VP8L"] = true, ["ALPH"] = true, ["ANIM"] = true, ["ANMF"] = true,
+  ["ICCP"] = true
+}
+
+--- Rewrites chunks without decoding pixels. The file is promoted to the extended format. Each
+-- edited FourCC is replaced in place at its first occurrence by `payloads` (in order) and later
+-- occurrences are dropped; `{}` deletes it; a FourCC not present is appended at the end, in edit
+-- order. Every other chunk is copied byte for byte; VP8X EXIF/XMP flags and sizes are recomputed.
+function splice(data: string, edits: {Edit}): string
+  const c = webp.parse(data)
+  const by: {string: Edit} = {}
+  for i = 1, #edits do
+    const e = edits[i]
+    if #e.fourcc ~= 4 or RESERVED[e.fourcc] then fail("cannot edit chunk " .. e.fourcc) end
+    if by[e.fourcc] ~= nil then fail("duplicate edit for " .. e.fourcc) end
+    by[e.fourcc] = e
+  end
+  local flags = 0
+  if c.extended then
+    flags = strings.byte(data, c.chunks[1].offset + 1) or 0
+  elseif c.has_alpha then
+    flags = 0x10
+  end
+  -- Chunk list after edits (VP8X excluded; it is rebuilt).
+  const kinds: {string} = {}
+  const bodies: {string} = {}
+  const done: {string: boolean} = {}
+  for i = 1, #c.chunks do
+    const ch = c.chunks[i]
+    const e? = by[ch.fourcc]
+    if ch.fourcc == "VP8X" then
+      -- rebuilt below
+    elseif e == nil then
+      kinds[#kinds + 1], bodies[#bodies + 1] = ch.fourcc, webp.payload(data, ch)
+    elseif not done[ch.fourcc] then
+      done[ch.fourcc] = true
+      for j = 1, #e.payloads do kinds[#kinds + 1], bodies[#bodies + 1] = ch.fourcc, e.payloads[j] end
+    end
+  end
+  for i = 1, #edits do
+    const e = edits[i]
+    if not done[e.fourcc] then
+      for j = 1, #e.payloads do kinds[#kinds + 1], bodies[#bodies + 1] = e.fourcc, e.payloads[j] end
+    end
+  end
+  flags = flags & ~0x0C & 0xFF
+  for i = 1, #kinds do
+    if kinds[i] == "EXIF" then flags = flags | 0x08 end
+    if kinds[i] == "XMP " then flags = flags | 0x04 end
+  end
+  const w, h = c.width - 1, c.height - 1
+  const vp8x = strings.pack("<BBBB", flags, 0, 0, 0) ..
+    strings.pack("<BBBBBB", w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF, h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF)
+  const body = strings.writer()
+  defer body:close()
+  body:write("WEBP")
+  write_chunk(body, "VP8X", vp8x)
+  for i = 1, #kinds do write_chunk(body, kinds[i], bodies[i]) end
+  const riff = body:drain()
+  return "RIFF" .. strings.pack("<I4", #riff) .. riff
+end

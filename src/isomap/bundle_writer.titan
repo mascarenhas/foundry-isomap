@@ -1,0 +1,216 @@
+--- Deterministic map assembly and byte-preserving edits.
+local strings = import "string"
+local iteration = import "iteration"
+local json = import "json"
+local img = import "image"
+local resample = import "image.resample"
+local webp = import "image.webp"
+local webp_writer = import "image.webp_writer"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
+local bundle = import "isomap.bundle.titan"
+
+record Entry
+  const path: string
+  const data: string
+end
+record Converted
+  const data: string
+  const renames: {string: string}
+  const encoded: integer
+end
+local record Null end
+local const NULL: value = Null()
+
+local function indexed(entries: {Entry}): ({string}, {string: string})
+  if #entries > bundle.MAX_ENTRIES then raise "isomap.bundle_writer: too many entries" end
+  const paths: {string} = {}
+  const files: {string: string} = {}
+  local total = 0
+  for i = 1, #entries do
+    const entry = entries[i]
+    bundle.check_path(entry.path)
+    if files[entry.path] ~= nil then raise "isomap.bundle_writer: duplicate entry " .. entry.path end
+    if #entry.data > bundle.MAX_ENTRY or total > bundle.MAX_EXPANDED - #entry.data then
+      raise "isomap.bundle_writer: decoded entries exceed limit"
+    end
+    total = total + #entry.data
+    const format = imagefile.sniff(entry.data)
+    if format == "png" then raise "isomap.bundle_writer: convert PNG entries before assembly" end
+    if format == "webp" then imagefile.tags(entry.data) end
+    files[entry.path] = entry.data
+    paths[#paths + 1] = entry.path
+  end
+  bundle.sort(paths)
+  return paths, files
+end
+
+local function cover(paths: {string}, files: {string: string}): string
+  for i = 1, #paths do
+    const data = files[paths[i]] as string
+    const format = imagefile.sniff(data)
+    if format == "webp" or format == "png" then
+      const im = imagefile.decode(data)
+      local side = im.width
+      if im.height < side then side = im.height end
+      local thumb = img.crop(im, (im.width - side) // 2, (im.height - side) // 2, side, side)
+      if side > 160 then thumb = resample.resize(thumb, 160, 160, nil, resample.SRGB) end
+      return webp_writer.encode(thumb, webp_writer.Options(75, false))
+    end
+  end
+  return webp_writer.blank()
+end
+
+local function finish(source: string, manifest: string, paths: {string}, files: {string: string},
+                      original: {string: string}?): string
+  if #manifest > bundle.MAX_MANIFEST then raise "isomap.bundle_writer: manifest exceeds limit" end
+  const entries: {string} = {}
+  for i = 1, #paths do
+    const path = paths[i]
+    local payload: string? = nil
+    if original ~= nil then payload = original[path] end
+    entries[i] = payload or imagefile_writer.envelope(files[path] as string, path)
+  end
+  const out = webp_writer.splice(source, {
+    webp_writer.Edit(imagefile.ISOM, { imagefile_writer.envelope(manifest) }),
+    webp_writer.Edit(imagefile.ISOF, entries),
+  })
+  bundle.open(out)
+  return out
+end
+
+function assemble(manifest: string, entries: {Entry}): string
+  const paths, files = indexed(entries)
+  return finish(cover(paths, files), manifest, paths, files, nil)
+end
+
+local function is_blank(data: string): boolean
+  const c = webp.parse(data)
+  const blank = webp_writer.blank()
+  const b = webp.parse(blank)
+  const bit? = c:find("VP8L")
+  const expected = b:find("VP8L") as webp.Chunk
+  return c.width == 1 and c.height == 1 and bit ~= nil
+    and webp.payload(data, bit) == webp.payload(blank, expected)
+end
+
+-- Replace only canonical-blank image chunks; retain the source's ancillary chunk order.
+local function replace_blank(source: string, replacement: string): string
+  const c = webp.parse(source)
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.sub(webp_writer.splice(replacement, {}), 13))
+  for i = 1, #c.chunks do
+    const chunk = c.chunks[i]
+    if chunk.fourcc ~= "VP8X" and chunk.fourcc ~= "VP8L" then
+      out:write(strings.sub(source, chunk.offset - 7, chunk.offset + chunk.size + chunk.size % 2))
+    end
+  end
+  const body = out:drain()
+  return webp_writer.splice("RIFF" .. strings.pack("<I4", #body + 4) .. "WEBP" .. body, {})
+end
+
+function update(source: string, manifest: string?, put: {Entry}?, remove: {string}?): string
+  const opened = bundle.open(source)
+  if opened.format ~= "webp" then raise "isomap.bundle_writer: convert ZIP before updating" end
+  if (put == nil or #put == 0) and (remove == nil or #remove == 0)
+     and (not is_blank(source) or #opened:paths() == 0) then
+    if manifest == nil then return source end
+    if #manifest > bundle.MAX_MANIFEST then raise "isomap.bundle_writer: manifest exceeds limit" end
+    const out = webp_writer.splice(source, {
+      webp_writer.Edit(imagefile.ISOM, { imagefile_writer.envelope(manifest) }),
+    })
+    bundle.open(out)
+    return out
+  end
+  const files: {string: string} = {}
+  const original: {string: string} = {}
+  const c = webp.parse(source)
+  for i = 1, #c.chunks do
+    const chunk = c.chunks[i]
+    if chunk.fourcc == imagefile.ISOF then
+      const envelope = imagefile.open_envelope(source, chunk, bundle.MAX_ENTRY)
+      files[envelope.name] = envelope.data
+      original[envelope.name] = webp.payload(source, chunk)
+    end
+  end
+  if remove ~= nil then
+    for i = 1, #remove do
+      bundle.check_path(remove[i])
+      files[remove[i]], original[remove[i]] = nil, nil
+    end
+  end
+  if put ~= nil then
+    const _, incoming = indexed(put)
+    for path, data in iteration.pairs(incoming) do
+      files[path] = data
+      original[path] = nil
+    end
+  end
+  const entries: {Entry} = {}
+  for path, data in iteration.pairs(files) do entries[#entries + 1] = Entry(path, data) end
+  const final_paths, final_files = indexed(entries)
+  local base = source
+  if is_blank(source) then
+    const next_cover = cover(final_paths, final_files)
+    if next_cover ~= webp_writer.blank() then base = replace_blank(source, next_cover) end
+  end
+  return finish(base, manifest or opened.manifest, final_paths, final_files, original)
+end
+
+function extract(source: string, path: string, tileset: string?): string
+  const data = bundle.open(source):read(path)
+  if imagefile.sniff(data) ~= "webp" then raise "isomap.bundle_writer: tileset is not WebP" end
+  if tileset == nil then return data end
+  return imagefile_writer.set_meta(data, nil, tileset)
+end
+
+function from_zip(data: string, options: imagefile_writer.Options?, retag: imagefile_writer.Retag?): Converted
+  const opened = bundle.open(data)
+  if opened.format ~= "zip" then raise "isomap.bundle_writer: expected ZIP" end
+  const paths = opened:paths()
+  const occupied: {string: boolean} = {}
+  for i = 1, #paths do occupied[paths[i]] = true end
+  const entries: {Entry} = {}
+  const renames: {string: string} = {}
+  local encoded = 0
+  for i = 1, #paths do
+    const path = paths[i]
+    local body = opened:read(path)
+    local target = path
+    if imagefile.sniff(body) == "png" then
+      local stem = path
+      if strings.lower(strings.sub(stem, -4)) == ".png" then stem = strings.sub(stem, 1, -5) end
+      target = stem .. ".webp"
+      local suffix = 0
+      while occupied[target] == true do
+        suffix = suffix + 1
+        target = stem .. "-" .. suffix .. ".webp"
+      end
+      occupied[target] = true
+      renames[path] = target
+      body = imagefile_writer.from_png(body, options, retag)
+      encoded = encoded + 1
+    end
+    entries[#entries + 1] = Entry(target, body)
+  end
+  local manifest = opened.manifest
+  if encoded > 0 then
+    const doc: {string: value} = json.decode(manifest, nil, json.DecodeOption.null_value(NULL))
+    const tiles = doc["tiles"]
+    if tiles is {string: value} then
+      for _, raw in iteration.pairs(tiles as {string: value}) do
+        if raw is {string: value} then
+          const tile = raw as {string: value}
+          const path = tile["image"]
+          if path is string then
+            const replacement? = renames[path as string]
+            if replacement ~= nil then tile["image"] = replacement end
+          end
+        end
+      end
+    end
+    manifest = json.encode(doc, json.EncodeOption.null_value(NULL))
+  end
+  return Converted(assemble(manifest, entries), renames, encoded)
+end

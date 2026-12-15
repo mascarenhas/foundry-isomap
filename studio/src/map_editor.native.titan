@@ -130,6 +130,7 @@ local function map_port(initial_path: string?, token_path: string?): t.Port
     choose = base.choose,
     take = base.take,
     save = base.save,
+    take_saved = base.take_saved,
     status = function (_: string, _: t.Obj) end,
     fallback = function (): gpu.Device? return base.fallback() end,
     close = base.close,

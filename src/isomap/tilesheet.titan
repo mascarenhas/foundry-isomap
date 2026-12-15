@@ -10,8 +10,8 @@
 local strings = import "string"
 local math = import "math"
 local img = import "image"
-local png = import "image.png"
-local zip = import "archive.zip"
+local imagefile = import "isomap.imagefile"
+local bundle = import "isomap.bundle"
 local atlas = import "isomap.atlas"
 local pawn = import "isomap.pawn"
 local model = import "isomap.model"
@@ -226,7 +226,7 @@ function pack_assets(map: model.Map, assets: {string: string}, pawn_images: cons
   return pack_from(function (path: string): img.Image?
     const bytes? = assets[path]
     if bytes == nil then return nil end
-    return png.decode(bytes)
+    return (imagefile.decode(bytes))
   end, map, pawn_images, ring_image, limit)
 end
 
@@ -238,11 +238,9 @@ end
 -- deduplicate physical slots by `(image, normalized_rect)`, use neutral map sprite anchors
 -- (logical tile anchors live on `map.tiles[i]`), and pack via `atlas.pack_map(..., 5)` with
 -- automatic `5 -> 4 -> 3` safe fallback.
-function pack(archive: zip.Archive, map: model.Map, pawn_images: const? {img.Image},
+function pack(archive: bundle.Bundle, map: model.Map, pawn_images: const? {img.Image},
               ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
   return pack_from(function (path: string): img.Image?
-    if archive:entry(path) == nil then return nil end
-    const data, offset, length = archive:read_bytes(path)
-    return png.decode_bytes(data, offset, length)
+    return archive:image(path, 2000000)
   end, map, pawn_images, ring_image, limit)
 end

@@ -1,0 +1,292 @@
+local test = import "test"
+local strings = import "string"
+local img = import "image"
+local png_writer = import "image.png_writer"
+local webp = import "image.webp"
+local webp_writer = import "image.webp_writer"
+local zip_writer = import "archive.zip_writer"
+local deflate_writer = import "archive.deflate_writer"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
+local bundle = import "isomap.bundle"
+local bundle_writer = import "isomap.bundle_writer"
+
+local function rejects(action: function())
+  local rejected = false
+  do action() catch rejected = true end
+  test.assert(rejected, "corrupt container accepted")
+end
+
+local function image(w: integer?, h: integer?): img.Image
+  const width, height = w or 4, h or 2
+  return img.from_rgba(width, height, strings.rep(strings.char(30, 80, 160, 127), width * height))
+end
+
+local function base(): string
+  return webp_writer.splice(webp_writer.encode(image(), webp_writer.Options(90, true)), {})
+end
+
+local function chunk(name: string, payload: string): string
+  return name .. strings.pack("<I4", #payload) .. payload .. (#payload % 2 == 1 and "\0" or "")
+end
+
+local function riff(body: string): string
+  return "RIFF" .. strings.pack("<I4", #body + 4) .. "WEBP" .. body
+end
+
+local function append(data: string, name: string, payload: string): string
+  return riff(strings.sub(data, 13) .. chunk(name, payload))
+end
+
+local function replace(data: string, name: string, payload: string): string
+  const c = webp.parse(data)
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #c.chunks do
+    const ch = c.chunks[i]
+    out:write(chunk(ch.fourcc, ch.fourcc == name and payload or webp.payload(data, ch)))
+  end
+  return riff(out:drain())
+end
+
+local function same_except(before: string, after: string, skip: string)
+  const a, b = webp.parse(before), webp.parse(after)
+  const left, right = strings.writer(), strings.writer()
+  defer left:close()
+  defer right:close()
+  for i = 1, #a.chunks do
+    const ch = a.chunks[i]
+    if ch.fourcc ~= skip then left:write(chunk(ch.fourcc, webp.payload(before, ch))) end
+  end
+  for i = 1, #b.chunks do
+    const ch = b.chunks[i]
+    if ch.fourcc ~= skip then right:write(chunk(ch.fourcc, webp.payload(after, ch))) end
+  end
+  test.assert(left:drain() == right:drain(), "untouched RIFF chunks changed")
+end
+
+function test_magic_metadata_and_envelopes(_: test.Context)
+  const source = image()
+  const png = png_writer.encode(img.Image(source.width, source.height, source.pixels,
+    { [imagefile.SHEET_KEY] = "{\"name\":\"café\"}" }))
+  test.assert(imagefile.sniff(png) == "png" and imagefile.sniff(base()) == "webp")
+  test.assert(imagefile.sniff("PK\x03\x04") == "zip" and imagefile.sniff("x.webp") == "")
+  const converted = imagefile_writer.from_png(png, imagefile_writer.Options(90, true))
+  const decoded, tags = imagefile.decode(converted, 1)
+  test.assert(decoded.pixels == source.pixels and tags.sheet == imagefile.tags(png).sheet)
+  const unicode = imagefile_writer.set_meta(converted, "{\"name\":\"café\"}", nil)
+  test.assert(imagefile.tags(unicode).sheet == "{\"name\":\"café\"}", "WebP metadata must retain raw UTF-8")
+  test.assert(tags.tileset == nil and imagefile.tags(png).format == "png")
+  const stored = imagefile_writer.envelope("abc")
+  test.assert(strings.byte(stored, 2) == 0)
+  const packed = imagefile_writer.envelope(strings.rep("metadata ", 200))
+  test.assert(strings.byte(packed, 2) == 1)
+  const data = append(base(), imagefile.ISOS, packed)
+  test.assert(imagefile.tags(data).sheet == strings.rep("metadata ", 200))
+  test.assert(strings.byte(imagefile_writer.envelope(png, "asset"), 2) == 0, "PNG entry was compressed")
+  test.assert(strings.byte(imagefile_writer.envelope(converted, "asset"), 2) == 0, "WebP entry was compressed")
+  rejects(function() imagefile_writer.write(source, "{}", "{}") end)
+  const ambiguous = img.Image(source.width, source.height, source.pixels,
+    { [imagefile.SHEET_KEY] = "{}", [imagefile.TILESET_KEY] = "{}" })
+  rejects(function() imagefile.tags(png_writer.encode(ambiguous)) end)
+end
+
+function test_metadata_splice_identity(_: test.Context)
+  const decorated = webp_writer.splice(base(), {
+    webp_writer.Edit("EXIF", { "preserve" }), webp_writer.Edit("XMP ", { "metadata" }),
+    webp_writer.Edit("ZZZZ", { "odd", "second" }),
+  })
+  for i = 1, 2 do
+    local before: string
+    local after: string
+    if i == 1 then
+      before = imagefile_writer.set_meta(decorated, "{\"a\":null}", nil)
+      after = imagefile_writer.set_meta(before, "{\"a\":[1,null,null]}", nil)
+      same_except(before, after, imagefile.ISOS)
+    else
+      before = imagefile_writer.set_meta(decorated, nil, "{\"version\":2}")
+      after = imagefile_writer.set_meta(before, nil, "{\"version\":2,\"name\":\"new\"}")
+      same_except(before, after, imagefile.ISOT)
+    end
+    test.assert(after == imagefile_writer.set_meta(before, imagefile.tags(after).sheet, imagefile.tags(after).tileset))
+  end
+  test.assert(imagefile.tags(imagefile_writer.set_meta(decorated, nil, nil)).sheet == nil)
+end
+
+function test_bundle_identity_and_cover(_: test.Context)
+  const tile = imagefile_writer.write(image(12, 6), nil, "{\"version\":2}", imagefile_writer.Options(90, true))
+  const source = bundle_writer.assemble("{\"version\":1}", {
+    bundle_writer.Entry("z.txt", "license"), bundle_writer.Entry("a.webp", tile),
+  })
+  const opened = bundle.open(source)
+  test.assert(opened.manifest == "{\"version\":1}" and opened:paths()[1] == "a.webp")
+  test.assert(opened:read("z.txt") == "license" and opened:read("a.webp") == tile)
+  test.assert(opened:image("absent") == nil and not opened:has("map.json"))
+  const cover = webp.parse(source)
+  test.assert(cover.width == 6 and cover.height == 6, "cover must be a center square crop")
+  -- Distinct edge bands expose an off-center or full-image thumbnail; a later image must not win.
+  const bands = strings.rep(strings.rep(strings.char(255, 0, 0, 255), 8)
+    .. strings.rep(strings.char(0, 255, 0, 255), 8)
+    .. strings.rep(strings.char(0, 0, 255, 255), 8), 8)
+  const first = imagefile_writer.write(img.from_rgba(24, 8, bands), nil, nil, imagefile_writer.Options(90, true))
+  const chosen = bundle_writer.assemble("{}", {
+    bundle_writer.Entry("z.webp", tile), bundle_writer.Entry("a.webp", first),
+  })
+  const thumbnail = webp.decode(chosen)
+  test.assert(thumbnail.width == 8 and thumbnail.height == 8)
+  test.assert(strings.byte(thumbnail.pixels, 2) > 240 and strings.byte(thumbnail.pixels, 1) < 15
+    and strings.byte(thumbnail.pixels, 3) < 15, "cover must use the first path's centered crop")
+  const big = bundle_writer.assemble("{}", { bundle_writer.Entry("a.webp", imagefile_writer.write(image(200, 180), nil, nil)) })
+  test.assert(webp.parse(big).width == 160 and webp.parse(big).height == 160)
+  const decorated = webp_writer.splice(source, { webp_writer.Edit("ZZZZ", { "opaque" }) })
+  const updated = bundle_writer.update(decorated, "{\"version\":1,\"new\":null}", nil, nil)
+  same_except(decorated, updated, imagefile.ISOM)
+  test.assert(bundle_writer.extract(updated, "a.webp", nil) == tile, "extract must be a byte copy")
+  const extracted = bundle_writer.extract(updated, "a.webp", "{\"version\":2,\"name\":\"retagged\"}")
+  same_except(tile, extracted, imagefile.ISOT)
+  const imported = bundle_writer.update(updated, "{\"changed\":true}", { bundle_writer.Entry("b.webp", tile) }, nil)
+  test.assert(bundle.open(imported):read("b.webp") == tile and bundle.open(imported):read("a.webp") == tile)
+  const prior = webp.parse(updated)
+  const next = webp.parse(imported)
+  for i = 1, #prior.chunks do
+    const ch = prior.chunks[i]
+    if ch.fourcc ~= imagefile.ISOM and ch.fourcc ~= imagefile.ISOF then
+      test.assert(webp.payload(updated, ch) == webp.payload(imported, next:find(ch.fourcc) as webp.Chunk))
+    end
+  end
+  const removed = bundle_writer.update(imported, nil, nil, { "b.webp" })
+  test.assert(not bundle.open(removed):has("b.webp"))
+  const blank = bundle_writer.assemble("{}", {})
+  const plain = webp_writer.splice(blank, {
+    webp_writer.Edit(imagefile.ISOM, {}), webp_writer.Edit(imagefile.ISOF, {}),
+  })
+  const canonical = webp_writer.splice(webp_writer.blank(), {})
+  test.assert(plain == canonical)
+  const filled = bundle_writer.update(blank, nil, { bundle_writer.Entry("a.webp", tile) }, nil)
+  test.assert(webp.parse(filled).width == 6, "first image replaces blank cover")
+  const emptied = bundle_writer.update(filled, nil, nil, { "a.webp" })
+  same_except(filled, emptied, imagefile.ISOF)
+  test.assert(source == bundle_writer.assemble("{\"version\":1}", {
+    bundle_writer.Entry("a.webp", tile), bundle_writer.Entry("z.txt", "license"),
+  }), "assembly depends on caller entry order")
+end
+
+function test_zip_conversion_collision_nulls_and_retag(_: test.Context)
+  const im = image()
+  const png = png_writer.encode(img.Image(im.width, im.height, im.pixels,
+    { [imagefile.TILESET_KEY] = "{\"version\":1}" }))
+  const writer = zip_writer.Writer()
+  const manifest = "{\"version\":1,\"unknown\":[1,null,null],\"tiles\":{\"a\":{\"image\":\"X.png\",\"extra\":null}}}"
+  writer:add("map.json", manifest, 8)
+  writer:add("X.png", png, 0)
+  writer:add("X.webp", "occupied", 0)
+  writer:add("X-1.webp", "also occupied", 0)
+  writer:add("LICENSE.txt", "permission\0verbatim", 8)
+  const legacy = writer:finish()
+  test.assert(bundle.open(legacy):image("X.png") ~= nil)
+  local tagged = 0
+  const converted = bundle_writer.from_zip(legacy, imagefile_writer.Options(90, true), function(text: string, source: img.Image): string
+    test.assert(text == "{\"version\":1}" and source.width == im.width)
+    tagged = tagged + 1
+    return "{\"version\":2}"
+  end)
+  const opened = bundle.open(converted.data)
+  test.assert(converted.encoded == 1 and tagged == 1 and converted.renames["X.png"] == "X-2.webp")
+  test.assert(opened:read("LICENSE.txt") == "permission\0verbatim" and opened:read("X.webp") == "occupied")
+  test.assert(imagefile.tags(opened:read("X-2.webp")).tileset == "{\"version\":2}")
+  test.assert((imagefile.decode(opened:read("X-2.webp"))).pixels == im.pixels)
+  test.assert(strings.find(opened.manifest, '"version":1') ~= nil)
+  test.assert(strings.find(opened.manifest, '[1,null,null]') ~= nil and strings.find(opened.manifest, '"extra":null') ~= nil)
+  test.assert(strings.find(opened.manifest, '"image":"X-2.webp"') ~= nil)
+  const unmodified = zip_writer.Writer()
+  unmodified:add("map.json", "{ \"version\" : 1 }", 0)
+  unmodified:add("LICENSE.txt", "raw", 0)
+  const copied = bundle_writer.from_zip(unmodified:finish())
+  test.assert(copied.encoded == 0 and bundle.open(copied.data).manifest == "{ \"version\" : 1 }")
+end
+
+function test_strict_riff_corruption(_: test.Context)
+  const data = base()
+  rejects(function() imagefile.tags(strings.sub(data, 1, -2)) end)
+  rejects(function() imagefile.tags(data .. "\0\0") end)
+  rejects(function() imagefile.tags("RIFF" .. strings.pack("<I4", #data - 9) .. strings.sub(data, 9)) end)
+  const odd = append(data, "ZZZZ", "x")
+  rejects(function() imagefile.tags(strings.sub(odd, 1, -2) .. "x") end)
+  rejects(function() imagefile.tags(append(data, "ANIM", "")) end)
+  rejects(function() imagefile.tags(append(data, "ANMF", "")) end)
+  const c = webp.parse(data)
+  const bit = c:find("VP8L") as webp.Chunk
+  rejects(function() imagefile.tags(append(data, "VP8L", webp.payload(data, bit))) end)
+  rejects(function() imagefile.tags(riff(chunk("VP8X", webp.payload(data, c:find("VP8X") as webp.Chunk))
+    .. chunk("ALPH", "\0") .. chunk("VP8L", webp.payload(data, bit)))) end)
+  const vp8x = webp.payload(data, c:find("VP8X") as webp.Chunk)
+  rejects(function() imagefile.tags(replace(data, "VP8X", strings.sub(vp8x, 1, 4) .. "\x20" .. strings.sub(vp8x, 6))) end)
+  rejects(function() imagefile.tags(replace(data, "VP8X", strings.char(strings.byte(vp8x, 1) | 2) .. strings.sub(vp8x, 2))) end)
+  -- Reserved VP8X bits are explicitly ignored.
+  imagefile.tags(replace(data, "VP8X", strings.char(strings.byte(vp8x, 1) | 1) .. strings.sub(vp8x, 2)))
+end
+
+function test_envelope_corruption_and_roles(_: test.Context)
+  const data = base()
+  const good = imagefile_writer.envelope("{}")
+  const bad: {string} = {
+    "", strings.char(2) .. strings.sub(good, 2),
+    strings.sub(good, 1, 1) .. strings.char(2) .. strings.sub(good, 3),
+    strings.pack("<I1I1I2I4", 1, 0, 0, imagefile.MAX_META + 1),
+    strings.pack("<I1I1I2I4", 1, 0, 0, 3) .. "{}",
+    strings.pack("<I1I1I2I4", 1, 0, 1, 2) .. "x{}",
+    imagefile_writer.envelope("\xef\xbb\xbf{}"), imagefile_writer.envelope("\xff"),
+  }
+  for i = 1, #bad do
+    const payload = bad[i]
+    rejects(function() imagefile.tags(append(data, imagefile.ISOS, payload)) end)
+  end
+  const z = deflate_writer.zlib(strings.rep("x", 4096))
+  const header = strings.pack("<I1I1I2I4", 1, 1, 0, 4096)
+  rejects(function() imagefile.tags(append(data, imagefile.ISOS, header .. strings.sub(z, 1, -2) .. strings.char(strings.byte(z, -1) ~ 1))) end)
+  rejects(function() imagefile.tags(append(data, imagefile.ISOS, header .. z .. "x")) end)
+  rejects(function() imagefile.tags(append(data, imagefile.ISOS, strings.pack("<I1I1I2I4", 1, 1, 0, 1) .. z)) end)
+  const sheet = append(data, imagefile.ISOS, good)
+  rejects(function() imagefile.tags(append(sheet, imagefile.ISOS, good)) end)
+  rejects(function() imagefile.tags(append(sheet, imagefile.ISOT, good)) end)
+  const tileset = append(data, imagefile.ISOT, good)
+  rejects(function() imagefile.tags(append(tileset, imagefile.ISOT, good)) end)
+  const map = append(data, imagefile.ISOM, good)
+  rejects(function() imagefile.tags(map) end)
+  rejects(function() bundle.open(append(map, imagefile.ISOM, good)) end)
+  rejects(function() bundle.open(append(map, imagefile.ISOS, good)) end)
+  rejects(function() bundle.open(append(map, imagefile.ISOT, good)) end)
+  rejects(function() bundle.open(data) end)
+  imagefile.tags(append(data, "ISOZ", "not an envelope"))
+end
+
+function test_bundle_paths_nesting_and_limits(_: test.Context)
+  const map = bundle_writer.assemble("{}", {})
+  const paths: {string} = { "../x", "a/../x", "a/./x", "a//x", "/x", "x/", "a\\b", "a:b", "a\0b", "map.json", "\xff", "" }
+  for i = 1, #paths do
+    const path = paths[i]
+    rejects(function() bundle.open(append(map, imagefile.ISOF, imagefile_writer.envelope("x", path))) end)
+  end
+  rejects(function() bundle_writer.assemble("{}", { bundle_writer.Entry(strings.rep("a", 1025), "x") }) end)
+  const entry = imagefile_writer.envelope("x", "a")
+  rejects(function() bundle.open(append(append(map, imagefile.ISOF, entry), imagefile.ISOF, entry)) end)
+  rejects(function() bundle.open(append(map, imagefile.ISOF, imagefile_writer.envelope(map, "nested.webp"))) end)
+  const nested_entry = append(base(), imagefile.ISOF, entry)
+  rejects(function() bundle.open(append(map, imagefile.ISOF, imagefile_writer.envelope(nested_entry, "nested.webp"))) end)
+  rejects(function() bundle.open(append(map, imagefile.ISOF, strings.pack("<I1I1I2I4", 1, 1, 1, bundle.MAX_ENTRY + 1) .. "a")) end)
+  rejects(function() bundle.open(replace(map, imagefile.ISOM, strings.pack("<I1I1I2I4", 1, 1, 0, bundle.MAX_MANIFEST + 1))) end)
+  const total = strings.writer()
+  defer total:close()
+  total:write(strings.sub(map, 13))
+  for i = 1, 5 do total:write(chunk(imagefile.ISOF, strings.pack("<I1I1I2I4", 1, 1, 1, bundle.MAX_ENTRY) .. ("" .. i))) end
+  rejects(function() bundle.open(riff(total:drain())) end)
+  const many = strings.writer()
+  defer many:close()
+  many:write(strings.sub(map, 13))
+  for i = 1, bundle.MAX_ENTRIES + 1 do many:write(chunk(imagefile.ISOF, imagefile_writer.envelope("", "" .. i))) end
+  rejects(function() bundle.open(riff(many:drain())) end)
+  rejects(function() bundle.open(strings.rep("\0", bundle.MAX_FILE + 1)) end)
+  const png = png_writer.encode(image())
+  test.assert(bundle.open(append(map, imagefile.ISOF, imagefile_writer.envelope(png, "nested.png"))):image("nested.png") ~= nil)
+  rejects(function() bundle_writer.assemble("{}", { bundle_writer.Entry("nested.png", png) }) end)
+end

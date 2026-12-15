@@ -10,19 +10,49 @@
     "DoorDenied": "No Gamemaster is connected to change that door.",
     "MapActionNoPermission": "You do not have permission to send map action requests to the Gamemaster.",
     "MapActionDenied": "That map change was not allowed.",
-    "BackgroundHint": "Isometric Maps: pick a map bundle (.zip) with the cube button (stored with a # prefix) to draw this Scene isometrically. Its walls, doors, and lights come from the bundle.",
-    "BrowseBundles": "Browse for an isometric map bundle (.zip)",
-    "NotABundle": "An isometric map bundle is a .zip file.",
+    "BackgroundHint": "Isometric Maps: pick a .isomap.webp map bundle with the cube button (stored with a # prefix) to draw this Scene isometrically. Legacy .zip bundles stay readable. Walls, doors, and lights come from the bundle.",
+    "BrowseBundles": "Browse for an isometric map bundle (.isomap.webp or legacy .zip)",
+    "NotABundle": "Choose a .isomap.webp map bundle. Legacy .zip bundles stay readable.",
     "Spritesheet": {
       "Label": "Isometric Spritesheet",
-      "Hint": "An 8-bit PNG that draws this token on isometric maps: either a grid of frames (one row per facing) or a single frame. Without one, the token appears as a pawn in its disposition's color.",
-      "NotPng": "An isometric spritesheet is a PNG image."
+      "Hint": "A WebP or legacy 8-bit PNG that draws this token on isometric maps: either a grid of frames (one row per facing) or a single frame. Without one, the token appears as a pawn in its disposition's color.",
+      "NotSheet": "An isometric spritesheet must be a WebP or PNG image."
+    },
+    "Editor": {
+      "Edit": "Edit spritesheet",
+      "EditMap": "Edit map",
+      "CreateMap": "Create map",
+      "Loading": "Loading editor…",
+      "Saving": "Saving…",
+      "Saved": "Saved.",
+      "Uploaded": "Uploaded: {path}",
+      "ApplyHint": "Submit the configuration form to apply the uploaded spritesheet.",
+      "StaleInput": "The spritesheet field changed during the save. Your current value was kept. Uploaded: {path}",
+      "DiscardTitle": "Discard unsaved changes?",
+      "DiscardBody": "Close the editor and discard its unsaved changes?",
+      "SaveFailed": "Could not save: {message}",
+      "NoFolder": "Ask a Gamemaster to configure the editor asset folder.",
+      "BusySaving": "Wait for the current save to finish.",
+      "NotSupported": "The editor requires Chrome or a Chromium-based browser with WebGL2 hardware acceleration.",
+      "TargetGone": "The target Scene or Level no longer exists. No map changes were applied.",
+      "TargetChanged": "The target map changed while the editor was open. Reopen it before saving.",
+      "Vetoed": "A hook prevented the map update. No map changes were applied.",
+      "RolledBack": "The map update failed. Its changes were rolled back.",
+      "RollbackFailed": "The map update failed and could not be fully rolled back. Check the Scene and its tokens.",
+      "V1Unsupported": "The Map Editor requires a v2 map. Upgrade this v1 map before editing.",
+      "TilesetDownloaded": "Tileset downloaded. The map was not changed."
     },
     "SemiGhost": {
       "Label": "Semi-Ghost Movement",
       "Hint": "Ignore interior room props and narrow passage widths on isometric maps while still being blocked by walls and closed doors (useful for large tokens)."
     },
     "Settings": {
+      "AssetFolder": {
+        "Name": "Editor asset folder",
+        "Hint": "Folder relative to Foundry's data directory for maps and spritesheets saved by the embedded editors. Leave blank to use worlds/<world-id>/isomap. A Gamemaster creates its maps and tokens subfolders.",
+        "Invalid": "Choose a data-relative folder without empty or parent path segments, backslashes, #, or ?.",
+        "ProvisionFailed": "Could not prepare the editor asset folder: {message}"
+      },
       "GraphicsQuality": {
         "Name": "Graphics quality",
         "Hint": "Changes map resolution and soft shadows on this device. Text and controls stay sharp.",

@@ -213,9 +213,15 @@ export async function runCacheTests({ run, browser, ids }) {
     try {
       const bin = path.join(tmp, "cache_unit_test");
       const jobs = String(Math.max(1, os.cpus().length));
+      const webp = ["libwebpenc.a", "libwebpdec.a"].map(name => path.join("build/webp/native", name));
+      for (const archive of webp) {
+        assert.ok(fs.existsSync(path.join(repo, archive)), `${archive} is missing: run make (make test builds it)`);
+      }
+      // -X consumes the rest of the command line, so the libwebp archives come last.
       execFileSync("titanc", [
         "-q", "-j", jobs, "--test", "-t", "src", "-t", "packages/titan-archive/src", "-t", "packages/titan-image/src",
-        "-t", "packages/titan-visibility/src", "-t", "tests", "-o", tmp, "--exe", bin, "cache_unit_test",
+        "-t", "packages/titan-visibility/src", "-t", "tests", "-I", "packages/titan-image/vendor/libwebp/src",
+        "-o", tmp, "--exe", bin, "cache_unit_test", "-X", ...webp,
       ], { cwd: repo, env, stdio: "pipe" });
       const out = execFileSync(bin, [], {
         cwd: repo,

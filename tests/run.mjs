@@ -6,6 +6,7 @@
 //
 // Screenshots go to shots/. ISOMAP_TEST_WEBGL=software runs the main suite on the CPU rasterizer.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { join, launch, withoutWebGL2 } from "./lib/browser.mjs";
 import {
   altClick, cellPoint, click, controlled, drag, moveTo, notifications, settle, shot, stageState, summary, test, tokenData, withAlt,
@@ -3604,6 +3605,13 @@ try {
   await runTrackerTests(liveSuite);
   await runPoseTests(liveSuite);
   await runStudioTests(liveSuite);
+  for (const name of ["webp", "editor"]) {
+    const url = new URL(`./lib/${name}-tests.mjs`, import.meta.url);
+    if (fs.existsSync(url)) {
+      const mod = await import(url);
+      await mod.run(liveSuite);
+    }
+  }
   await reset();
   await gm.context.close();
 

@@ -52,6 +52,11 @@ record Harness
   last_issues: string
   last_selection: Obj
   chooses: integer
+  asynchronous: boolean
+  outcome: t.SaveOutcome?
+  ticket: string
+  facts: Obj
+  events: string
 end
 
 local function make_harness(w: integer, h: integer): Harness
@@ -64,16 +69,26 @@ local function make_harness(w: integer, h: integer): Harness
       if #out_ref > 0 then out_ref[1].chooses = out_ref[1].chooses + 1 end
     end,
     take = function (): t.Batch? return nil end,
-    save = function (file: t.File, mime: string): boolean
+    take_saved = function (): t.SaveOutcome?
+      if #out_ref == 0 then return nil end
+      const result? = out_ref[1].outcome
+      out_ref[1].outcome = nil
+      return result
+    end,
+    save = function (file: t.File, mime: string, facts: Obj): t.SaveResult
       test.assert(mime == "image/png", "Token Editor exports PNG")
       if #out_ref > 0 then
         out_ref[1].saves = out_ref[1].saves + 1
         out_ref[1].last_saved_name = file.name
+        out_ref[1].facts = facts
+        out_ref[1].ticket = t.text(facts["kind"], "kind") .. "-" .. out_ref[1].saves
+        if out_ref[1].asynchronous then return t.SaveResult.pending(out_ref[1].ticket) end
       end
-      return true
+      return t.SaveResult.saved(file.name)
     end,
     status = function (topic: string, data: Obj)
       if #out_ref > 0 then
+        if topic == "dirty" or topic == "saved" then out_ref[1].events = out_ref[1].events .. topic .. ";" end
         if topic == "selection" then out_ref[1].last_selection = data
         elseif topic == "issues" then
           const msg = data["message"]
@@ -92,7 +107,8 @@ local function make_harness(w: integer, h: integer): Harness
   const app = token_app.AppState(ui, session, port, false, nil)
   const hr: Harness = {
     ui = ui, session = session, app = app,
-    saves = 0, last_saved_name = "", last_locale = "", last_issues = "", last_selection = {}, chooses = 0
+    saves = 0, last_saved_name = "", last_locale = "", last_issues = "", last_selection = {}, chooses = 0,
+    asynchronous = false, outcome = nil, ticket = "", facts = {}, events = ""
   }
   out_ref[1] = hr
   return hr
@@ -181,6 +197,42 @@ function test_safe_swipe_and_explicit_foot_handle(_: test.Context)
   hr.ui:input_key(cui.KEY_Z, false, 0)
   step(hr, 2)
   test.assert(hr.session:dirty(), "Ctrl+Shift+Z redid foot drag")
+end
+
+function test_host_save_cancel_and_retry(_: test.Context)
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  hr.app:receive_batch(t.Batch("sheet", {t.File("hero.png", make_sheet_png(true))}))
+  step(hr, 4)
+  const area = hr.app.stage_area
+  const hx, hy = area.x + hr.app.handle_x, area.y + hr.app.handle_y
+  drag(hr, hx, hy, hx + 28.0, hy - 20.0, false)
+  test.assert(hr.session:dirty())
+  hr.asynchronous = true
+  hr.app:export_png(hr.ui)
+  const revision = hr.session:revision()
+  const first = hr.ticket
+  test.assert(hr.facts["kind"] == "sheet" and hr.facts["revision"] == revision)
+  hr.app:handle_action(hr.ui, "undo")
+  hr.app:handle_action(hr.ui, "open")
+  hr.app:export_png(hr.ui)
+  hr.outcome = t.SaveOutcome("unknown", t.SaveResult.saved("wrong.png"))
+  step(hr, 1)
+  test.assert(hr.saves == 1 and hr.chooses == 0 and hr.session:revision() == revision and hr.session:dirty())
+  hr.outcome = t.SaveOutcome(first, t.SaveResult.cancelled())
+  step(hr, 1)
+  test.assert(hr.session:dirty())
+  hr.app:export_png(hr.ui)
+  test.assert(hr.ticket ~= first and hr.saves == 2)
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.failed("Upload failed"))
+  step(hr, 1)
+  test.assert(hr.session:dirty() and hr.app.failed)
+  hr.app:export_png(hr.ui)
+  hr.events = ""
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("stored.png"))
+  step(hr, 1)
+  test.assert(not hr.session:dirty() and hr.events == "dirty;saved;", "only the matching success commits")
 end
 
 function test_responsive_viewports_and_export_hit_targets(_: test.Context)

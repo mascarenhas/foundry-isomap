@@ -28,7 +28,7 @@ local timer = import "timer"
 local atlas = import "isomap.atlas"
 local jsonutil = import "isomap.jsonutil"
 local img = import "image"
-local png = import "image.png"
+local imagefile = import "isomap.imagefile"
 local resample = import "image.resample"
 local sheetfit = import "isomap.sheetfit"
 
@@ -415,8 +415,8 @@ end
 --- Cold-path helper: decodes `raw_png`, builds a source-free runtime `Sheet` (never retaining the
 -- full uncompressed source PNG after packing), and packs it into an `atlas.Layout`.
 function decode_pack(raw_png: string, target_tile_w: float, limit: integer, yield_ns: integer?): (Sheet, atlas.Layout)
-  const im = png.decode(raw_png, yield_ns)
-  const s = Sheet.from_meta(im.width, im.height, im.text["isomap"])
+  const im, tagged = imagefile.decode(raw_png, yield_ns)
+  const s = Sheet.from_meta(im.width, im.height, tagged.sheet)
   const layout = s:pack_image(im, target_tile_w, limit, yield_ns)
   return s, layout
 end

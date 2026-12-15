@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { SITE_ORIGIN, renderPages } from "./pages.mjs";
 import { scanAsset } from "./privacy.mjs";
+import { wasmBin } from "../../studio/scripts/wasm-bin.mjs";
 
 const studio = "build/studio/browser";
 const output = "build/site";
@@ -51,14 +52,10 @@ export function redirects() {
 
 function browserRuntime(stage, sdk, stem) {
   if (existsSync(`${studio}/${stem}.worker.mjs`)) throw Error(`Unexpected worker in static Studio: ${stem}`);
-  const stripped = join(stage, `${stem}.wasm`);
-  execFileSync("build/native/strip_source_map/strip_source_map", [`${studio}/${stem}.wasm`, stripped]);
-  const wasmBin = gzipSync(readFileSync(stripped), { level: 9 });
-  rmSync(stripped);
   const traceBin = gzipSync(readFileSync(`${studio}/${stem}.wasm.trace`), { level: 9 });
   const runtime = new Map([
     [`${stem}.mjs`, readFileSync(`${studio}/${stem}.mjs`)],
-    [`${stem}.wasm.bin`, wasmBin],
+    [`${stem}.wasm.bin`, wasmBin(`${studio}/${stem}.wasm`, stage)],
     [`${stem}.wasm.trace.bin`, traceBin],
   ]);
   for (const key of ["cui/cui", "cui/cui-page", "cui/cui-webgl", "gpu/webgl"]) {

@@ -20,8 +20,8 @@ const samples = Object.freeze({
   }),
 });
 const accepts = Object.freeze({
-  map: Object.freeze({ map: ".zip", tileset: ".png,.json", tiles: ".png,.json", tokens: ".png" }),
-  token: Object.freeze({ sheet: ".png" }),
+  map: Object.freeze({ map: ".isomap.webp,.zip", tileset: ".webp,.png,.json", tiles: ".webp,.png,.json", tokens: ".webp,.png" }),
+  token: Object.freeze({ sheet: ".webp,.png" }),
 });
 const maxFile = 64 * 1024 * 1024;
 const maxBatch = 128 * 1024 * 1024;
@@ -252,11 +252,33 @@ function chooseFiles(action) {
   input.click();
 }
 
-function saveFile(name, mime, bytes) {
+// This always runs outside a binding. A live reentry reports failure and delivers
+// a terminal error on a later event-loop turn instead of stranding the save modal.
+async function saveOutcome(ticket, action, text) {
+  while (!signal.aborted) {
+    try {
+      if (!await receive.call(action, ticket, text, empty, true)) {
+        throw Error("The editor rejected the save outcome");
+      }
+      return;
+    } catch (error) {
+      if (signal.aborted && error?.code === "TITAN_BROWSER_DISPOSED") return;
+      showError(error);
+      if (error?.code !== "TITAN_BROWSER_REENTRY" && action === "save:error") throw error;
+      action = "save:error";
+      text = error?.message || String(error);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+}
+
+function saveFile(ticket, name, mime, bytes, json) {
   if (signal.aborted) return;
-  const ext = mime === "image/png" ? ".png" : mime === "application/zip" ? ".zip" : null;
+  const facts = JSON.parse(json);
+  const ext = mime === "image/webp" ? (facts.kind === "map" ? ".isomap.webp" : ".webp")
+    : mime === "image/png" ? ".png" : mime === "application/zip" ? ".zip" : null;
   if (!ext) throw Error("Unsupported export type");
-  const stem = name.split(/[\\/]/).at(-1).replace(/\.(png|zip)$/i, "")
+  const stem = name.split(/[\\/]/).at(-1).replace(/(?:\.(?:isomap\.webp|webp|png|zip))+$/i, "")
     .replace(/[^\p{L}\p{N} _.-]/gu, "_").replace(/^\.+/, "").trim().slice(0, 120);
   if (lastUrl) URL.revokeObjectURL(lastUrl);
   lastUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
@@ -271,6 +293,8 @@ function saveFile(name, mime, bytes) {
   // then auto-dismiss so it never lingers after the download completes.
   save.click();
   saveTimer = setTimeout(hideSave, 4500);
+  const filename = save.download;
+  queueMicrotask(() => { void saveOutcome(ticket, "save:ok", filename).catch(showError); });
 }
 
 async function get(url) {

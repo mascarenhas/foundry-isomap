@@ -113,6 +113,79 @@ function test_pinned_files(ctx: test.Context)
   test.assert(rejects(function () root:read("ordinary") end))
 end
 
+function test_native_save_results(ctx: test.Context)
+  const stem = temporary(ctx)
+  const destination = stem .. ".webp"
+  ctx:cleanup(function () if fs.stat(destination) ~= nil then fs.unlink(destination) end end)
+  const port = nativeio.port(nil)
+  defer port.close()
+  port.choose("save:" .. stem)
+  case port.save(types.File("asset.webp", "original"), "image/webp", {["kind"] = "sheet"})
+  when saved(name) then test.assert(name == destination and fs.read_file(destination) == "original")
+  else test.assert(false, "typed native save must complete synchronously")
+  end
+  test.assert(port.take_saved() == nil)
+  port.choose("save:" .. destination)
+  case port.save(types.File("asset.webp", "replacement"), "image/webp", {["kind"] = "sheet"})
+  when failed(message) then test.assert(message ~= "" and fs.read_file(destination) == "original")
+  else test.assert(false, "native save conflict must be a recoverable failure")
+  end
+end
+
+function test_staged_nested_files(ctx: test.Context)
+  const dir = temporary(ctx) .. "-stage"
+  fs.mkdir(dir)
+  fs.mkdir(dir .. "/sub")
+  fs.mkdir(dir .. "/sub/dir")
+  ctx:cleanup(function ()
+    const files = fs.list(dir .. "/sub/dir")
+    for i = 1, #files do fs.unlink(dir .. "/sub/dir/" .. files[i]) end
+    fs.rmdir(dir .. "/sub/dir")
+    fs.rmdir(dir .. "/sub")
+    fs.rmdir(dir)
+  end)
+  const root = nativeio.Root(dir)
+  defer root:close()
+  const payload = "\000staged\255"
+  const staged = root:stage("sub/dir/x.webp", payload)
+  defer staged:discard()
+  test.assert(staged:read() == payload and staged:read() == payload, "readback uses pread")
+  test.assert(fs.stat(dir .. "/sub/dir/x.webp") == nil, "staging does not publish")
+  const entries = fs.list(dir .. "/sub/dir")
+  test.assert(#entries == 1)
+  test.assert(rejects(function () root:read("sub/dir/" .. entries[1]) end), "private stages are not public paths")
+  -- The descriptor keeps the parent pinned across a rename.
+  fixture("mv", {dir .. "/sub/dir", dir .. "/sub/pinned"})
+  staged:publish(false)
+  fixture("mv", {dir .. "/sub/pinned", dir .. "/sub/dir"})
+  test.assert(root:read("sub/dir/x.webp") == payload)
+  staged:discard()
+  test.assert(rejects(function () staged:publish(true) end), "publish is single-use")
+  test.assert(#fs.list(dir .. "/sub/dir") == 1)
+
+  const failed_verify = root:stage("sub/dir/rejected.webp", "incorrect")
+  defer failed_verify:discard()
+  test.assert(failed_verify:read() ~= payload)
+  failed_verify:discard()
+  failed_verify:discard()
+  test.assert(#fs.list(dir .. "/sub/dir") == 1, "failed verification discards the private stage")
+
+  const conflict = root:stage("sub/dir/x.webp", "replacement")
+  defer conflict:discard()
+  local exists = false
+  do
+    conflict:publish(false)
+  catch
+    if error is types.Issue then
+      const issue: types.Issue = error
+      exists = issue.code == "exists"
+    else raise end
+  end
+  test.assert(exists and root:read("sub/dir/x.webp") == payload, "NOREPLACE retains the published file")
+  conflict:discard()
+  test.assert(#fs.list(dir .. "/sub/dir") == 1, "NOREPLACE does not leak a stage")
+end
+
 local const init = [[{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}]]
 local const initialized = [[{"jsonrpc":"2.0","method":"notifications/initialized"}]]
 local const ping = [[{"jsonrpc":"2.0","id":"back","method":"ping"}]]

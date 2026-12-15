@@ -36,6 +36,7 @@ local record Inputs
   const images: {string: image.Image}
   const metadata: Obj
   const bake: boolean
+  const embedded: boolean
 end
 
 local function relative(name: string)
@@ -92,6 +93,7 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
   const images: {string: image.Image} = {}
   const seen: {string: boolean} = {}
   local total = 0
+  local embedded = false
   local metadata: Obj? = nil
   if options["metadata"] ~= nil then metadata = types.object(options["metadata"], "metadata") end
   for i = 1, #files do
@@ -120,7 +122,10 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
     const im = png.decode(sources[name])
     images[name] = im
     const text? = im.text[KEY]
-    if text ~= nil then metadata = types.object(types.decode(text), KEY) end
+    if text ~= nil then
+      metadata = types.object(types.decode(text), KEY)
+      embedded = true
+    end
   end
   if metadata == nil then
     if not bake then types.invalid("metadata", "Select a companion JSON or embed isomap.tileset in the PNG") end
@@ -133,7 +138,7 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
     end
     metadata = { ["format"] = "foundry-isomap-tileset", ["version"] = 2, ["tiles"] = defaults }
   end
-  return Inputs(names, sources, images, metadata, bake)
+  return Inputs(names, sources, images, metadata, bake, embedded)
 end
 
 local function pair(v: value, label: string, min: integer): (integer, integer)
@@ -607,7 +612,7 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
   const tiles = types.array(meta["tiles"], "tiles")
   if #tiles == 0 then types.invalid("tiles", "Expected at least one tile") end
   const fallback = #input.names == 1 and input.names[1] or ""
-  const common = types.text(meta["image"], "image", fallback)
+  const common = input.embedded and fallback or types.text(meta["image"], "image", fallback)
   const unique: {string: Crop} = {}
   const crops: {Crop} = {}
   local pixels, decoded = 0, 0
@@ -616,7 +621,7 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
     const item = types.object(tiles[i], path)
     const name = types.text(item["name"], path .. ".name")
     if #name == 0 or catalog.tiles[name] ~= nil then types.invalid(path, "Missing or duplicate tile name: " .. name) end
-    const file = types.text(item["image"], path .. ".image", common)
+    const file = input.embedded and fallback or types.text(item["image"], path .. ".image", common)
     const raw? = input.sources[file]
     if raw == nil then types.invalid(path, "Missing source PNG: " .. file) end
     local im? = input.images[file]
@@ -829,6 +834,53 @@ function build_manifest(tiles: Obj, palette: Obj, defaults: Obj, projection: Obj
     ["tileHeight"] = types.number(projection["tileHeight"], "tileHeight", 64.0),
     ["tiles"] = list
   }
+end
+
+--- Normalize metadata for its containing image, retaining untouched v2 JSON byte-for-byte.
+function normalize_embedded(json: string, im: image.Image): string
+  const meta = types.object(types.decode(json), "metadata")
+  const ver = meta["version"]
+  if meta["format"] ~= "foundry-isomap-tileset" or (ver ~= 1 and ver ~= 2) then
+    types.invalid("metadata", "Expected foundry-isomap-tileset version 1 or 2")
+  end
+  const tw = types.number(meta["tileWidth"], "tileWidth", 128.0)
+  const th = types.number(meta["tileHeight"], "tileHeight", 64.0)
+  if tw < 8.0 or th < 4.0 or tw > model.MAX_TILE_SIDE or th > model.MAX_TILE_SIDE or tw * th > model.MAX_TILE_AREA then
+    types.invalid("projection", "Unsupported tile projection dimensions")
+  end
+  const catalog = mt.Catalog({}, {}, {}, { ["tileWidth"] = tw, ["tileHeight"] = th }, {})
+  const grid? = grid_of(meta)
+  const tiles = types.array(meta["tiles"], "tiles")
+  if #tiles == 0 then types.invalid("tiles", "Expected at least one tile") end
+  local changed = meta["image"] ~= nil
+  meta["image"] = nil
+  for i = 1, #tiles do
+    const path = "tiles[" .. (i - 1) .. "]"
+    const item = types.object(tiles[i], path)
+    const name = types.text(item["name"], path .. ".name")
+    if #name == 0 or catalog.tiles[name] ~= nil then types.invalid(path, "Missing or duplicate tile name: " .. name) end
+    const r = region(item, path, grid, im)
+    local hint: Obj
+    local def: Obj
+    if ver == 1 then hint, def = parse_v1_item(item, i - 1, path)
+    else hint, def = parse_v2_item(item, i - 1, path) end
+    local ax, ay = 0.5 * r.w, 1.0 * r.h
+    if hint["kind"] == "ground" then ay = ay * 0.5 end
+    if item["anchor"] ~= nil then ax, ay = point(item["anchor"], path .. ".anchor") end
+    const tile: Obj = {
+      ["rect"] = { r.x, r.y, r.w, r.h } as {integer},
+      ["anchor"] = { ax, ay } as {float}
+    }
+    if types.flag(item["flipX"], path .. ".flipX", false) then tile["flipX"] = true end
+    catalog.tiles[name], catalog.palette[name], catalog.defaults[name] = tile, hint, def
+    if item["image"] ~= nil then item["image"] = nil; changed = true end
+  end
+  check_cross_refs(catalog)
+  if ver == 1 then
+    return types.encode(build_manifest(catalog.tiles, catalog.palette, catalog.defaults, catalog.projection, nil))
+  end
+  if not changed then return json end
+  return types.encode(meta)
 end
 
 --- Losslessly embed `isomap.tileset` v2 `tEXt` metadata into a single tilesheet PNG without re-encoding pixels.

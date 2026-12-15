@@ -21,7 +21,7 @@ const BLOCKED_DOCUMENTS = ["Wall", "AmbientLight", "Region"];
 export function bundlePath(src) {
   if (typeof src !== "string") return null;
   const path = src.startsWith("#") ? src.slice(1) : src;
-  return /\.zip(\?.*)?$/i.test(path) ? path : null;
+  return /\.(?:isomap\.webp|zip)(?:\?.*)?$/i.test(path) ? path : null;
 }
 
 /** The background source that names bundle `path`. */
@@ -151,14 +151,17 @@ export function enhanceBackgroundField(app, element) {
     browse.setAttribute("aria-label", browse.dataset.tooltip);
     browse.addEventListener("click", () => {
       const current = bundlePath(picker.value) ?? "";
-      new foundry.applications.apps.FilePicker.implementation({
+      const FP = foundry.applications.apps.FilePicker.implementation;
+      const bundlePicker = new FP({
         type: "any", current,
         callback: path => {
           if (!bundlePath(path)) return ui.notifications.warn(game.i18n.localize("ISOMAP.NotABundle"));
           picker.value = bundleSource(path);
           picker.dispatchEvent(new Event("change", { bubbles: true }));
         },
-      }).browse();
+      });
+      bundlePicker.extensions = [".webp", ".zip"];
+      bundlePicker.render();
     });
     picker.after(browse);
   }

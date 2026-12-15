@@ -2,7 +2,7 @@ local test = import "test"
 local image = import "image"
 local png = import "image.png"
 local writer = import "image.png_writer"
-local zip = import "archive.zip"
+local bundle = import "isomap.bundle"
 local zw = import "archive.zip_writer"
 local model = import "isomap.model"
 local tilesheet = import "isomap.tilesheet"
@@ -90,8 +90,9 @@ function test_v1_to_v2_upgrade_and_aliases(_: test.Context)
   test.assert(pawns == 3 and index == 3 and nimages == 1 and nrects == 2)
   test.assert(map.tiles[1].slot == map.tiles[2].slot and map.tiles[1].slot ~= map.tiles[3].slot)
   const z = zw.Writer()
+  z:add("map.json", "{}", 8) -- bundle.open requires a manifest; pack reads only the image entries
   z:add(path, file.bytes, 8)
-  const original, _, _, _, _ = tilesheet.pack(zip.open(z:finish()), map, {}, ring, 512)
+  const original, _, _, _, _ = tilesheet.pack(bundle.open(z:finish()), map, {}, ring, 512)
   for i = 1, 2 do
     const _, _, _, _, _, _, data = layout:slot_at(i)
     const _, _, _, _, _, _, expected = original:slot_at(i)
@@ -179,6 +180,75 @@ function test_embedded_catalog_reads_own_chunk(_: test.Context)
   test.assert(ts.embedded_catalog("sheets/noise.png", "not a png") == nil)
 end
 
+function test_normalize_embedded_v2_preserves_nulls_and_noop(_: test.Context)
+  const im = image.Image(1, 1, RED)
+  const input = [[{"format":"foundry-isomap-tileset","version":2,"image":"old.png",
+    "optional":null,"extras":[1,null,null],"tiles":[
+      {"name":"tile","rect":[0,0,1,1],"image":"also-old.png","optional":null,"extras":[null,null]},
+      {"name":"alias","image":null}]}]]
+  const normalized = ts.normalize_embedded(input, im)
+  const doc = types.object(types.decode(normalized), "metadata")
+  test.assert(doc["image"] == nil and doc["optional"] == types.NULL)
+  const extras = types.array(doc["extras"], "extras")
+  test.assert(#extras == 3 and extras[2] == types.NULL and extras[3] == types.NULL)
+  const tiles = types.array(doc["tiles"], "tiles")
+  const tile = types.object(tiles[1], "tile")
+  test.assert(tile["image"] == nil and tile["optional"] == types.NULL)
+  const tail = types.array(tile["extras"], "extras")
+  test.assert(#tail == 2 and tail[1] == types.NULL and tail[2] == types.NULL)
+  test.assert(types.object(tiles[2], "alias")["image"] == nil)
+  const noop = " \n" .. [[{ "tiles": [{"name":"tile","extras":[null,null]}],
+    "version":2,"format":"foundry-isomap-tileset","optional":null }]] .. "\n"
+  test.assert(ts.normalize_embedded(noop, im) == noop, "a no-op preserves the exact JSON bytes")
+end
+
+local function invalid_embedded(json: string, im: image.Image): boolean
+  ts.normalize_embedded(json, im)
+  return false
+catch
+  return error is types.Issue
+end
+
+function test_normalize_embedded_v1_rects_and_validation(_: test.Context)
+  const im = image.Image(4, 1, GREEN .. RED .. CLEAR .. BLUE)
+  const normalized = ts.normalize_embedded(META_V1, im)
+  test.assert(normalized == ts.normalize_embedded(META_V1, im), "v1 upgrade is deterministic")
+  const doc = types.object(types.decode(normalized), "metadata")
+  test.assert(doc["version"] == 2 and doc["image"] == nil and doc["grid"] == nil)
+  test.assert(doc["tileWidth"] == 64 and doc["tileHeight"] == 32)
+  const tiles = types.array(doc["tiles"], "tiles")
+  const ice = types.object(tiles[1], "ice")
+  const rect = types.array(ice["rect"], "rect")
+  test.assert(ice["name"] == "ice" and ice["category"] == "floor" and ice["image"] == nil and ice["cell"] == nil)
+  test.assert(rect[1] == 3 and rect[2] == 0 and rect[3] == 1 and rect[4] == 1)
+  const alias = types.object(tiles[2], "alias")
+  test.assert(alias["name"] == "alias" and alias["flipX"] == true)
+  test.assert(types.object(alias["prop"], "prop")["piece"] == "pillar")
+  const wall = types.object(types.object(tiles[3], "wall")["wall"], "wall")
+  test.assert(wall["side"] == "custom" and wall["twoSided"] == true)
+  test.assert(invalid_embedded(META_V1, image.Image(3, 1, GREEN .. RED .. CLEAR)), "out-of-bounds v1 rect")
+  test.assert(invalid_embedded("{not json", im))
+  test.assert(invalid_embedded('{"format":"other","version":2,"tiles":[]}', im))
+  test.assert(invalid_embedded('{"format":"foundry-isomap-tileset","version":2,"tiles":[{"name":"bad","category":"bogus"}]}', im))
+end
+
+function test_renamed_embedded_image_references(_: test.Context)
+  const plain = writer.encode(image.Image(2, 1, RED .. BLUE))
+  for version = 1, 2 do
+    const json = '{"format":"foundry-isomap-tileset","version":' .. version ..
+      ',"image":"old.png","tiles":[{"name":"first","rect":[0,0,1,1]},' ..
+      '{"name":"second","image":"another-old.png","rect":[1,0,1,1]}]}'
+    const bytes = writer.replace_text(plain, "isomap.tileset", json)
+    const cat? = ts.embedded_catalog("renamed.png", bytes)
+    test.assert(cat ~= nil, "embedded image references resolve to their renamed containing image")
+    test.assert(cat.assets["renamed.png"] == bytes)
+    test.assert(field(cat, "first")["image"] == "renamed.png" and field(cat, "second")["image"] == "renamed.png")
+    const direct = ts.compile({ types.File("renamed.png", bytes) })
+    const dest = types.text(field(direct, "first")["image"], "image")
+    test.assert(direct.assets[dest] == bytes and field(direct, "second")["image"] == dest)
+  end
+end
+
 local function rejected(items: string, tiles: Obj): boolean
   ts.validate_defaults(types.array(types.decode(items), "items"), tiles)
   return false
@@ -213,6 +283,22 @@ local function invalid(files: {types.File}, options: Obj?): boolean
   return false
 catch
   return error is types.Issue
+end
+
+function test_multi_image_companion_requires_exact_names(_: test.Context)
+  const a = types.File("a.png", writer.encode(image.Image(1, 1, RED)))
+  const b = types.File("b.png", writer.encode(image.Image(1, 1, BLUE)))
+  const prefix = '{"format":"foundry-isomap-tileset","version":2,'
+  const good = types.File("set.json", prefix ..
+    '"image":"a.png","tiles":[{"name":"a"},{"name":"b","image":"b.png"}]}')
+  const catalog = ts.compile({ a, b, good })
+  test.assert(catalog.tiles["a"] ~= nil and catalog.tiles["b"] ~= nil)
+  const bad_common = types.File("set.json", prefix ..
+    '"image":"old.png","tiles":[{"name":"a"},{"name":"b","image":"b.png"}]}')
+  test.assert(invalid({ a, b, bad_common }), "companion top-level image names must match")
+  const bad_tile = types.File("set.json", prefix ..
+    '"image":"a.png","tiles":[{"name":"a"},{"name":"b","image":"old.png"}]}')
+  test.assert(invalid({ a, b, bad_tile }), "companion per-tile image names must match")
 end
 
 function test_bad_tile_definitions(_: test.Context)

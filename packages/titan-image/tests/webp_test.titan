@@ -1,0 +1,157 @@
+local test = import "test"
+local strings = import "string"
+local image = import "image"
+local webp = import "image.webp"
+local writer = import "image.webp_writer"
+
+local function rejects(fn: function()): boolean
+  fn()
+  return false
+catch
+  return true
+end
+
+-- A deterministic straight-RGBA gradient with opaque, translucent and fully transparent pixels.
+local function sample(w: integer, h: integer): image.Image
+  const out = strings.writer()
+  defer out:close()
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      local a = 255
+      if x < w // 4 then a = 0 elseif x < w // 2 then a = (x * 37 + y * 11) % 256 end
+      out:write(strings.pack("BBBB", (x * 13) % 256, (y * 7) % 256, (x * y) % 256, a))
+    end
+  end
+  return image.from_rgba(w, h, out:drain())
+end
+
+local function chunk(fourcc: string, payload: string): string
+  return fourcc .. strings.pack("<I4", #payload) .. payload .. (#payload % 2 == 1 and "\0" or "")
+end
+
+local function riff(body: string): string
+  return "RIFF" .. strings.pack("<I4", #body + 4) .. "WEBP" .. body
+end
+
+local function chunks_of(data: string): {string}
+  const c = webp.parse(data)
+  const out: {string} = {}
+  for i = 1, #c.chunks do out[i] = c.chunks[i].fourcc .. webp.payload(data, c.chunks[i]) end
+  return out
+end
+
+function test_lossless_round_trip_is_exact(_: test.Context)
+  const im = sample(37, 23)
+  const data = writer.encode(im, writer.Options(100, true))
+  const c = webp.parse(data)
+  test.assert(c.width == 37 and c.height == 23 and c.lossless and c.has_alpha and not c.extended)
+  const back = webp.decode(data)
+  test.assert(back.width == 37 and back.height == 23 and back.pixels == im.pixels)
+end
+
+function test_lossy_alpha_is_exact_and_transparent_rgb_is_zero(_: test.Context)
+  const im = sample(64, 32)
+  const data = writer.encode(im)
+  const c = webp.parse(data)
+  test.assert(c.extended and c.has_alpha and not c.lossless and c:find("ALPH") ~= nil and c:find("VP8 ") ~= nil)
+  const back = webp.decode(data)
+  for i = 1, #im.pixels, 4 do
+    const a = strings.byte(back.pixels, i + 3)
+    test.assert(a == strings.byte(im.pixels, i + 3))
+    if a == 0 then test.assert(strings.sub(back.pixels, i, i + 2) == "\0\0\0") end
+    for k = 0, 2 do test.assert((strings.byte(back.pixels, i + k) or 0) <= (a or 0)) end
+  end
+end
+
+function test_encoding_is_deterministic_and_opaque_lossy_is_simple(_: test.Context)
+  const opaque = image.from_rgba(16, 8, strings.rep("\x40\x80\xc0\xff", 128))
+  const a = writer.encode(opaque)
+  test.assert(a == writer.encode(opaque))
+  const c = webp.parse(a)
+  test.assert(not c.extended and not c.has_alpha and #c.chunks == 1 and c.chunks[1].fourcc == "VP8 ")
+  test.assert(writer.blank() == writer.blank() and webp.decode(writer.blank()).pixels == "\0\0\0\0")
+  test.assert(rejects(function() writer.encode(opaque, writer.Options(0, false)) end))
+  test.assert(rejects(function() writer.encode(opaque, writer.Options(101, false)) end))
+end
+
+function test_incremental_decode_equals_one_shot(_: test.Context)
+  const im = sample(300, 200)
+  for pass = 1, 2 do
+    const lossless = pass == 2
+    const data = writer.encode(im, writer.Options(90, lossless))
+    test.assert(webp.decode(data, 1).pixels == webp.decode(data).pixels)
+  end
+end
+
+function test_splice_replaces_appends_and_deletes_without_touching_pixels(_: test.Context)
+  const im = sample(20, 10)
+  for pass = 1, 2 do
+    const lossless = pass == 2
+    const base = writer.encode(im, writer.Options(90, lossless))
+    const before = chunks_of(base)
+    const one = writer.splice(base, { writer.Edit("ISOS", { "{\"a\":1}" }), writer.Edit("XYZW", { "x", "yz" }) })
+    const c1 = webp.parse(one)
+    test.assert(c1.extended and c1.chunks[1].fourcc == "VP8X")
+    const after = chunks_of(one)
+    -- Image chunks are byte-identical; the new chunks follow them in edit order.
+    local k = 2
+    for i = 1, #before do
+      if strings.sub(before[i], 1, 4) ~= "VP8X" then
+        test.assert(after[k] == before[i])
+        k = k + 1
+      end
+    end
+    test.assert(after[k] == "ISOS{\"a\":1}" and after[k + 1] == "XYZWx" and after[k + 2] == "XYZWyz" and #after == k + 2)
+    test.assert(webp.decode(one).pixels == webp.decode(base).pixels)
+    -- Replace in place keeps position and the others; {} deletes every XYZW.
+    const two = writer.splice(one, { writer.Edit("XYZW", {}), writer.Edit("ISOS", { "{}" }) })
+    const again = chunks_of(two)
+    test.assert(again[#again] == "ISOS{}" and #again == #after - 2)
+    for i = 1, #again - 1 do test.assert(again[i] == after[i] or strings.sub(again[i], 1, 4) == "VP8X") end
+    test.assert(writer.splice(two, { writer.Edit("ISOS", { "{}" }) }) == two)
+  end
+  test.assert(rejects(function() writer.splice(writer.blank(), { writer.Edit("VP8 ", {}) }) end))
+  test.assert(rejects(function() writer.splice(writer.blank(), { writer.Edit("ALPH", { "" }) }) end))
+end
+
+function test_strict_reader_rejects_malformed_containers(_: test.Context)
+  const good = writer.encode(sample(8, 8))     -- VP8X ALPH VP8
+  const simple = writer.encode(sample(8, 8), writer.Options(90, true))
+  const c = webp.parse(good)
+  const vp8x = chunk("VP8X", webp.payload(good, c.chunks[1]))
+  const alph = chunk("ALPH", webp.payload(good, c:find("ALPH") as webp.Chunk))
+  const vp8 = chunk("VP8 ", webp.payload(good, c:find("VP8 ") as webp.Chunk))
+  const vp8l = chunk("VP8L", webp.payload(simple, webp.parse(simple).chunks[1]))
+  test.assert(webp.parse(riff(vp8x .. alph .. vp8 .. chunk("EXIF", "e") .. chunk("ISOM", "m"))).extended)
+  const bad: {string} = {
+    "",
+    good .. "\0\0",                                                -- trailing bytes
+    "RIFF" .. strings.pack("<I4", #good - 7) .. strings.sub(good, 9) .. "\0", -- odd RIFF size
+    riff(vp8x .. alph .. vp8 .. "ISOM" .. strings.pack("<I4", 3) .. "abc\1"), -- non-zero pad
+    riff(vp8x .. alph .. vp8 .. "ISOM" .. strings.pack("<I4", 99) .. "abcd"), -- chunk past the end
+    riff(vp8x .. alph .. vp8l),                                    -- ALPH with VP8L
+    riff(vp8x .. alph .. vp8 .. vp8),                              -- two bitstreams
+    riff(vp8x .. chunk("ANIM", "\0\0\0\0\0\0") .. alph .. vp8),    -- animation
+    riff(vp8x .. chunk("ISOM", "m") .. alph .. vp8),               -- unknown chunk before the image
+    riff(vp8x .. alph .. vp8 .. chunk("ICCP", "p")),               -- ICCP after the image
+    riff(vp8 .. chunk("ISOM", "m")),                               -- simple format with extras
+    riff(chunk("VP8X", "\0\0\0\0\0\0\0\0\0\0") .. alph .. vp8),    -- canvas 1x1 vs 8x8
+    riff(chunk("VP8X", "\0\0\0\0\0\0\0")),                         -- short VP8X
+    riff(chunk("ISOM", "m")),                                      -- no image
+  }
+  for i = 1, #bad do
+    const data = bad[i]
+    test.assert(rejects(function() webp.parse(data) end))
+    test.assert(rejects(function() webp.decode(data) end))
+  end
+  test.assert(not webp.is_webp("RIFF\0\0\0\0WAVE") and webp.is_webp(good))
+end
+
+function test_truncated_bitstreams_raise(_: test.Context)
+  const data = writer.encode(sample(64, 64), writer.Options(90, true))
+  const c = webp.parse(data)
+  const body = webp.payload(data, c.chunks[1])
+  const cut = riff(chunk("VP8L", strings.sub(body, 1, #body // 2)))
+  test.assert(rejects(function() webp.decode(cut) end))
+  test.assert(rejects(function() webp.decode(cut, 1) end))
+end

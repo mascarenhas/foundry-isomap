@@ -1,6 +1,7 @@
 --- Browser-only Token Editor entrypoint (`token-editor.wasm.bin`).
 -- No filesystem, persistent storage, Worker, map, zip, visibility or MCP code.
 local cui_app = import "cui.app"
+local browser = import "browser"
 local gpu = import "gpu"
 local str = import "string"
 local t = import "studio.core"
@@ -23,9 +24,19 @@ local function parse_lang(args: {string}): string
   return "en"
 end
 
-local function web_port(): t.Port
+local save_serial: integer = 0
+
+local function web_port(embedded: boolean): t.Port
   local window: cui_app.App? = nil
   local queued: t.Batch? = nil
+  local saved: t.SaveOutcome? = nil
+  local pending = ""
+  local open_url: (function (string))? = nil
+  local load_sample: (function (string))? = nil
+  if not embedded then
+    open_url = function (url: string) web.open_url(url) end
+    load_sample = function (id: string) web.load_sample(id) end
+  end
   local batch, action, bytes = "", "", 0
   local files: {t.File} = {}
   const reset = function ()
@@ -33,6 +44,17 @@ local function web_port(): t.Port
   end
   const receive = function (what: string, key: string, name: string, body: string, last: boolean): boolean
     if window == nil or window:is_closed() then return false end
+    if what == "save:ok" or what == "save:error" or what == "save:cancel" then
+      if pending == "" or key ~= pending then return false end
+      local result = t.SaveResult.cancelled()
+      if what == "save:ok" then result = t.SaveResult.saved(name)
+      elseif what == "save:error" then result = t.SaveResult.failed(name) end
+      saved = t.SaveOutcome(key, result)
+      pending = ""
+      window:request_redraw()
+      return true
+    end
+    if pending ~= "" or saved ~= nil then return false end
     if what == "abort" then
       if batch == key then reset() end
       return true
@@ -41,6 +63,8 @@ local function web_port(): t.Port
     -- Strictly accept Token Editor intents only.
     if what ~= "sheet" and what ~= "auto" then return false end
     if #files >= t.MAX_BATCH_FILES or #body > t.MAX_FILE_BYTES or #body > t.MAX_BATCH_BYTES - bytes then
+      web.publish_status("preload-failed", t.encode({ ["code"] = "file_limit",
+        ["message"] = "Maximum 256 files, 64 MiB per file and 128 MiB per batch" } as t.Obj))
       reset()
       return false
     end
@@ -64,20 +88,41 @@ local function web_port(): t.Port
       queued = nil
       return result
     end,
-    save = function (file: t.File, mime: string): boolean
-      web.save_file(file.name, mime, file.bytes)
-      return true
+    take_saved = function (): t.SaveOutcome?
+      const result? = saved
+      saved = nil
+      return result
+    end,
+    save = function (file: t.File, mime: string, facts: t.Obj): t.SaveResult
+      save_serial = save_serial + 1
+      const ticket = t.text(facts["kind"], "kind") .. "-" .. save_serial
+      pending = ticket
+      do
+        web.save_file(ticket, file.name, mime, file.bytes, t.encode(facts))
+        return t.SaveResult.pending(ticket)
+      catch
+        pending = ""
+        if error is browser.BrowserError then
+          const err: browser.BrowserError = error
+          const message = err.message
+          err:close()
+          return t.SaveResult.failed(message)
+        end
+        raise
+      end
     end,
     status = function (topic: string, data: t.Obj) web.publish_status(topic, t.encode(data)) end,
     fallback = function (): gpu.Device? return nil end,
-    close = function () window, queued = nil, nil; reset() end,
+    close = function () window, queued, saved = nil, nil, nil; pending = ""; reset() end,
     set_locale = function (lang: string) web.set_locale(lang) end,
-    open_url = function (url: string) web.open_url(url) end,
-    load_sample = function (id: string) web.load_sample(id) end
+    open_url = open_url,
+    load_sample = load_sample
   }
 end
 
 function main(args: {string}): integer
   i18n.set_lang(parse_lang(args))
-  return token_app.run(sv.SheetSession(), web_port(), false)
+  local embedded = false
+  for i = 1, #args do if args[i] == "--host=embedded" then embedded = true end end
+  return token_app.run(sv.SheetSession(), web_port(embedded), false)
 end

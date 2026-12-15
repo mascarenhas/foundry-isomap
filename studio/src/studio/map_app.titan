@@ -2,6 +2,7 @@
 -- Exports frozen `run(sess, port, native)`, `AppState` (for offscreen CUI tests), and `selection_facts`.
 -- Strictly free of cui.icons, studio.tuner, studio.analysis, token_app, MCP and Foundry imports.
 local cui = import "cui"
+local bytes = import "archive.bytes"
 local cui_app = import "cui.app"
 local controls = import "cui.controls"
 local layout = import "cui.layout"
@@ -97,6 +98,9 @@ record AppState
   local last_notice: string
   local last_failed: boolean
   local pending_save: boolean
+  local save_ticket: string
+  local save_revision: integer
+  local save_kind: string
   local last_pick_x: integer
   local last_pick_y: integer
   local last_pick_deck: string
@@ -126,7 +130,8 @@ function AppState.new(ui: cui.Context, s: session.Session, port: t.Port, native:
     fitter = projection.Fitter(),
     ready = false, rendered = false, last_dirty = false,
     last_selection = "", last_notice = "", last_failed = false,
-    pending_save = false, last_pick_x = -1, last_pick_y = -1, last_pick_deck = "", pick_cycle = 0,
+    pending_save = false, save_ticket = "", save_revision = 0, save_kind = "",
+    last_pick_x = -1, last_pick_y = -1, last_pick_deck = "", pick_cycle = 0,
     last_mode = "gm", last_title = "", last_doc = nil, last_forced = false, last_left = -1.0, last_right = -1.0, last_width = -1.0
   }
 end
@@ -171,6 +176,7 @@ end
 -- ------------------------------------------------------------------------------------------------
 
 local function AppState:commit_ops(ops: {Obj}, notice: string, check_light_guard: boolean): boolean
+  if self.save_ticket ~= "" then return false end
   const s, w = self.session, self.w
   if s.map == nil or #ops == 0 then return false end
   if check_light_guard then
@@ -316,6 +322,7 @@ local function AppState:track_doc()
 end
 
 function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
+  if self.save_ticket ~= "" then return end
   const s = self.session
   self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.reading") })
   defer self.port.status("busy", { ["busy"] = false })
@@ -325,6 +332,10 @@ function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
   self:track_doc()
   if reply ~= nil then
     self.w:feedback(reply, "")
+    if not reply:ok() and #reply.issues > 0 then
+      const issue = reply.issues[1]
+      self.port.status("preload-failed", { ["code"] = issue.code, ["message"] = issue.message })
+    end
     if reply:ok() and batch.action == "tokens" or (reply:ok() and reply.data["sheets"] ~= nil) then
       const arr = edits.list(reply.data, "sheets")
       if #arr > 0 then
@@ -339,12 +350,40 @@ function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
   self:request_redraw(ui)
 end
 
+local function AppState:save_result(result: t.SaveResult, ticket: string, revision: integer, kind: string)
+  case result
+  when pending(key) then
+    self.save_ticket, self.save_revision, self.save_kind = key, revision, kind
+    self.surface:cancel()
+    self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.exporting") })
+    return
+  when saved(name) then
+    if kind == "map" then
+      self.session:mark_saved("map", revision)
+      self.last_dirty = self.session:dirty()
+      self.port.status("dirty", { ["dirty"] = self.last_dirty })
+      self.port.status("saved", { ["ticket"] = ticket, ["name"] = name })
+    else
+      self.port.status("tileset-saved", { ["ticket"] = ticket, ["name"] = name })
+    end
+    self.w.notice, self.w.failed = i18n.t("map.saved_notice"), false
+  when cancelled() then
+    self.w:feedback(t.failure("cancelled", "", "Export cancelled"), "")
+  when failed(message) then
+    self.w:feedback(t.failure("save_failed", "", message), "")
+  end
+  self.port.status("busy", { ["busy"] = false })
+end
+
 local function AppState:export_zip(ui: cui.Context?)
+  if self.save_ticket ~= "" then return end
   const s = self.session
   self.pending_save = false
   if s.map == nil then return end
   self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.exporting") })
-  defer self.port.status("busy", { ["busy"] = false })
+  defer do
+    if self.save_ticket == "" then self.port.status("busy", { ["busy"] = false }) end
+  end
   const rep = s:perform(t.Op("map_export", {}, {}))
   if not rep:ok() then
     self.w:feedback(rep, "")
@@ -352,12 +391,12 @@ local function AppState:export_zip(ui: cui.Context?)
     return
   end
   const title = s.name ~= "" and s.name or "map"
-  if not self.port.save(t.File(title .. ".zip", rep.files[1].bytes), "application/zip") then
-    self.w:feedback(t.failure("cancelled", "", "Export cancelled"), "")
-    return
-  end
-  s:mark_saved("map", t.whole(rep.data["revision"], "revision"))
-  self.w:feedback(rep, i18n.t("map.saved_notice"))
+  const revision = t.whole(rep.data["revision"], "revision")
+  const m = s.live.live_model
+  const facts: Obj = { ["kind"] = "map", ["revision"] = revision, ["version"] = m.version,
+    ["cols"] = m.cols, ["rows"] = m.rows, ["bands"] = m.band_names, ["sha256"] = bytes.sha256_hex(rep.files[1].bytes) }
+  self:save_result(self.port.save(t.File(title .. ".zip", rep.files[1].bytes), "application/zip", facts),
+                   "", revision, "map")
   self:request_redraw(ui)
 end
 
@@ -700,6 +739,7 @@ local function AppState:sandbox_gesture(g: canvas.Gesture)
 end
 
 function AppState:handle_gesture(g: canvas.Gesture, ui: cui.Context?)
+  if self.save_ticket ~= "" then return end
   const s, w = self.session, self.w
   const live? = s.live
   if live == nil or s.map == nil then return end
@@ -766,7 +806,7 @@ local function AppState:set_paint_elev(e: float)
 end
 
 function AppState:handle_action(ui: cui.Context, action: string)
-  if action == "" then return end
+  if action == "" or self.save_ticket ~= "" then return end
   const s, w = self.session, self.w
 
   if action == "cancel" then
@@ -837,7 +877,12 @@ function AppState:handle_action(ui: cui.Context, action: string)
   elseif action == "export" then
     self.pending_save = true
   elseif action == "export_tileset" then
-    w:feedback(palette_mod.export_map_tileset(s, self.port), i18n.t("map.menu.export_tileset"))
+    const reply = palette_mod.export_map_tileset(s, self.port)
+    w:feedback(reply, i18n.t("map.menu.export_tileset"))
+    if reply:ok() then
+      const ticket = t.text(reply.data["ticket"], "ticket", "")
+      if ticket ~= "" then self:save_result(t.SaveResult.pending(ticket), "", 0, "tileset") end
+    end
   elseif action == "path_open" or action == "path_save" then
     if self.native then
       self.importer:open_path(action == "path_save")
@@ -1021,6 +1066,18 @@ end
 
 --- Build one complete Map Editor frame (callable from both live run() and offscreen map_ui_test).
 function AppState:frame(ui: cui.Context, dt: float)
+  const outcome? = self.port.take_saved()
+  if outcome ~= nil and self.save_ticket ~= "" and outcome.ticket == self.save_ticket then
+    const ticket, revision, kind = self.save_ticket, self.save_revision, self.save_kind
+    self.save_ticket = ""
+    self:save_result(outcome.result, ticket, revision, kind)
+    ui:request_redraw()
+  end
+  if self.save_ticket ~= "" then
+    self.keys.count, self.keys.modal = 0, true
+    controls.text { ui = ui, text = i18n.t("app.status.exporting") }
+    return
+  end
   const batch? = self.port.take()
   if batch ~= nil then self:receive_batch(batch, ui) end
   self:track_doc()
@@ -1032,6 +1089,11 @@ function AppState:frame(ui: cui.Context, dt: float)
   const count = self.keys.count
   self.keys.count = 0
   for i = 1, count do self:handle_action(ui, self.keys:get(i)) end
+  if self.save_ticket ~= "" then
+    self.keys.modal = true
+    controls.text { ui = ui, text = i18n.t("app.status.exporting") }
+    return
+  end
 
   -- One place for every sight → gm transition, and for confirms the map moved away from.
   const mode = s.live ~= nil and s.live.view.mode or "gm"
@@ -1123,6 +1185,12 @@ function AppState:frame(ui: cui.Context, dt: float)
   self:handle_action(ui, target_act)
   self:handle_action(ui, right_act)
   self:handle_action(ui, foot_act)
+
+  if self.save_ticket ~= "" then
+    self.keys.modal = true
+    ui:request_redraw()
+    return
+  end
 
   -- 4. Floating Popovers & Modals.
   const pop_act = layers_mod.draw(ui, self.popovers, s, w, self.port, self.native)
