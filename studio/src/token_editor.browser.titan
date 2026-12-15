@@ -39,6 +39,8 @@ local function web_port(embedded: boolean): t.Port
   end
   local batch, action, bytes = "", "", 0
   local files: {t.File} = {}
+  -- Once any local file arrives, a later host preload is dropped instead of replacing it.
+  local local_seen = false
   const reset = function ()
     batch, action, bytes, files = "", "", 0, {}
   end
@@ -59,19 +61,24 @@ local function web_port(embedded: boolean): t.Port
       if batch == key then reset() end
       return true
     end
+    const preload = key == t.PRELOAD
+    if preload and local_seen then return true end
     if queued ~= nil or key == "" or (batch ~= "" and (batch ~= key or action ~= what)) then return false end
     -- Strictly accept Token Editor intents only.
     if what ~= "sheet" and what ~= "auto" then return false end
+    if not preload then local_seen = true end
     if #files >= t.MAX_BATCH_FILES or #body > t.MAX_FILE_BYTES or #body > t.MAX_BATCH_BYTES - bytes then
-      web.publish_status("preload-failed", t.encode({ ["code"] = "file_limit",
-        ["message"] = "Maximum 256 files, 64 MiB per file and 128 MiB per batch" } as t.Obj))
+      if preload then
+        web.publish_status("preload-failed", t.encode({ ["code"] = "file_limit",
+          ["message"] = "Maximum 256 files, 64 MiB per file and 128 MiB per batch" } as t.Obj))
+      end
       reset()
       return false
     end
     batch, action, bytes = key, what, bytes + #body
     files[#files + 1] = t.File(name, body)
     if last then
-      queued = t.Batch(action, files)
+      queued = t.Batch(action, files, preload)
       reset()
       window:request_redraw()
     end

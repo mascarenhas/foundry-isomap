@@ -69,22 +69,22 @@ local function __dts_thunk_1(__dts_cb: function (string, string, string, string,
   end
 end
 
---- Corresponds to `declare function connect(receive: (action: string, batch: string, name: string, bytes: Uint8Array, last: boolean) => boolean): void` from `studio/webio.d.ts:2`, and calls custom binding `connect`.
--- @dts_origin webio.d.ts:2:18:25
+--- Corresponds to `declare function connect(receive: (action: string, batch: string, name: string, bytes: Uint8Array, last: boolean) => boolean): void` from `studio/webio.d.ts:4`, and calls custom binding `connect`.
+-- @dts_origin webio.d.ts:4:18:25
 function connect(receive: function (string, string, string, string, boolean): boolean)
   const __dts_a1 = browser.BrowserValue.is_callable(__dts_thunk_1(receive))
   __dts_discard(__dts_cached_binding("connect"):call(__dts_a1))
 end
 
---- Corresponds to `declare function chooseFiles(action: string): void` from `studio/webio.d.ts:4`, and calls custom binding `chooseFiles`.
--- @dts_origin webio.d.ts:4:18:29
+--- Corresponds to `declare function chooseFiles(action: string): void` from `studio/webio.d.ts:6`, and calls custom binding `chooseFiles`.
+-- @dts_origin webio.d.ts:6:18:29
 function choose_files(action: string)
   const __dts_a1 = browser.BrowserValue.is_string(action)
   __dts_discard(__dts_cached_binding("chooseFiles"):call(__dts_a1))
 end
 
---- Corresponds to `declare function saveFile(ticket: string, name: string, mime: string, bytes: Uint8Array, facts: string): void` from `studio/webio.d.ts:6`, and calls custom binding `saveFile`.
--- @dts_origin webio.d.ts:6:18:26
+--- Corresponds to `declare function saveFile(ticket: string, name: string, mime: string, bytes: Uint8Array, facts: string): void` from `studio/webio.d.ts:8`, and calls custom binding `saveFile`.
+-- @dts_origin webio.d.ts:8:18:26
 function save_file(ticket: string, name: string, mime: string, bytes: string, facts: string)
   const __dts_a1 = browser.BrowserValue.is_string(ticket)
   const __dts_a2 = browser.BrowserValue.is_string(name)
@@ -94,30 +94,30 @@ function save_file(ticket: string, name: string, mime: string, bytes: string, fa
   __dts_discard(__dts_cached_binding("saveFile"):call(__dts_a1, __dts_a2, __dts_a3, __dts_a4, __dts_a5))
 end
 
---- Corresponds to `declare function publishStatus(topic: string, json: string): void` from `studio/webio.d.ts:7`, and calls custom binding `publishStatus`.
--- @dts_origin webio.d.ts:7:18:31
+--- Corresponds to `declare function publishStatus(topic: string, json: string): void` from `studio/webio.d.ts:9`, and calls custom binding `publishStatus`.
+-- @dts_origin webio.d.ts:9:18:31
 function publish_status(topic: string, json: string)
   const __dts_a1 = browser.BrowserValue.is_string(topic)
   const __dts_a2 = browser.BrowserValue.is_string(json)
   __dts_discard(__dts_cached_binding("publishStatus"):call(__dts_a1, __dts_a2))
 end
 
---- Corresponds to `declare function setLocale(lang: string): void` from `studio/webio.d.ts:8`, and calls custom binding `setLocale`.
--- @dts_origin webio.d.ts:8:18:27
+--- Corresponds to `declare function setLocale(lang: string): void` from `studio/webio.d.ts:10`, and calls custom binding `setLocale`.
+-- @dts_origin webio.d.ts:10:18:27
 function set_locale(lang: string)
   const __dts_a1 = browser.BrowserValue.is_string(lang)
   __dts_discard(__dts_cached_binding("setLocale"):call(__dts_a1))
 end
 
---- Corresponds to `declare function openUrl(path: string): void` from `studio/webio.d.ts:9`, and calls custom binding `openUrl`.
--- @dts_origin webio.d.ts:9:18:25
+--- Corresponds to `declare function openUrl(path: string): void` from `studio/webio.d.ts:11`, and calls custom binding `openUrl`.
+-- @dts_origin webio.d.ts:11:18:25
 function open_url(path: string)
   const __dts_a1 = browser.BrowserValue.is_string(path)
   __dts_discard(__dts_cached_binding("openUrl"):call(__dts_a1))
 end
 
---- Corresponds to `declare function loadSample(id: string): void` from `studio/webio.d.ts:10`, and calls custom binding `loadSample`.
--- @dts_origin webio.d.ts:10:18:28
+--- Corresponds to `declare function loadSample(id: string): void` from `studio/webio.d.ts:12`, and calls custom binding `loadSample`.
+-- @dts_origin webio.d.ts:12:18:28
 function load_sample(id: string)
   const __dts_a1 = browser.BrowserValue.is_string(id)
   __dts_discard(__dts_cached_binding("loadSample"):call(__dts_a1))

@@ -7,8 +7,10 @@ local gpu = import "gpu"
 local image = import "image"
 local png_writer = import "image.png_writer"
 local zw = import "archive.zip_writer"
+local archive_bytes = import "archive.bytes"
 local bundle_writer = import "isomap.bundle_writer"
 local imagefile_writer = import "isomap.imagefile_writer"
+local iter = import "iteration"
 local math = import "math"
 local str = import "string"
 local t = import "studio.core"
@@ -137,6 +139,9 @@ local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
     status = function (topic: string, data: Obj)
       if #ref > 0 and (topic == "dirty" or topic == "saved" or topic == "tileset-saved") then
         ref[1].events = ref[1].events .. topic .. ";"
+      end
+      if #ref > 0 and topic == "preload-failed" then
+        ref[1].events = ref[1].events .. topic .. ":" .. t.text(data["code"], "code", "") .. ";"
       end
       if #ref > 0 and topic == "error" then
         const msg = t.text(data["message"], "message", "")
@@ -453,6 +458,130 @@ function test_untagged_png_classify_and_import_flows(_: test.Context)
   click_btn(hr2, cui.MOUSE_LEFT, 1440.0 - 160.0, 122.0)
   step(hr2, 4)
   test.assert(hr2.session.map ~= nil and hr2.app.palette.selected == "brick", "rect tileset created map with brick first")
+end
+
+--- `png` with an uncompressed iTXt chunk `key` inserted before IEND.
+local function png_itxt(png: string, key: string, text: string): string
+  const data = key .. "\0\0\0\0\0" .. text
+  const body = "iTXt" .. data
+  const chunk = str.pack(">I4", #data) .. body .. str.pack(">I4", archive_bytes.crc32_string(body))
+  return str.sub(png, 1, #png - 12) .. chunk .. str.sub(png, #png - 11)
+end
+
+local function paint_dirty(hr: Harness, x: integer, y: integer)
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "floor_N", ["at"] = {x, y} as {integer} } as Obj
+  } }, {})):ok())
+  step(hr, 2)
+  test.assert(hr.session:dirty())
+end
+
+function test_local_v1_keeps_dirty_map_and_only_the_preload_may_fail(_: test.Context)
+  i18n.set_lang("en")
+  const v1_zip = make_legacy_v1_zip()
+  const v1_webp = webp_of(v1_zip)
+
+  -- 1. A rejected host preload is the one failure the embedding host may treat as fatal.
+  const hp = make_harness(1440, 900)
+  defer hp.ui:close()
+  defer hp.app:close(hp.ui)
+  hp.app:receive_batch(t.Batch("map", { t.File("scene.isomap.webp", v1_webp) }, true), hp.ui)
+  step(hp, 2)
+  test.assert(hp.session.map == nil and hp.events == "preload-failed:v1_unsupported;", hp.events)
+
+  -- 2. Local v1 files over a dirty v2 map keep its document, revision, dirty state and saves.
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_map(hr, make_empty_map())
+  paint_dirty(hr, 1, 1)
+  const doc, revision = hr.session.map, hr.session:revision("map")
+  hr.events = ""
+  const locals: {t.File} = { t.File("old.zip", v1_zip), t.File("old.isomap.webp", v1_webp) }
+  for i = 1, #locals do
+    hr.app:receive_batch(t.Batch("auto", { locals[i] }), hr.ui)
+    step(hr, 2)
+    test.assert(hr.session.map == doc and hr.session:revision("map") == revision and hr.session:dirty(),
+                "local v1 open keeps the dirty map: " .. locals[i].name)
+    test.assert(hr.app.w.v1_notice and hr.events == "", "v1 guidance only, never preload-failed")
+    hr.app.w.v1_notice = false
+  end
+  hr.app:handle_action(hr.ui, "export")
+  step(hr, 2)
+  test.assert(hr.saves == 1 and str.sub(hr.last_saved, -12) == ".isomap.webp" and not hr.session:dirty(),
+              hr.last_saved)
+
+  -- 3. A late preload never replaces the user's document, and stays silent.
+  hr.events = ""
+  hr.app:receive_batch(t.Batch("map", { t.File("scene.isomap.webp", make_semantic_v2_map()) }, true), hr.ui)
+  step(hr, 2)
+  test.assert(hr.session.map == doc and hr.events == "" and not hr.session:dirty())
+
+  -- 4. Nor after a local file failed to open: the user chose to work on something else.
+  const hq = make_harness(1440, 900)
+  defer hq.ui:close()
+  defer hq.app:close(hq.ui)
+  hq.app:receive_batch(t.Batch("auto", { t.File("old.zip", v1_zip) }), hq.ui)
+  step(hq, 2)
+  hq.app.w.v1_notice = false
+  hq.app:receive_batch(t.Batch("map", { t.File("scene.isomap.webp", make_semantic_v2_map()) }, true), hq.ui)
+  step(hq, 2)
+  test.assert(hq.session.map == nil and hq.events == "", hq.events)
+end
+
+--- Accept the open tileset import review as a new map (its Create button) and return the tile names.
+local function accept_tileset(hr: Harness): {string}
+  test.assert(hr.app.importer.active and hr.app.importer.action == "tileset", "tileset import review")
+  click_btn(hr, cui.MOUSE_LEFT, 1440.0 - 160.0, 122.0)
+  step(hr, 2)
+  test.assert(not hr.app.w.failed, hr.app.importer.problem .. " " .. hr.app.w.notice)
+  for i = 1, #hr.app.w.issues do
+    test.assert(hr.app.w.issues[i].code ~= "metadata_precedence", "embedded metadata is the image's own")
+  end
+  const doc? = hr.session.map
+  test.assert(not hr.app.importer.active and doc ~= nil)
+  const names: {string} = {}
+  for name, _ in iter.pairs(t.object(doc.source["tiles"], "tiles")) do names[#names + 1] = name end
+  return names
+end
+
+function test_tileset_import_panel_normalizes_embedded_and_sliced_catalogs(_: test.Context)
+  i18n.set_lang("en")
+  const art = image.from_rgba(16, 4, str.rep("\90\120\200\255", 64))
+  const two_tiles = [[{"format":"foundry-isomap-tileset","version":2,"image":"old.png",
+    "tileWidth":128,"tileHeight":64,"tiles":[
+      {"name":"left","image":"old.png","category":"floor","terrain":"#","rect":[0,0,8,4]},
+      {"name":"right","category":"floor","terrain":"~","rect":[8,0,8,4]}]}]]
+
+  -- 1. Renamed WebP whose embedded catalog still names "old.png": the image's own metadata wins.
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  hr.app:receive_batch(t.Batch("auto", { t.File("renamed.webp", imagefile_writer.write(art, nil, two_tiles)) }), hr.ui)
+  step(hr, 2)
+  test.assert(#accept_tileset(hr) == 2)
+
+  -- 2. Legacy PNG whose catalog sits only in iTXt (no tEXt for the panel to read directly).
+  const legacy = png_writer.encode(image.Image(art.width, art.height, art.pixels, {}))
+  const itxt_only = png_itxt(legacy, "isomap.tileset", two_tiles)
+  const h2 = make_harness(1440, 900)
+  defer h2.ui:close()
+  defer h2.app:close(h2.ui)
+  h2.app:receive_batch(t.Batch("auto", { t.File("sheet.png", itxt_only) }), h2.ui)
+  step(h2, 2)
+  test.assert(h2.app.importer.metadata ~= nil, "iTXt-only catalog read through compile")
+  test.assert(#accept_tileset(h2) == 2)
+
+  -- 3. Untagged sheet sliced on the panel's frame grid.
+  const h3 = make_harness(1440, 900)
+  defer h3.ui:close()
+  defer h3.app:close(h3.ui)
+  h3.app:receive_batch(t.Batch("auto", { t.File("grid.png", legacy) }), h3.ui)
+  step(h3, 2)
+  test.assert(h3.app.importer.metadata == nil)
+  h3.app.importer.fw, h3.app.importer.fh = 8, 4
+  test.assert(h3.app.importer:build_grid_slice() == nil and #h3.app.importer.names == 2, "grid slice lists both tiles")
+  test.assert(#accept_tileset(h3) == 2)
 end
 
 function test_auto_classify_by_magic(_: test.Context)

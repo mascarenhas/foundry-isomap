@@ -1,4 +1,6 @@
 // Only local files and display state cross this boundary. Bytes are raw, not UTF-8.
+// The embedding host sends its initial document under batch key "preload"; the editor drops it
+// once any other batch has arrived or a document is open, and only it can publish preload-failed.
 declare function connect(/** @titan-async-callback */ receive:
   (action: string, batch: string, name: string, bytes: Uint8Array, last: boolean) => boolean): void;
 declare function chooseFiles(action: string): void;
