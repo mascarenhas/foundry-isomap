@@ -1,19 +1,29 @@
---- Contextual 280 pt Right Inspector for the Map Editor (zero 10-tab schema dump, zero v1/0.3.4 clutter).
--- Adapts strictly to current selection: Summary (empty), Multi-select, Floor, Wall/Prop (+ Attached Light),
--- Door, ON/OFF Toggle (B6'), Free Light, Switch, Deck Link, or Test Sight Sandbox.
+--- Contextual 280 pt right sidebar for the Map Editor: identity card + per-kind inspector +
+-- "At this cell" stack for one selected thing, the bulk editor for many, and the Test Sight
+-- sandbox panel (including the "nothing to stand on yet" prompt). The Map Summary shown when
+-- nothing is selected lives in studio.map_summary.
+-- Strictly zero cui.icons imports (all glyphs go through studio.platform_cui).
 local cui = import "cui"
 local controls = import "cui.controls"
+local draw = import "cui.draw"
 local inputs = import "cui.inputs"
 local layout = import "cui.layout"
+local overlay = import "cui.overlay"
+local iter = import "iteration"
 local math = import "math"
 local str = import "string"
+local model = import "isomap.model"
 local terrain_mod = import "isomap.terrain"
 local t = import "studio.core"
+local mt = import "studio.types"
 local edits = import "studio.edits"
 local i18n = import "studio.i18n"
+local maps = import "studio.maps"
 local chrome = import "studio.map_chrome"
+local palette_mod = import "studio.map_palette"
 local pcui = import "studio.platform_cui"
 local session = import "studio.session"
+local sim = import "studio.simulation"
 local type Obj = t.Obj
 local type List = {value}
 
@@ -22,33 +32,348 @@ local const TERRAIN_CODES: const {string} = { "#", "x", "~", "_", "." }
 local const TERRAIN_KEYS: const {string} = {
   "terrain.walkable", "terrain.blocked", "terrain.water", "terrain.pit", "terrain.empty"
 }
+local const ROW_H: float = 38.0
+
+-- ================================================================================================
+-- Shared, pure helpers (also used by map_app and the tests)
+-- ================================================================================================
+
+--- Feature activity as shown on screen (document defaults overlaid by the sandbox): sent with gated
+-- edits so the commit resolves exactly what the preview showed.
+function feature_state(live: mt.Live): Obj
+  const state: Obj = {}
+  for k, v in iter.pairs(live.sandbox.features) do state[k] = v end
+  return state
+end
+
+--- Adds the view's hidden mask to a cell / selection op so hidden layers and decks are never edited.
+function with_hidden(op: Obj, hidden: mt.Hidden): Obj
+  const layers: {integer} = {}
+  for k, on in iter.pairs(hidden.layers) do
+    if on then
+      local i = #layers
+      while i >= 1 and layers[i] > k do layers[i + 1] = layers[i]; i = i - 1 end
+      layers[i + 1] = k
+    end
+  end
+  const decks: {string} = {}
+  for k, on in iter.pairs(hidden.decks) do
+    if on then
+      local i = #decks
+      while i >= 1 and decks[i] > k do decks[i + 1] = decks[i]; i = i - 1 end
+      decks[i + 1] = k
+    end
+  end
+  if #layers > 0 then op["exceptLayers"] = layers end
+  if #decks > 0 then op["exceptDecks"] = decks end
+  return op
+end
+
+--- Selected floor cells as `[[x, y], …]`, in row-major order (deterministic ops).
+function cell_list(cs: chrome.CellSet, cols: integer): List
+  const keys: {integer} = {}
+  for k, on in iter.pairs(cs.mask) do
+    if on then keys[#keys + 1] = k end
+  end
+  -- Shell sort: selections can hold up to 40,000 cells.
+  local gap = 1
+  while gap < #keys // 3 do gap = gap * 3 + 1 end
+  while gap > 0 do
+    for i = gap + 1, #keys do
+      const k = keys[i]
+      local j = i
+      while j > gap and keys[j - gap] > k do
+        keys[j] = keys[j - gap]
+        j = j - gap
+      end
+      keys[j] = k
+    end
+    gap = gap // 3
+  end
+  const out: List = {}
+  for i = 1, #keys do out[i] = { keys[i] % cols, keys[i] // cols } as {integer} end
+  return out
+end
+
+--- Objects in the selection (floor tiles and cells are addressed by cell, never by index).
+local function object_count(w: chrome.Workspace): integer
+  local n = 0
+  for i = 1, #w.selected do
+    if w.selected[i].kind ~= "ground" and w.selected[i].kind ~= "cell" then n = n + 1 end
+  end
+  return n
+end
+
+--- The index-addressed op of a bulk action: ids + refs + the allowed free collections.
+local function addressed(op: Obj, a: chrome.Addressing, colls: const {string}): Obj
+  if #a.ids > 0 then op["ids"] = a.ids end
+  if #a.refs > 0 then op["refs"] = a.refs end
+  const free: Obj = {}
+  local any = false
+  for i = 1, #colls do
+    const lst = a.free[colls[i]]
+    if lst ~= nil then free[colls[i]] = lst; any = true end
+  end
+  if any then op["free"] = free end
+  return op
+end
+
+local function has_targets(op: Obj): boolean
+  return op["ids"] ~= nil or op["refs"] ~= nil or op["free"] ~= nil
+end
+
+--- The ops of one selection action, following the addressing rule (§4.4): at most one
+-- index-addressed op, always first; cell ops address by cell only.
+-- action: "delete" | "flip" | "clone" | "move" (arg = {dx, dy}) | "terrain" (arg = code) | "elev_delta" (arg = delta)
+--         | "elev_set" (arg = value) | "deck" (arg = deck name).
+function selection_ops(s: session.Session, w: chrome.Workspace, action: string, arg: value): {Obj}
+  const ops: {Obj} = {}
+  const live? = s.live
+  if s.map == nil or live == nil then return ops end
+  const m = live.live_model
+  const hidden = w:hidden(s)
+  const a = w:addressing()
+  const cells = w.cells.count > 0 and cell_list(w.cells, m.cols) or {} as List
+  if #w.selected == 1 and w.cells.count == 0 and w.selected[1].kind == "ground" then
+    -- A single stacked tile: the only index-addressed op is the tile itself.
+    const it = w.selected[1]
+    if action == "delete" then
+      ops[1] = { ["op"] = "delete", ["collection"] = "placements", ["layer"] = it.layer, ["index"] = it.index }
+    end
+    return ops
+  end
+  if action == "delete" then
+    const op = addressed({ ["op"] = "delete_selection" }, a, { "walls", "lights", "doors", "switches", "links" })
+    if has_targets(op) then ops[#ops + 1] = with_hidden(op, hidden) end
+    if #cells > 0 then
+      ops[#ops + 1] = with_hidden({ ["op"] = "clear_cells", ["surface"] = w.cells.surface, ["cells"] = cells,
+                                    ["scope"] = "ground" }, hidden)
+    end
+  elseif action == "flip" then
+    const op = addressed({ ["op"] = "flip_selection" }, a, { "lights", "doors" })
+    if has_targets(op) then ops[1] = with_hidden(op, hidden) end
+  elseif action == "clone" or action == "move" then
+    -- Free walls / lights / doors / switches / links move and duplicate with their placements.
+    const op = addressed({ ["op"] = action == "clone" and "clone_selection" or "move_selection" }, a,
+                         { "walls", "lights", "doors", "switches", "links" })
+    if action == "clone" then
+      op["dx"], op["dy"] = 1, 0
+    else
+      const d = t.array(arg, "delta")
+      op["dx"], op["dy"] = t.whole(d[1], "dx"), t.whole(d[2], "dy")
+    end
+    if has_targets(op) then ops[1] = with_hidden(op, hidden) end
+  elseif action == "terrain" then
+    if #cells > 0 then
+      ops[1] = with_hidden({ ["op"] = "terrain", ["surface"] = w.cells.surface, ["cells"] = cells, ["value"] = arg,
+                             ["skipUnsupported"] = true, ["state"] = feature_state(live) }, hidden)
+    end
+  elseif action == "elev_delta" or action == "elev_set" then
+    const op = addressed({ ["op"] = "set_surface_elevation" }, a, { "lights", "doors" })
+    if action == "elev_delta" then op["delta"] = arg else op["elevation"] = arg end
+    if has_targets(op) then ops[#ops + 1] = with_hidden(op, hidden) end
+    if #cells > 0 then
+      const cop: Obj = { ["op"] = "elevate", ["surface"] = w.cells.surface, ["cells"] = cells, ["scope"] = "ground",
+                         ["state"] = feature_state(live) }
+      if action == "elev_delta" then cop["delta"] = arg else cop["value"] = arg end
+      ops[#ops + 1] = with_hidden(cop, hidden)
+    end
+  elseif action == "deck" then
+    const op = addressed({ ["op"] = "set_surface_elevation", ["surface"] = arg }, a,
+                         { "walls", "lights", "switches", "doors" })
+    if has_targets(op) then ops[1] = with_hidden(op, hidden) end
+  end
+  return ops
+end
+
+local function skip_reason(code: string, deck: string): string
+  if code == "gated_floor" or code == "surface_order" then return i18n.t("paint.reason." .. code) end
+  return i18n.issue(t.Issue("warning", code, "", "", { ["deck"] = chrome.deck_label(deck) }))
+end
+
+--- The single commit path for interactive map edits: one map_edit transaction, localized
+-- feedback, selection revalidation from the report, and the partial-paint notice.
+function commit(s: session.Session, w: chrome.Workspace, ops: {Obj}, notice: string): t.Reply
+  const rep = w:commit(s, ops, notice)
+  if not rep:ok() then return rep end
+  const report = edits.list(rep.data, "report")
+  local landed, skipped, top, top_n = 0, 0, "", 0
+  const by_code: {string: integer} = {}
+  for i = 1, #report do
+    const r = report[i]
+    if r is Obj then
+      const entry = r as Obj
+      landed = landed + t.whole(entry["landed"], "landed", 0)
+      const sk = edits.field(entry, "skipped")
+      for code, n in iter.pairs(sk) do
+        const k = t.whole(n, "skipped", 0)
+        skipped = skipped + k
+        const total = (by_code[code] or 0) + k
+        by_code[code] = total
+        if total > top_n or (total == top_n and code < top) then top, top_n = code, total end
+      end
+    end
+  end
+  if skipped > 0 then
+    w.notice = i18n.fmt("paint.skipped", { ["n"] = landed, ["skipped"] = skipped, ["reason"] = skip_reason(top, w.surface) })
+  end
+  return rep
+end
+
+-- ================================================================================================
+-- Identity (F5)
+-- ================================================================================================
+
+local function placement_of(src: Obj, layer: integer, index: integer): Obj?
+  const layers = edits.list(src, "layers")
+  if layer < 0 or layer >= #layers then return nil end
+  const tiles = edits.list(t.object(layers[layer + 1], "layers"), "tiles")
+  if index < 0 or index >= #tiles then return nil end
+  return t.object(tiles[index + 1], "tiles")
+end
+
+local function tile_default(src: Obj, tile: string): Obj
+  if tile == "" then return {} end
+  return edits.field(edits.field(edits.field(src, "studio"), "tileDefaults"), tile)
+end
+
+local function door_state_label(state: string): string
+  for i = 1, #DOOR_STATES do
+    if DOOR_STATES[i] == state then return i18n.t("inspector.door." .. state) end
+  end
+  return state
+end
+
+local function kind_line(src: Obj, e: maps.StackEntry): string
+  if e.kind == "ground" then
+    if e.role == "decal" then return i18n.t("inspector.decal") end
+    if e.role == "effects" then return i18n.t("inspector.effects") end
+    if e.role == "support" then return i18n.t("palette.detail.floor") .. " · " .. i18n.t("stack.support") end
+    return i18n.t("palette.detail.floor") .. " · " .. i18n.t("stack.covered")
+  elseif e.kind == "placement" then
+    const def = tile_default(src, e.tile)
+    if e.role == "wall" then
+      local side = ""
+      const p? = placement_of(src, e.layer, e.index)
+      if p ~= nil then
+        const k = t.text(p["kind"], "kind", "")
+        if str.sub(k, 1, 5) == "wall-" then side = str.upper(str.sub(k, 6)) end
+      end
+      local line = i18n.fmt("palette.detail.wall", { ["side"] = side })
+      const wd = edits.field(def, "wall")
+      if wd["move"] == "walk" then line = line .. " · " .. i18n.t("palette.detail.low")
+      elseif wd["sight"] == false then line = line .. " · " .. i18n.t("palette.detail.window") end
+      return line
+    end
+    if t.text(def["category"], "category", "") == "wall" then return i18n.t("inspector.wall_piece") end
+    if #edits.list(def, "lights") > 0 then return i18n.t("palette.detail.light") end
+    return i18n.t("palette.detail.prop")
+  elseif e.kind == "toggle" then return i18n.t("palette.detail.toggle")
+  elseif e.kind == "door" then
+    const doors = edits.list(src, "doors")
+    local state = "closed"
+    if e.index >= 0 and e.index < #doors then state = t.text(t.object(doors[e.index + 1], "doors")["state"], "state", "closed") end
+    return i18n.t("palette.detail.door") .. " · " .. door_state_label(state)
+  elseif e.kind == "light" then return i18n.t("palette.detail.light")
+  elseif e.kind == "wall" then return i18n.t("inspector.wall")
+  elseif e.kind == "switch" then return i18n.t("inspector.switch")
+  elseif e.kind == "link" then return i18n.t("inspector.link")
+  end
+  return i18n.t("stack.empty")
+end
+
+local function kind_title(e: maps.StackEntry): string
+  if e.kind == "light" then return i18n.t("inspector.light") end
+  if e.kind == "wall" then return i18n.t("inspector.wall") end
+  if e.kind == "link" then return i18n.t("inspector.link") end
+  if e.kind == "switch" then return e.id ~= "" and e.id or i18n.t("inspector.switch") end
+  if e.kind == "door" then return e.id ~= "" and e.id or i18n.t("inspector.door") end
+  if e.kind == "toggle" then return i18n.t("inspector.toggle") end
+  return i18n.t("stack.empty")
+end
+
+local function source_label(src_kind: string, layer_name: string): string
+  if src_kind == "tile" then return i18n.t("inspector.elev.own") end
+  if src_kind == "layer" then
+    return layer_name ~= "" and (i18n.t("inspector.elev.layer") .. " " .. layer_name) or i18n.t("inspector.elev.layer")
+  end
+  if src_kind == "cell" then return i18n.t("inspector.elev.floor") end
+  return ""
+end
+
+--- The strings of the identity card for one stack entry, so tests can assert identity without
+-- reading pixels: title (localized label or tile name), name (raw tile name), kind (kind line),
+-- layer, deck, cell, elevation ("z +0.25"), source ("own" / "from layer …"), feature.
+function identity_of(src: Obj, entry: maps.StackEntry): Obj
+  local title = entry.tile
+  if entry.tile ~= "" then
+    const lbl = edits.field(tile_default(src, entry.tile), "label")
+    const en = t.text(lbl["en"], "en", "")
+    const pt = t.text(lbl["pt-BR"], "pt-BR", en)
+    const local_label = i18n.lang() == "pt-BR" and pt or en
+    if local_label ~= "" then title = local_label end
+  else
+    title = kind_title(entry)
+  end
+  return {
+    ["title"] = title, ["name"] = entry.tile, ["kind"] = kind_line(src, entry),
+    ["layer"] = entry.layer_name, ["deck"] = chrome.deck_label(entry.surface),
+    ["cell"] = str.format("(%d, %d)", entry.x, entry.y),
+    ["elevation"] = "z " .. chrome.z_text(entry.elevation),
+    ["source"] = source_label(entry.elev_src, entry.layer_name),
+    ["feature"] = entry.feature
+  }
+end
+
+--- Matching stack entry of a selected item (same kind and identity), or nil.
+function entry_of(entries: {maps.StackEntry}, it: chrome.SelectedItem): maps.StackEntry?
+  for i = 1, #entries do
+    const e = entries[i]
+    if e.kind == it.kind then
+      if it.id ~= "" and e.id == it.id then return e end
+      if it.id == "" and e.layer == it.layer and e.index == it.index then return e end
+    end
+  end
+  return nil
+end
+
+--- A selection item for a stack entry.
+function item_of(e: maps.StackEntry): chrome.SelectedItem
+  return chrome.SelectedItem(e.kind, e.id, e.layer, e.index, e.x, e.y, e.surface, e.tile)
+end
+
+-- ================================================================================================
+-- Inspector state
+-- ================================================================================================
 
 record Inspector
   local const new_feat_buf: cui.TextBuffer
   local creating_feat: boolean
   local batch_elev: float
+  local deck_pick: integer
+  local slot_map: value
+  local slots: {string: integer}
+  -- Bulk statistics, recomputed only when the document or the selection changes.
+  local stat_src: value
+  local stat_cells: value
+  local stat_count: integer
+  local stat_sel: value
+  local stat_n: integer
+  local stat_lo: float
+  local stat_hi: float
+  local stat_has: boolean
+  local stat_floors: integer
+  local stat_bare: integer
+  local stat_class: {string}
 end
 
 function Inspector.new(): Inspector
   return {
-    new_feat_buf = cui.TextBuffer("", 64, 64),
-    creating_feat = false,
-    batch_elev = 0.0
+    new_feat_buf = cui.TextBuffer("", 64, 64), creating_feat = false, batch_elev = 0.0, deck_pick = 1,
+    slot_map = nil, slots = {},
+    stat_src = nil, stat_cells = nil, stat_count = -1, stat_sel = nil, stat_n = -1,
+    stat_lo = 0.0, stat_hi = 0.0, stat_has = false, stat_floors = 0, stat_bare = 0, stat_class = {}
   }
-end
-
-local function emit_edit(s: session.Session, w: chrome.Workspace, op: Obj, label: string?): boolean
-  const rep = s:perform(t.Op("map_edit", { ["ops"] = { op } }, {}))
-  w:feedback(rep, label or "")
-  if rep:ok() then w.history = "map" end
-  return rep:ok()
-end
-
-local function surface_list(s: session.Session): {string}
-  const out: {string} = {}
-  const m = s.live.live_model
-  for i = 1, m.band_count do out[i] = m:band_name(i) end
-  return out
 end
 
 local function feature_selector(ui: cui.Context, id: string, doc_src: Obj, current: string): (boolean, string)
@@ -86,148 +411,317 @@ local function find_wall_by_id(doc_src: Obj, wid: string): (Obj?, integer)
   return nil, -1
 end
 
-local function draw_sandbox(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean)
-  const live = s.live
-  chrome.section(ui, i18n.t("map.test_sight"))
-  chrome.warn_text(ui, i18n.t("sandbox.banner"))
-  chrome.muted(ui, i18n.t("sandbox.hint"))
-
-  if chrome.button(ui, "sb.import", i18n.t("sandbox.import_token"), false, false, true) then
-    port.choose("tokens")
-  end
-
-  const tokens = live.sandbox.tokens
-  if #tokens > 0 then
-    const ids: {string} = {}
-    for i = 1, #tokens do ids[i] = t.text(tokens[i]["id"], "id", "token") end
-    const cur = chrome.index_of(ids, live.view.viewer)
-    const ch, idx = inputs.select {
-      ui = ui, id = "sb.viewer", items = ids, label = "Viewer Token",
-      index = cur > 0 and cur or 1, width = cui.FILL
-    }
-    if ch and idx > 0 then
-      w.token = ids[idx]
-      w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["mode"] = "sight", ["viewer"] = ids[idx] } as Obj }, {})), "")
-    end
-  end
-
-  layout.separator(ui)
-  ui:push_id("sb.glight")
-  const cg, gl = controls.checkbox(ui, i18n.t("sandbox.global_light"), live.view.global_light)
-  ui:pop_id()
-  if cg then w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["globalLight"] = gl } as Obj }, {})), "") end
-
-  const user_act = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
-                   or ui:wants_keyboard() or ui:touch_count() > 0 or ui:touch_released(0)
-  const cd, dark = pcui.slider(ui, "sb.dark", i18n.t("sandbox.darkness"), 0.0, 1.0, live.view.darkness, 0.0, touch, "%.2f")
-  if cd and user_act and math.abs(dark - live.view.darkness) > 0.004 then
-    const qdark = math.floor(dark * 20.0 + 0.5) * 0.05
-    w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["darkness"] = qdark } as Obj }, {})), "")
-  end
-
-  ui:push_id("sb.cut")
-  const cc, cut = controls.checkbox(ui, i18n.t("sandbox.cutaway"), live.view.cutaway)
-  ui:pop_id()
-  if cc then w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["cutaway"] = cut } as Obj }, {})), "") end
-
-  layout.separator(ui)
-  if chrome.button(ui, "sb.apply", i18n.t("sandbox.apply_initial")) then
-    w:feedback(s:perform(t.Op("map_preview", { ["applyInitial"] = true }, {})), i18n.t("sandbox.apply_initial"))
-  end
-  if chrome.button(ui, "sb.reset", i18n.t("sandbox.reset")) then
-    w:feedback(s:perform(t.Op("map_preview", { ["reset"] = true }, {})), i18n.t("sandbox.reset"))
-  end
-  if chrome.button(ui, "sb.exit", i18n.t("map.exit_sight")) then
-    w:feedback(s:perform(t.Op("map_preview", { ["view"] = { ["mode"] = "gm", ["viewer"] = "" } as Obj }, {})), "")
-  end
+local function one(s: session.Session, w: chrome.Workspace, op: Obj, notice: string?): boolean
+  return commit(s, w, { op }, notice or ""):ok()
 end
 
-local function draw_summary(ui: cui.Context, s: session.Session, w: chrome.Workspace)
-  const doc?, live? = s.map, s.live
-  chrome.section(ui, i18n.t("inspector.summary"))
-  if doc == nil or live == nil then
-    chrome.muted(ui, i18n.t("map.empty.body"))
-    return
-  end
-  const m = live.live_model
-  controls.text { ui = ui, text = s.name ~= "" and s.name or "Untitled Map", size = 14.0, color = chrome.FG_PLAIN, nowrap = true }
-  chrome.muted(ui, i18n.fmt("inspector.dimensions", {
-    ["cols"] = m.cols, ["rows"] = m.rows,
-    ["tw"] = math.tointeger(math.floor(m.half_w * 2.0 + 0.5)) or 128,
-    ["th"] = math.tointeger(math.floor(m.half_h * 2.0 + 0.5)) or 64
-  }))
-  const sum = doc:inspect()
-  chrome.muted(ui, str.format("Tiles: %d · Walls: %d · Doors: %d · Lights: %d",
-    t.whole(sum["tiles"], "t", 0), t.whole(sum["walls"], "w", 0),
-    t.whole(sum["doors"], "d", 0), t.whole(sum["lights"], "l", 0)))
+local function kv(ui: cui.Context, key: string, val: string)
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 6.0, align = cui.ALIGN_CENTER }
+  controls.text { ui = ui, text = key, size = 11.5, color = chrome.FG_DIM, nowrap = true, width = cui.px(52.0) }
+  controls.text { ui = ui, text = val, size = 12.0, color = chrome.FG_PLAIN, nowrap = true, width = cui.FILL }
+  layout.end_row(ui)
+end
 
-  layout.separator(ui)
-  const n_iss = #doc.issues
-  controls.text {
-    ui = ui, text = i18n.plural("issues.count", n_iss), size = 12.5,
-    color = n_iss > 0 and chrome.FG_AMBER or chrome.FG_OK
+local function Inspector:slot_of(m: model.Map, tile: string): integer
+  if self.slot_map ~= m then
+    const slots: {string: integer} = {}
+    for i = 1, #m.tiles do
+      if slots[m.tiles[i].name] == nil then slots[m.tiles[i].name] = i end
+    end
+    self.slots, self.slot_map = slots, m
+  end
+  const idx? = self.slots[tile]
+  if idx == nil then return -1 end
+  return idx
+end
+
+local function Inspector:thumbnail(ui: cui.Context, m: model.Map, tile: string, palette: palette_mod.Panel)
+  const idx = tile ~= "" and self:slot_of(m, tile) or -1
+  local tex: draw.Image? = nil
+  local flip = false
+  if idx > 0 then
+    const tl = m.tiles[idx]
+    palette:want(tl.slot)
+    tex = palette:thumb(tl.slot)
+    flip = tl.flip_x
+    if tex == nil then ui:request_redraw() end
+  end
+  draw.canvas {
+    ui = ui, id = "id.thumb", width = cui.px(45.0), height = cui.px(45.0),
+    paint = function (d: draw.DrawList, w: float, h: float)
+      d:rect(0.0, 0.0, w, h, chrome.BG_APP, 5.0)
+      if tex ~= nil and not tex:is_lost() then
+        const sc = 42.0 / math.max(tex.width, tex.height)
+        const tw, th = tex.width * sc, tex.height * sc
+        d:image(tex, (w - tw) * 0.5, (h - th) * 0.5, tw, th, flip and 1.0 or 0.0, 0.0, flip and 0.0 or 1.0, 1.0)
+      end
+    end
   }
-  local has_order_warn = false
-  for i = 1, math.imin(n_iss, 8) do
-    const iss = doc.issues[i]
-    if iss.code == "painter_order" then has_order_warn = true end
-    chrome.warn_text(ui, i18n.issue(iss))
+end
+
+--- Identity card: thumbnail, title (label) + raw name, kind line, and the identity rows.
+local function Inspector:identity_card(ui: cui.Context, s: session.Session, e: maps.StackEntry, palette: palette_mod.Panel)
+  const src, m = s.map.source, s.live.live_model
+  const id = identity_of(src, e)
+  const title = t.text(id["title"], "title", "")
+  const name = t.text(id["name"], "name", "")
+  layout.begin_row { ui = ui, id = "id.head", width = cui.FILL, gap = 8.0, align = cui.ALIGN_CENTER }
+  if e.tile ~= "" then self:thumbnail(ui, m, e.tile, palette) end
+  layout.begin_column { ui = ui, id = "id.text", width = cui.FILL, gap = 2.0 }
+  controls.text { ui = ui, text = title, size = 13.5, color = chrome.FG_CYAN, nowrap = true }
+  if name ~= "" and name ~= title then
+    controls.text { ui = ui, text = name, size = 11.0, color = chrome.FG_MUTED, font = cui.FONT_MONO, nowrap = true }
   end
-  if has_order_warn then
-    if chrome.button(ui, "sum.norm", i18n.t("layers.normalize_order"), false, false, true) then
-      emit_edit(s, w, { ["op"] = "normalize_layer_order" } as Obj, i18n.t("layers.normalize_order"))
-    end
+  controls.text { ui = ui, text = t.text(id["kind"], "kind", ""), size = 11.5, color = chrome.FG_MUTED, width = cui.FILL }
+  layout.end_column(ui)
+  layout.end_row(ui)
+  if e.layer_name ~= "" then kv(ui, i18n.t("inspector.id.layer"), e.layer_name) end
+  kv(ui, i18n.t("inspector.id.deck"), t.text(id["deck"], "deck", ""))
+  kv(ui, i18n.t("inspector.id.cell"), t.text(id["cell"], "cell", ""))
+  if e.feature ~= "" then kv(ui, i18n.t("inspector.feature_gate"), e.feature) end
+end
+
+--- Tile-level elevation: [−] value [+] with its source and "Reset to layer" when the tile owns it.
+local function Inspector:tile_elevation(ui: cui.Context, s: session.Session, w: chrome.Workspace,
+                                        e: maps.StackEntry, it: chrome.SelectedItem)
+  const src = s.map.source
+  const step = chrome.elevation_step(src)
+  local next_elev = e.elevation
+  local reset = false
+  layout.begin_row { ui = ui, id = "id.elev", width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
+  controls.text { ui = ui, text = i18n.t("target.elevation"), size = 11.5, color = chrome.FG_DIM, nowrap = true, width = cui.px(52.0) }
+  if pcui.icon_button(ui, "id.elev.dn", "action.minus", i18n.t("inspector.elevation"), false, false, 24.0, 24.0) then
+    next_elev = e.elevation - step
+  end
+  controls.text { ui = ui, text = chrome.z_text(e.elevation), size = 12.5, color = chrome.FG_PLAIN, font = cui.FONT_MONO, nowrap = true }
+  if pcui.icon_button(ui, "id.elev.up", "action.plus", i18n.t("inspector.elevation"), false, false, 24.0, 24.0) then
+    next_elev = e.elevation + step
+  end
+  controls.text { ui = ui, text = source_label(e.elev_src, e.layer_name), size = 11.0, color = chrome.FG_MUTED,
+                  nowrap = true, width = cui.FILL }
+  layout.end_row(ui)
+  if e.elev_src == "tile" and (e.kind == "ground" or e.kind == "placement" or e.kind == "toggle") then
+    if chrome.button(ui, "id.elev.reset", i18n.t("inspector.elev.reset")) then reset = true end
+  end
+  if next_elev == e.elevation and not reset then return end
+  if e.kind == "ground" then
+    const op: Obj = { ["op"] = "update", ["collection"] = "placements", ["layer"] = e.layer, ["index"] = e.index }
+    if reset then op["unset"] = { "elevation" } as {string} else op["set"] = { ["elevation"] = next_elev } end
+    one(s, w, op)
+  elseif e.kind == "placement" or e.kind == "toggle" then
+    const op: Obj = { ["op"] = "set_surface_elevation" }
+    if it.id ~= "" then op["ids"] = { it.id } as {string}
+    else op["refs"] = { { ["layer"] = it.layer, ["index"] = it.index } as Obj } as {Obj} end
+    if reset then op["elevation"] = t.NULL else op["elevation"] = next_elev end
+    one(s, w, op)
+  elseif e.kind == "door" then
+    -- Ownership-aware: the door's attached light and blockers follow it.
+    one(s, w, { ["op"] = "set_surface_elevation", ["free"] = { ["doors"] = { e.index } as {integer} } as Obj,
+                ["elevation"] = next_elev })
+  elseif e.kind == "light" then
+    one(s, w, { ["op"] = "update", ["collection"] = "lights", ["index"] = e.index, ["set"] = { ["elevation"] = next_elev } as Obj })
   end
 end
 
-local function draw_multi(ui: cui.Context, self: Inspector, s: session.Session, w: chrome.Workspace)
-  chrome.section(ui, i18n.plural("selection.count", #w.selected))
-  const ids: {string} = {}
-  for i = 1, #w.selected do
-    if w.selected[i].id ~= "" then ids[#ids + 1] = w.selected[i].id end
-  end
-  if #ids > 0 then
-    layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
-    if chrome.button(ui, "multi.flip", i18n.t("inspector.flip_x")) then
-      emit_edit(s, w, { ["op"] = "flip_selection", ["ids"] = ids } as Obj)
+--- "Move to layer": another layer of the same deck and kind (ground ↔ ground, upright ↔ upright).
+local function move_to_layer(ui: cui.Context, s: session.Session, w: chrome.Workspace, e: maps.StackEntry)
+  const src = s.map.source
+  const layers = edits.list(src, "layers")
+  if e.layer < 0 or e.layer >= #layers then return end
+  const kind = t.text(t.object(layers[e.layer + 1], "layers")["kind"], "kind", "ground")
+  const hidden = w:hidden(s)
+  const names: {string} = {}
+  const idx: {integer} = {}
+  local cur = 1
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if t.text(layer["kind"], "kind", "ground") == kind and edits.surface(layer) == e.surface
+       and hidden.layers[i - 1] ~= true then
+      names[#names + 1] = edits.opt_text(layer["name"], "name", "#" .. (i - 1))
+      idx[#idx + 1] = i - 1
+      if i - 1 == e.layer then cur = #names end
     end
-    if chrome.button(ui, "multi.dup", i18n.t("app.action.duplicate")) then
-      emit_edit(s, w, { ["op"] = "clone_selection", ["ids"] = ids, ["dx"] = 1, ["dy"] = 0 } as Obj)
+  end
+  if #names < 2 then return end
+  const ch, pick = inputs.select {
+    ui = ui, id = "id.move_layer", items = names, label = i18n.t("inspector.move_layer"), index = cur, width = cui.FILL
+  }
+  if ch and pick > 0 and idx[pick] ~= e.layer then
+    one(s, w, { ["op"] = "move_placement", ["layer"] = e.layer, ["index"] = e.index, ["to"] = idx[pick] })
+  end
+end
+
+local function terrain_code(m: model.Map, x: integer, y: integer, deck: string): string
+  const b = m:band_of(deck)
+  if b < 1 or not m:in_bounds(x, y) then return "." end
+  const sf? = m:surface_at(x, y, b)
+  if sf == nil then return "." end
+  if sf.terrain == terrain_mod.CELL_FLOOR then return "#" end
+  if sf.terrain == terrain_mod.CELL_PROP then return "x" end
+  if sf.terrain == terrain_mod.CELL_WATER then return "~" end
+  if sf.terrain == terrain_mod.CELL_PIT then return "_" end
+  return "."
+end
+
+--- Compact terrain picker: Walkable / Blocked / Water on one row, Pit / Empty on the next.
+local function terrain_buttons(ui: cui.Context, cur: string, id: string): string
+  local picked = ""
+  for row = 0, 1 do
+    layout.begin_row { ui = ui, width = cui.FILL, gap = 4.0 }
+    const first, last = row == 0 and 1 or 4, row == 0 and 3 or 5
+    const cw = row == 0 and 80.0 or 122.0
+    for i = first, last do
+      const code = TERRAIN_CODES[i]
+      if chrome.chip_button(ui, id .. "." .. i, i18n.t(TERRAIN_KEYS[i]), cur == code, cw, 26.0) then picked = code end
     end
     layout.end_row(ui)
+  end
+  return picked
+end
 
-    const surfs = surface_list(s)
-    const sch, sidx = inputs.select {
-      ui = ui, id = "multi.surf", items = surfs, label = i18n.t("inspector.surface"),
-      index = math.imax(1, chrome.index_of(surfs, w.surface)), width = cui.FILL
-    }
-    if sch and sidx > 0 then
-      emit_edit(s, w, { ["op"] = "set_surface_elevation", ["ids"] = ids, ["surface"] = surfs[sidx] } as Obj)
+--- Delete ops for one stack row.
+local function entry_delete_ops(e: maps.StackEntry): {Obj}
+  if e.kind == "ground" then
+    return { { ["op"] = "delete", ["collection"] = "placements", ["layer"] = e.layer, ["index"] = e.index } as Obj }
+  end
+  -- A door's entry id may be its runtime `id` rather than a studioId: doors go by index.
+  if (e.kind == "placement" or e.kind == "toggle") and e.id ~= "" then
+    return { { ["op"] = "delete_selection", ["ids"] = { e.id } as {string} } as Obj }
+  end
+  if e.kind == "placement" then
+    return { { ["op"] = "delete_selection", ["refs"] = { { ["layer"] = e.layer, ["index"] = e.index } as Obj } as {Obj} } as Obj }
+  end
+  local coll = ""
+  if e.kind == "wall" then coll = "walls"
+  elseif e.kind == "light" then coll = "lights"
+  elseif e.kind == "switch" then coll = "switches"
+  elseif e.kind == "link" then coll = "links"
+  elseif e.kind == "door" then coll = "doors" end
+  if coll == "" then return {} end
+  return { { ["op"] = "delete_selection", ["free"] = { [coll] = { e.index } as {integer} } as Obj } as Obj }
+end
+
+--- One clickable two-line row of "At this cell". Returns "select", "delete" or "".
+local function stack_row(ui: cui.Context, src: Obj, e: maps.StackEntry, n: integer, selected: boolean): string
+  const id = identity_of(src, e)
+  const title = t.text(id["title"], "title", "")
+  -- Line 1: title with the elevation right-aligned (never truncated); line 2: kind, layer, source.
+  const ztxt = t.text(id["elevation"], "elevation", "")
+  local sub = t.text(id["kind"], "kind", "")
+  if e.layer_name ~= "" then sub = sub .. " · " .. e.layer_name end
+  const srcl = t.text(id["source"], "source", "")
+  if srcl ~= "" then sub = sub .. " · " .. srcl end
+  if e.gated_off then sub = sub .. " · " .. i18n.t("stack.off") end
+  local result = ""
+  layout.begin_row { ui = ui, id = "stack.row." .. n, width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
+  const r = draw.canvas {
+    ui = ui, id = "stack.pick", width = cui.FILL, height = cui.px(ROW_H), focusable = true,
+    paint = function (d: draw.DrawList, w: float, h: float)
+      d:push_clip(0.0, 0.0, w, h)
+      if selected then
+        d:rect(0.0, 1.0, w, h - 2.0, chrome.BG_BTN_ACTIVE, 5.0)
+        d:rect(0.0, 6.0, 3.0, h - 12.0, chrome.BORDER_ACTIVE, 1.5)
+      end
+      d:text(8.0, 4.0, "" .. n, chrome.FG_DIM, 11.0)
+      if e.role == "support" then d:rect(9.0, 22.0, 5.0, 5.0, chrome.FG_OK, 2.5) end
+      const zw = #ztxt * 6.2 + 6.0
+      d:text(w - zw, 4.0, ztxt, chrome.FG_MUTED, 11.0)
+      const title_chars = math.tointeger(math.floor(math.max(6.0, (w - 24.0 - zw) / 6.6))) or 6
+      d:text(24.0, 3.0, chrome.clipped(title, title_chars), selected and chrome.FG_CYAN or chrome.FG_PLAIN, 12.0)
+      const sub_chars = math.tointeger(math.floor(math.max(6.0, (w - 28.0) / 5.6))) or 6
+      d:text(24.0, 20.0, chrome.clipped(sub, sub_chars), chrome.FG_MUTED, 10.5)
+      d:pop_clip()
     end
-    const ech, ev = chrome.number_field(ui, "multi.elev", i18n.t("inspector.elevation"), self.batch_elev, -8.0, 8.0, 0.5, 2)
-    if ech then
-      self.batch_elev = ev
-      emit_edit(s, w, { ["op"] = "set_surface_elevation", ["ids"] = ids, ["elevation"] = ev } as Obj)
+  }
+  if r.clicked then result = "select" end
+  if pcui.icon_button(ui, "stack.del", "action.delete", i18n.t("app.action.delete"), false, false, 26.0, 26.0) then
+    result = "delete"
+  end
+  layout.end_row(ui)
+  return result
+end
+
+--- "At this cell" (F6): walkable height of the whole cell, every entry of the deck, and the other
+-- decks that have something here.
+local function draw_stack(ui: cui.Context, s: session.Session, w: chrome.Workspace, it: chrome.SelectedItem,
+                          entries: {maps.StackEntry})
+  const src, m = s.map.source, s.live.live_model
+  const deck = it.surface == "*" and w.surface or it.surface
+  layout.separator(ui)
+  chrome.section(ui, i18n.t("stack.title") .. str.format(" · (%d, %d) · ", it.x, it.y) .. chrome.deck_label(deck))
+  local walk = 0.0
+  local has_floor = false
+  for i = 1, #entries do
+    const e = entries[i]
+    if e.surface == deck and e.role == "support" and not has_floor then walk, has_floor = e.elevation, true end
+  end
+  if has_floor then
+    const step = chrome.elevation_step(src)
+    layout.begin_row { ui = ui, id = "stack.walk", width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
+    controls.text { ui = ui, text = i18n.t("stack.walkable") .. " · z " .. chrome.z_text(walk), size = 11.5, color = chrome.FG_PLAIN,
+                    nowrap = true, width = cui.FILL }
+    local delta = 0.0
+    if pcui.icon_button(ui, "stack.walk.dn", "action.minus", i18n.t("stack.raise_cell"), false, false, 24.0, 24.0) then delta = -step end
+    if pcui.icon_button(ui, "stack.walk.up", "action.plus", i18n.t("stack.raise_cell"), false, false, 24.0, 24.0) then delta = step end
+    layout.end_row(ui)
+    if delta ~= 0.0 then
+      one(s, w, with_hidden({ ["op"] = "elevate", ["surface"] = deck, ["at"] = { it.x, it.y } as {integer},
+                              ["delta"] = delta, ["scope"] = "cell", ["state"] = feature_state(s.live) }, w:hidden(s)))
     end
   end
-  layout.separator(ui)
-  if chrome.button(ui, "multi.del", i18n.t("inspector.delete_selection"), false, false, false, true) then
-    if #ids > 0 then
-      emit_edit(s, w, { ["op"] = "delete_selection", ["ids"] = ids } as Obj)
-      w:clear_selection()
+  local n = 0
+  for i = 1, #entries do
+    const e = entries[i]
+    if (e.surface == deck or e.surface == "*") and not e.hidden then
+      n = n + 1
+      const sel = e.kind == it.kind and ((it.id ~= "" and e.id == it.id) or (it.id == "" and e.layer == it.layer and e.index == it.index))
+      const act = stack_row(ui, src, e, n, sel)
+      if act == "select" then
+        w:select_single(item_of(e))
+      elseif act == "delete" then
+        const ops = entry_delete_ops(e)
+        if #ops > 0 and commit(s, w, ops, i18n.t("app.action.delete")):ok() and sel then w:clear_selection() end
+      end
+    end
+  end
+  -- Also here: other decks with something at this cell.
+  const counts: {string: integer} = {}
+  for i = 1, #entries do
+    const e = entries[i]
+    if e.surface ~= deck and e.surface ~= "*" and not e.hidden and e.kind ~= "cell" then
+      counts[e.surface] = (counts[e.surface] or 0) + 1
+    end
+  end
+  const here = m:band_of(deck)
+  for b = m.band_count, 1, -1 do
+    const name = m:band_name(b)
+    const k? = counts[name]
+    if k ~= nil and k > 0 then
+      const key = b > here and "stack.also.above" or "stack.also.below"
+      layout.begin_row { ui = ui, id = "stack.also." .. name, width = cui.FILL, gap = 6.0, align = cui.ALIGN_CENTER }
+      controls.text { ui = ui, text = i18n.fmt(key, { ["deck"] = chrome.deck_label(name) }) .. " — " .. i18n.plural("count.tiles", k),
+                      size = 11.5, color = chrome.FG_MUTED, nowrap = true, width = cui.FILL }
+      if chrome.chip_button(ui, "stack.go", i18n.t("stack.go"), false, 44.0, 22.0) then
+        w:set_deck(s, name)
+        for i = 1, #entries do
+          if entries[i].surface == name and not entries[i].hidden then w:select_single(item_of(entries[i])); break end
+        end
+      end
+      layout.end_row(ui)
     end
   end
 end
+
+-- ================================================================================================
+-- Per-kind controls
+-- ================================================================================================
 
 local function draw_toggle(ui: cui.Context, self: Inspector, s: session.Session, w: chrome.Workspace, item: chrome.SelectedItem)
   const doc = s.map
   const studio = edits.field(doc.source, "studio")
   const toggles = edits.field(studio, "toggles")
   const raw? = toggles[item.id]
-  if raw == nil or not (raw is Obj) then
-    chrome.muted(ui, i18n.t("inspector.toggle"))
-    return
-  end
+  if raw == nil or not (raw is Obj) then return end
   const tobj = raw as Obj
   const feat = t.text(tobj["feature"], "feature", "")
   const inverted = tobj["inverted"] == true
@@ -235,17 +729,10 @@ local function draw_toggle(ui: cui.Context, self: Inspector, s: session.Session,
   const x, y = t.whole(tobj["x"], "x", item.x), t.whole(tobj["y"], "y", item.y)
   const surf = t.text(tobj["surface"], "surface", item.surface)
 
-  chrome.section(ui, i18n.t("inspector.toggle"))
-  controls.text { ui = ui, text = t.text(tobj["tile"], "tile", item.id), size = 13.0, color = chrome.FG_CYAN, nowrap = true }
-
-  if feat == "" then
-    chrome.warn_text(ui, i18n.t("inspector.toggle.unlinked"))
-  end
+  if feat == "" then chrome.warn_text(ui, i18n.t("inspector.toggle.unlinked")) end
 
   const fch, next_feat = feature_selector(ui, "tog.feat", doc.source, feat)
-  if fch then
-    emit_edit(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["feature"] = next_feat } as Obj)
-  end
+  if fch then one(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["feature"] = next_feat }) end
 
   if not self.creating_feat then
     if chrome.button(ui, "tog.newfeat.btn", i18n.t("inspector.toggle.new_feature")) then
@@ -261,15 +748,12 @@ local function draw_toggle(ui: cui.Context, self: Inspector, s: session.Session,
         { ["op"] = "feature_crud", ["action"] = "create", ["id"] = fid, ["label"] = fid, ["active"] = false } as Obj,
         { ["op"] = "toggle_update", ["id"] = item.id, ["feature"] = fid } as Obj
       }
-      const rep = s:perform(t.Op("map_edit", { ["ops"] = ops }, {}))
-      w:feedback(rep, "")
-      if rep:ok() then self.creating_feat = false; self.new_feat_buf:clear() end
+      if commit(s, w, ops, ""):ok() then self.creating_feat = false; self.new_feat_buf:clear() end
     end
     if chrome.button(ui, "tog.newfeat.cancel", i18n.t("app.action.cancel")) then self.creating_feat = false end
     layout.end_row(ui)
   end
 
-  -- B6'a: [Off | On] edits features[id].active directly and displays "Affects N objects".
   if feat ~= "" then
     const feats = edits.field(doc.source, "features")
     const fobj = edits.field(feats, feat)
@@ -281,17 +765,14 @@ local function draw_toggle(ui: cui.Context, self: Inspector, s: session.Session,
       items = { i18n.t("inspector.toggle.off"), i18n.t("inspector.toggle.on") } as {string},
       index = f_active and 2 or 1, full_width = true
     }
-    if ch_st then
-      emit_edit(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["active"] = (st_i == 2) } as Obj)
-    end
+    if ch_st then one(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["active"] = (st_i == 2) }) end
     controls.text { ui = ui, text = i18n.plural("toggle.affects", refs), size = 11.5, color = chrome.FG_CYAN }
 
     ui:push_id("tog.inv")
     const ci, inv = controls.checkbox(ui, i18n.t("inspector.invert_feature"), inverted)
     ui:pop_id()
-    if ci then emit_edit(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["inverted"] = inv } as Obj) end
+    if ci then one(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["inverted"] = inv }) end
 
-    -- B6'c: Validated "Also act as GM Switch" checkbox via edits.can_host_switch.
     const existing_sw = edits.opt_text(tobj["switchId"], "switchId")
     local excl_sw: string? = nil
     if existing_sw ~= "" then excl_sw = existing_sw end
@@ -303,19 +784,13 @@ local function draw_toggle(ui: cui.Context, self: Inspector, s: session.Session,
     }
     ui:pop_id()
     if not sw_ok and not has_sw and sw_reason ~= "" then chrome.warn_text(ui, sw_reason) end
-    if csw then emit_edit(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["switch"] = sw_on } as Obj) end
+    if csw then one(s, w, { ["op"] = "toggle_update", ["id"] = item.id, ["switch"] = sw_on }) end
 
     if chrome.button(ui, "tog.test", i18n.t("inspector.toggle.test")) then
       local cur_live = f_active
       if s.live.sandbox.features[feat] ~= nil then cur_live = s.live.sandbox.features[feat] == true end
-      w:feedback(s:perform(t.Op("map_preview", { ["features"] = { [feat] = not cur_live } as Obj }, {})), feat)
+      w:edit_feedback(s:perform(t.Op("map_preview", { ["features"] = { [feat] = not cur_live } as Obj }, {})), feat)
     end
-  end
-
-  layout.separator(ui)
-  if chrome.button(ui, "tog.del", i18n.t("app.action.delete"), false, false, false, true) then
-    emit_edit(s, w, { ["op"] = "delete_selection", ["ids"] = { item.id } as {string} } as Obj)
-    w:clear_selection()
   end
 end
 
@@ -329,9 +804,6 @@ local function draw_door(ui: cui.Context, s: session.Session, w: chrome.Workspac
   const bs = t.flag(d["blockSight"], "blockSight", true)
   const cut = t.flag(d["cutaway"], "cutaway", true)
 
-  chrome.section(ui, i18n.t("inspector.door"))
-  controls.text { ui = ui, text = did, size = 13.0, color = chrome.FG_CYAN, nowrap = true }
-
   const state_labels: {string} = {
     i18n.t("inspector.door.closed"), i18n.t("inspector.door.open"),
     i18n.t("inspector.door.locked"), i18n.t("inspector.door.secret")
@@ -341,35 +813,28 @@ local function draw_door(ui: cui.Context, s: session.Session, w: chrome.Workspac
     index = math.imax(1, chrome.index_of(DOOR_STATES, st)), full_width = true
   }
   if ch_s and si > 0 then
-    emit_edit(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["state"] = DOOR_STATES[si] } as Obj } as Obj)
+    one(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["state"] = DOOR_STATES[si] } as Obj })
   end
 
   ui:push_id("door.bm")
   const cbm, nbm = controls.checkbox(ui, i18n.t("inspector.blocks_move"), bm)
   ui:pop_id()
-  if cbm then emit_edit(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["blockMove"] = nbm } as Obj } as Obj) end
+  if cbm then one(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["blockMove"] = nbm } as Obj }) end
 
   ui:push_id("door.bs")
   const cbs, nbs = controls.checkbox(ui, i18n.t("inspector.blocks_sight"), bs)
   ui:pop_id()
-  if cbs then emit_edit(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["blockSight"] = nbs } as Obj } as Obj) end
+  if cbs then one(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["blockSight"] = nbs } as Obj }) end
 
   ui:push_id("door.cut")
   const ccut, ncut = controls.checkbox(ui, i18n.t("inspector.cutaway"), cut)
   ui:pop_id()
-  if ccut then emit_edit(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["cutaway"] = ncut } as Obj } as Obj) end
+  if ccut then one(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = item.index, ["set"] = { ["cutaway"] = ncut } as Obj }) end
 
   if chrome.button(ui, "door.test", i18n.t("inspector.door.test")) then
     const cur = s.live.sandbox.doors[did] or st
     const nxt = cur == "open" and "closed" or "open"
-    w:feedback(s:perform(t.Op("map_preview", { ["doors"] = { [did] = nxt } as Obj }, {})), did .. " · " .. nxt)
-  end
-
-  layout.separator(ui)
-  if chrome.button(ui, "door.del", i18n.t("app.action.delete"), false, false, false, true) then
-    if item.id ~= "" then emit_edit(s, w, { ["op"] = "delete_selection", ["ids"] = { item.id } as {string} } as Obj)
-    else emit_edit(s, w, { ["op"] = "delete", ["collection"] = "doors", ["index"] = item.index } as Obj) end
-    w:clear_selection()
+    w:edit_feedback(s:perform(t.Op("map_preview", { ["doors"] = { [did] = nxt } as Obj }, {})), did .. " · " .. door_state_label(nxt))
   end
 end
 
@@ -444,17 +909,9 @@ end
 
 local function draw_placement(ui: cui.Context, s: session.Session, w: chrome.Workspace, item: chrome.SelectedItem, touch: boolean)
   const doc = s.map
-  const layers = edits.list(doc.source, "layers")
-  if item.layer < 0 or item.layer >= #layers then return end
-  const tiles = edits.list(t.object(layers[item.layer + 1], "layers"), "tiles")
-  if item.index < 0 or item.index >= #tiles then return end
-  const p = t.object(tiles[item.index + 1], "tiles")
+  const p? = placement_of(doc.source, item.layer, item.index)
+  if p == nil then return end
   const tile_name = t.text(p["tile"], "tile", "")
-  const kind = t.text(p["kind"], "kind", "prop")
-  const is_wall = str.sub(kind, 1, 5) == "wall-"
-
-  chrome.section(ui, is_wall and i18n.t("inspector.wall") or i18n.t("inspector.prop"))
-  controls.text { ui = ui, text = tile_name, size = 13.0, color = chrome.FG_CYAN, nowrap = true }
 
   const studio = edits.field(doc.source, "studio")
   const owned_map = edits.field(studio, "owned")
@@ -464,7 +921,7 @@ local function draw_placement(ui: cui.Context, s: session.Session, w: chrome.Wor
     if rec ~= nil and rec is Obj then owned_rec = rec as Obj end
   end
 
-  -- Wall/blocking properties via owned wall override.
+  -- Wall / blocking properties via the owned wall override.
   if owned_rec ~= nil then
     const ow_walls = edits.list(owned_rec, "walls")
     if #ow_walls > 0 then
@@ -481,30 +938,29 @@ local function draw_placement(ui: cui.Context, s: session.Session, w: chrome.Wor
         if cmv then
           local next_mv: value = true
           if nmi == 2 then next_mv = "walk" elseif nmi == 3 then next_mv = false end
-          emit_edit(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["wall"] = { ["move"] = next_mv } as Obj } as Obj)
+          one(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["wall"] = { ["move"] = next_mv } as Obj })
         end
         ui:push_id("pl.sight")
         const cs, ns = controls.checkbox(ui, i18n.t("inspector.blocks_sight"), wobj["sight"] == true)
         ui:pop_id()
-        if cs then
-          emit_edit(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["wall"] = { ["sight"] = ns } as Obj } as Obj)
-        end
+        if cs then one(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["wall"] = { ["sight"] = ns } as Obj }) end
       end
     end
   end
 
+  if chrome.button(ui, "pl.flip", i18n.t("inspector.flip_x") .. " (X)") then
+    const op: Obj = { ["op"] = "flip_selection" }
+    if item.id ~= "" then op["ids"] = { item.id } as {string}
+    else op["refs"] = { { ["layer"] = item.layer, ["index"] = item.index } as Obj } as {Obj} end
+    one(s, w, op)
+  end
   if item.id ~= "" then
-    if chrome.button(ui, "pl.flip", i18n.t("inspector.flip_x") .. " (X)") then
-      emit_edit(s, w, { ["op"] = "flip_selection", ["ids"] = { item.id } as {string} } as Obj)
-    end
     const cur_feat = t.text(p["feature"], "feature", "")
     const fch, nf = feature_selector(ui, "pl.feat", doc.source, cur_feat)
-    if fch then
-      emit_edit(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["feature"] = nf } as Obj)
-    end
+    if fch then one(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["feature"] = nf }) end
   end
 
-  -- Attached Light section (override / emit / reset / detach).
+  -- Attached light (override / emit / reset / detach).
   if owned_rec ~= nil then
     const defs = edits.field(studio, "tileDefaults")
     const def_lights = edits.list(edits.field(defs, tile_name), "lights")
@@ -516,38 +972,26 @@ local function draw_placement(ui: cui.Context, s: session.Session, w: chrome.Wor
       ui:push_id("pl.emit")
       const ce, ne = controls.checkbox(ui, i18n.t("inspector.light.emit"), emitting)
       ui:pop_id()
-      if ce then
-        emit_edit(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["light"] = { ["slot"] = 0, ["enabled"] = ne } as Obj } as Obj)
-      end
+      if ce then one(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["light"] = { ["slot"] = 0, ["enabled"] = ne } as Obj }) end
       if emitting then
         const lid = t.text(ow_lights[1], "lid", "")
         const lobj?, _ = find_light_by_id(doc.source, lid)
         if lobj ~= nil then
           draw_light_controls(ui, "pl.light", lobj, touch, function (patch: Obj)
             patch["slot"] = 0
-            emit_edit(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["light"] = patch } as Obj)
+            one(s, w, { ["op"] = "override_owned", ["id"] = item.id, ["light"] = patch })
           end)
         end
         layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
         if chrome.button(ui, "pl.reset", i18n.t("inspector.light.reset_default")) then
-          emit_edit(s, w, { ["op"] = "reset_owned", ["id"] = item.id } as Obj)
+          one(s, w, { ["op"] = "reset_owned", ["id"] = item.id })
         end
         if chrome.button(ui, "pl.detach", i18n.t("inspector.light.detach")) then
-          emit_edit(s, w, { ["op"] = "detach_light", ["id"] = item.id, ["slot"] = 0 } as Obj)
+          one(s, w, { ["op"] = "detach_light", ["id"] = item.id, ["slot"] = 0 })
         end
         layout.end_row(ui)
       end
     end
-  end
-
-  layout.separator(ui)
-  if chrome.button(ui, "pl.del", i18n.t("app.action.delete"), false, false, false, true) then
-    if item.id ~= "" then
-      emit_edit(s, w, { ["op"] = "delete_selection", ["ids"] = { item.id } as {string} } as Obj)
-    else
-      emit_edit(s, w, { ["op"] = "delete", ["collection"] = "placements", ["layer"] = item.layer, ["index"] = item.index } as Obj)
-    end
-    w:clear_selection()
   end
 end
 
@@ -555,22 +999,15 @@ local function draw_free_light(ui: cui.Context, s: session.Session, w: chrome.Wo
   const lights = edits.list(s.map.source, "lights")
   if item.index < 0 or item.index >= #lights then return end
   const lobj = t.object(lights[item.index + 1], "lights")
-  chrome.section(ui, i18n.t("inspector.light"))
   draw_light_controls(ui, "fl", lobj, touch, function (patch: Obj)
-    emit_edit(s, w, { ["op"] = "update", ["collection"] = "lights", ["index"] = item.index, ["set"] = patch } as Obj)
+    one(s, w, { ["op"] = "update", ["collection"] = "lights", ["index"] = item.index, ["set"] = patch })
   end)
-  layout.separator(ui)
-  if chrome.button(ui, "fl.del", i18n.t("app.action.delete"), false, false, false, true) then
-    emit_edit(s, w, { ["op"] = "delete", ["collection"] = "lights", ["index"] = item.index } as Obj)
-    w:clear_selection()
-  end
 end
 
 local function draw_free_wall(ui: cui.Context, s: session.Session, w: chrome.Workspace, item: chrome.SelectedItem)
   const walls = edits.list(s.map.source, "walls")
   if item.index < 0 or item.index >= #walls then return end
   const wobj = t.object(walls[item.index + 1], "walls")
-  chrome.section(ui, i18n.t("inspector.wall"))
   local mv_idx = 1
   if wobj["move"] == "walk" then mv_idx = 2 elseif wobj["move"] == false then mv_idx = 3 end
   const mv_labels: {string} = {
@@ -580,109 +1017,337 @@ local function draw_free_wall(ui: cui.Context, s: session.Session, w: chrome.Wor
   if cmv then
     local next_mv: value = true
     if nmi == 2 then next_mv = "walk" elseif nmi == 3 then next_mv = false end
-    emit_edit(s, w, { ["op"] = "update", ["collection"] = "walls", ["index"] = item.index, ["set"] = { ["move"] = next_mv } as Obj } as Obj)
+    one(s, w, { ["op"] = "update", ["collection"] = "walls", ["index"] = item.index, ["set"] = { ["move"] = next_mv } as Obj })
   end
   ui:push_id("fw.sight")
   const cs, ns = controls.checkbox(ui, i18n.t("inspector.blocks_sight"), wobj["sight"] == true)
   ui:pop_id()
-  if cs then
-    emit_edit(s, w, { ["op"] = "update", ["collection"] = "walls", ["index"] = item.index, ["set"] = { ["sight"] = ns } as Obj } as Obj)
-  end
-  layout.separator(ui)
-  if chrome.button(ui, "fw.del", i18n.t("app.action.delete"), false, false, false, true) then
-    emit_edit(s, w, { ["op"] = "delete", ["collection"] = "walls", ["index"] = item.index } as Obj)
-    w:clear_selection()
-  end
+  if cs then one(s, w, { ["op"] = "update", ["collection"] = "walls", ["index"] = item.index, ["set"] = { ["sight"] = ns } as Obj }) end
 end
 
-local function draw_floor(ui: cui.Context, s: session.Session, w: chrome.Workspace, item: chrome.SelectedItem)
-  chrome.section(ui, i18n.t("inspector.floor"))
-  controls.text { ui = ui, text = str.format("(%d, %d) · %s", item.x, item.y, item.surface), size = 12.5, color = chrome.FG_CYAN, font = cui.FONT_MONO }
-
-  -- Human-language terrain buttons (ZERO raw # x ~ _ . codes exposed in UI!).
-  controls.text { ui = ui, text = i18n.t("inspector.terrain"), size = 12.0, color = chrome.FG_MUTED }
+local function draw_cell_terrain(ui: cui.Context, s: session.Session, w: chrome.Workspace, item: chrome.SelectedItem)
   const m = s.live.live_model
-  const b = m:band_of(item.surface)
-  local cur_code = "."
-  local cur_elev = 0.0
-  if b > 0 and m:in_bounds(item.x, item.y) then
-    const sf? = m:surface_at(item.x, item.y, b)
-    if sf ~= nil then
-      if sf.terrain == terrain_mod.CELL_FLOOR then cur_code = "#"
-      elseif sf.terrain == terrain_mod.CELL_PROP then cur_code = "x"
-      elseif sf.terrain == terrain_mod.CELL_WATER then cur_code = "~"
-      elseif sf.terrain == terrain_mod.CELL_PIT then cur_code = "_" end
-      cur_elev = sf.lift / math.max(1.0, m.half_h * 2.0)
-    end
-  end
-  for i = 1, #TERRAIN_CODES do
-    const code = TERRAIN_CODES[i]
-    const label = i18n.t(TERRAIN_KEYS[i])
-    if chrome.button(ui, "flr.ter." .. i, label, cur_code == code) then
-      emit_edit(s, w, { ["op"] = "terrain", ["at"] = { item.x, item.y } as {integer}, ["surface"] = item.surface, ["value"] = code } as Obj)
-    end
-  end
-  const ce, ne = chrome.number_field(ui, "flr.elev", i18n.t("inspector.elevation"), cur_elev, -8.0, 8.0, 0.5, 2)
-  if ce then
-    emit_edit(s, w, { ["op"] = "elevation", ["at"] = { item.x, item.y } as {integer}, ["surface"] = item.surface, ["value"] = ne } as Obj)
-  end
-
-  layout.separator(ui)
-  if chrome.button(ui, "flr.del", i18n.t("app.action.delete"), false, false, false, true) then
-    if item.layer >= 0 then
-      emit_edit(s, w, { ["op"] = "erase", ["layer"] = item.layer, ["at"] = { item.x, item.y } as {integer} } as Obj)
-    end
-    w:clear_selection()
+  controls.text { ui = ui, text = i18n.t("inspector.terrain"), size = 12.0, color = chrome.FG_MUTED }
+  const code = terrain_buttons(ui, terrain_code(m, item.x, item.y, item.surface), "flr.ter")
+  if code ~= "" then
+    one(s, w, with_hidden({ ["op"] = "terrain", ["at"] = { item.x, item.y } as {integer}, ["surface"] = item.surface,
+                            ["value"] = code, ["state"] = feature_state(s.live) }, w:hidden(s)))
   end
 end
 
-function Inspector:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean)
+--- One selected thing: identity card, kind controls, delete, and "At this cell".
+local function Inspector:draw_single(ui: cui.Context, s: session.Session, w: chrome.Workspace, touch: boolean,
+                                     palette: palette_mod.Panel)
+  const item = w.selected[1]
+  const src, m = s.map.source, s.live.live_model
+  const entries = maps.stack_at(src, m, item.x, item.y, w:hidden(s))
+  const entry? = entry_of(entries, item)
+  if entry ~= nil then
+    self:identity_card(ui, s, entry, palette)
+    if item.kind ~= "wall" and item.kind ~= "switch" and item.kind ~= "link" and item.kind ~= "cell" then
+      self:tile_elevation(ui, s, w, entry, item)
+    end
+    if item.kind == "ground" or item.kind == "placement" then move_to_layer(ui, s, w, entry) end
+  else
+    chrome.section(ui, i18n.t("stack.empty"))
+    controls.text { ui = ui, text = str.format("(%d, %d) · %s", item.x, item.y, chrome.deck_label(item.surface)),
+                    size = 12.0, color = chrome.FG_CYAN, font = cui.FONT_MONO }
+  end
+  layout.separator(ui)
+  if item.kind == "toggle" then draw_toggle(ui, self, s, w, item)
+  elseif item.kind == "door" then draw_door(ui, s, w, item)
+  elseif item.kind == "placement" then draw_placement(ui, s, w, item, touch)
+  elseif item.kind == "light" then draw_free_light(ui, s, w, item, touch)
+  elseif item.kind == "wall" then draw_free_wall(ui, s, w, item)
+  elseif item.kind == "ground" or item.kind == "cell" then draw_cell_terrain(ui, s, w, item)
+  elseif item.kind == "switch" then
+    if chrome.button(ui, "sw.test", i18n.t("inspector.toggle.test")) then
+      w:edit_feedback(s:perform(t.Op("map_preview", { ["switch"] = item.id }, {})), item.id)
+    end
+  end
+  if item.kind ~= "cell" then
+    const del_label = item.kind == "ground" and i18n.t("inspector.delete_tile") or i18n.t("app.action.delete")
+    if chrome.button(ui, "sel.del", del_label, false, false, false, true) then
+      local ops = selection_ops(s, w, "delete", nil)
+      if entry ~= nil and #ops == 0 then ops = entry_delete_ops(entry) end
+      if commit(s, w, ops, i18n.t("app.action.delete")):ok() then w:clear_selection() end
+    end
+  end
+  if item.kind ~= "link" then draw_stack(ui, s, w, item, entries) end
+end
+
+-- ================================================================================================
+-- Bulk editor (F9)
+-- ================================================================================================
+
+local function class_of(src: Obj, it: chrome.SelectedItem): string
+  if it.kind == "wall" then return "walls" end
+  if it.kind == "door" then return "doors" end
+  if it.kind == "light" then return "lights" end
+  if it.kind == "placement" then
+    const p? = placement_of(src, it.layer, it.index)
+    if p ~= nil and str.sub(t.text(p["kind"], "kind", ""), 1, 5) == "wall-" then return "walls" end
+    return "props"
+  end
+  if it.kind == "toggle" then return "props" end
+  return "other"
+end
+
+--- Bulk statistics: floor range, bare cells and per-item classes (cached per document + selection).
+local function Inspector:bulk_stats(s: session.Session, w: chrome.Workspace)
+  const src = s.map.source
+  if self.stat_src == src and self.stat_cells == w.cells and self.stat_count == w.cells.count
+     and self.stat_sel == w.selected and self.stat_n == #w.selected then return end
+  self.stat_src, self.stat_cells, self.stat_count, self.stat_sel, self.stat_n = src, w.cells, w.cells.count, w.selected, #w.selected
+  local lo, hi, has = 0.0, 0.0, false
+  local floors, bare = 0, 0
+  if w.cells.count > 0 then
+    const target = w:target(s)
+    const cols = s.live.live_model.cols
+    for k, on in iter.pairs(w.cells.mask) do
+      if on then
+        const ok, e = target:floor_at(w.cells.surface, k % cols, k // cols)
+        if ok then
+          floors = floors + 1
+          if not has then lo, hi, has = e, e, true
+          else lo, hi = math.min(lo, e), math.max(hi, e) end
+        else
+          bare = bare + 1
+        end
+      end
+    end
+  end
+  const classes: {string} = {}
+  const layers = edits.list(src, "layers")
+  for i = 1, #w.selected do
+    const it = w.selected[i]
+    classes[i] = class_of(src, it)
+    if it.kind == "placement" or it.kind == "toggle" then
+      const p? = placement_of(src, it.layer, it.index)
+      if p ~= nil and it.layer >= 0 and it.layer < #layers then
+        const e = edits.effective(t.object(layers[it.layer + 1], "layers"), p).elevation
+        if not has then lo, hi, has = e, e, true
+        else lo, hi = math.min(lo, e), math.max(hi, e) end
+      end
+    end
+  end
+  self.stat_lo, self.stat_hi, self.stat_has = lo, hi, has
+  self.stat_floors, self.stat_bare, self.stat_class = floors, bare, classes
+end
+
+local function drop_class(w: chrome.Workspace, classes: {string}, cls: string)
+  const keep: {chrome.SelectedItem} = {}
+  for i = 1, #w.selected do
+    if classes[i] ~= cls then keep[#keep + 1] = w.selected[i] end
+  end
+  w.selected = keep
+end
+
+local function Inspector:draw_bulk(ui: cui.Context, s: session.Session, w: chrome.Workspace): string
+  self:bulk_stats(s, w)
+  const src = s.map.source
+  const objects = #w.selected
+  const cells = w.cells.count
+  chrome.section(ui, i18n.plural("selection.count", objects + cells))
+
+  -- Class chips: click drops that class from the selection.
+  const order: const {string} = { "walls", "props", "doors", "lights", "other" }
+  const counts: {string: integer} = {}
+  for i = 1, #self.stat_class do counts[self.stat_class[i]] = (counts[self.stat_class[i]] or 0) + 1 end
+  layout.begin_row { ui = ui, id = "bulk.chips", width = cui.FILL, gap = 4.0, wrap = true }
+  if cells > 0 then
+    if chrome.chip_button(ui, "bulk.drop.cells", i18n.plural("count.cells", cells) .. " ×", true, 112.0, 22.0) then
+      w.cells = chrome.CellSet(w.cells.surface)
+    end
+  end
+  for i = 1, #order do
+    const n? = counts[order[i]]
+    if n ~= nil and n > 0 then
+      if chrome.chip_button(ui, "bulk.drop." .. order[i], i18n.plural("count." .. order[i], n) .. " ×", true, 112.0, 22.0) then
+        drop_class(w, self.stat_class, order[i])
+      end
+    end
+  end
+  layout.end_row(ui)
+  if cells > 0 then
+    chrome.muted(ui, i18n.fmt("multi.cells_info", { ["floors"] = self.stat_floors, ["bare"] = self.stat_bare }))
+  end
+
+  -- Terrain (cells only).
+  if cells > 0 then
+    layout.separator(ui)
+    chrome.section(ui, i18n.t("inspector.terrain") .. " · " .. i18n.plural("count.cells", cells))
+    const code = terrain_buttons(ui, "", "bulk.ter")
+    if code ~= "" then commit(s, w, selection_ops(s, w, "terrain", code), i18n.t("inspector.terrain")) end
+  end
+
+  -- Elevation (cells and objects).
+  layout.separator(ui)
+  chrome.section(ui, i18n.t("inspector.elevation"))
+  if self.stat_has then
+    chrome.muted(ui, i18n.fmt("multi.elevation.now", { ["lo"] = chrome.z_text(self.stat_lo), ["hi"] = chrome.z_text(self.stat_hi) }))
+  end
+  const step = chrome.elevation_step(src)
+  layout.begin_row { ui = ui, id = "bulk.elev", width = cui.FILL, gap = 3.0, align = cui.ALIGN_CENTER }
+  local delta = 0.0
+  if chrome.chip_button(ui, "bulk.dn2", chrome.z_text(-2.0 * step), false, 46.0, 24.0) then delta = -2.0 * step end
+  if chrome.chip_button(ui, "bulk.dn1", chrome.z_text(-step), false, 46.0, 24.0) then delta = -step end
+  if chrome.chip_button(ui, "bulk.up1", chrome.z_text(step), false, 46.0, 24.0) then delta = step end
+  if chrome.chip_button(ui, "bulk.up2", chrome.z_text(2.0 * step), false, 46.0, 24.0) then delta = 2.0 * step end
+  layout.end_row(ui)
+  if delta ~= 0.0 then commit(s, w, selection_ops(s, w, "elev_delta", delta), i18n.t("inspector.elevation")) end
+  layout.begin_row { ui = ui, id = "bulk.set", width = cui.FILL, gap = 4.0, align = cui.ALIGN_END }
+  const ch, v = chrome.number_field(ui, "bulk.value", i18n.t("target.elevation"), self.batch_elev, -64.0, 64.0, step, 2)
+  if ch then self.batch_elev = v end
+  if chrome.chip_button(ui, "bulk.apply", i18n.t("multi.elevation.set"), false, 62.0, 28.0) then
+    commit(s, w, selection_ops(s, w, "elev_set", self.batch_elev), i18n.t("inspector.elevation"))
+  end
+  layout.end_row(ui)
+
+  -- Deck transfer (objects only, D-6).
+  const a = w:addressing()
+  const n_objects = object_count(w)
+  if n_objects > 0 and s.live.live_model.band_count > 1 then
+    layout.separator(ui)
+    chrome.section(ui, i18n.t("multi.deck.move") .. " · " .. i18n.plural("count.objects", n_objects))
+    const m = s.live.live_model
+    const names: {string} = {}
+    const labels: {string} = {}
+    for b = 1, m.band_count do names[b] = m:band_name(b); labels[b] = chrome.deck_label(m:band_name(b)) end
+    if self.deck_pick < 1 or self.deck_pick > #names then self.deck_pick = 1 end
+    layout.begin_row { ui = ui, id = "bulk.deck", width = cui.FILL, gap = 4.0, align = cui.ALIGN_END }
+    const dch, di = inputs.select { ui = ui, id = "bulk.deck.pick", items = labels, index = self.deck_pick, width = cui.FILL }
+    if dch and di > 0 then self.deck_pick = di end
+    if chrome.chip_button(ui, "bulk.deck.go", i18n.t("multi.deck.apply"), false, 62.0, 28.0) then
+      commit(s, w, selection_ops(s, w, "deck", names[self.deck_pick]), i18n.t("multi.deck.move"))
+    end
+    layout.end_row(ui)
+    if cells > 0 then chrome.muted(ui, i18n.t("multi.deck.floors")) end
+  end
+
+  -- Objects: flip / duplicate.
+  if #a.ids + #a.refs > 0 then
+    layout.separator(ui)
+    chrome.section(ui, i18n.t("multi.objects"))
+    layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
+    if chrome.button(ui, "multi.flip", i18n.t("inspector.flip_x")) then commit(s, w, selection_ops(s, w, "flip", nil), "") end
+    if chrome.button(ui, "multi.dup", i18n.t("app.action.duplicate")) then commit(s, w, selection_ops(s, w, "clone", nil), "") end
+    layout.end_row(ui)
+  end
+
+  layout.separator(ui)
+  if chrome.button(ui, "multi.del", i18n.plural("multi.delete", self.stat_floors + n_objects), false, false, false, true) then
+    return "delete_selection"
+  end
+  return ""
+end
+
+-- ================================================================================================
+-- Test Sight sandbox (F1)
+-- ================================================================================================
+
+local function Inspector:draw_pending(ui: cui.Context, s: session.Session, w: chrome.Workspace): string
+  chrome.section(ui, i18n.t("map.test_sight"))
+  chrome.warn_text(ui, i18n.t("sandbox.no_spawn"))
+  local can = false
+  const live? = s.live
+  if live ~= nil then
+    const m = live.live_model
+    can = sim.spawn_cell(m, m.cols // 2, m.rows // 2, 0, 1, 1, model.MOVE_NORMAL) ~= nil
+  end
+  layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
+  local act = ""
+  if chrome.button(ui, "sb.pending.go", i18n.t("map.test_sight"), false, not can, true) then act = "toggle_sight" end
+  if chrome.button(ui, "sb.pending.close", i18n.t("app.action.close")) then act = "sight_pending_close" end
+  layout.end_row(ui)
+  return act
+end
+
+local function draw_sandbox(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean): string
+  const live = s.live
+  const m = live.live_model
+  chrome.section(ui, i18n.t("map.test_sight"))
+  chrome.warn_text(ui, i18n.t("sandbox.banner"))
+  chrome.muted(ui, i18n.t("sandbox.hint"))
+
+  if chrome.button(ui, "sb.import", i18n.t("sandbox.import_token"), false, false, true) then
+    port.choose("tokens")
+  end
+
+  const tokens = live.sandbox.tokens
+  if #tokens > 0 then
+    const ids: {string} = {}
+    for i = 1, #tokens do ids[i] = t.text(tokens[i]["id"], "id", "token") end
+    const cur = chrome.index_of(ids, live.view.viewer)
+    const ch, idx = inputs.select {
+      ui = ui, id = "sb.viewer", items = ids, label = i18n.t("inspector.viewer"),
+      index = cur > 0 and cur or 1, width = cui.FILL
+    }
+    if ch and idx > 0 then
+      w.token = ids[idx]
+      w:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = { ["mode"] = "sight", ["viewer"] = ids[idx] } as Obj }, {})), "")
+    end
+    -- Same-XY deck transfer of the selected token (the only way down at the same cell).
+    local tk = chrome.index_of(ids, w.token)
+    if tk < 1 then tk = cur > 0 and cur or 1 end
+    if m.band_count > 1 then
+      const tok = tokens[tk]
+      const names: {string} = {}
+      const labels: {string} = {}
+      for b = 1, m.band_count do names[b] = m:band_name(b); labels[b] = chrome.deck_label(m:band_name(b)) end
+      const here = math.imax(1, chrome.index_of(names, t.text(tok["surface"], "surface", "base")))
+      const dch, di = inputs.select {
+        ui = ui, id = "sb.token_deck", items = labels, label = i18n.t("sandbox.token_deck"), index = here, width = cui.FILL
+      }
+      if dch and di > 0 and di ~= here then
+        w:edit_feedback(s:perform(t.Op("token_edit", { ["ops"] = {
+          { ["op"] = "update", ["id"] = ids[tk], ["value"] = { ["surface"] = names[di] } as Obj } as Obj
+        } }, {})), "")
+        w.history = "sandbox"
+      end
+    end
+  end
+
+  layout.separator(ui)
+  ui:push_id("sb.glight")
+  const cg, gl = controls.checkbox(ui, i18n.t("sandbox.global_light"), live.view.global_light)
+  ui:pop_id()
+  if cg then w:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = { ["globalLight"] = gl } as Obj }, {})), "") end
+
+  const user_act = ui:mouse_down(cui.MOUSE_LEFT) or ui:mouse_clicked(cui.MOUSE_LEFT)
+                   or ui:wants_keyboard() or ui:touch_count() > 0 or ui:touch_released(0)
+  const cd, dark = pcui.slider(ui, "sb.dark", i18n.t("sandbox.darkness"), 0.0, 1.0, live.view.darkness, 0.0, touch, "%.2f")
+  if cd and user_act and math.abs(dark - live.view.darkness) > 0.004 then
+    const qdark = math.floor(dark * 20.0 + 0.5) * 0.05
+    w:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = { ["darkness"] = qdark } as Obj }, {})), "")
+  end
+
+  ui:push_id("sb.cut")
+  const cc, cut = controls.checkbox(ui, i18n.t("sandbox.cutaway"), live.view.cutaway)
+  ui:pop_id()
+  if cc then w:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = { ["cutaway"] = cut } as Obj }, {})), "") end
+
+  layout.separator(ui)
+  if chrome.button(ui, "sb.apply", i18n.t("sandbox.apply_initial")) then
+    w:edit_feedback(s:perform(t.Op("map_preview", { ["applyInitial"] = true }, {})), i18n.t("sandbox.apply_initial"))
+  end
+  if chrome.button(ui, "sb.reset", i18n.t("sandbox.reset")) then
+    w:edit_feedback(s:perform(t.Op("map_preview", { ["reset"] = true }, {})), i18n.t("sandbox.reset"))
+  end
+  if chrome.button(ui, "sb.exit", i18n.t("map.exit_sight")) then return "toggle_sight" end
+  return ""
+end
+
+--- Right sidebar body for the importer-free states. Returns an action string for
+-- AppState:handle_action ("" = none). The Map Summary (nothing selected) is drawn by map_app.
+function Inspector:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean,
+                        palette: palette_mod.Panel): string
   ui:push_id("map.inspector")
   defer ui:pop_id()
-
-  if s.live ~= nil and s.live.view.mode == "sight" then
-    draw_sandbox(ui, s, w, port, touch)
-    return
-  end
-  if s.map == nil or s.live == nil or #w.selected == 0 then
-    draw_summary(ui, s, w)
-    return
-  end
-  if #w.selected > 1 then
-    draw_multi(ui, self, s, w)
-    return
-  end
-
-  const item = w.selected[1]
-  if item.kind == "toggle" then
-    draw_toggle(ui, self, s, w, item)
-  elseif item.kind == "door" then
-    draw_door(ui, s, w, item)
-  elseif item.kind == "placement" then
-    draw_placement(ui, s, w, item, touch)
-  elseif item.kind == "light" then
-    draw_free_light(ui, s, w, item, touch)
-  elseif item.kind == "wall" then
-    draw_free_wall(ui, s, w, item)
-  elseif item.kind == "floor" then
-    draw_floor(ui, s, w, item)
-  elseif item.kind == "switch" then
-    chrome.section(ui, i18n.t("inspector.switch"))
-    controls.text { ui = ui, text = item.id, size = 13.0, color = chrome.FG_CYAN }
-    if chrome.button(ui, "sw.test", i18n.t("inspector.toggle.test")) then
-      w:feedback(s:perform(t.Op("map_preview", { ["switch"] = item.id }, {})), item.id)
-    end
-    if chrome.button(ui, "sw.del", i18n.t("app.action.delete"), false, false, false, true) then
-      emit_edit(s, w, { ["op"] = "delete", ["collection"] = "switches", ["index"] = item.index } as Obj)
-      w:clear_selection()
-    end
-  elseif item.kind == "link" then
-    chrome.section(ui, i18n.t("inspector.link"))
-    if chrome.button(ui, "lk.del", i18n.t("app.action.delete"), false, false, false, true) then
-      emit_edit(s, w, { ["op"] = "delete", ["collection"] = "links", ["index"] = item.index } as Obj)
-      w:clear_selection()
-    end
-  else
-    draw_summary(ui, s, w)
-  end
+  if s.live ~= nil and s.live.view.mode == "sight" then return draw_sandbox(ui, s, w, port, touch) end
+  if w.sight_pending then return self:draw_pending(ui, s, w) end
+  if s.map == nil or s.live == nil then return "" end
+  if #w.selected + w.cells.count > 1 or w.cells.count > 0 then return self:draw_bulk(ui, s, w) end
+  if #w.selected == 1 then self:draw_single(ui, s, w, touch, palette) end
+  return ""
 end

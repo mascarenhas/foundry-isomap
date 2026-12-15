@@ -1,0 +1,2151 @@
+{
+  "format": "foundry-isomap-tileset",
+  "version": 2,
+  "name": "Sci-Fi Dungeon — Subterranean Utilities Deck (v2)",
+  "tiles": [
+    {
+      "name": "floor_catwalk_broken",
+      "label": {
+        "en": "Broken Catwalk",
+        "pt-BR": "Passarela Quebrada"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "catwalk",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_catwalk_grate",
+      "label": {
+        "en": "Catwalk Grate",
+        "pt-BR": "Grade de Passarela"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "catwalk",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_catwalk_solid",
+      "label": {
+        "en": "Solid Catwalk",
+        "pt-BR": "Passarela Sólida"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "catwalk",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_catwalk_solid_halfB",
+      "label": {
+        "en": "Solid Catwalk (Bottom Half)",
+        "pt-BR": "Passarela Sólida (Metade Inferior)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "catwalk",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_catwalk_solid_halfL",
+      "label": {
+        "en": "Solid Catwalk (Left Half)",
+        "pt-BR": "Passarela Sólida (Metade Esquerda)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "catwalk",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_catwalk_solid_halfR",
+      "label": {
+        "en": "Solid Catwalk (Right Half)",
+        "pt-BR": "Passarela Sólida (Metade Direita)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "catwalk",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_cavern_mud",
+      "label": {
+        "en": "Cavern Mud",
+        "pt-BR": "Lama da Caverna"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "cave",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_cistern_wet",
+      "label": {
+        "en": "Wet Cistern Floor",
+        "pt-BR": "Piso Úmido da Cisterna"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "water"
+      ]
+    },
+    {
+      "name": "floor_cistern_wet_halfL",
+      "label": {
+        "en": "Wet Cistern Floor (Left Half)",
+        "pt-BR": "Piso Úmido da Cisterna (Metade Esquerda)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "water"
+      ]
+    },
+    {
+      "name": "floor_cistern_wet_halfR",
+      "label": {
+        "en": "Wet Cistern Floor (Right Half)",
+        "pt-BR": "Piso Úmido da Cisterna (Metade Direita)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "water"
+      ]
+    },
+    {
+      "name": "floor_industrial_tile",
+      "label": {
+        "en": "Industrial Floor Tile",
+        "pt-BR": "Piso Industrial"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "room"
+      ]
+    },
+    {
+      "name": "floor_industrial_tile_halfL",
+      "label": {
+        "en": "Industrial Floor Tile (Left Half)",
+        "pt-BR": "Piso Industrial (Metade Esquerda)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "room"
+      ]
+    },
+    {
+      "name": "floor_industrial_tile_halfR",
+      "label": {
+        "en": "Industrial Floor Tile (Right Half)",
+        "pt-BR": "Piso Industrial (Metade Direita)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "room"
+      ]
+    },
+    {
+      "name": "floor_lake_deep",
+      "label": {
+        "en": "Deep Lake Water",
+        "pt-BR": "Água Profunda do Lago"
+      },
+      "category": "floor",
+      "floor": true,
+      "terrain": "~",
+      "tags": [
+        "floor",
+        "water"
+      ]
+    },
+    {
+      "name": "floor_lake_shore",
+      "label": {
+        "en": "Lake Shore",
+        "pt-BR": "Margem do Lago"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "water"
+      ]
+    },
+    {
+      "name": "floor_modular_grating_bridge",
+      "label": {
+        "en": "Modular Grating Bridge",
+        "pt-BR": "Ponte Modular de Grade"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "bridge",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_podbay_grate",
+      "label": {
+        "en": "Pod Bay Grate",
+        "pt-BR": "Grade do Hangar de Cápsulas"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "room"
+      ]
+    },
+    {
+      "name": "floor_podbay_grate_halfL",
+      "label": {
+        "en": "Pod Bay Grate (Left Half)",
+        "pt-BR": "Grade do Hangar de Cápsulas (Metade Esquerda)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "room"
+      ]
+    },
+    {
+      "name": "floor_podbay_grate_halfR",
+      "label": {
+        "en": "Pod Bay Grate (Right Half)",
+        "pt-BR": "Grade do Hangar de Cápsulas (Metade Direita)"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "floor",
+        "room"
+      ]
+    },
+    {
+      "name": "floor_vent_duct",
+      "label": {
+        "en": "Vent Duct",
+        "pt-BR": "Duto de Ventilação"
+      },
+      "category": "floor",
+      "floor": true,
+      "tags": [
+        "duct",
+        "floor"
+      ]
+    },
+    {
+      "name": "floor_lake_caustic",
+      "label": {
+        "en": "Lake Caustics",
+        "pt-BR": "Cáusticas do Lago"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "floor",
+        "water"
+      ]
+    },
+    {
+      "name": "overlay_blood_decal",
+      "label": {
+        "en": "Blood Stain",
+        "pt-BR": "Mancha de Sangue"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "overlay",
+        "story"
+      ]
+    },
+    {
+      "name": "overlay_cyan_arc_EW",
+      "label": {
+        "en": "Cyan Energy Arc (E-W)",
+        "pt-BR": "Arco de Energia Ciano (L-O)"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "energy",
+        "overlay"
+      ]
+    },
+    {
+      "name": "overlay_cyan_arc_NS",
+      "label": {
+        "en": "Cyan Energy Arc (N-S)",
+        "pt-BR": "Arco de Energia Ciano (N-S)"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "energy",
+        "overlay"
+      ]
+    },
+    {
+      "name": "overlay_laser_grid_NE",
+      "label": {
+        "en": "Laser Grid (NE)",
+        "pt-BR": "Grade de Laser (NE)"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "energy",
+        "overlay"
+      ]
+    },
+    {
+      "name": "overlay_laser_grid_NW",
+      "label": {
+        "en": "Laser Grid (NW)",
+        "pt-BR": "Grade de Laser (NO)"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "energy",
+        "overlay"
+      ]
+    },
+    {
+      "name": "prop_dead_mercs",
+      "label": {
+        "en": "Dead Mercenaries",
+        "pt-BR": "Mercenários Mortos"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "overlay",
+        "story"
+      ]
+    },
+    {
+      "name": "stairs_industrial_E",
+      "label": {
+        "en": "Industrial Stairs (E)",
+        "pt-BR": "Escada Industrial (L)"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "stairs"
+      ]
+    },
+    {
+      "name": "stairs_industrial_S",
+      "label": {
+        "en": "Industrial Stairs (S)",
+        "pt-BR": "Escada Industrial (S)"
+      },
+      "category": "floor",
+      "floor": false,
+      "tags": [
+        "decal",
+        "stairs"
+      ]
+    },
+    {
+      "name": "catwalk_railing_E",
+      "label": {
+        "en": "Catwalk Railing (E)",
+        "pt-BR": "Grade da Passarela (L)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "e",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "railing"
+      ]
+    },
+    {
+      "name": "catwalk_railing_LR",
+      "label": {
+        "en": "Catwalk Railing (Diagonal LR)",
+        "pt-BR": "Grade da Passarela (Diagonal LR)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false,
+        "span": [
+          [
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            -0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "railing"
+      ]
+    },
+    {
+      "name": "catwalk_railing_N",
+      "label": {
+        "en": "Catwalk Railing (N)",
+        "pt-BR": "Grade da Passarela (N)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "n",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "railing"
+      ]
+    },
+    {
+      "name": "catwalk_railing_S",
+      "label": {
+        "en": "Catwalk Railing (S)",
+        "pt-BR": "Grade da Passarela (S)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "s",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "railing"
+      ]
+    },
+    {
+      "name": "catwalk_railing_TB",
+      "label": {
+        "en": "Catwalk Railing (Diagonal TB)",
+        "pt-BR": "Grade da Passarela (Diagonal TB)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "railing"
+      ]
+    },
+    {
+      "name": "catwalk_railing_TB_left",
+      "label": {
+        "en": "Catwalk Railing (Diagonal TB, Left)",
+        "pt-BR": "Grade da Passarela (Diagonal TB, Esquerda)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "railing"
+      ]
+    },
+    {
+      "name": "catwalk_railing_W",
+      "label": {
+        "en": "Catwalk Railing (W)",
+        "pt-BR": "Grade da Passarela (O)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "w",
+        "twoSided": false,
+        "move": "walk",
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "railing"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_E",
+      "label": {
+        "en": "Bulkhead Wall (E)",
+        "pt-BR": "Parede Blindada (L)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "e",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_N",
+      "label": {
+        "en": "Bulkhead Wall (N)",
+        "pt-BR": "Parede Blindada (N)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "n",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_S",
+      "label": {
+        "en": "Bulkhead Wall (S)",
+        "pt-BR": "Parede Blindada (S)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "s",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_W",
+      "label": {
+        "en": "Bulkhead Wall (W)",
+        "pt-BR": "Parede Blindada (O)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "w",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_column",
+      "label": {
+        "en": "Bulkhead Column",
+        "pt-BR": "Coluna Blindada"
+      },
+      "category": "wall",
+      "prop": {
+        "piece": "column-top",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": true,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_corner_N",
+      "label": {
+        "en": "Bulkhead Corner (N)",
+        "pt-BR": "Canto Blindado (N)"
+      },
+      "category": "wall",
+      "prop": {
+        "piece": "corner-n",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": true,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_corner_S",
+      "label": {
+        "en": "Bulkhead Corner (S)",
+        "pt-BR": "Canto Blindado (S)"
+      },
+      "category": "wall",
+      "prop": {
+        "piece": "corner-s",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": true,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_diag_LR_back",
+      "label": {
+        "en": "Bulkhead Wall (Diagonal LR, Back)",
+        "pt-BR": "Parede Blindada (Diagonal LR, Fundo)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            -0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_diag_LR_front",
+      "label": {
+        "en": "Bulkhead Wall (Diagonal LR, Front)",
+        "pt-BR": "Parede Blindada (Diagonal LR, Frente)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            -0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_diag_TB_left",
+      "label": {
+        "en": "Bulkhead Wall (Diagonal TB, Left)",
+        "pt-BR": "Parede Blindada (Diagonal TB, Esquerda)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_bulkhead_diag_TB_right",
+      "label": {
+        "en": "Bulkhead Wall (Diagonal TB, Right)",
+        "pt-BR": "Parede Blindada (Diagonal TB, Direita)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "industrial",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_bevel_NE",
+      "label": {
+        "en": "Cavern Bevel (NE)",
+        "pt-BR": "Chanfro da Caverna (NE)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "ne",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "bevel",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_bevel_NW",
+      "label": {
+        "en": "Cavern Bevel (NW)",
+        "pt-BR": "Chanfro da Caverna (NO)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "nw",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "bevel",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_bevel_SE",
+      "label": {
+        "en": "Cavern Bevel (SE)",
+        "pt-BR": "Chanfro da Caverna (SE)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "se",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "bevel",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_bevel_SW",
+      "label": {
+        "en": "Cavern Bevel (SW)",
+        "pt-BR": "Chanfro da Caverna (SO)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "sw",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "bevel",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_corner_S",
+      "label": {
+        "en": "Cavern Corner (S)",
+        "pt-BR": "Canto da Caverna (S)"
+      },
+      "category": "wall",
+      "prop": {
+        "piece": "corner-s",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": true,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_diag_LR_back",
+      "label": {
+        "en": "Cavern Rock Wall (Diagonal LR, Back)",
+        "pt-BR": "Parede de Rocha da Caverna (Diagonal LR, Fundo)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            -0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_diag_LR_front",
+      "label": {
+        "en": "Cavern Rock Wall (Diagonal LR, Front)",
+        "pt-BR": "Parede de Rocha da Caverna (Diagonal LR, Frente)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            -0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_diag_TB_left",
+      "label": {
+        "en": "Cavern Rock Wall (Diagonal TB, Left)",
+        "pt-BR": "Parede de Rocha da Caverna (Diagonal TB, Esquerda)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_diag_TB_right",
+      "label": {
+        "en": "Cavern Rock Wall (Diagonal TB, Right)",
+        "pt-BR": "Parede de Rocha da Caverna (Diagonal TB, Direita)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_overhang",
+      "label": {
+        "en": "Cavern Overhang",
+        "pt-BR": "Saliência da Caverna"
+      },
+      "category": "wall",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": true,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_rock_E",
+      "label": {
+        "en": "Cavern Rock Wall (E)",
+        "pt-BR": "Parede de Rocha da Caverna (L)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "e",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_rock_N",
+      "label": {
+        "en": "Cavern Rock Wall (N)",
+        "pt-BR": "Parede de Rocha da Caverna (N)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "n",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_rock_S",
+      "label": {
+        "en": "Cavern Rock Wall (S)",
+        "pt-BR": "Parede de Rocha da Caverna (S)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "s",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_cavern_rock_W",
+      "label": {
+        "en": "Cavern Rock Wall (W)",
+        "pt-BR": "Parede de Rocha da Caverna (O)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "w",
+        "twoSided": false,
+        "move": true,
+        "sight": true,
+        "cutaway": true
+      },
+      "tags": [
+        "rock",
+        "wall"
+      ]
+    },
+    {
+      "name": "wall_window_E",
+      "label": {
+        "en": "Window Wall (E)",
+        "pt-BR": "Parede com Janela (L)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "e",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "wall_window_N",
+      "label": {
+        "en": "Window Wall (N)",
+        "pt-BR": "Parede com Janela (N)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "n",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "wall_window_S",
+      "label": {
+        "en": "Window Wall (S)",
+        "pt-BR": "Parede com Janela (S)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "s",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "wall_window_W",
+      "label": {
+        "en": "Window Wall (W)",
+        "pt-BR": "Parede com Janela (O)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "w",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false
+      },
+      "tags": [
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "wall_window_diag_LR_back",
+      "label": {
+        "en": "Window Wall (Diagonal LR, Back)",
+        "pt-BR": "Parede com Janela (Diagonal LR, Fundo)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false,
+        "span": [
+          [
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            -0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "wall_window_diag_TB_left",
+      "label": {
+        "en": "Window Wall (Diagonal TB, Left)",
+        "pt-BR": "Parede com Janela (Diagonal TB, Esquerda)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "wall_window_diag_TB_right",
+      "label": {
+        "en": "Window Wall (Diagonal TB, Right)",
+        "pt-BR": "Parede com Janela (Diagonal TB, Direita)"
+      },
+      "category": "wall",
+      "wall": {
+        "side": "custom",
+        "twoSided": true,
+        "move": true,
+        "sight": false,
+        "cutaway": false,
+        "span": [
+          [
+            -0.5,
+            -0.5
+          ],
+          [
+            0.5,
+            0.5
+          ]
+        ]
+      },
+      "tags": [
+        "diag",
+        "wall",
+        "window"
+      ]
+    },
+    {
+      "name": "door_bulkhead_closed_E",
+      "label": {
+        "en": "Bulkhead Door (E)",
+        "pt-BR": "Porta Blindada (L)"
+      },
+      "category": "door",
+      "door": {
+        "pair": "door_bulkhead_open_E",
+        "side": "e",
+        "defaultState": "closed",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_bulkhead_closed_S",
+      "label": {
+        "en": "Bulkhead Door (S)",
+        "pt-BR": "Porta Blindada (S)"
+      },
+      "category": "door",
+      "door": {
+        "pair": "door_bulkhead_open_S",
+        "side": "s",
+        "defaultState": "closed",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_bulkhead_open_E",
+      "label": {
+        "en": "Bulkhead Door Open (E)",
+        "pt-BR": "Porta Blindada Aberta (L)"
+      },
+      "category": "door",
+      "role": "openLeaf",
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_bulkhead_open_S",
+      "label": {
+        "en": "Bulkhead Door Open (S)",
+        "pt-BR": "Porta Blindada Aberta (S)"
+      },
+      "category": "door",
+      "role": "openLeaf",
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_pipe_hatch_closed_E",
+      "label": {
+        "en": "Pipe Hatch (E)",
+        "pt-BR": "Escotilha de Tubulação (L)"
+      },
+      "category": "door",
+      "door": {
+        "pair": "door_pipe_hatch_open_E",
+        "side": "e",
+        "defaultState": "locked",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_pipe_hatch_closed_S",
+      "label": {
+        "en": "Pipe Hatch (S)",
+        "pt-BR": "Escotilha de Tubulação (S)"
+      },
+      "category": "door",
+      "door": {
+        "pair": "door_pipe_hatch_open_S",
+        "side": "s",
+        "defaultState": "locked",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_pipe_hatch_open_E",
+      "label": {
+        "en": "Pipe Hatch Open (E)",
+        "pt-BR": "Escotilha de Tubulação Aberta (L)"
+      },
+      "category": "door",
+      "role": "openLeaf",
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_pipe_hatch_open_S",
+      "label": {
+        "en": "Pipe Hatch Open (S)",
+        "pt-BR": "Escotilha de Tubulação Aberta (S)"
+      },
+      "category": "door",
+      "role": "openLeaf",
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_secret_vent_closed_E",
+      "label": {
+        "en": "Secret Vent (E)",
+        "pt-BR": "Duto Secreto (L)"
+      },
+      "category": "door",
+      "door": {
+        "pair": "door_secret_vent_open_E",
+        "side": "e",
+        "defaultState": "secret",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_secret_vent_closed_S",
+      "label": {
+        "en": "Secret Vent (S)",
+        "pt-BR": "Duto Secreto (S)"
+      },
+      "category": "door",
+      "door": {
+        "pair": "door_secret_vent_open_S",
+        "side": "s",
+        "defaultState": "secret",
+        "move": true,
+        "sight": true,
+        "cutaway": true,
+        "twoSided": true
+      },
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_secret_vent_open_E",
+      "label": {
+        "en": "Secret Vent Open (E)",
+        "pt-BR": "Duto Secreto Aberto (L)"
+      },
+      "category": "door",
+      "role": "openLeaf",
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "door_secret_vent_open_S",
+      "label": {
+        "en": "Secret Vent Open (S)",
+        "pt-BR": "Duto Secreto Aberto (S)"
+      },
+      "category": "door",
+      "role": "openLeaf",
+      "tags": [
+        "door"
+      ]
+    },
+    {
+      "name": "prop_boulder_2x2",
+      "label": {
+        "en": "Boulder (2x2)",
+        "pt-BR": "Rocha (2x2)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          2,
+          2
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "natural",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_boulder_large",
+      "label": {
+        "en": "Large Boulder",
+        "pt-BR": "Rocha Grande"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "natural",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_cage_rail",
+      "label": {
+        "en": "Cage Rail",
+        "pt-BR": "Grade de Gaiola"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_cargo_rigging_crates",
+      "label": {
+        "en": "Cargo Rigging and Crates",
+        "pt-BR": "Cordame de Carga e Caixas"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "loot",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_cistern_ladder_hoist",
+      "label": {
+        "en": "Cistern Ladder Hoist",
+        "pt-BR": "Guincho da Escada da Cisterna"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_clearance_switch",
+      "label": {
+        "en": "Clearance Switch",
+        "pt-BR": "Interruptor de Liberação"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "utility"
+      ]
+    },
+    {
+      "name": "prop_control_console",
+      "label": {
+        "en": "Control Console",
+        "pt-BR": "Console de Controle"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "tech"
+      ]
+    },
+    {
+      "name": "prop_cryopod_closed",
+      "label": {
+        "en": "Cryopod (Closed)",
+        "pt-BR": "Criocápsula (Fechada)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "tech"
+      ]
+    },
+    {
+      "name": "prop_cryopod_open",
+      "label": {
+        "en": "Cryopod (Open)",
+        "pt-BR": "Criocápsula (Aberta)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "scifi"
+      ]
+    },
+    {
+      "name": "prop_deadman_lever",
+      "label": {
+        "en": "Dead Man's Lever",
+        "pt-BR": "Alavanca de Homem Morto"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "utility"
+      ]
+    },
+    {
+      "name": "prop_door_trap_spar",
+      "label": {
+        "en": "Door Trap Spar",
+        "pt-BR": "Viga da Armadilha da Porta"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "trap"
+      ]
+    },
+    {
+      "name": "prop_door_trap_spar_sprung",
+      "label": {
+        "en": "Door Trap Spar (Sprung)",
+        "pt-BR": "Viga da Armadilha da Porta (Disparada)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "trap"
+      ]
+    },
+    {
+      "name": "prop_harvester_coil_EW",
+      "label": {
+        "en": "Harvester Coil (E-W)",
+        "pt-BR": "Bobina do Coletor (L-O)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_harvester_coil_NS",
+      "label": {
+        "en": "Harvester Coil (N-S)",
+        "pt-BR": "Bobina do Coletor (N-S)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_intercom_anchor",
+      "label": {
+        "en": "Intercom Anchor",
+        "pt-BR": "Ponto de Intercomunicador"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "utility"
+      ]
+    },
+    {
+      "name": "prop_iron_cage",
+      "label": {
+        "en": "Iron Cage",
+        "pt-BR": "Gaiola de Ferro"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "utility"
+      ]
+    },
+    {
+      "name": "prop_jumpsuit_case",
+      "label": {
+        "en": "Jumpsuit Case",
+        "pt-BR": "Armário de Macacões"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "tech"
+      ]
+    },
+    {
+      "name": "prop_lift_platform",
+      "label": {
+        "en": "Lift Platform",
+        "pt-BR": "Plataforma Elevatória"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_monitor_crescent_E",
+      "label": {
+        "en": "Crescent Monitor (E)",
+        "pt-BR": "Monitor em Crescente (L)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "tech"
+      ]
+    },
+    {
+      "name": "prop_monitor_crescent_S",
+      "label": {
+        "en": "Crescent Monitor (S)",
+        "pt-BR": "Monitor em Crescente (S)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "tech"
+      ]
+    },
+    {
+      "name": "prop_pylon_ladder",
+      "label": {
+        "en": "Pylon Ladder",
+        "pt-BR": "Escada do Pilone"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "industrial",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_rhodium_cabinet",
+      "label": {
+        "en": "Rhodium Cabinet",
+        "pt-BR": "Armário de Ródio"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "loot",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_rifle_rack",
+      "label": {
+        "en": "Rifle Rack",
+        "pt-BR": "Suporte de Rifles"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "loot",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_server_rack",
+      "label": {
+        "en": "Server Rack",
+        "pt-BR": "Rack de Servidores"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "prop",
+        "tech"
+      ]
+    },
+    {
+      "name": "prop_sparky_nest",
+      "label": {
+        "en": "Sparky Nest",
+        "pt-BR": "Ninho de Faíscas"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "natural",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_stalagmite_rubble",
+      "label": {
+        "en": "Stalagmite Rubble",
+        "pt-BR": "Entulho de Estalagmite"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "natural",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_valve_pipes",
+      "label": {
+        "en": "Valve Pipes",
+        "pt-BR": "Tubos com Válvulas"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_water_pump",
+      "label": {
+        "en": "Water Pump",
+        "pt-BR": "Bomba d'Água"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_water_pump_2x1",
+      "label": {
+        "en": "Water Pump (2x1)",
+        "pt-BR": "Bomba d'Água (2x1)"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          2,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    },
+    {
+      "name": "prop_winch_cable_ferry",
+      "label": {
+        "en": "Winch Cable Ferry",
+        "pt-BR": "Balsa de Cabo com Guincho"
+      },
+      "category": "prop",
+      "prop": {
+        "piece": "prop",
+        "footprint": [
+          1,
+          1
+        ],
+        "cutaway": false,
+        "move": false,
+        "sight": false
+      },
+      "tags": [
+        "machinery",
+        "prop"
+      ]
+    }
+  ]
+}

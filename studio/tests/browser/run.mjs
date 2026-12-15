@@ -6,7 +6,7 @@ import { client, renderer, withSite } from "../../../site/tests/host.mjs";
 import { connect } from "../mcp.mjs";
 import { canvasOf, delta, drop, facts, file, frames, healthy, key, manifest, metadata, open, openGuarded,
   sameArt, save, shot, waitFor } from "./driver.mjs";
-import { editor, editorTouch, importArt } from "./editor.mjs";
+import { decksPtBR, editor, editorTouch, importArt, scifiOverhaul } from "./editor.mjs";
 import { legacyV1Map, strip } from "./fixtures.mjs";
 import { tuner, tunerTouch } from "./tuner.mjs";
 
@@ -263,6 +263,8 @@ try {
     }
     for (const kind of ["grid", "rect", "baked"]) await run(`palette ${kind}`, importArt, { kind });
     await run("editor, layers, undo, switches, optics and token sight", editor);
+    await run("scifi stairs stack, one-click Test Sight and D-8 lower-deck timing", scifiOverhaul);
+    await run("pt-BR Decks & Layers at 768×500", decksPtBR, { viewport: { width: 768, height: 500 } });
     await run("Token Editor, raw confirmation, safe handle, grounding and compact resize", tuner);
     await run("mobile Token Editor touch scroll, foot handle and pinch (390×844)", tunerTouch, {
       viewport: { width: 390, height: 844 },

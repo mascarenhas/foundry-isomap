@@ -9,6 +9,7 @@ local tilesheet = import "isomap.tilesheet"
 local ts = import "studio.tilesets"
 local types = import "studio.core"
 local mt = import "studio.types"
+local iter = import "iteration"
 local type Obj = types.Obj
 local const RED = "\xff\0\0\xff"
 local const BLUE = "\0\0\xff\xff"
@@ -151,6 +152,60 @@ function test_companion_and_bake(_: test.Context)
   const explicit = ts.compile({ sample_v1(), types.File("tiles.json", [[{"format":"foundry-isomap-tileset",
       "version":1,"tiles":[{"name":"override"}]}]]) })
   test.assert(explicit.issues[1].code == "metadata_precedence" and explicit.tiles["ice"] == nil)
+end
+
+function test_embedded_catalog_reads_own_chunk(_: test.Context)
+  const v2 = sample_v2()
+  const cat? = ts.embedded_catalog("sheets/props.png", v2.bytes)
+  test.assert(cat ~= nil, "a PNG with a v2 chunk yields its catalog")
+  test.assert(cat.assets["sheets/props.png"] == v2.bytes)
+  for _, raw in iter.pairs(cat.tiles) do test.assert(types.object(raw, "tile")["image"] == "sheets/props.png") end
+  const win = types.object(types.object(cat.defaults["window_s"], "win")["wall"], "wall")
+  test.assert(win["sight"] == false and win["twoSided"] == true)
+  test.assert(types.object(cat.palette["door_open"], "door_open")["role"] == "openLeaf")
+  test.assert(types.object(types.object(cat.defaults["shallow_water"], "w")["label"], "label")["pt-BR"] == "Água Rasa")
+
+  -- v1 chunks upgrade on read; a flipX alias keeps its mirror flag.
+  const v1? = ts.embedded_catalog("sheets/old.png", sample_v1().bytes)
+  test.assert(v1 ~= nil and field(v1, "alias")["flipX"] == true and field(v1, "alias")["image"] == "sheets/old.png")
+
+  -- Missing, malformed or semantically invalid chunks, and non-PNG bytes, contribute nothing.
+  const plain = writer.encode(image.Image(4, 1, GREEN .. RED .. CLEAR .. BLUE))
+  test.assert(ts.embedded_catalog("sheets/plain.png", plain) == nil)
+  test.assert(ts.embedded_catalog("sheets/broken.png", writer.replace_text(plain, "isomap.tileset", "{not json")) == nil)
+  const bad_door = '{"format":"foundry-isomap-tileset","version":2,"tiles":[' ..
+    '{"name":"d","rect":[0,0,1,1],"category":"door","door":{"pair":"missing","side":"s"}}]}'
+  test.assert(ts.embedded_catalog("sheets/bad.png", writer.replace_text(plain, "isomap.tileset", bad_door)) == nil)
+  test.assert(ts.embedded_catalog("sheets/noise.png", "not a png") == nil)
+end
+
+local function rejected(items: string, tiles: Obj): boolean
+  ts.validate_defaults(types.array(types.decode(items), "items"), tiles)
+  return false
+catch
+  return error is types.Issue
+end
+
+function test_validate_defaults_for_map_tiles(_: test.Context)
+  const tiles: Obj = { ["slab"] = {} as Obj, ["rail_n"] = {} as Obj, ["hatch"] = {} as Obj, ["hatch_open"] = {} as Obj }
+  const items = types.array(types.decode([=[[
+    {"name":"slab","category":"floor","terrain":"~","label":{"en":"Slab","pt-BR":"Laje"}},
+    {"name":"rail_n","category":"wall","wall":{"side":"n","move":"walk","sight":false,"cutaway":false}},
+    {"name":"hatch","category":"door","door":{"pair":"hatch_open","side":"e","defaultState":"locked"}},
+    {"name":"hatch_open","category":"door","role":"openLeaf"}]]=]), "items")
+  const palette, defaults = ts.validate_defaults(items, tiles)
+  const slab = types.object(defaults["slab"], "slab")
+  test.assert(slab["floor"] == true and slab["terrain"] == "~" and types.object(palette["slab"], "p")["order"] == 0)
+  const rail = types.object(types.object(defaults["rail_n"], "rail")["wall"], "wall")
+  test.assert(rail["move"] == "walk" and rail["sight"] == false and rail["cutaway"] == false)
+  test.assert(types.object(palette["rail_n"], "p")["kind"] == "wall" and types.object(palette["hatch"], "p")["order"] == 2)
+  test.assert(types.object(types.object(defaults["hatch"], "h")["door"], "door")["defaultState"] == "locked")
+  test.assert(types.object(defaults["hatch_open"], "o")["role"] == "openLeaf")
+
+  test.assert(rejected('[{"name":"ghost","category":"floor"}]', tiles), "unknown tile name")
+  test.assert(rejected('[{"name":"slab","category":"bogus"}]', tiles), "bad category")
+  test.assert(rejected('[{"name":"slab"},{"name":"slab"}]', tiles), "duplicate name")
+  test.assert(rejected('[{"name":"hatch","category":"door","door":{"pair":"ghost","side":"e"}}]', tiles), "dangling pair")
 end
 
 local function invalid(files: {types.File}, options: Obj?): boolean

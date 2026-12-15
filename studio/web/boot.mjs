@@ -184,8 +184,8 @@ function selection(data) {
   const facts = {};
   const bounded = n => Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
   for (const key of ["revision", "layer", "cols", "rows", "tileWidth", "tileHeight", "tokens",
-    "raw", "frame", "compact", "scale", "selectedCount", "dirty", "sandbox",
-    "fullscreen", "clipEditor", "playing"]) {
+    "raw", "frame", "compact", "scale", "selectedCount", "selectedCells", "focus", "elevation",
+    "dirty", "sandbox", "fullscreen", "clipEditor", "playing"]) {
     const v = data[key];
     if (bounded(v) || typeof v === "boolean") facts[key] = v;
   }

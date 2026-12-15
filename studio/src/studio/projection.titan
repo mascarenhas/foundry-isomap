@@ -32,6 +32,53 @@ function Camera:pick(map: model.Map, x: float, y: float): (float, float, integer
   return gx, gy, 1, map:floor_lift(cx, cy), map:is_floor(cx, cy)
 end
 
+--- Snap-floor lookup handed to `pick_work` by the paint-target resolver: (has floor, elevation in cells).
+type FloorAt = function (integer, integer): (boolean, float)
+
+--- Cursor -> cell for the editor's tools (frozen contract for the UX overhaul).
+--   "top"   runtime pick under the view cap (Test Sight, Select click in All levels)
+--   "deck"  the supports of `band` itself, then the work plane (Select in Focus, rect anchors)
+--   "snap"  the caller's snap floors (`levels` in cells, descending, and `floor_at`), then the plane
+--   "plane" the flat work plane at `plane_lift` (iso pixels)
+-- Returns ground x, y, band, lift (iso pixels) and whether something was hit. Every miss falls
+-- back to the plane at `plane_lift` on `band`, so empty space stays addressable.
+function pick_work(cam: Camera, map: model.Map, sx: float, sy: float, mode: string, band: integer,
+                   plane_lift: float, levels: {float}?, floor_at: FloorAt?): (float, float, integer, float, boolean)
+  const px, py = cam:iso(sx, sy)
+  if mode == "top" then
+    if map.version < 2 then return cam:pick(map, sx, sy) end
+    const gx, gy, b, lift, hit = map:pick_surface(px, py, cam.plane)
+    if hit then return gx, gy, b, lift, true end
+  elseif mode == "deck" then
+    const lifts = map.lift_levels
+    for k = 1, #lifts do
+      const lift = lifts[k]
+      const gx, gy = map:ground(px, py + lift)
+      const cx, cy = model.cell_of(gx, gy)
+      const s? = map:surface_at(cx, cy, band)
+      if s ~= nil and s.lift == lift then return gx, gy, band, lift, true end
+    end
+  elseif mode == "snap" and levels ~= nil and floor_at ~= nil then
+    const step = map.half_h * 2.0
+    for k = 1, #levels do
+      const e = levels[k]
+      const gx, gy = map:ground(px, py + e * step)
+      const cx, cy = model.cell_of(gx, gy)
+      if map:in_bounds(cx, cy) then
+        const ok, fe = floor_at(cx, cy)
+        if ok and fe == e then return gx, gy, band, e * step, true end
+      end
+    end
+  end
+  const gx, gy = map:ground(px, py + plane_lift)
+  return gx, gy, band, plane_lift, false
+end
+
+--- Lift in iso pixels of an elevation in cells (the runtime's `elevation × tileHeight`).
+function lift_of(map: model.Map, elevation: float): float
+  return elevation * map.half_h * 2.0
+end
+
 function plane(map: model.Map, name: string): integer
   if name == "top" then return 0 end
   const index = map:band_of(name)

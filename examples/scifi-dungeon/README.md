@@ -18,6 +18,7 @@ examples/scifi-dungeon/
 │   │   ├── layout-spec.md          # 16-area elevation, door, feature & lighting blueprint
 │   │   ├── grid-plan.json          # Full v2 blueprint (76×54, 2 bands, 10 features, 12 doors, 8 links, 29 lights)
 │   │   ├── tile-manifest.json      # 73 base tiles -> 110 runtime aliases (flipX, anchorShift, clipHalf, seamless curtains)
+│   │   ├── tileset-defaults.json   # Curated tileset-v2 semantics + en/pt-BR labels for all 110 tiles (Map Editor palette)
 │   │   └── prompts/                # Reusable Nano Banana 3 prompt manifests
 │   ├── guides/                     # 24 canonical 512×512 RGBA 2:1 wireframe guides + contact sheet
 │   ├── raw_tiles/
@@ -119,6 +120,17 @@ python3 .agent/skills/isomap-map-authoring/scripts/compile_isomap_v2.py \
   --validate-only examples/scifi-dungeon/map/build/scifi-dungeon.zip \
   --plan examples/scifi-dungeon/map/design/grid-plan.json
 ```
+
+### 1b. Make the Bundle Self-Describing for the Map Editor
+
+```sh
+# Write the curated tile semantics into map.json (studio.palette / studio.tileDefaults) and embed a
+# matching isomap.tileset tEXt chunk in sheets/terrain.png and sheets/props.png (pixels untouched)
+make scifi-studio
+```
+
+Run it after every step 1 compile. It is idempotent (rerunning reproduces the same bytes) and changes
+nothing the Foundry runtime reads: `studio` is editor-only metadata and the sheet pixels stay identical.
 
 ### 2. Rebuild Sprite Guides, All 7 Token Spritesheets & Gait Audit
 

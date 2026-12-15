@@ -14,6 +14,7 @@ local guides = import "studio.guides"
 local sheets = import "isomap.sheet"
 local png = import "image.png"
 local explored = import "isomap.explored"
+local model = import "isomap.model"
 local iter = import "iteration"
 local str = import "string"
 local type Obj = t.Obj
@@ -25,6 +26,7 @@ const COMMANDS: const {string} = {
   "history", "session"
 }
 local const known: {string: boolean} = {}
+local const LINK_ERROR = "isomap.model: links["
 
 local record Pending
   const target: string
@@ -42,6 +44,8 @@ record Session
   local animation: boolean
   local journal: history.Journal
   local pending: Pending?
+  -- The layer list `live.view.hidden_layers` indexes; remapped by identity after every change.
+  local layers: {value}
   local const handlers: {string: t.Handler}
   local sealed: boolean
   local busy: boolean
@@ -125,8 +129,10 @@ local function Session:activate(doc: maps.Document, box: mt.Sandbox, v: mt.View,
                                 reuse: boolean, remember: boolean)
   const previous? = self.live
   local scene = doc:projection()
-  if previous ~= nil and reuse and previous.view.hidden_layers == v.hidden_layers then scene = previous.live_model
-  else scene = views.derived(doc.source, scene, v.hidden_layers) end
+  -- Single choke point: every path that remaps hidden layers / decks or changes bands ends here.
+  v.scene_key = views.scene_key(v, scene)
+  if previous ~= nil and reuse and previous.view.scene_key == v.scene_key then scene = previous.live_model
+  else scene = views.derived(doc.source, scene, v) end
   const live = mt.Live(scene, doc.layout, doc.pawns, doc.ring, box, v, previous)
   if previous ~= nil then
     live.generation = previous.generation
@@ -138,9 +144,13 @@ local function Session:activate(doc: maps.Document, box: mt.Sandbox, v: mt.View,
   end
   if remember and live.live_explored == nil then live.live_explored = explored.Explored(scene) end
   if not remember then live.live_explored = nil end
-  if not sim.viewer(box, v) then v.viewer, v.mode = "", "gm" end
+  -- The viewer is judged on the state this binding shows (§4.9); a viewer that lost its floor
+  -- drops the view back to the GM view instead of rendering nothing.
+  scene:apply_state(box.doors, box.features)
+  if v.viewer ~= "" and not sim.viewer_ok(scene, box, v) then v.viewer, v.mode = "", "gm" end
   self.animation = sim.refresh(live, stage, true)
   self.map, self.name, self.live, self.stage = doc, scene.name, live, stage
+  self.layers = edits.list(doc.source, "layers")
 end
 
 function Session:refresh_live()
@@ -148,10 +158,69 @@ function Session:refresh_live()
   if live ~= nil then self.animation = sim.refresh(live, self.stage, true) end
 end
 
+local function count_names(layers: {value}): {string: integer}
+  const out: {string: integer} = {}
+  for i = 1, #layers do
+    const name = t.text(t.object(layers[i], "layers")["name"], "name", "")
+    out[name] = (out[name] or 0) + 1
+  end
+  return out
+end
+
+--- Hidden layer indices after the layer list changed from `old` to `now`: a layer is followed by
+-- identity (untouched layers keep their object through copy-on-write edits and history), then by a
+-- name unique on both sides; with an unchanged count a modified layer keeps its index; else it is gone.
+local function remap_hidden(old: {value}, now: {value}, hidden: {integer: boolean}): {integer: boolean}
+  const out: {integer: boolean} = {}
+  local any = false
+  for _, on in iter.pairs(hidden) do
+    if on then any = true; break end
+  end
+  if not any then return out end
+  const names_old, names_now = count_names(old), count_names(now)
+  for k, on in iter.pairs(hidden) do
+    if on and k >= 0 and k < #old then
+      const layer = old[k + 1]
+      local to = -1
+      for j = 1, #now do
+        if now[j] == layer then to = j - 1; break end
+      end
+      if to < 0 then
+        const name = t.text(t.object(layer, "layers")["name"], "name", "")
+        if name ~= "" and names_old[name] == 1 and names_now[name] == 1 then
+          for j = 1, #now do
+            if t.object(now[j], "layers")["name"] == name then to = j - 1; break end
+          end
+        elseif #old == #now then to = k end
+      end
+      if to >= 0 then out[to] = true end
+    end
+  end
+  return out
+end
+
+--- Sandbox tokens survive a document change only while their deck exists and their footprint
+-- still lies inside the grid (§4.10 R4). Tokens that merely lost their floor stay.
+local function keep_tokens(m: model.Map, tokens: {Obj}): {Obj}
+  const out: {Obj} = {}
+  for i = 1, #tokens do
+    const tok = tokens[i]
+    const x, y = t.whole(tok["x"], "x", 0), t.whole(tok["y"], "y", 0)
+    const w, h = t.whole(tok["width"], "width", 1), t.whole(tok["height"], "height", 1)
+    if m:band_of(t.text(tok["surface"], "surface", "")) >= 1 and x >= 0 and y >= 0
+       and x + w <= m.cols and y + h <= m.rows then
+      out[#out + 1] = tok
+    end
+  end
+  return out
+end
+
 local function Session:reproject(doc: maps.Document, ops: {Obj}?)
   const old = self.live
   const box = sim.copy(old.sandbox)
   const v = old.view
+  const decks: {string: boolean} = {}
+  for name, on in iter.pairs(v.hidden_decks) do decks[name] = on end
   if ops ~= nil then
     for i = 1, #ops do
       const op = ops[i]
@@ -165,6 +234,7 @@ local function Session:reproject(doc: maps.Document, ops: {Obj}?)
             end
           end
           if v.plane == id then v.plane = to end
+          if decks[id] ~= nil then decks[to], decks[id] = decks[id], nil end
         elseif op["collection"] == "doors" then box.doors[to], box.doors[id] = box.doors[id], nil
         elseif op["collection"] == "features" then box.features[to], box.features[id] = box.features[id], nil end
       elseif op["op"] == "feature_crud" and op["action"] == "rename" and op["id"] ~= nil and op["to"] ~= nil then
@@ -175,7 +245,16 @@ local function Session:reproject(doc: maps.Document, ops: {Obj}?)
       end
     end
   end
-  if doc:projection():band_of(v.plane) < 1 then v.plane = "top" end
+  const m = doc:projection()
+  if m:band_of(v.plane) < 1 then v.plane = "top" end
+  const kept_decks: {string: boolean} = {}
+  for name, on in iter.pairs(decks) do
+    if on and m:band_of(name) >= 1 then kept_decks[name] = true end
+  end
+  v.hidden_decks = kept_decks
+  const layers = edits.list(doc.source, "layers")
+  if layers ~= self.layers then v.hidden_layers = remap_hidden(self.layers, layers, v.hidden_layers) end
+  box.tokens = keep_tokens(m, box.tokens)
   self:activate(doc, box, v, sim.Stage(self.limit), false, false)
   self.journal = history.Journal()
 end
@@ -294,7 +373,14 @@ local function Session:token_edit(q: Obj): t.Reply
   for id, slot in iter.pairs(self.stage.textures) do stage.textures[id] = slot end
   sim.edit(old, stage, box, ops_of(q["ops"]))
   self.journal:push(snapshot(old.sandbox), snapshot(box))
-  self:activate(doc, box, old.view, stage, true, old.live_explored ~= nil)
+  -- Sight follows its viewer up: a viewer moved onto a deck above the plane cap raises the cap.
+  local v = old.view
+  const m = doc:projection()
+  const plane = sim.viewer_plane(m, box, v)
+  if plane ~= v.plane then
+    v = views.map_view(v, { ["plane"] = plane } as Obj, m, #edits.list(doc.source, "layers"))
+  end
+  self:activate(doc, box, v, stage, true, old.live_explored ~= nil)
   return t.success(sim.report(self.live, stage))
 end
 
@@ -342,8 +428,8 @@ end
 
 local function Session:next_view(doc: maps.Document, q: Obj): mt.View
   const v = views.map_view(self.live.view, edits.field(q, "view"), doc:projection(), #edits.list(doc.source, "layers"))
-  if (v.mode == "sight" or v.viewer ~= "") and not sim.viewer(self.live.sandbox, v) then
-    t.invalid("view.viewer", "Choose a test token as viewer")
+  if (v.mode == "sight" or v.viewer ~= "") and not sim.viewer_ok(self.live.live_model, self.live.sandbox, v) then
+    raise t.Issue("error", "no_viewer", "view.viewer", "Choose a test token that stands on a floor as viewer")
   end
   v.time = v.time + views.bounded(t.number(q["advanceSeconds"], "advanceSeconds", 0.0), 0.0, 86400.0, "advanceSeconds")
   return v
@@ -368,7 +454,7 @@ local function Session:map_preview(q: Obj): t.Reply
       self.journal = history.Journal()
     else self.journal:push(snapshot(old.sandbox), snapshot(box)) end
     self:activate(doc, box, v, sim.Stage(self.limit), not rebuild, remember)
-  elseif v.hidden_layers ~= old.view.hidden_layers then
+  elseif v.scene_key ~= old.view.scene_key then
     self:activate(doc, old.sandbox, v, sim.Stage(self.limit), false, remember)
   else
     if not remember or v.viewer ~= old.view.viewer then old.live_explored = nil end
@@ -403,9 +489,11 @@ local function Session:map_command(op: t.Op): t.Reply
     return t.success(doc:inspect(q))
   elseif name == "map_edit" then
     const ops = ops_of(q["ops"])
-    doc:apply(ops)
+    const report = doc:apply(ops)
     self:reproject(doc, ops)
-    return t.success(doc:inspect(), nil, doc.issues)
+    const data = doc:inspect()
+    data["report"] = report
+    return t.success(data, nil, doc.issues)
   elseif name == "map_pick" then return t.success(doc:pick(q, self.live.live_model))
   elseif name == "map_validate" then return t.success(doc:inspect(), nil, doc:validate(q))
   end
@@ -441,7 +529,7 @@ function Session:with_map_capture(args: Obj, draw: function (mt.Live): string): 
   const doc = self:document()
   const v, old = self:next_view(doc, args), self.live
   local m = old.live_model
-  if v.hidden_layers ~= old.view.hidden_layers then m = views.derived(doc.source, doc:projection(), v.hidden_layers) end
+  if v.scene_key ~= old.view.scene_key then m = views.derived(doc.source, doc:projection(), v) end
   const live = mt.Live(m, doc.layout, doc.pawns, doc.ring, old.sandbox, v, old)
   const stage = sim.Stage(self.limit)
   live.textures = old.textures
@@ -487,7 +575,7 @@ function Session.new(limit: integer?): Session
   const cap = limit or 8192
   const s: Session = { name = "", mode = "editor", map = nil, live = nil, stage = sim.Stage(cap),
     animation = false, library = {}, journal = history.Journal(), limit = cap, pending = nil,
-    handlers = {}, sealed = false, busy = false }
+    layers = {}, handlers = {}, sealed = false, busy = false }
   const map_handler = t.Handler(function(): integer return s:revision("map") end, function(op: t.Op): t.Reply return s:map_command(op) end)
   const token_handler = t.Handler(function(): integer return s:revision("sandbox") end, map_handler.perform)
   for i = 1, #COMMANDS do
@@ -536,7 +624,12 @@ catch
     const issue: t.Issue = error
     return t.Reply { data = {}, files = {}, issues = { issue } }
   end
-  if error is string then return t.failure("invalid_input", "", error as string) end
+  if error is string then
+    const message = error as string
+    -- A link the parser rejects is an authoring mistake with its own localized explanation.
+    if str.sub(message, 1, #LINK_ERROR) == LINK_ERROR then return t.failure("invalid_link", "links", message) end
+    return t.failure("invalid_input", "", message)
+  end
   raise
 end
 

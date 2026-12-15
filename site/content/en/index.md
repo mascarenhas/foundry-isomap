@@ -12,7 +12,7 @@ Two separate, local-first pure-`titan-cui` authoring apps—the **[Map Editor](/
 
 | Sample | What it demonstrates | Open in Browser |
 |---|---|---|
-| **Sci-Fi Dungeon (v2)** | `76 × 54` HiDPI map, elevated catwalks over a flooded lake, 29 lights, 13 in-world GM switches, 10 toggleable features, and 12 two-sided doors (3 secret vents) | [Open in Map Editor](/editor/?sample=scifi) |
+| **Sci-Fi Dungeon (v2)** | `76 × 54` HiDPI map with embedded self-describing `sheets/terrain.png` and `sheets/props.png` tilesets, elevated catwalks over a flooded lake, 29 lights, 13 in-world GM switches, 10 toggleable features, and 12 two-sided doors (3 secret vents) | [Open in Map Editor](/editor/?sample=scifi) |
 | **Arcane Library (v2)** | `24 × 24` isometric dungeon built from Kenney CC0 art with an embedded self-describing `sheets/kenney.png` tileset, paired doors, and warm candle penumbras | [Open in Map Editor](/editor/?sample=library) |
 | **Kenney Adventurer** | 8-directional CC0 token spritesheet with `idle` and `run` cycles anchored for `128 × 64` tiles | [Open in Token Editor](/tokens/?sample=kenney) |
 | **Duster (8-dir)** | `4224 × 1792` HiDPI 8-facing character sheet with `idle`, `run`, `jump`, `prone`, and `unconscious` animations | [Open in Token Editor](/tokens/?sample=duster) |
@@ -31,7 +31,7 @@ Two separate, local-first pure-`titan-cui` authoring apps—the **[Map Editor](/
 
 ### Two focused authoring apps & headless MCP automation
 
-- **Map Editor (`/editor/` & `isomap-editor`):** Modeless desktop and `>= 9"` landscape-tablet workspace with four tools (`Select`, `Paint`, `Flood Fill`, `Rectangle Fill`), right-drag pan, self-describing `isomap.tileset` v2 PNGs, semantic walls/windows/curtains/doors/attached lights/ON-OFF toggles, colorblind-safe edge overlays, and a live **Test Sight** sandbox.
+- **Map Editor (`/editor/` & `isomap-editor`):** Modeless desktop and `>= 9"` landscape-tablet workspace with four tools (`Select`, `Paint`, `Fill`, `Rect`), a **Target bar** (Active Deck, `All levels` / `Focus deck`, Lower decks, auto/pinned target layer, Paint Elevation, `Snap to floor`), tabbed **Tiles** and **Decks & Layers** panels, an always-available right sidebar (**Map Summary** + grid resize, **`At this cell`** stack, isometric grid-rectangle multi-select bulk editor), self-describing `isomap.tileset` v2 PNGs, colorblind-safe overlays with **Flat plane** / **Follow floor** grid modes, and one-click **Test Sight**.
 - **Token Editor (`/tokens/` & `isomap-token-editor`):** Responsive desktop (`>= 860 pt`) and mobile (`< 860 pt`) workspace with icon-based Animation and Condition chips (including procedural `Defeated · Splat` bloodsplats), live absolute `1.00×` scale with **Reset to file**, an explicit `>= 44 × 44 pt` amber foot handle, 3-step raw PNG onboarding, and lossless `tEXt` PNG export.
 - **Zero cold debug-trace overhead:** Both browser apps ship isolated WebAssembly images (`map-editor.wasm.bin` and `token-editor.wasm.bin`) that transfer `0 B` of `.wasm.trace.bin` on normal boot (`?debug=trace` opts in).
 - **Headless MCP & v1 CLI migration:** `isomap-editor --mcp --root ./project` exposes all 23 map, sandbox, spritesheet, and Mesa EGL screenshot tools over stdio JSON-RPC 2.0. Convert legacy v1 map ZIPs with `isomap-editor --upgrade-v1` (or `tools/upgrade_v1_map.titan`).

@@ -22,7 +22,19 @@ function Catalog.new(tiles: Obj, assets: {string: string}, palette: Obj, project
            defaults = defaults or {}, issues = {} }
 end
 
+--- What the author has hidden: whole layers (zero-based index) and whole decks (by effective deck).
+-- Shared by views, cell stacks, selection and paint targeting so "hidden" has one meaning.
+record Hidden
+  const layers: {integer: boolean}
+  const decks: {string: boolean}
+end
+
+function Hidden.new(layers: {integer: boolean}, decks: {string: boolean}): Hidden
+  return { layers = layers, decks = decks }
+end
+
 --- Camera coordinates are ground cell centers; zoom is points per iso pixel.
+-- `scene_key` is the canonical identity of the derived model this view needs ("" = the projection itself).
 record View
   width: integer
   height: integer
@@ -40,13 +52,18 @@ record View
   time: float
   overlays: {string: boolean}
   hidden_layers: {integer: boolean}
+  hidden_decks: {string: boolean}
+  lower: string
+  grid_elevation: float
+  scene_key: string
 end
 
 function View.new(): View
   return { width = 1280, height = 800, fit = true, center = nil, zoom = 1.0,
            plane = "top", cutaway = true, mode = "gm", viewer = "", global_light = false,
            darkness = 0.3, sky = { 1.0, 1.0, 1.0 }, flicker = false, time = 0.0,
-           overlays = {}, hidden_layers = {} }
+           overlays = {}, hidden_layers = {}, hidden_decks = {}, lower = "show",
+           grid_elevation = 0.0, scene_key = "" }
 end
 
 --- Runtime overrides, test tokens in authored order, and original in-memory token PNGs.

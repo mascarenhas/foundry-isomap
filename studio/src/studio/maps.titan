@@ -48,6 +48,401 @@ end
 
 function Document:projection(): model.Map return self.map end
 
+-- ================================================================================================
+-- Map Editor UX overhaul contracts (frozen record shapes and signatures).
+-- ================================================================================================
+
+--- One thing at a cell, as listed top to bottom in the inspector's "At this cell" stack.
+-- kind: door | toggle | switch | light | link | placement | wall | ground | cell.
+-- role: ground -> support (the floor that defines the height) | covered (any further floor tile)
+--   | decal | effects (additive layer); placement -> wall | prop; otherwise "".
+-- elev_src: tile | layer | cell | none. `surface` is the effective deck ("*" = global wall).
+-- `gated_off`: its gate does not hold in the document's default feature state.
+record StackEntry
+  const kind: string
+  const id: string
+  const layer: integer
+  const index: integer
+  const x: integer
+  const y: integer
+  const surface: string
+  const tile: string
+  const layer_name: string
+  const role: string
+  const elevation: float
+  const elev_src: string
+  const feature: string
+  const hidden: boolean
+  const gated_off: boolean
+  const movable: boolean
+end
+
+--- Result of an isometric grid-rectangle selection on one deck: each object once, plus the
+-- cells (y * cols + x, ascending) that hold a visible ground tile or non-void Base terrain.
+record RectPick
+  const items: {StackEntry}
+  const cells: {integer}
+end
+
+record Counts
+  const layers: integer
+  const placements: integer
+  const tile_types: integer
+  const walls: integer
+  const doors: integer
+  const lights: integer
+  const features: integer
+  const switches: integer
+  const links: integer
+end
+
+--- One stack / rectangle query: the source, the hidden mask, the document's default feature
+-- state and the toggle halves (placement studioId -> toggle id).
+local record Scan
+  const src: Obj
+  const hidden: mt.Hidden
+  const fstate: {string: boolean}
+  const toggle_of: {string: string}
+  const x0: integer
+  const y0: integer
+  const x1: integer
+  const y1: integer
+end
+
+local function new_scan(src: Obj, hidden: mt.Hidden, x0: integer, y0: integer, x1: integer, y1: integer): Scan
+  const fstate: {string: boolean} = {}
+  for id, raw in iter.pairs(edits.field(src, "features")) do
+    fstate[id] = edits.opt_flag(t.object(raw, "features")["active"], "active", true)
+  end
+  const toggle_of: {string: string} = {}
+  for tid, raw in iter.pairs(edits.field(edits.field(src, "studio"), "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    const off_p = edits.opt_text(rec["offPlacement"], "offPlacement")
+    const on_p = edits.opt_text(rec["onPlacement"], "onPlacement")
+    if off_p ~= "" then toggle_of[off_p] = tid end
+    if on_p ~= "" then toggle_of[on_p] = tid end
+  end
+  return Scan(src, hidden, fstate, toggle_of, x0, y0, x1, y1)
+end
+
+local function Scan:inside(x: integer, y: integer): boolean
+  return x >= self.x0 and x <= self.x1 and y >= self.y0 and y <= self.y1
+end
+
+--- Whether `item`'s own gate (`feature` / `invertFeature`) holds in the default feature state.
+local function Scan:holds(item: Obj): boolean
+  const f = edits.opt_text(item["feature"], "feature")
+  if f == "" then return true end
+  return (self.fstate[f] == true) ~= (item["invertFeature"] == true)
+end
+
+--- Whether the segment `a`-`b` of `item` touches the closed box [lx, hx] x [ly, hy].
+local function segment_hits(item: Obj, lx: float, ly: float, hx: float, hy: float): boolean
+  if item["a"] == nil or item["b"] == nil then return false end
+  const a, b = edits.list(item, "a"), edits.list(item, "b")
+  if #a ~= 2 or #b ~= 2 then return false end
+  const ax, ay = t.number(a[1], "a"), t.number(a[2], "a")
+  const bx, by = t.number(b[1], "b"), t.number(b[2], "b")
+  local lo, hi = 0.0, 1.0
+  for i = 1, 2 do
+    local start, step, low, high = ax, bx - ax, lx, hx
+    if i == 2 then start, step, low, high = ay, by - ay, ly, hy end
+    if step == 0.0 then
+      if start < low or start > high then return false end
+    else
+      const u, v = (low - start) / step, (high - start) / step
+      lo, hi = math.max(lo, math.min(u, v)), math.min(hi, math.max(u, v))
+      if hi < lo then return false end
+    end
+  end
+  return true
+end
+
+local function Scan:hits_segment(item: Obj): boolean
+  return segment_hits(item, self.x0 - 0.5, self.y0 - 0.5, self.x1 + 0.5, self.y1 + 0.5)
+end
+
+local function layer_name(layer: Obj): string
+  return edits.opt_text(layer["name"], "name")
+end
+
+local function elev_source(layer: Obj, item: Obj): string
+  if item["elevation"] ~= nil then return "tile" end
+  if layer["elevation"] ~= nil then return "layer" end
+  return "none"
+end
+
+--- Free objects (no studioId: owned children are never listed) and placements of `deck` that touch
+-- the scan box, in stack order: doors, toggles, standalone switches, free lights, links, upright
+-- placements (later file order first; toggle halves collapse into their toggle), free walls.
+local function Scan:objects(deck: string, out: {StackEntry})
+  const src, deck_hidden = self.src, self.hidden.decks[deck] == true
+  const doors = edits.list(src, "doors")
+  for i = #doors, 1, -1 do
+    const d = t.object(doors[i], "doors")
+    const x, y = t.whole(d["x"], "x", -1), t.whole(d["y"], "y", -1)
+    if edits.deck_of("door", nil, d) == deck and self:inside(x, y) then
+      const sid = edits.opt_text(d["studioId"], "studioId")
+      const tiles = edits.field(d, "tiles")
+      out[#out + 1] = StackEntry("door", sid ~= "" and sid or t.text(d["id"], "id", ""), -1, i - 1, x, y,
+        deck, edits.opt_text(tiles["closed"], "closed"), "", "", t.number(d["elevation"], "elevation", 0.0),
+        d["elevation"] ~= nil and "tile" or "none", edits.opt_text(d["feature"], "feature"), deck_hidden,
+        not self:holds(d), true)
+    end
+  end
+  const layers = edits.list(src, "layers")
+  const seen: {string: boolean} = {}
+  for li = #layers, 1, -1 do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "upright" then
+      const tiles = edits.list(layer, "tiles")
+      for ti = #tiles, 1, -1 do
+        const p = t.object(tiles[ti], "tiles")
+        const tid? = self.toggle_of[edits.opt_text(p["studioId"], "studioId")]
+        if tid ~= nil and not seen[tid] and edits.deck_of("upright", layer, p) == deck then
+          const x, y = t.whole(p["x"], "x", -1), t.whole(p["y"], "y", -1)
+          if self:inside(x, y) then
+            seen[tid] = true
+            const e = edits.effective(layer, p)
+            out[#out + 1] = StackEntry("toggle", tid, li - 1, ti - 1, x, y, deck, t.text(p["tile"], "tile", ""),
+              layer_name(layer), "prop", e.elevation, elev_source(layer, p), e.feature,
+              deck_hidden or self.hidden.layers[li - 1] == true, not (self:holds(layer) and self:holds(p)), true)
+          end
+        end
+      end
+    end
+  end
+  const switches = edits.list(src, "switches")
+  for i = #switches, 1, -1 do
+    const sw = t.object(switches[i], "switches")
+    const x, y = t.whole(sw["x"], "x", -1), t.whole(sw["y"], "y", -1)
+    if edits.opt_text(sw["studioId"], "studioId") == "" and edits.deck_of("switch", nil, sw) == deck
+       and self:inside(x, y) then
+      out[#out + 1] = StackEntry("switch", t.text(sw["id"], "id", ""), -1, i - 1, x, y, deck, "", "", "",
+        t.number(sw["elevation"], "elevation", 0.0), sw["elevation"] ~= nil and "tile" or "none",
+        edits.opt_text(sw["feature"], "feature"), deck_hidden, not self:holds(sw), true)
+    end
+  end
+  const lights = edits.list(src, "lights")
+  for i = #lights, 1, -1 do
+    const l = t.object(lights[i], "lights")
+    if edits.opt_text(l["studioId"], "studioId") == "" and edits.deck_of("light", nil, l) == deck then
+      const x, y = model.cell_of(t.number(l["x"], "x", -999.0), t.number(l["y"], "y", -999.0))
+      if self:inside(x, y) then
+        out[#out + 1] = StackEntry("light", "", -1, i - 1, x, y, deck, "", "", "",
+          t.number(l["elevation"], "elevation", 0.0), l["elevation"] ~= nil and "tile" or "none",
+          edits.opt_text(l["feature"], "feature"), deck_hidden, not self:holds(l), true)
+      end
+    end
+  end
+  const links = edits.list(src, "links")
+  for i = #links, 1, -1 do
+    const lk = t.object(links[i], "links")
+    for _, key in iter.ipairs({ "from", "to" } as {string}) do
+      const ends = edits.list(lk, key)
+      if #ends >= 2 then
+        const x, y = t.whole(ends[1], key, -1), t.whole(ends[2], key, -1)
+        const surf = #ends >= 3 and t.text(ends[3], key, "base") or "base"
+        if surf == deck and self:inside(x, y) then
+          out[#out + 1] = StackEntry("link", "", -1, i - 1, x, y, deck, "", "", "", 0.0, "none",
+            edits.opt_text(lk["feature"], "feature"), deck_hidden, not self:holds(lk), false)
+          break
+        end
+      end
+    end
+  end
+  for li = #layers, 1, -1 do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "upright" then
+      const tiles = edits.list(layer, "tiles")
+      for ti = #tiles, 1, -1 do
+        const p = t.object(tiles[ti], "tiles")
+        const sid = edits.opt_text(p["studioId"], "studioId")
+        if self.toggle_of[sid] == nil and edits.deck_of("upright", layer, p) == deck then
+          const x, y = t.whole(p["x"], "x", -1), t.whole(p["y"], "y", -1)
+          const fp = edits.list(p, "footprint")
+          const fw, fh = t.whole(fp[1], "footprint", 1), t.whole(fp[2], "footprint", 1)
+          if x <= self.x1 and x + fw - 1 >= self.x0 and y <= self.y1 and y + fh - 1 >= self.y0 then
+            const e = edits.effective(layer, p)
+            const kind = edits.opt_text(p["kind"], "kind", "prop")
+            out[#out + 1] = StackEntry("placement", sid, li - 1, ti - 1, x, y, deck, t.text(p["tile"], "tile", ""),
+              layer_name(layer), strings.sub(kind, 1, 4) == "wall" and "wall" or "prop", e.elevation,
+              elev_source(layer, p), e.feature, deck_hidden or self.hidden.layers[li - 1] == true,
+              not (self:holds(layer) and self:holds(p)), true)
+          end
+        end
+      end
+    end
+  end
+  const walls = edits.list(src, "walls")
+  for i = #walls, 1, -1 do
+    const w = t.object(walls[i], "walls")
+    if edits.opt_text(w["studioId"], "studioId") == "" and edits.deck_of("wall", nil, w) == deck
+       and self:hits_segment(w) then
+      const a = edits.list(w, "a")
+      const x, y = model.cell_of(t.number(a[1], "a"), t.number(a[2], "a"))
+      out[#out + 1] = StackEntry("wall", "", -1, i - 1, x, y, deck, "", "", "",
+        t.number(w["elevation"], "elevation", 0.0), w["elevation"] ~= nil and "tile" or "none",
+        edits.opt_text(w["feature"], "feature"), deck_hidden, not self:holds(w), true)
+    end
+  end
+end
+
+local record GroundHit
+  const li: integer
+  const ti: integer
+  const layer: Obj
+  const tile: Obj
+  const floor: boolean
+  const holds: boolean
+end
+
+--- Ground tiles of `deck` at one cell, in draw order reversed: decals / effects (later layers
+-- first), the effective support (the highest active floor tile, later file order on ties), then
+-- any further floor tiles (`covered`). A cell without ground tiles gives one bare `cell` entry.
+local function Scan:ground(deck: string, x: integer, y: integer, out: {StackEntry})
+  const layers = edits.list(self.src, "layers")
+  const hits: {GroundHit} = {}
+  local support, best = 0, 0.0
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "ground" and edits.surface(layer) == deck then
+      const tiles = edits.list(layer, "tiles")
+      for ti = 1, #tiles do
+        const p = t.object(tiles[ti], "tiles")
+        if t.whole(p["x"], "x", -1) == x and t.whole(p["y"], "y", -1) == y then
+          const floor = edits.opt_flag(p["floor"], "floor", edits.opt_flag(layer["floor"], "floor", true))
+          const holds = self:holds(layer) and self:holds(p)
+          hits[#hits + 1] = GroundHit(li, ti, layer, p, floor, holds)
+          const elev = edits.effective(layer, p).elevation
+          if floor and holds and (support == 0 or elev >= best) then support, best = #hits, elev end
+        end
+      end
+    end
+  end
+  const deck_hidden = self.hidden.decks[deck] == true
+  if #hits == 0 then
+    if deck == "base" then
+      out[#out + 1] = StackEntry("cell", "", -1, -1, x, y, deck, "", "", "", 0.0, "cell", "", deck_hidden, false, false)
+    else
+      out[#out + 1] = StackEntry("cell", "", -1, -1, x, y, deck, "", "", "",
+        edits.deck_elevation(self.src, deck), "none", "", deck_hidden, false, false)
+    end
+    return
+  end
+  for pass = 1, 3 do
+    for i = #hits, 1, -1 do
+      const h = hits[i]
+      local role = ""
+      if pass == 1 and not h.floor then role = h.layer["blend"] == "additive" and "effects" or "decal"
+      elseif pass == 2 and i == support then role = "support"
+      elseif pass == 3 and h.floor and i ~= support then role = "covered" end
+      if role ~= "" then
+        const e = edits.effective(h.layer, h.tile)
+        out[#out + 1] = StackEntry("ground", "", h.li - 1, h.ti - 1, x, y, deck, t.text(h.tile["tile"], "tile", ""),
+          layer_name(h.layer), role, e.elevation, elev_source(h.layer, h.tile), e.feature,
+          deck_hidden or self.hidden.layers[h.li - 1] == true, not h.holds, false)
+      end
+    end
+  end
+end
+
+--- Everything at (x, y) on every deck, top-most deck first, each deck top to bottom (§4.3):
+-- objects (see `Scan:objects`), then its ground tiles, or one bare `cell` entry. Global free
+-- walls (no `surface`, surface "*") follow once, after every deck. Hidden entries are flagged,
+-- never dropped. Owned children are never listed.
+function stack_at(src: Obj, m: model.Map, x: integer, y: integer, hidden: mt.Hidden): {StackEntry}
+  const out: {StackEntry} = {}
+  if x < 0 or y < 0 or x >= m.cols or y >= m.rows then return out end
+  const scan = new_scan(src, hidden, x, y, x, y)
+  const decks = edits.band_order(src)
+  for i = #decks, 1, -1 do
+    scan:objects(decks[i], out)
+    scan:ground(decks[i], x, y, out)
+  end
+  scan:objects("*", out)
+  return out
+end
+
+--- Objects and floor cells of `surface` inside [x0..x1] x [y0..y1] (normalised and clamped),
+-- for one deck only (D-3). Every object once, hidden ones and global walls excluded; cells hold a
+-- visible ground tile of the deck or, on Base, non-void terrain.
+function select_rect(src: Obj, m: model.Map, x0: integer, y0: integer, x1: integer, y1: integer,
+                     surface: string, hidden: mt.Hidden): RectPick
+  const pick = RectPick({}, {})
+  if m:band_of(surface) < 1 or hidden.decks[surface] == true then return pick end
+  const lx, hx = math.imax(0, math.imin(x0, x1)), math.imin(m.cols - 1, math.imax(x0, x1))
+  const ly, hy = math.imax(0, math.imin(y0, y1)), math.imin(m.rows - 1, math.imax(y0, y1))
+  if hx < lx or hy < ly then return pick end
+  const scan = new_scan(src, hidden, lx, ly, hx, hy)
+  const found: {StackEntry} = {}
+  scan:objects(surface, found)
+  for i = 1, #found do
+    if not found[i].hidden then pick.items[#pick.items + 1] = found[i] end
+  end
+  const cols = m.cols
+  const mask: {integer: boolean} = {}
+  const layers = edits.list(src, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    if layer["kind"] == "ground" and edits.surface(layer) == surface and hidden.layers[li - 1] ~= true then
+      const tiles = edits.list(layer, "tiles")
+      for ti = 1, #tiles do
+        const p = t.object(tiles[ti], "tiles")
+        const x, y = t.whole(p["x"], "x", -1), t.whole(p["y"], "y", -1)
+        if scan:inside(x, y) then mask[y * cols + x] = true end
+      end
+    end
+  end
+  if surface == "base" then
+    const rows = edits.list(src, "cells")
+    for y = ly, hy do
+      const row = t.text(rows[y + 1], "cells", "")
+      for x = lx, hx do
+        const c = strings.sub(row, x + 1, x + 1)
+        if c ~= "." and c ~= "" then mask[y * cols + x] = true end
+      end
+    end
+  end
+  for y = ly, hy do
+    for x = lx, hx do
+      if mask[y * cols + x] then pick.cells[#pick.cells + 1] = y * cols + x end
+    end
+  end
+  return pick
+end
+
+--- The JSON form of a stack entry (MCP `map_pick.stack`).
+local function entry_json(e: StackEntry): Obj
+  return { ["kind"] = e.kind, ["id"] = e.id, ["layer"] = e.layer, ["index"] = e.index, ["x"] = e.x, ["y"] = e.y,
+           ["surface"] = e.surface, ["tile"] = e.tile, ["layerName"] = e.layer_name, ["role"] = e.role,
+           ["elevation"] = e.elevation, ["elevSrc"] = e.elev_src, ["feature"] = e.feature,
+           ["hidden"] = e.hidden, ["gatedOff"] = e.gated_off, ["movable"] = e.movable }
+end
+
+--- `hiddenLayers` / `hiddenDecks` of a query as a hidden mask.
+local function hidden_of(q: Obj): mt.Hidden
+  const layers: {integer: boolean} = {}
+  const decks: {string: boolean} = {}
+  const hl = edits.list(q, "hiddenLayers")
+  for i = 1, #hl do layers[t.whole(hl[i], "hiddenLayers")] = true end
+  const hd = edits.list(q, "hiddenDecks")
+  for i = 1, #hd do decks[t.text(hd[i], "hiddenDecks")] = true end
+  return mt.Hidden(layers, decks)
+end
+
+--- Map Summary numbers, straight from the source.
+function counts(src: Obj): Counts
+  const layers = edits.list(src, "layers")
+  local placements = 0
+  for i = 1, #layers do placements = placements + #edits.list(t.object(layers[i], "layers"), "tiles") end
+  local tile_types, features = 0, 0
+  for _, _ in iter.pairs(edits.field(src, "tiles")) do tile_types = tile_types + 1 end
+  for _, _ in iter.pairs(edits.field(src, "features")) do features = features + 1 end
+  return Counts(#layers, placements, tile_types, #edits.list(src, "walls"), #edits.list(src, "doors"),
+                #edits.list(src, "lights"), features, #edits.list(src, "switches"), #edits.list(src, "links"))
+end
+
 local function sort(items: {string})
   local gap = #items // 2
   while gap > 0 do
@@ -128,10 +523,9 @@ local record WallCand
   const existing_sid: string
 end
 
---- Deterministic open-time reconciliation & 1-to-1 free-wall adoption (S1).
--- Runs on the opened baseline (NOT dirty, NOT undoable, byte-deterministic across hosts).
+--- Stale ownership pruning & 1-to-1 free-wall adoption (S1); the first half of `reconcile`.
 -- Accepts studioId parents in BOTH layers[].tiles[] and doors[].
-function reconcile(src: Obj, issues: {t.Issue}): Obj
+local function adopt(src: Obj, issues: {t.Issue}): Obj
   if src["version"] ~= 2 then return src end
   local doc = src
   local mutated = false
@@ -412,7 +806,8 @@ function reconcile(src: Obj, issues: {t.Issue}): Obj
     for fi = 1, #free_wall_idx do
       const wi = free_wall_idx[fi]
       const w = t.object(cur_walls[wi], "walls")
-      if edits.surface(w) == c.surf and t.text(w["feature"], "feature", "") == c.feat
+      -- An unscoped wall is global ("*"): it blocks every deck and is never one placement's child.
+      if edits.deck_of("wall", nil, w) == c.surf and t.text(w["feature"], "feature", "") == c.feat
          and (w["invertFeature"] == true) == c.inv then
         const a, b = edits.list(w, "a"), edits.list(w, "b")
         if #a == 2 and #b == 2 and edits.segments_coincide(c.ax, c.ay, c.bx, c.by,
@@ -487,6 +882,60 @@ function reconcile(src: Obj, issues: {t.Issue}): Obj
   return mdoc
 end
 
+--- Give every tile an explicit `studio.tileDefaults` entry (§4.7, PO #16), in this order:
+-- 1. an existing entry is kept as is;
+-- 2. the `isomap.tileset` chunk of the tile's own PNG asset (each PNG decoded at most once, and
+--    only when one of its tiles lacks an entry) supplies explicit entries and fills missing
+--    `studio.palette` hints;
+-- 3. everything else comes from `edits.infer_defaults` and carries `inferred: true`.
+-- Entries are keyed by tile name; the JSON encoder writes them in key order (canonical output).
+local function materialize_defaults(doc: Obj, assets: Assets): Obj
+  if doc["version"] ~= 2 then return doc end
+  const tiles = edits.field(doc, "tiles")
+  const studio = edits.field(doc, "studio")
+  const explicit = edits.field(studio, "tileDefaults")
+  const names = names_of(tiles)
+  const missing: {string} = {}
+  for i = 1, #names do
+    if explicit[names[i]] == nil then missing[#missing + 1] = names[i] end
+  end
+  if #missing == 0 then return doc end
+  const defaults = edits.copy(explicit)
+  const palette = edits.copy(edits.field(studio, "palette"))
+  const catalogs: {string: mt.Catalog} = {}
+  const tried: {string: boolean} = {}
+  for i = 1, #missing do
+    const name = missing[i]
+    const path = t.text(t.object(tiles[name], "tiles")["image"], "image", "")
+    if not tried[path] then
+      tried[path] = true
+      const bytes? = assets[path]
+      if bytes ~= nil then
+        const cat? = tilesets.embedded_catalog(path, bytes)
+        if cat ~= nil then catalogs[path] = cat end
+      end
+    end
+    const cat? = catalogs[path]
+    if cat ~= nil and cat.defaults[name] ~= nil then
+      defaults[name] = cat.defaults[name]
+      if palette[name] == nil and cat.palette[name] ~= nil then palette[name] = cat.palette[name] end
+    end
+  end
+  const next_studio = edits.copy(studio)
+  next_studio["tileDefaults"], next_studio["palette"] = defaults, palette
+  const out = edits.copy(doc)
+  out["studio"] = next_studio
+  for name, def in iter.pairs(edits.infer_defaults(out)) do defaults[name] = def end
+  return out
+end
+
+--- Deterministic open-time reconciliation (S1): stale ownership pruning, 1-to-1 free-wall
+-- adoption, then explicit tile defaults for every tile. Runs on the opened baseline (NOT dirty,
+-- NOT undoable, byte-deterministic across hosts). `assets` are the bundle's files (PNG chunks).
+function reconcile(src: Obj, assets: Assets, issues: {t.Issue}): Obj
+  return materialize_defaults(adopt(src, issues), assets)
+end
+
 -- Reuse art only when logical tile order, source bytes, packing mode and
 -- projection are identical. Otherwise preflight exactly like the module loader.
 local function pack(map: model.Map, assets: Assets, limit: integer): (atlas.Layout, integer, integer)
@@ -553,7 +1002,7 @@ local function create(source: Obj, assets: Assets, limit: integer?, dirty: boole
     journal = history.Journal(), state = state, map = p.map, saved = dirty and 0 or 1 }
 end
 
-local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Assets)
+local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Assets, {Obj})
   const edits_only: {Obj} = {}
   const drop: {string: boolean} = {}
   for i = 1, #ops do
@@ -572,15 +1021,16 @@ local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Asse
     for name, bytes in iter.pairs(assets) do if not drop[name] then kept[name] = bytes end end
     remaining = kept
   end
-  if #edits_only == 0 then return source, remaining end
-  return edits.apply(source, edits_only), remaining
+  if #edits_only == 0 then return source, remaining, {} end
+  const staged, reports = edits.apply(source, edits_only)
+  return staged, remaining, reports
 end
 
 function Draft:build(ops: const? {Obj}, limit: integer?): Document
   require_v2(self.source)
-  const source, assets = stage(self.source, self.assets, ops)
+  const source, assets, _ = stage(self.source, self.assets, ops)
   const extra: {t.Issue} = {}
-  const reconciled = reconcile(source, extra)
+  const reconciled = reconcile(source, assets, extra)
   return create(reconciled, assets, limit, true, extra)
 end
 
@@ -588,7 +1038,7 @@ function open(bytes: string, limit: integer?): Document
   const input = draft(bytes)
   require_v2(input.source)
   const extra: {t.Issue} = {}
-  const reconciled = reconcile(input.source, extra)
+  const reconciled = reconcile(input.source, input.assets, extra)
   return create(reconciled, input.assets, limit, false, extra)
 end
 
@@ -663,9 +1113,12 @@ local function Document:commit(src: Obj, assets: Assets)
   self:publish(state, p)
 end
 
-function Document:apply(ops: const? {Obj})
-  const src, assets = stage(self.source, self.assets, ops)
+--- Commits one transaction and returns the per-op reports of `edits.apply` (asset deletes,
+-- which never reach the edit engine, have no report entry).
+function Document:apply(ops: const? {Obj}): {Obj}
+  const src, assets, reports = stage(self.source, self.assets, ops)
   self:commit(src, assets)
+  return reports
 end
 
 --- Append a new tileset or re-import an updated version of an existing tileset.
@@ -858,6 +1311,22 @@ function Document:pick(query: Obj, live_map: model.Map?): Obj
     ["elevation"] = support ~= nil and support.lift / (m.half_h * 2.0) or 0.0,
     ["placements"] = placements
   }
+  -- The cell stack of the picked deck (global walls included) and what the other decks hold.
+  const entries = stack_at(self.source, m, x, y, hidden_of(query))
+  const stack: List = {}
+  const per_deck: {string: integer} = {}
+  for i = 1, #entries do
+    const e = entries[i]
+    if e.surface == surface or e.surface == "*" then stack[#stack + 1] = entry_json(e) end
+    if e.kind ~= "cell" and e.surface ~= "*" then per_deck[e.surface] = (per_deck[e.surface] or 0) + 1 end
+  end
+  const decks: List = {}
+  for i = 1, #m.band_names do
+    const name = m.band_names[i]
+    const n = per_deck[name] or 0
+    if name ~= surface and n > 0 then decks[#decks + 1] = { ["surface"] = name, ["count"] = n } as Obj end
+  end
+  answer["stack"], answer["decks"] = stack, decks
   const keys: {string} = { "walls", "doors", "lights", "links", "cellOverrides", "switches" }
   for _, key in iter.ipairs(keys) do
     const items = edits.list(self.source, key)
@@ -892,6 +1361,24 @@ function Document:pick(query: Obj, live_map: model.Map?): Obj
     answer[key] = hit
   end
   return answer
+end
+
+--- `map_inspect { section: "landing" }`: the paint target resolver's answer for one cell (§4.2),
+-- the very function `paint_semantic` and the editor use.
+local function landing_json(src: Obj, q: Obj): Obj
+  const state: {string: boolean} = {}
+  for id, on in iter.pairs(edits.field(q, "state")) do state[id] = t.flag(on, "state." .. id) end
+  -- Like the commit (`paint_semantic`), an omitted elevation is the deck's default.
+  const deck = t.text(q["surface"], "surface", "base")
+  local elev = edits.deck_elevation(src, deck)
+  if q["elevation"] ~= nil and q["elevation"] ~= t.NULL then elev = t.number(q["elevation"], "elevation") end
+  const query = edits.TargetQuery(t.text(q["tile"], "tile"), deck,
+    elev, t.flag(q["snap"], "snap", false), t.whole(q["layer"], "layer", -1),
+    edits.opt_text(q["feature"], "feature"), t.flag(q["invertFeature"], "invertFeature", false),
+    t.flag(q["flipX"], "flipX", false), t.flag(q["replace"], "replace", true))
+  const l = edits.target_index(src, state, hidden_of(q)):landing(query, t.whole(q["x"], "x"), t.whole(q["y"], "y"))
+  return { ["code"] = l.code, ["tileClass"] = l.tile_class, ["elevation"] = l.elevation, ["source"] = l.source,
+           ["layer"] = l.layer, ["pinned"] = l.pinned, ["replaces"] = l.replaces }
 end
 
 local function keyed(doc: Document, section: string): List
@@ -937,10 +1424,15 @@ function Document:inspect(query: Obj?): Obj
              ["lights"] = #m.lights, ["links"] = #m.links, ["switches"] = #m.switches,
              ["owned"] = owned_count, ["toggles"] = toggle_count,
              ["surfaces"] = bands, ["revision"] = self.revision, ["artRevision"] = self.art_revision,
-             ["dirty"] = self.dirty, ["atlasWidth"] = self.layout.width, ["atlasHeight"] = self.layout.height }
+             ["dirty"] = self.dirty, ["atlasWidth"] = self.layout.width, ["atlasHeight"] = self.layout.height,
+             ["placements"] = counts(self.source).placements, ["decks"] = edits.band_order(self.source) }
   elseif section == "source" then return { ["source"] = self.source }
   elseif section == "history" then
     return { ["undo"] = self.journal:undo_count(), ["redo"] = self.journal:redo_count() }
+  elseif section == "resizeImpact" then
+    return edits.resize_impact(self.source, t.whole(q["cols"], "cols"), t.whole(q["rows"], "rows"))
+  elseif section == "landing" then
+    return landing_json(self.source, q)
   end
   local rows: List = {}
   if section == "tiles" or section == "palette" or section == "tileDefaults" or section == "owned"
@@ -960,7 +1452,16 @@ function Document:inspect(query: Obj?): Obj
       rows = crop
     end
   elseif section == "surfaces" then
-    for i = 1, #bands do rows[i] = { ["id"] = bands[i], ["active"] = m:band_active(i) } as Obj end
+    for i = 1, #bands do
+      const row = edits.copy(edits.deck_usage(self.source, bands[i]))
+      row["id"], row["active"] = bands[i], m:band_active(i)
+      row["elevation"] = edits.deck_elevation(self.source, bands[i])
+      row["definingLayer"] = edits.defining_layer(self.source, bands[i])
+      rows[i] = row
+    end
+  elseif section == "layers" and q["summary"] == true then
+    const layers = edits.list(self.source, "layers")
+    for i = 1, #layers do rows[i] = edits.layer_info(self.source, i - 1) end
   elseif section == "layers" or section == "walls" or section == "doors" or section == "lights"
       or section == "links" or section == "cellOverrides" or section == "switches" then
     rows = edits.list(self.source, section)

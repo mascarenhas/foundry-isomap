@@ -123,37 +123,17 @@ local function run_mcp(args: {string}): integer
 end
 
 local function map_port(initial_path: string?, token_path: string?): t.Port
+  -- The window title (dirty mark, app title and map name) has one owner: map_app.AppState.
   const base = nativeio.port(initial_path, token_path)
-  local window: cui_app.App? = nil
-  local dirty = false
-  const sync_title = function ()
-    if window ~= nil then
-      window:set_title((dirty and "* " or "") .. i18n.t("app.map.title"))
-    end
-  end
   return t.Port {
-    attach = function (w: cui_app.App)
-      window = w
-      base.attach(w)
-      sync_title()
-    end,
+    attach = base.attach,
     choose = base.choose,
     take = base.take,
     save = base.save,
-    status = function (topic: string, data: t.Obj)
-      if topic == "dirty" then
-        dirty = data["dirty"] == true
-        sync_title()
-      elseif topic == "ready" then
-        sync_title()
-      end
-    end,
+    status = function (_: string, _: t.Obj) end,
     fallback = function (): gpu.Device? return base.fallback() end,
-    close = function () base.close(); window = nil end,
-    set_locale = function (lang: string)
-      prefs.save_lang(lang)
-      sync_title()
-    end,
+    close = base.close,
+    set_locale = function (lang: string) prefs.save_lang(lang) end,
     open_url = nil,
     load_sample = nil
   }

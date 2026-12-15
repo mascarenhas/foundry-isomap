@@ -27,9 +27,50 @@ local function size(v: Obj, w: integer, h: integer): (integer, integer)
   return a, b
 end
 
-local const OVERLAYS: {string: boolean} = { ["grid"] = true, ["walls"] = true, ["doors"] = true,
-  ["lights"] = true, ["links"] = true, ["switches"] = true, ["toggles"] = true,
+local const OVERLAYS: {string: boolean} = { ["grid"] = true, ["grid_surface"] = true, ["walls"] = true,
+  ["doors"] = true, ["lights"] = true, ["links"] = true, ["switches"] = true, ["toggles"] = true,
   ["terrain"] = true, ["sight"] = true, ["selection"] = true }
+
+function hidden_of(v: mt.View): mt.Hidden
+  return mt.Hidden(v.hidden_layers, v.hidden_decks)
+end
+
+local function sorted_keys(ints: {integer: boolean}, names: {string: boolean}): ({integer}, {string})
+  const a: {integer} = {}
+  for k, on in iter.pairs(ints) do
+    if on then
+      local i = #a
+      while i >= 1 and a[i] > k do a[i + 1] = a[i]; i = i - 1 end
+      a[i + 1] = k
+    end
+  end
+  const b: {string} = {}
+  for k, on in iter.pairs(names) do
+    if on then
+      local i = #b
+      while i >= 1 and b[i] > k do b[i + 1] = b[i]; i = i - 1 end
+      b[i + 1] = k
+    end
+  end
+  return a, b
+end
+
+--- Canonical identity of the derived model a view needs. Empty when the published projection
+-- itself is the scene: nothing hidden, and no lower deck dimmed or hidden under a focused deck.
+function scene_key(v: mt.View, map: model.Map): string
+  const layers, decks = sorted_keys(v.hidden_layers, v.hidden_decks)
+  local focus = ""
+  if v.lower ~= "show" and v.plane ~= "top" then
+    const band = map:band_of(v.plane)
+    if band > 1 then focus = band .. ":" .. v.lower end
+  end
+  if #layers == 0 and #decks == 0 and focus == "" then return "" end
+  local out = "L:"
+  for i = 1, #layers do out = out .. (i > 1 and "," or "") .. layers[i] end
+  out = out .. "|D:"
+  for i = 1, #decks do out = out .. (i > 1 and "," or "") .. decks[i] end
+  return out .. "|F:" .. focus
+end
 
 function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.View
   const w, h = size(v, prev.width, prev.height)
@@ -70,6 +111,18 @@ function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.Vi
       hidden[k] = true
     end
   end
+  local hidden_decks = prev.hidden_decks
+  if v["hiddenDecks"] ~= nil then
+    hidden_decks = {}
+    const list = t.array(v["hiddenDecks"], "view.hiddenDecks")
+    for i = 1, #list do
+      const name = t.text(list[i], "view.hiddenDecks")
+      if map:band_of(name) < 1 then t.invalid("view.hiddenDecks", "Unknown surface") end
+      hidden_decks[name] = true
+    end
+  end
+  const lower = t.text(v["lower"], "view.lower", prev.lower)
+  if lower ~= "show" and lower ~= "dim" and lower ~= "hide" then t.invalid("view.lower", "Expected show, dim or hide") end
   const result = mt.View()
   result.width, result.height, result.fit, result.center = w, h, fit, center
   result.zoom = bounded(t.number(v["zoom"], "view.zoom", prev.zoom), 0.00001, 64.0, "view.zoom")
@@ -81,33 +134,84 @@ function map_view(prev: mt.View, v: Obj, map: model.Map, layers: integer): mt.Vi
   result.sky, result.flicker = sky, t.flag(v["flicker"], "view.flicker", prev.flicker)
   result.time = bounded(t.number(v["time"], "view.time", prev.time), 0.0, 1.0e9, "view.time")
   result.overlays, result.hidden_layers = overlays, hidden
+  result.hidden_decks, result.lower = hidden_decks, lower
+  result.grid_elevation = bounded(t.number(v["gridElevation"], "view.gridElevation", prev.grid_elevation),
+                                  -64.0, 64.0, "view.gridElevation")
+  result.scene_key = scene_key(result, map)
   return result
 end
 
---- v2 keeps all collision, elevation and band definitions; hiding a layer hides art only.
-function derived(source: Obj, base: model.Map, hidden: {integer: boolean}): model.Map
-  local changed = false
-  const original = edits.list(source, "layers")
-  for k, enabled in iter.pairs(hidden) do
-    if enabled and k >= 0 and k < #original then changed = true; break end
+--- Material alpha factor of a dimmed lower deck (lower decks "Dim" in Focus).
+local const DIM: float = 0.35
+
+--- Factor applied to the material alpha of an item on effective deck `deck`: 0 on a hidden deck,
+-- the lower-deck factor below the focused band, otherwise 1 (untouched).
+local function fade_of(deck: string, m: model.Map, hidden_decks: {string: boolean}, focus: integer,
+                       lower: float): float
+  if hidden_decks[deck] == true then return 0.0 end
+  if focus > 1 then
+    const b = m:band_of(deck)
+    if b >= 1 and b < focus then return lower end
   end
-  if not changed then return base end
+  return 1.0
+end
+
+local function alpha_of(item: Obj, inherited: float): float
+  if item["alpha"] == nil then return inherited end
+  return t.number(item["alpha"], "alpha")
+end
+
+--- The model a view draws. v2 keeps every collision, elevation and band definition; only the
+-- authored material alpha changes, by layer (hidden layers) and by effective deck (hidden decks,
+-- and lower decks dimmed or hidden under a focused deck). Lower-deck lights keep shining.
+-- Returns `base` itself when the view needs no derived model (`scene_key == ""`).
+function derived(source: Obj, base: model.Map, v: mt.View): model.Map
+  if scene_key(v, base) == "" then return base end
+  local focus = 0
+  if v.lower ~= "show" and v.plane ~= "top" then focus = base:band_of(v.plane) end
+  const lower = v.lower == "dim" and DIM or 0.0
+  const hidden, decks = v.hidden_layers, v.hidden_decks
   const doc = edits.copy(source)
+  const original = edits.list(source, "layers")
   const layers: {value} = {}
   for i = 1, #original do
-    if hidden[i - 1] ~= true then layers[i] = original[i]
+    const layer = t.object(original[i], "layers")
+    const items = edits.list(layer, "tiles")
+    const kind = layer["kind"] == "ground" and "ground" or "upright"
+    const inherited = alpha_of(layer, 1.0)
+    const tiles: {value} = {}
+    local changed = false
+    for j = 1, #items do
+      const tile = t.object(items[j], "tiles")
+      local factor = 0.0
+      if hidden[i - 1] ~= true then factor = fade_of(edits.deck_of(kind, layer, tile), base, decks, focus, lower) end
+      if factor < 1.0 then
+        const faded = edits.copy(tile)
+        faded["alpha"] = alpha_of(tile, inherited) * factor
+        tiles[j], changed = faded, true
+      else tiles[j] = items[j] end
+    end
+    if not changed then layers[i] = original[i]
     else
-      const layer = edits.copy(t.object(original[i], "layers"))
-      const items, tiles = edits.list(layer, "tiles"), {} as {value}
-      for j = 1, #items do
-        const tile = edits.copy(t.object(items[j], "tiles"))
-        tile["alpha"] = 0.0
-        tiles[j] = tile
-      end
-      layer["tiles"], layers[i] = tiles, layer
+      const copy = edits.copy(layer)
+      copy["tiles"], layers[i] = tiles, copy
     end
   end
   doc["layers"] = layers
+  const doors = edits.list(source, "doors")
+  if #doors > 0 then
+    const out: {value} = {}
+    for i = 1, #doors do
+      const door = t.object(doors[i], "doors")
+      const factor = fade_of(edits.deck_of("door", nil, door), base, decks, focus, lower)
+      if factor < 1.0 then
+        const faded = edits.copy(door)
+        faded["alpha"] = alpha_of(door, 1.0) * factor
+        out[i] = faded
+      else out[i] = door end
+    end
+    doc["doors"] = out
+  end
   const m = model.parse(t.encode(doc))
   for i = 1, #m.tiles do m.tiles[i].slot = base.tiles[i].slot end
   return m

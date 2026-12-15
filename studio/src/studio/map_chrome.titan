@@ -10,13 +10,19 @@ local overlay = import "cui.overlay"
 local iter = import "iteration"
 local math = import "math"
 local str = import "string"
+local model = import "isomap.model"
 local t = import "studio.core"
+local mt = import "studio.types"
+local edits = import "studio.edits"
 local i18n = import "studio.i18n"
+local maps = import "studio.maps"
 local pcui = import "studio.platform_cui"
 local session = import "studio.session"
 local type Obj = t.Obj
 
 const TOP_BAR: float = 48.0
+--- Height of the Target bar row above the canvas (`Workspace:options_bar`).
+const TARGET_BAR: float = 34.0
 const FOOTER: float = 26.0
 const LEFT_W: float = 268.0
 const RIGHT_W: float = 280.0
@@ -52,17 +58,22 @@ record Geometry
   const right: float
 end
 
-function geometry(w: float, show_left: boolean, show_right: boolean): Geometry
+--- When both panels do not fit, the one named by the last explicit request wins
+-- (`prefer_left`); with `prefer_left == false` the right sidebar wins, as before.
+function geometry(w: float, show_left: boolean, show_right: boolean, prefer_left: boolean): Geometry
   const left = show_left and LEFT_W or 0.0
   const right = show_right and RIGHT_W or 0.0
   if w - left - right < 300.0 then
-    if show_right then return Geometry(0.0, RIGHT_W) end
+    if show_right and not (prefer_left and show_left) then return Geometry(0.0, RIGHT_W) end
     return Geometry(left, 0.0)
   end
   return Geometry(left, right)
 end
 
 --- One selected authoring entity (never a derived child wall/light of an owned parent).
+-- kind: door | toggle | switch | light | link | placement | wall | ground | cell.
+-- "ground" is a floor / decal / effects tile (`layer >= 0`); "cell" is a bare cell without tile.
+-- `tile` is the tile name for identity and revalidation ("" when the item has none).
 record SelectedItem
   const kind: string
   const id: string
@@ -71,11 +82,47 @@ record SelectedItem
   const x: integer
   const y: integer
   const surface: string
+  const tile: string
 end
 
 function SelectedItem.new(kind: string, id: string, layer: integer, index: integer,
-                          x: integer, y: integer, surface: string): SelectedItem
-  return { kind = kind, id = id, layer = layer, index = index, x = x, y = y, surface = surface }
+                          x: integer, y: integer, surface: string, tile: string?): SelectedItem
+  return { kind = kind, id = id, layer = layer, index = index, x = x, y = y, surface = surface,
+           tile = tile or "" }
+end
+
+--- Selected floor cells of ONE deck (key = y * cols + x). Objects stay in `Workspace.selected`.
+record CellSet
+  surface: string
+  const mask: {integer: boolean}
+  count: integer
+  x0: integer
+  y0: integer
+  x1: integer
+  y1: integer
+end
+
+function CellSet.new(surface: string): CellSet
+  return { surface = surface, mask = {}, count = 0, x0 = 0, y0 = 0, x1 = -1, y1 = -1 }
+end
+
+--- Generic confirmation: `ops` are committed as one map_edit on "confirm:apply". It is dropped
+-- when the document identity or revision it was built for changes before the user answers.
+record ConfirmRequest
+  const title: string
+  const body: string
+  const confirm_label: string
+  const danger: boolean
+  const ops: {Obj}
+  const notice: string
+  const map: maps.Document
+  const revision: integer
+end
+
+--- The edit view that leaving Test Sight restores.
+record EditView
+  const plane: string
+  const lower: string
 end
 
 function same_item(a: SelectedItem, b: SelectedItem): boolean
@@ -84,24 +131,24 @@ function same_item(a: SelectedItem, b: SelectedItem): boolean
   return a.layer == b.layer and a.index == b.index and a.x == b.x and a.y == b.y and a.surface == b.surface
 end
 
+--- How lower decks look in Focus on a new or reopened map. D-8: Dim measured 230-245 ms for Focus
+-- and +180 ms per edit on the flagship sample in hardware Chromium (budget 150 ms), so the default
+-- is Show; Dim and Hide stay one click away in the Target bar and the Decks & Layers tab.
+local const LOWER_DEFAULT = "show"
+
 record Workspace
   tool: string
   tile: string
   special: string
   flip_x: boolean
-  layer: integer
   surface: string
   history: string
   token: string
   sheet: string
   selected: {SelectedItem}
-  selected_x: integer
-  selected_y: integer
-  has_cell: boolean
   inspector_open: boolean
   palette_open: boolean
   popover: string
-  layers_tab: integer
   context_x: float
   context_y: float
   hover: string
@@ -113,31 +160,84 @@ record Workspace
   pending_fill_lights: integer
   confirm_kind: string
   pending_sample: string
+  -- Map Editor UX overhaul state (frozen contract). `surface` above is the Active Deck.
+  focus: boolean
+  lower: string
+  paint_elev: float
+  snap: boolean
+  layer_pin: integer
+  left_tab: integer
+  prefer_left: boolean
+  cells: CellSet
+  confirm: ConfirmRequest?
+  sight_pending: boolean
+  edit_view: EditView?
+  grid_surface: boolean
+  inspector_touched: boolean
+  -- Target layer of the hovered cell for the current paint tile (-1 = none); written by the canvas.
+  hover_layer: integer
+  -- The pinned layer as an object and a name, so the pin follows the layer across edits and history.
+  local pin_ref: value
+  local pin_name: string
+  local target_doc: value
+  local target_features: value
+  local target_layers: value
+  local target_decks: value
+  local target_index: edits.TargetIndex?
 end
 
 function Workspace.new(): Workspace
   return {
     tool = "select", tile = "", special = "", flip_x = false,
-    layer = 0, surface = "base", history = "map", token = "", sheet = "",
-    selected = {}, selected_x = 0, selected_y = 0, has_cell = false,
-    inspector_open = false, palette_open = true, popover = "", layers_tab = 1,
+    surface = "base", history = "map", token = "", sheet = "",
+    selected = {},
+    inspector_open = false, palette_open = true, popover = "",
     context_x = 0.0, context_y = 0.0, hover = "", notice = "", issues = {}, failed = false,
     v1_notice = false, pending_fill_ops = nil, pending_fill_lights = 0,
-    confirm_kind = "", pending_sample = ""
+    confirm_kind = "", pending_sample = "",
+    focus = false, lower = LOWER_DEFAULT, paint_elev = 0.0, snap = true, layer_pin = -1, left_tab = 1,
+    prefer_left = false, cells = CellSet("base"), confirm = nil, sight_pending = false,
+    edit_view = nil, grid_surface = false, inspector_touched = false, hover_layer = -1,
+    pin_ref = nil, pin_name = "", target_doc = nil, target_features = nil, target_layers = nil, target_decks = nil, target_index = nil
   }
 end
 
-function Workspace:clear_selection()
-  self.selected = {}
-  self.has_cell = false
-  self.inspector_open = false
+--- The paint elevation step of a document (`studio.elevationStep`, default 0.25 cells).
+function elevation_step(src: Obj): float
+  const step = t.number(edits.field(src, "studio")["elevationStep"], "studio.elevationStep", 0.25)
+  return step > 0.0 and step or 0.25
 end
 
+--- Default elevation of a deck: Base 0; a walk-under deck uses the `elevation` of its defining
+-- layer (the layer that makes the band exist), 0 when that layer has none.
+function deck_default(src: Obj, deck: string): float
+  return edits.deck_elevation(src, deck)
+end
+
+--- Display name of a deck (`base` is localized; walk-under decks show their id).
+function deck_label(deck: string): string
+  if deck == "base" then return i18n.t("deck.base") end
+  if deck == "*" then return i18n.t("stack.all_decks") end
+  return deck
+end
+
+--- Signed elevation in cells as shown everywhere (`+0.25`, `-1.50`; ASCII minus, never `-0.00`).
+function z_text(e: float): string
+  if math.abs(e) < 0.005 then return "+0.00" end
+  return str.format("%+.2f", e)
+end
+
+--- Clears objects and floor cells. Never changes the layout (§3.2).
+function Workspace:clear_selection()
+  self.selected = {}
+  self.cells = CellSet(self.surface)
+end
+
+--- Selects exactly one entry. The Active Deck is not changed here: callers that select on
+-- another deck call `set_deck` (it also resets the paint elevation and the layer pin).
 function Workspace:select_single(item: SelectedItem)
   self.selected = { item }
-  self.selected_x, self.selected_y, self.has_cell = item.x, item.y, true
-  self.surface = item.surface
-  self.inspector_open = true
+  if self.cells.count > 0 then self.cells = CellSet(self.cells.surface) end
 end
 
 function Workspace:toggle_selected(item: SelectedItem)
@@ -152,8 +252,6 @@ function Workspace:toggle_selected(item: SelectedItem)
     end
   end
   self.selected[#self.selected + 1] = item
-  self.selected_x, self.selected_y, self.has_cell = item.x, item.y, true
-  self.inspector_open = true
 end
 
 function Workspace:has_selected(item: SelectedItem): boolean
@@ -177,6 +275,418 @@ function Workspace:feedback(reply: t.Reply, fallback_title: string)
   else
     self.notice = fallback_title
   end
+end
+
+--- The editor's one commit path: one undoable `map_edit`, localized feedback, map history, then
+-- the selection is re-resolved against the source it replaced (report `refs`, committed ops).
+function Workspace:commit(s: session.Session, ops: {Obj}, notice: string): t.Reply
+  const doc? = s.map
+  if doc == nil or #ops == 0 then return t.success({}) end
+  const before = doc.source
+  const rep = s:perform(t.Op("map_edit", { ["ops"] = ops }, {}))
+  self:edit_feedback(rep, notice)
+  if not rep:ok() then return rep end
+  self.history = "map"
+  const raw = edits.list(rep.data, "report")
+  const report: {Obj} = {}
+  for i = 1, #raw do report[i] = t.object(raw[i], "report") end
+  self:revalidate(s, before, report, ops)
+  return rep
+end
+
+--- Feedback for map_edit / token_edit / map_preview replies; `feedback` stays for open, import and
+-- save. A generic engine failure (`invalid_argument` / `invalid_input`) is shown as the complete
+-- localized sentence `edit.invalid`, never with the engine's English text inside; the raw issues
+-- stay in `self.issues` for logs.
+function Workspace:edit_feedback(reply: t.Reply, fallback_title: string)
+  self:feedback(reply, fallback_title)
+  if reply:ok() then return end
+  for i = 1, #reply.issues do
+    const iss = reply.issues[i]
+    if iss.severity == "error" then
+      if iss.code == "invalid_argument" or iss.code == "invalid_input" then self.notice = i18n.t("edit.invalid") end
+      return
+    end
+  end
+end
+
+--- Whether a dialog owns the input: canvas gestures and tool / deck / elevation shortcuts are
+-- ignored while it is open (Escape still reaches the app's cancel cascade).
+function Workspace:modal(): boolean
+  const p = self.popover
+  return self.confirm ~= nil or self.v1_notice or self.confirm_kind ~= "" or self.pending_fill_ops ~= nil
+         or p == "new_map" or p == "add_deck" or p == "features" or p == "file"
+end
+
+--- Resets the per-map view state on open, new map and sample load: Base, All levels, lower decks
+-- shown (LOWER_DEFAULT), paint elevation 0, automatic target layer, Tiles tab, nothing selected.
+function Workspace:reset_map_state(s: session.Session)
+  self.surface, self.focus, self.lower = "base", false, LOWER_DEFAULT
+  self.paint_elev, self.layer_pin, self.left_tab = 0.0, -1, 1
+  self.selected, self.cells, self.confirm, self.edit_view = {}, CellSet("base"), nil, nil
+  self.sight_pending, self.hover_layer = false, -1
+  self:sync_view(s)
+end
+
+--- What the author has hidden in the current view (layers and decks).
+function Workspace:hidden(s: session.Session): mt.Hidden
+  const live? = s.live
+  if live == nil then return mt.Hidden({}, {}) end
+  return mt.Hidden(live.view.hidden_layers, live.view.hidden_decks)
+end
+
+--- The paint-target resolver for the current document, feature state and hidden mask, cached
+-- until one of the three changes identity. With no map open the index is empty.
+function Workspace:target(s: session.Session): edits.TargetIndex
+  const doc? = s.map
+  const live? = s.live
+  if doc == nil or live == nil then return edits.target_index({}, {}, mt.Hidden({}, {})) end
+  const features, v = live.sandbox.features, live.view
+  const cached? = self.target_index
+  if cached ~= nil and self.target_doc == doc.source and self.target_features == features
+     and self.target_layers == v.hidden_layers and self.target_decks == v.hidden_decks then
+    return cached
+  end
+  const idx = edits.target_index(doc.source, features, mt.Hidden(v.hidden_layers, v.hidden_decks))
+  self.target_index, self.target_doc, self.target_features = idx, doc.source, features
+  self.target_layers, self.target_decks = v.hidden_layers, v.hidden_decks
+  return idx
+end
+
+--- The landing question for the current tool state at the Active Deck.
+function Workspace:query(): edits.TargetQuery
+  return edits.TargetQuery(self.tile, self.surface, self.paint_elev, self.snap, self.layer_pin, "", false,
+                           self.flip_x, true)
+end
+
+--- Make `deck` the Active Deck: paint elevation = the deck default, automatic target layer, a
+-- floor-cell selection of another deck is cleared, and in Focus the view follows (objects of
+-- other decks are then dropped from the selection). Same deck: nothing changes.
+function Workspace:set_deck(s: session.Session, deck: string)
+  if deck == self.surface or deck == "" or deck == "*" then return end
+  const doc? = s.map
+  self.surface, self.layer_pin = deck, -1
+  self.paint_elev = doc ~= nil and deck_default(doc.source, deck) or 0.0
+  if self.cells.surface ~= deck then self.cells = CellSet(deck) end
+  self:sync_view(s)
+end
+
+--- One map_preview carrying plane (Focus → Active Deck, else "top"), lower decks, the grid plane
+-- (= paint elevation) and the grid mode; skipped when nothing differs. Then hidden or
+-- other-deck objects are dropped from the selection. Test Sight owns its own view.
+function Workspace:sync_view(s: session.Session)
+  const live? = s.live
+  if live == nil or live.view.mode == "sight" then return end
+  const v, m = live.view, live.live_model
+  if m:band_of(self.surface) < 1 then
+    -- The Active Deck vanished (deck delete, or undo of a deck add / rename): back to Base.
+    self.surface, self.layer_pin, self.paint_elev = "base", -1, 0.0
+    if self.cells.surface ~= "base" then self.cells = CellSet("base") end
+  end
+  const plane = self.focus and self.surface or "top"
+  const args: Obj = {}
+  if v.plane ~= plane then args["plane"] = plane end
+  if v.lower ~= self.lower then args["lower"] = self.lower end
+  if v.grid_elevation ~= self.paint_elev then args["gridElevation"] = self.paint_elev end
+  const ov = v.overlays
+  if (ov["grid"] == true or ov["grid_surface"] == true) and (ov["grid_surface"] == true) ~= self.grid_surface then
+    const keys: {string} = {}
+    for k, on in iter.pairs(ov) do
+      if on and k ~= "grid" and k ~= "grid_surface" then keys[#keys + 1] = k end
+    end
+    keys[#keys + 1] = self.grid_surface and "grid_surface" or "grid"
+    args["overlays"] = keys
+  end
+  local any = false
+  for _, _ in iter.pairs(args) do any = true; break end
+  if any then
+    const reply = s:perform(t.Op("map_preview", { ["view"] = args }, {}))
+    if not reply:ok() then self:edit_feedback(reply, "") end
+  end
+  self:revalidate(s, nil, {})
+end
+
+--- Index-addressed and id-addressed targets of the current object selection, in selection order
+-- (§4.4 addressing rule): `ids` = placement studioIds and toggle ids, `refs` = `{layer, index}`
+-- of id-less placements, `free` = `{walls|lights|links|switches|doors: [zero-based index…]}`
+-- (doors by index: a door's selection id may be its runtime `id`, not a studioId).
+-- `revalidate` maps report entry 1's `refs` back onto the id-less placements in this order.
+record Addressing
+  const ids: {string}
+  const refs: {Obj}
+  const free: Obj
+end
+
+function Workspace:addressing(): Addressing
+  const ids: {string} = {}
+  const refs: {Obj} = {}
+  const lists: {string: {integer}} = {}
+  const free: Obj = {}
+  for i = 1, #self.selected do
+    const it = self.selected[i]
+    const k = it.kind
+    if (k == "placement" or k == "toggle") and it.id ~= "" then
+      ids[#ids + 1] = it.id
+    elseif k == "placement" then
+      refs[#refs + 1] = { ["layer"] = it.layer, ["index"] = it.index }
+    elseif k == "wall" or k == "light" or k == "link" or k == "switch" or k == "door" then
+      const coll = k == "switch" and "switches" or k .. "s"
+      local list? = lists[coll]
+      if list == nil then
+        const fresh: {integer} = {}
+        lists[coll], free[coll] = fresh, fresh
+        list = fresh
+      end
+      list[#list + 1] = it.index
+    end
+  end
+  return Addressing(ids, refs, free)
+end
+
+local function grid_size(src: Obj): (integer, integer)
+  const g = edits.field(src, "grid")
+  return t.whole(g["cols"], "grid.cols", 0), t.whole(g["rows"], "grid.rows", 0)
+end
+
+local function same_bands(a: Obj, b: Obj): boolean
+  const x, y = edits.band_order(a), edits.band_order(b)
+  if #x ~= #y then return false end
+  for i = 1, #x do
+    if x[i] ~= y[i] then return false end
+  end
+  return true
+end
+
+-- Where every id-carrying object is now: placements and toggles by studioId / toggle id
+-- ("layer:index"), doors by studioId or door id, switches by id.
+local record Where
+  const layer: integer
+  const index: integer
+  const x: integer
+  const y: integer
+  -- Effective deck in the new document (objects can change deck in an edit).
+  const surface: string
+end
+
+local function index_ids(src: Obj): ({string: Where}, {string: Where}, {string: Where}, {string: Where})
+  const placed: {string: Where} = {}
+  const layers = edits.list(src, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const kind = layer["kind"] == "ground" and "ground" or "placement"
+    const tiles = edits.list(layer, "tiles")
+    for ti = 1, #tiles do
+      const p = t.object(tiles[ti], "tiles")
+      const sid = edits.opt_text(p["studioId"], "studioId")
+      if sid ~= "" then
+        placed[sid] = Where(li - 1, ti - 1, t.whole(p["x"], "x", 0), t.whole(p["y"], "y", 0), edits.deck_of(kind, layer, p))
+      end
+    end
+  end
+  const toggles: {string: Where} = {}
+  for tid, raw in iter.pairs(edits.field(edits.field(src, "studio"), "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    const off? = placed[edits.opt_text(rec["offPlacement"], "offPlacement")]
+    const on? = placed[edits.opt_text(rec["onPlacement"], "onPlacement")]
+    const at? = off or on
+    if at ~= nil then toggles[tid] = at end
+  end
+  const doors: {string: Where} = {}
+  const dl = edits.list(src, "doors")
+  for i = 1, #dl do
+    const d = t.object(dl[i], "doors")
+    const w = Where(-1, i - 1, t.whole(d["x"], "x", 0), t.whole(d["y"], "y", 0), edits.deck_of("door", nil, d))
+    const sid = edits.opt_text(d["studioId"], "studioId")
+    doors[sid ~= "" and sid or edits.opt_text(d["id"], "id")] = w
+  end
+  const switches: {string: Where} = {}
+  const sl = edits.list(src, "switches")
+  for i = 1, #sl do
+    const sw = t.object(sl[i], "switches")
+    switches[edits.opt_text(sw["id"], "id")] = Where(-1, i - 1, t.whole(sw["x"], "x", 0), t.whole(sw["y"], "y", 0),
+                                                     edits.deck_of("switch", nil, sw))
+  end
+  return placed, toggles, doors, switches
+end
+
+-- Zero-based index of the only tile `tile` at (x, y) in layer `li`, else -1 (none or ambiguous).
+local function only_tile(src: Obj, li: integer, x: integer, y: integer, tile: string): integer
+  const layers = edits.list(src, "layers")
+  if li < 0 or li >= #layers or tile == "" then return -1 end
+  const tiles = edits.list(t.object(layers[li + 1], "layers"), "tiles")
+  local found = -1
+  for ti = 1, #tiles do
+    const p = t.object(tiles[ti], "tiles")
+    if p["tile"] == tile and p["x"] == x and p["y"] == y then
+      if found >= 0 then return -1 end
+      found = ti - 1
+    end
+  end
+  return found
+end
+
+-- The top visible ground entry of the cell on `deck`, else the bare cell.
+local function top_ground(src: Obj, m: model.Map, hidden: mt.Hidden, x: integer, y: integer, deck: string): SelectedItem
+  const entries = maps.stack_at(src, m, x, y, hidden)
+  for i = 1, #entries do
+    const e = entries[i]
+    if e.kind == "ground" and e.surface == deck and not e.hidden then
+      return SelectedItem("ground", "", e.layer, e.index, x, y, deck, e.tile)
+    end
+  end
+  return SelectedItem("cell", "", -1, -1, x, y, deck, "")
+end
+
+local function hidden_item(it: SelectedItem, hidden: mt.Hidden, focus: string): boolean
+  if it.kind == "cell" then return hidden.decks[it.surface] == true or (focus ~= "" and it.surface ~= focus) end
+  if it.layer >= 0 and hidden.layers[it.layer] == true then return true end
+  if it.surface == "*" then return false end
+  if hidden.decks[it.surface] == true then return true end
+  return focus ~= "" and it.surface ~= focus
+end
+
+--- Pins the paint target to layer `li` (-1 = Auto).
+function Workspace:set_pin(s: session.Session, li: integer)
+  self.layer_pin, self.pin_ref, self.pin_name = li, nil, ""
+  const doc? = s.map
+  if doc == nil or li < 0 then return end
+  const layers = edits.list(doc.source, "layers")
+  if li < #layers then
+    self.pin_ref = layers[li + 1]
+    self.pin_name = edits.opt_text(t.object(layers[li + 1], "layers")["name"], "name")
+  end
+end
+
+--- Keeps the pin on its layer: by object identity, else by a name unique in the document, else Auto.
+local function Workspace:follow_pin(layers: {value})
+  if self.layer_pin < 0 then return end
+  local at = -1
+  for j = 1, #layers do
+    if layers[j] == self.pin_ref then at = j - 1; break end
+  end
+  if at < 0 and self.pin_name ~= "" then
+    for j = 1, #layers do
+      if edits.opt_text(t.object(layers[j], "layers")["name"], "name") == self.pin_name then
+        if at >= 0 then at = -1; break end
+        at = j - 1
+      end
+    end
+  end
+  self.layer_pin = at
+  if at >= 0 then self.pin_ref = layers[at + 1] else self.pin_ref, self.pin_name = nil, "" end
+end
+
+--- Re-resolves the selection (§4.4) after a successful edit (`before` = the source before it,
+-- `report` = the map_edit report, `ops` = the committed ops) or after a visibility change
+-- (`before == nil`). Objects with ids are re-located by id; id-less placements take their minted
+-- ids from report entry 1's `refs` (in `addressing()` order) or survive by object identity; free
+-- walls / lights / links keep their index only when every op was an `update` on that collection
+-- or the object at that index is the same object as before. A single ground tile is re-found by
+-- (layer, x, y, tile) when unique, else the cell's top entry. Floor cells are positional. A resize
+-- or a deck rename / delete clears everything. Hidden objects (and, in Focus, objects of other
+-- decks) are dropped.
+function Workspace:revalidate(s: session.Session, before: Obj?, report: {Obj}, ops: {Obj}?)
+  const doc?, live? = s.map, s.live
+  if doc == nil or live == nil then
+    self.selected, self.cells = {}, CellSet(self.surface)
+    return
+  end
+  const src, m = doc.source, live.live_model
+  self:follow_pin(edits.list(src, "layers"))
+  const hidden = self:hidden(s)
+  const focus = self.focus and self.surface or ""
+  -- Floor cells are positional on one deck: a deck that vanished, was hidden, or is out of Focus
+  -- drops them all (the engine also refuses masked cells).
+  const cd = self.cells.surface
+  if m:band_of(cd) < 1 or hidden.decks[cd] == true or (focus ~= "" and cd ~= focus) then
+    self.cells = CellSet(m:band_of(self.surface) >= 1 and self.surface or "base")
+  end
+  const old = self.selected
+  const out: {SelectedItem} = {}
+  const prev? = before
+  if prev == nil then
+    for i = 1, #old do
+      if not hidden_item(old[i], hidden, focus) then out[#out + 1] = old[i] end
+    end
+  else
+    const ow, oh = grid_size(prev)
+    const nw, nh = grid_size(src)
+    if ow ~= nw or oh ~= nh or not same_bands(prev, src) then
+      self.selected, self.cells = {}, CellSet(m:band_of(self.surface) >= 1 and self.surface or "base")
+      return
+    end
+    local only = ""
+    if ops ~= nil and #ops > 0 then
+      only = edits.opt_text(ops[1]["collection"], "collection")
+      for i = 1, #ops do
+        if ops[i]["op"] ~= "update" or ops[i]["collection"] ~= only then only = ""; break end
+      end
+    end
+    const minted: {string} = {}
+    if #report > 0 and report[1]["refs"] ~= nil then
+      const refs = t.array(report[1]["refs"], "report.refs")
+      for i = 1, #refs do minted[i] = t.text(refs[i], "report.refs") end
+    end
+    const placed, toggles, doors, switches = index_ids(src)
+    local next_ref = 0
+    for i = 1, #old do
+      const it = old[i]
+      const k = it.kind
+      if k == "placement" then
+        local id = it.id
+        if id == "" then
+          next_ref = next_ref + 1
+          id = minted[next_ref] or ""
+        end
+        local at: Where? = nil
+        if id ~= "" then at = placed[id] end
+        if at ~= nil then
+          out[#out + 1] = SelectedItem(k, id, at.layer, at.index, at.x, at.y, at.surface, it.tile)
+        elseif it.id == "" then
+          const a, b = edits.list(prev, "layers"), edits.list(src, "layers")
+          if it.layer >= 0 and it.layer < #a and it.layer < #b then
+            const ta = edits.list(t.object(a[it.layer + 1], "layers"), "tiles")
+            const tb = edits.list(t.object(b[it.layer + 1], "layers"), "tiles")
+            if it.index >= 0 and it.index < #ta and it.index < #tb and ta[it.index + 1] == tb[it.index + 1] then
+              out[#out + 1] = it
+            end
+          end
+        end
+      elseif k == "toggle" or k == "door" or k == "switch" then
+        local at: Where? = nil
+        if k == "toggle" then at = toggles[it.id]
+        elseif k == "door" then at = doors[it.id]
+        else at = switches[it.id] end
+        if at ~= nil and it.id ~= "" then
+          out[#out + 1] = SelectedItem(k, it.id, at.layer, at.index, at.x, at.y, at.surface, it.tile)
+        end
+      elseif k == "wall" or k == "light" or k == "link" then
+        const coll = k .. "s"
+        const a, b = edits.list(prev, coll), edits.list(src, coll)
+        if it.index >= 0 and it.index < #b and (only == coll or (it.index < #a and a[it.index + 1] == b[it.index + 1])) then
+          local deck = it.surface
+          if k ~= "link" then deck = edits.deck_of(k, nil, t.object(b[it.index + 1], coll)) end
+          out[#out + 1] = SelectedItem(k, it.id, it.layer, it.index, it.x, it.y, deck, it.tile)
+        end
+      elseif k == "ground" then
+        const ti = only_tile(src, it.layer, it.x, it.y, it.tile)
+        if ti >= 0 then
+          out[#out + 1] = SelectedItem(k, "", it.layer, ti, it.x, it.y, it.surface, it.tile)
+        else
+          out[#out + 1] = top_ground(src, m, hidden, it.x, it.y, it.surface)
+        end
+      elseif k == "cell" then
+        out[#out + 1] = it
+      end
+    end
+    const kept: {SelectedItem} = {}
+    for i = 1, #out do
+      if not hidden_item(out[i], hidden, focus) then kept[#kept + 1] = out[i] end
+    end
+    self.selected = kept
+    return
+  end
+  self.selected = out
 end
 
 function Workspace:use_tool(name: string)
@@ -223,8 +733,8 @@ local function map_binding(e: cui.InputEvent, native: boolean): string
   end
   if shift then
     if e.key == cui.KEY_EQUAL then return "zoom_in" end
-    if e.key == cui.KEY_1 then return "layer_raise" end
-    if e.key == cui.KEY_2 then return "layer_lower" end
+    if e.key == cui.KEY_1 then return "elev_down" end
+    if e.key == cui.KEY_2 then return "elev_up" end
     return ""
   end
   if e.key == cui.KEY_V or e.key == cui.KEY_S or e.key == cui.KEY_I then return "tool:select" end
@@ -239,9 +749,11 @@ local function map_binding(e: cui.InputEvent, native: boolean): string
   if e.key == cui.KEY_EQUAL then return "zoom_in" end
   if e.key == cui.KEY_MINUS then return "zoom_out" end
   if e.key == cui.KEY_C then return "toggle_cutaway" end
-  if e.key == cui.KEY_L then return "popover:layers" end
-  if e.key == cui.KEY_1 then return "layer_prev" end
-  if e.key == cui.KEY_2 then return "layer_next" end
+  if e.key == cui.KEY_L then return "left_tab:decks" end
+  if e.key == cui.KEY_1 then return "deck_prev" end
+  if e.key == cui.KEY_2 then return "deck_next" end
+  if e.key == cui.KEY_A then return "view_toggle_focus" end
+  if e.key == cui.KEY_0 then return "elev_reset" end
   return ""
 end
 
@@ -277,7 +789,14 @@ end
 --- Reusable crisp CUI form helpers (zero cui.icons imports).
 function clipped(s: string, limit: integer): string
   if #s <= limit then return s end
-  return str.sub(s, 1, math.imax(1, limit - 3)) .. "..."
+  local n = math.imax(1, limit - 3)
+  -- Never cut inside a UTF-8 sequence ("·", "—", accented pt-BR letters).
+  while n > 1 do
+    const b = str.byte(s, n + 1)
+    if b < 0x80 or b >= 0xC0 then break end
+    n = n - 1
+  end
+  return str.sub(s, 1, n) .. "..."
 end
 
 function index_of(items: const? {string}, target: string): integer
@@ -383,6 +902,197 @@ function int_field(ui: cui.Context, id: string, label: string, val: integer, lo:
   return changed, math.tointeger(math.floor(n + 0.5)) or val
 end
 
+-- Width of a text pill: the same 12 pt estimate `chip_button` centres with (UTF-8 bytes
+-- over-count accented letters, so pt-BR never clips).
+function pill_w(label: string): float
+  return math.max(44.0, #label * 6.6 + 18.0)
+end
+
+-- A text pill with an exact width; a disabled pill ignores clicks and still shows its tooltip.
+function pill(ui: cui.Context, id: string, label: string, active: boolean, disabled: boolean,
+                    w: float, h: float, tooltip: string): boolean
+  local hovered = false
+  const res = draw.canvas {
+    ui = ui, id = id, width = cui.px(w), height = cui.px(h),
+    focusable = not disabled, component_input = false,
+    paint = function (dl: draw.DrawList, cw: float, ch: float)
+      const bg = active and BG_BTN_ACTIVE or ((hovered and not disabled) and BG_BTN_HOVER or BG_BTN)
+      const fg = disabled and FG_DIM or (active and FG_CYAN or FG_PLAIN)
+      dl:rect_border(0.0, 0.0, cw, ch, bg, active and BORDER_ACTIVE or BORDER, active and 1.5 or 1.0, 6.0)
+      const fs = 12.0
+      dl:text(math.max(4.0, (cw - #label * fs * 0.54) * 0.5), math.max(2.0, (ch - fs) * 0.5 - 1.0), label, fg, fs)
+    end
+  }
+  hovered = res.hovered
+  if tooltip ~= "" then overlay.tooltip(ui, tooltip) end
+  return res.clicked and not disabled
+end
+
+local function layer_name(src: Obj, index: integer): string
+  const layers = edits.list(src, "layers")
+  if index < 0 or index >= #layers then return "-" end
+  return edits.opt_text(t.object(layers[index + 1], "layers")["name"], "name", "" .. index)
+end
+
+-- Test Sight: the runtime's view cap, as in Foundry. Caps below the viewer's deck are disabled.
+local function Workspace:sight_bar(ui: cui.Context, s: session.Session, live: mt.Live, h: float)
+  const m, v = live.live_model, live.view
+  controls.text { ui = ui, text = i18n.t("view.surface"), size = 12.0, color = FG_MUTED, nowrap = true }
+  local floor_band = 0
+  for i = 1, #live.sandbox.tokens do
+    const tok = live.sandbox.tokens[i]
+    if v.viewer ~= "" and tok["id"] == v.viewer then floor_band = m:band_of(t.text(tok["surface"], "surface", "")) end
+  end
+  const tip = floor_band >= 1 and i18n.fmt("sight.cap_viewer", { ["deck"] = deck_label(m:band_name(floor_band)) }) or ""
+  -- A viewer that moved or switched above the cap would be hidden: raise the cap to its deck.
+  const cap = m:band_of(v.plane)
+  if floor_band >= 1 and cap >= 1 and cap < floor_band then
+    self:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = { ["plane"] = m:band_name(floor_band) } as Obj }, {})), "")
+  end
+  for i = 0, m.band_count do
+    const name = i == 0 and "top" or m:band_name(i)
+    const label = i == 0 and i18n.t("view.all") or deck_label(name)
+    const disabled = i >= 1 and i < floor_band
+    if pill(ui, "map.target.plane." .. i, label, v.plane == name, disabled, pill_w(label), h, disabled and tip or "") then
+      self:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = { ["plane"] = name } as Obj }, {})), "")
+    end
+  end
+end
+
+-- Edit mode: Deck, View, Lower, Layer, Paint Elevation, Snap. Optional controls are dropped by
+-- measured width (pt-BR included) so the row never clips: full → without Layer / Lower → compact.
+local function Workspace:edit_bar(ui: cui.Context, s: session.Session, live: mt.Live, width: float, h: float): string
+  local action = ""
+  const doc? = s.map
+  if doc == nil then return "" end
+  const src, m = doc.source, live.live_model
+  const gap = 6.0
+  const all_label, focus_label, snap_label = i18n.t("view.all"), i18n.t("view.focus"), i18n.t("target.snap")
+  const view_w = pill_w(all_label) + pill_w(focus_label) + gap
+  const show_lower = self.focus and self.surface ~= "base"
+  const deck_w, lower_w, layer_w, elev_w = 112.0, 88.0, 150.0, 118.0
+  const avail = width - 16.0
+  const base_w = deck_w + view_w + elev_w + h + pill_w(snap_label) + 4.0 * gap
+  -- Layer, then Lower, are dropped independently when they do not fit; tier 3 is the compact row.
+  local tier, with_layer, with_lower = 3, false, false
+  if base_w <= avail then
+    tier = 2
+    local room = avail - base_w
+    if room >= layer_w + gap then with_layer, room = true, room - layer_w - gap end
+    if show_lower and room >= lower_w + gap then with_lower = true end
+  end
+
+  -- Deck.
+  const names, labels = {} as {string}, {} as {string}
+  local cur = 1
+  for i = 1, m.band_count do
+    names[i], labels[i] = m:band_name(i), deck_label(m:band_name(i))
+    if names[i] == self.surface then cur = i end
+  end
+  const dch, didx = inputs.select { ui = ui, id = "map.target.deck", items = labels, index = cur,
+                                    width = cui.px(tier == 3 and 100.0 or deck_w) }
+  overlay.tooltip(ui, i18n.t("target.deck"))
+  if dch and didx >= 1 and didx <= #names then self:set_deck(s, names[didx]) end
+
+  -- View: All levels | Focus deck (compact: one focus toggle).
+  if tier == 3 then
+    if pcui.icon_button(ui, "map.target.focus_icon", "nav.target", focus_label, self.focus, false, h, h) then
+      action = "view_toggle_focus"
+    end
+  else
+    if pill(ui, "map.target.all", all_label, not self.focus, false, pill_w(all_label), h, i18n.t("view.title")) and self.focus then
+      action = "view_toggle_focus"
+    end
+    if pill(ui, "map.target.focus", focus_label, self.focus, false, pill_w(focus_label), h, i18n.t("view.focus.hint"))
+       and not self.focus then
+      action = "view_toggle_focus"
+    end
+  end
+
+  -- Lower decks (Focus on a walk-under deck only).
+  if with_lower then
+    const modes: {string} = { "show", "dim", "hide" }
+    const items: {string} = { i18n.t("view.lower.show"), i18n.t("view.lower.dim"), i18n.t("view.lower.hide") }
+    const lch, lidx = inputs.select { ui = ui, id = "map.target.lower", items = items,
+                                      index = index_of(modes, self.lower), width = cui.px(lower_w) }
+    overlay.tooltip(ui, i18n.t("view.lower"))
+    if lch and lidx >= 1 and lidx <= 3 then
+      self.lower = modes[lidx]
+      self:sync_view(s)
+    end
+  end
+
+  -- Target layer: Auto (the hovered cell's real target, else an empty cell's) or a pinned layer.
+  const layers = edits.list(src, "layers")
+  if self.layer_pin >= 0 then
+    const hidden = live.view.hidden_layers[self.layer_pin] == true
+    if self.layer_pin >= #layers or hidden
+       or edits.surface(t.object(layers[self.layer_pin + 1], "layers")) ~= self.surface then
+      self.layer_pin = -1
+    end
+  end
+  if with_layer then
+    const idx = self:target(s)
+    const idle = idx:idle(self:query())
+    const auto_layer = self.hover_layer >= 0 and self.hover_layer or idle.layer
+    const items: {string} = { i18n.fmt("target.layer.auto", { ["name"] = layer_name(src, auto_layer) }) }
+    const choices: {integer} = { -1 }
+    local pick = 1
+    if idle.tile_class ~= "" then
+      for i = 0, #layers - 1 do
+        if i == self.layer_pin or idx:eligible(i, idle.tile_class, self.surface) then
+          items[#items + 1], choices[#choices + 1] = layer_name(src, i), i
+          if i == self.layer_pin then pick = #items end
+        end
+      end
+    end
+    const lch, lidx = inputs.select { ui = ui, id = "map.target.layer", items = items, index = pick,
+                                      width = cui.px(layer_w) }
+    overlay.tooltip(ui, i18n.t("target.layer"))
+    if lch and lidx >= 1 and lidx <= #choices then self:set_pin(s, choices[lidx]) end
+  end
+
+  -- Paint Elevation (- value +, typing allowed) and reset to the deck default.
+  const ech, value = inputs.number { ui = ui, id = "map.target.elev", min = -8.0, max = 8.0, value = self.paint_elev,
+                                     step = elevation_step(src), decimals = 2, width = cui.px(elev_w) }
+  overlay.tooltip(ui, i18n.t("target.elevation.tip"))
+  if ech and value ~= self.paint_elev then
+    self.paint_elev = value
+    self:sync_view(s)
+  end
+  if pcui.icon_button(ui, "map.target.reset", "action.reset", i18n.t("target.reset"), false, false, h, h) then
+    action = "elev_reset"
+  end
+
+  -- Snap to floor.
+  if tier == 3 then
+    if pcui.icon_button(ui, "map.target.snap_icon", "state.lock", snap_label .. " — " .. i18n.t("target.snap.tip"),
+                        self.snap, false, h, h) then
+      self.snap = not self.snap
+    end
+  elseif pill(ui, "map.target.snap", snap_label, self.snap, false, pill_w(snap_label), h, i18n.t("target.snap.tip")) then
+    self.snap = not self.snap
+  end
+  return action
+end
+
+--- The 34 pt Target bar above the canvas, sized to `width` (the canvas column). Edit mode: Active
+-- Deck, View, Lower decks, target Layer, Paint Elevation and Snap to floor; Test Sight: the view
+-- cap. Direct values are applied here; `view_toggle_focus` and `elev_reset` are returned.
+function Workspace:options_bar(ui: cui.Context, s: session.Session, width: float, touch: boolean): string
+  local action = ""
+  const h = touch and 30.0 or 26.0
+  layout.begin_row {
+    ui = ui, id = "map.target", width = cui.FILL, height = cui.px(TARGET_BAR),
+    bg = BG_BAR, border_color = BORDER, border = 1.0, pad_x = 8.0, gap = 6.0, align = cui.ALIGN_CENTER, clip = true
+  }
+  const live? = s.live
+  if live ~= nil and live.view.mode == "sight" then self:sight_bar(ui, s, live, h)
+  elseif live ~= nil then action = self:edit_bar(ui, s, live, width, h) end
+  layout.end_row(ui)
+  return action
+end
+
 --- Single 48 pt top bar engineered to fit cleanly at 960 px in pt-BR with zero text truncation.
 function Workspace:top_bar(ui: cui.Context, s: session.Session, vw: float, native: boolean, touch: boolean): string
   local action = ""
@@ -431,10 +1141,10 @@ function Workspace:top_bar(ui: cui.Context, s: session.Session, vw: float, nativ
     action = "redo"
   end
 
-  -- Layers & Features popover.
-  if tool_chip(ui, "map.bar.layers", "nav.layers", i18n.t("map.layers"),
-               i18n.t("layers.tab.layers") .. " (L)", self.popover == "layers", compact_meta, touch) then
-    action = "popover:layers"
+  -- Decks & Layers tab of the left panel (L); an explicit left-panel request.
+  if tool_chip(ui, "map.bar.layers", "nav.layers", i18n.t("map.decks"),
+               i18n.t("left.tab.decks") .. " (L)", self.left_tab == 2 and self.palette_open, compact_meta, touch) then
+    action = "left_tab:decks"
   end
 
   -- Test Sight toggle.
@@ -477,7 +1187,40 @@ function Workspace:top_bar(ui: cui.Context, s: session.Session, vw: float, nativ
   return action
 end
 
---- Calm bottom status strip: hover coords, active layer/surface, issue counter, zoom -/Fit/+ and inspector toggle.
+local function kind_label(kind: string): string
+  if kind == "ground" then return i18n.t("inspector.floor") end
+  if kind == "cell" then return i18n.t("stack.empty") end
+  if kind == "placement" then return i18n.t("inspector.prop") end
+  return i18n.t("inspector." .. kind)
+end
+
+--- Compact identity of the selection (`name · layer · z +0.25`, or the selection count) for the
+-- status strip while the sidebar is closed.
+function Workspace:identity_text(s: session.Session): string
+  const n = #self.selected + self.cells.count
+  if n == 0 then return "" end
+  if n > 1 or #self.selected == 0 then return i18n.plural("selection.count", n) end
+  const it = self.selected[1]
+  local name = it.tile ~= "" and it.tile or (it.id ~= "" and it.id or kind_label(it.kind))
+  const doc? = s.map
+  if doc ~= nil and it.layer >= 0 and (it.kind == "ground" or it.kind == "placement" or it.kind == "toggle") then
+    const layers = edits.list(doc.source, "layers")
+    if it.layer < #layers then
+      const layer = t.object(layers[it.layer + 1], "layers")
+      const tiles = edits.list(layer, "tiles")
+      local z = 0.0
+      if it.index >= 0 and it.index < #tiles then
+        z = edits.effective(layer, t.object(tiles[it.index + 1], "tiles")).elevation
+      end
+      name = name .. " · " .. edits.opt_text(layer["name"], "name") .. " · z " .. z_text(z)
+    end
+  end
+  return name
+end
+
+--- Calm bottom status strip: hover readout (cell, deck, landing z and target layer), notice, issue
+-- counter, zoom -/Fit/+, the selection's identity chip while the sidebar is closed, and the
+-- sidebar chevron (`sidebar_toggle`).
 function Workspace:status_bar(ui: cui.Context, s: session.Session, vw: float): string
   local action = ""
   layout.begin_row {
@@ -497,7 +1240,8 @@ function Workspace:status_bar(ui: cui.Context, s: session.Session, vw: float): s
     controls.text { ui = ui, text = clipped(s.name ~= "" and (s.name .. " · " .. dim) or dim, vw >= 1200.0 and 50 or 30),
                     size = 11.5, color = FG_MUTED, nowrap = true }
     if self.hover ~= "" then
-      controls.text { ui = ui, text = clipped(self.hover, 40), size = 11.5, font = cui.FONT_MONO, color = FG_CYAN, nowrap = true }
+      controls.text { ui = ui, text = clipped(self.hover, vw >= 1200.0 and 64 or 40), size = 11.5, font = cui.FONT_MONO,
+                      color = FG_CYAN, nowrap = true }
     end
   else
     controls.text { ui = ui, text = i18n.t("app.map.title"), size = 11.5, color = FG_DIM, nowrap = true }
@@ -527,9 +1271,20 @@ function Workspace:status_bar(ui: cui.Context, s: session.Session, vw: float): s
     if chip_button(ui, "map.zoom.in", "+", false, 24.0, 20.0, i18n.t("app.action.zoom_in")) then action = "zoom_in" end
   end
 
+  if not self.inspector_open then
+    const ident = self:identity_text(s)
+    if ident ~= "" then
+      const label = clipped(ident, vw >= 1200.0 and 48 or 24)
+      if chip_button(ui, "map.identity", label, false, math.max(60.0, #label * 6.6 + 18.0), 20.0,
+                     i18n.t("inspector.summary")) then
+        action = "sidebar_toggle"
+      end
+    end
+  end
+
   if chip_button(ui, "map.toggle.inspector", self.inspector_open and ">" or "<", self.inspector_open, 24.0, 20.0,
                  i18n.t("inspector.summary")) then
-    action = "toggle_inspector"
+    action = "sidebar_toggle"
   end
   return action
 end
