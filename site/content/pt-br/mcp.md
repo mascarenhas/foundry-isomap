@@ -31,7 +31,7 @@ Requer Linux 5.6+ (`openat2` + `RESOLVE_BENEATH` confina todo acesso a arquivos 
 
 ## Ferramentas de mapa e sandbox (14 ferramentas)
 
-Argumentos com `?` são opcionais. Opções de codificação (`quality` `1..100`, padrão `90` com alpha sem perda; `lossless` booleano) são aceitas **apenas** em entradas não-WebP (`map_open` em `.zip` legado, `map_tileset` em `.png` legado, `map_bake` e `sheet_open` em `.png` legado); passá-las para uma entrada que já é WebP retorna `invalid_argument`, pois pixels são codificados uma única vez na entrada e nunca recodificados na exportação.
+Argumentos com `?` são opcionais. Opções de codificação (`quality` `1..100`, padrão `90` com alpha sem perda; `lossless` booleano) são aceitas em `map_bake` (que sempre empacota e codifica novas folhas WebP, inclusive a partir de entradas `.webp` soltas) e em importações não-WebP (`map_open` em `.zip` legado, `map_tileset` em `.png` legado e `sheet_open` em `.png` legado); passá-las a `map_open`, `map_tileset` ou `sheet_open` para uma entrada que já é WebP retorna `invalid_argument`, pois pixels WebP importados entram verbatim e nunca são recodificados na exportação.
 
 | Ferramenta | Argumentos e efeito |
 |---|---|
@@ -43,7 +43,7 @@ Argumentos com `?` são opcionais. Opções de codificação (`quality` `1..100`
 | `map_edit` | `ops`, `ifRevision?` — executa uma transação atômica v2 (operações de documento, pincel, elevação de célula, semânticas, seleção e coleções abaixo). |
 | `map_pick` | `x`, `y`, `surface?`, `layer?`, `hiddenLayers?`, `hiddenDecks?` — retorna terreno, elevação, índices de colocação, pilha `stack` de cima para baixo na célula, contagens de outros `decks` ocupados, geometria próxima e controles na célula. |
 | `map_validate` | `from?` — valida esquema, ativos, ordem de pintor (`painter_order`), toggles sem vínculo (`unlinked_toggle`), orçamento `> 64` luzes ativas, ligações, overrides e interruptores. |
-| `map_export` | `out`, `overwrite?` — exporta o pacote `.isomap.webp` v2 validado e determinístico (emendando apenas `ISOM` quando as folhas não mudaram). Retorna `{out, bytes, sha256, spliced}`. Sem opções de qualidade. |
+| `map_export` | `out`, `overwrite?` — exporta o pacote `.isomap.webp` v2 validado e determinístico (emendando apenas `ISOM` quando as folhas não mudaram). Retorna `{out, revision, bytes, sha256, spliced}`. Sem opções de qualidade. |
 | `tileset_export` | `out`, `overwrite?`, `sheet?` — extrai um tileset `.webp` reutilizável (chunk `ISOT` v2 normalizado sem `image`, zero recodificação) do mapa aberto. `out` termina em `.webp` (nunca `.isomap.webp`). `sheet` escolhe o caminho da folha aninhada e é obrigatório quando o mapa tem mais de uma imagem (erros listam as candidatas). Nunca marca o mapa como salvo. |
 | `token_import` | `files`, `names?`, `replace?` — registra folhas de token (`.webp` ou `.png` legado) na biblioteca do sandbox (imagens brutas precisam primeiro ser confirmadas via `sheet_edit`). |
 | `token_edit` | `ops`, `ifRevision?` — `add`, `spawn` (`id`, opcionais `near: [x, y]`, `surface`, `value` — posiciona ou realoca na célula caminhável mais próxima, retornando `no_spawn` se não houver piso caminhável), `update`, `remove`, `move`, `step`, `traverse` ou `turn` tokens de teste (`walk`, `fly`, `swim`, `jump`, `blink`, `semi-ghost`). |
@@ -87,7 +87,7 @@ Argumentos com `?` são opcionais. Opções de codificação (`quality` `1..100`
 | Ferramenta | Argumentos e efeito |
 |---|---|
 | `history` | `target` (`map`, `sandbox` ou `sheet`), `op` (`undo` ou `redo`), `count?` (padrão `1`). |
-| `session` | `mode?` (`editor` ou `tuner`), `reset?` (`map`, `sandbox`, `sheet` ou `all`), `discardDirty?` — inspeciona o estado ou reinicia um documento. |
+| `session` | `mode?` (`editor`, `tokens` ou `tuner`), `reset?` (`map`, `sandbox`, `sheet` ou `all`), `discardDirty?` — inspeciona o estado ou reinicia um documento. |
 
 Capturas usam `1280 × 800` por padrão (`64`–`4096` px por lado, máximo `8.388.608` pixels totais; acima de `2.097.152` pixels, informe `out` com `inline: false`).
 

@@ -80,8 +80,9 @@ and importing legacy `.zip` bundles and `.png` sheets:
 - **Wall cutaway and exact silhouettes:** Tall walls and props near a selected token fade where
   they cover the token or ground it sees, tapering smoothly with distance. Occluded tokens behind
   opaque tiles show through as pixel-exact stencil silhouettes in their disposition color.
-- **Token spritesheets, extended animations, and auto-rescaling:** Attach an 8-bit PNG
-  spritesheet on any Token or Prototype Token—with facing rows, optional movement/condition
+- **Token spritesheets, extended animations, and auto-rescaling:** Attach a `.webp` (`ISOS`) or
+  legacy 8-bit PNG spritesheet on any Token or Prototype Token—with facing rows, optional
+  movement/condition
   animations (`fly`, `jump`, `teleport`, `stunned`, `prone`, `unconscious`, and custom keys), and
   optional `tile_size` auto-rescaling—or fall back to a directional pawn in the token's
   disposition color ([format reference](doc/spritesheet-format.md)).
@@ -439,9 +440,10 @@ to Foundry's own bindings.
   lighting, regions, templates, tiles, drawings, sounds, and notes controls are hidden). Inside
   **Tokens**, the active tools are **Select**, **Measure Distance** (Ruler), **Unconstrained
   Movement** (GM), **Spell template: Circle**, **Spell template: Cone**, **Spell template: Line**,
-  **Clear spell templates**, **Pull Players to View** (GM), **Map features & secret doors** (GM, shown on v2 maps that declare
-  features or secret doors), **Show the whole isometric map**, **Reset movement tally**, and
-  **Reset Fog of War** (GM); the **Target** tool is removed. Movement tallies also clear
+  **Clear spell templates**, **Pull Players to View** (GM), **Map features & secret doors** (GM,
+  shown on v2 maps that declare features or secret doors), **Edit map** (GM with `FILES_UPLOAD`),
+  **Show the whole isometric map**, **Reset movement tally**, and **Reset Fog of War** (GM); the
+  **Target** tool is removed. Movement tallies also clear
   automatically when a Foundry Combat advances turn or round, or ends. Creating `Wall`,
   `AmbientLight`, or `Region` documents on an isometric Scene (including from macros or other
   modules) is refused because the map bundle defines them.
@@ -528,8 +530,9 @@ centered error card over the stage whose text can be selected and copied.
 - **Token sizing and routing:** Tokens scale by `max(width, height)` grid spaces and route with
   full-footprint A* around walls, closed doors, and occupied props (or via single-cell anchor
   routing when **Semi-Ghost Movement** is enabled).
-- **Spritesheets:** 8-bit non-interlaced PNGs up to `8,192 × 8,192` px (`16,777,216` pixels) and
-  at most **4,096 frames** per sheet; `tile_size` auto-rescaling is bounded by preflight limits
+- **Spritesheets:** WebP (`ISOS`) and legacy 8-bit non-interlaced PNGs up to `8,192 × 8,192` px
+  (`16,777,216` pixels) and at most **4,096 frames** per sheet; `tile_size` auto-rescaling is
+  bounded by preflight limits
   ([format reference](doc/spritesheet-format.md#rescaling-preflight-limits-and-clamping)).
 - **Spell templates:** Up to **32** placed templates per Level (**8** per non-GM player); requires
   an active Gamemaster connected for non-active-GM mutations. Read-only V14 Region projection
@@ -574,8 +577,10 @@ plans routes, and renders the Scene.
   a separate `--policy` instance can read the map without a canvas, WebGL, or persistent storage.
   `wasm-runtime.mjs` shares the result of `compile()` across instances on the same page, not
   their mutable state.
-- **Bundle decoding and spritesheets:** Titan's ZIP, DEFLATE, and PNG readers unpack `map.json`,
-  shared tilesheets, and spritesheets. The renderer deduplicates tiles by path and rectangle.
+- **Bundle decoding and spritesheets:** Titan's RFC 9649 WebP reader (`image.webp` over the
+  vendored `libwebp v1.6.0` decoder, `isomap.bundle`, and `isomap.imagefile`) plus legacy ZIP,
+  DEFLATE, and PNG readers unpack `map.json`, shared tilesheets, and spritesheets. The renderer
+  deduplicates tiles by path and rectangle.
   `sheetfit.titan` checks the target frame size and memory budget before `image.resample`
   filters frames in linear premultiplied RGBA. The renderer packs the images into mipmapped
   texture atlases (up to five levels on v2 maps).

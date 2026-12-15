@@ -25,11 +25,11 @@ examples/scifi-dungeon/
 │   │   ├── terrain/                # 43 generated 1024×1024 RGBA floor, wall, bevel, glass & railing tiles
 │   │   └── props/                  # 30 generated 1024×1024 RGBA doors, props, machinery & overlays
 │   └── build/
-│       ├── scifi-dungeon.isomap.webp # Ready-to-load 2x HiDPI (256×128) v2 WebP map bundle (~1.0 MB)
-│       ├── map.json                  # Compiled v2 map document
-│       ├── sheets/                   # Standalone WebP tilesheets (terrain.webp, props.webp, byte-identical to ISOF entries)
-│       ├── tilesheet_labeled.png     # Labeled runtime tile & anchor QC sheet
-│       └── preview_*.png             # Offline multi-band & feature-toggle verification composites
+│       ├── scifi-dungeon.isomap.webp # Committed 2x HiDPI (256×128) v2 WebP map bundle (~1.0 MB)
+│       ├── map.json                  # (gitignored rebuild output) Compiled v2 map document
+│       ├── sheets/                   # (gitignored rebuild output) Standalone WebP tilesheets extracted in Step 1
+│       ├── tilesheet_labeled.png     # (gitignored rebuild output) Labeled runtime tile & anchor QC sheet
+│       └── preview_*.png             # (gitignored rebuild output) Offline multi-band & feature-toggle composites
 └── tokens/
     ├── design/
     │   ├── roster.json             # 7-character compiler roster (3 PCs + 3 bipedal NPCs + 1 2×2 quadruped)
@@ -121,6 +121,9 @@ python3 .agent/skills/isomap-map-authoring/scripts/compile_isomap_v2.py \
   --plan examples/scifi-dungeon/map/design/grid-plan.json
 ```
 
+Step 1 extracts standalone `build/sheets/{terrain,props}.webp` verbatim from the compiled bundle's
+nested `ISOF` entries so they match Step 1's nested sheets byte for byte.
+
 ### 1b. Make the Bundle Self-Describing for the Map Editor
 
 ```sh
@@ -131,8 +134,8 @@ make scifi-studio
 
 Run it after every step 1 compile. It is idempotent (rerunning reproduces the same bytes) and changes
 nothing the Foundry runtime reads: `studio` is editor-only metadata and the sheet pixel bitstreams stay
-byte-identical. Both standalone `build/sheets/{terrain,props}.webp` files match their nested `ISOF`
-entries byte for byte.
+byte-identical. Note that `tools/attach_tile_defaults` updates only the nested `ISOF` sheets inside
+`scifi-dungeon.isomap.webp` and does not modify the standalone `build/sheets/` files written in Step 1.
 
 ### 2. Rebuild Sprite Guides, All 7 Token Spritesheets & Gait Audit
 

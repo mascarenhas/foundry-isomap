@@ -45,7 +45,7 @@ The first content block is JSON text. Inspect `result.isError` and the returned 
 
 ## Map and sandbox tools (14 tools)
 
-Arguments marked `?` are optional. Encoding options (`quality` `1..100`, default `90` with lossless alpha; `lossless` boolean) are accepted **only** on non-WebP import/bake calls (`map_open` on a legacy `.zip`, `map_tileset` on a legacy `.png`, `map_bake`, and `sheet_open` on a legacy `.png`); passing them for an input that is already WebP returns `invalid_argument`, because pixels are encoded once on entry and never re-encoded on export.
+Arguments marked `?` are optional. Encoding options (`quality` `1..100`, default `90` with lossless alpha; `lossless` boolean) are accepted on `map_bake` (which always packs and encodes new WebP sheets, even from loose `.webp` inputs) and on non-WebP import calls (`map_open` on a legacy `.zip`, `map_tileset` on a legacy `.png`, and `sheet_open` on a legacy `.png`); passing them to `map_open`, `map_tileset`, or `sheet_open` for an input that is already WebP returns `invalid_argument`, because imported WebP pixels are stored verbatim and never re-encoded on export.
 
 | Tool | Arguments and effect |
 |---|---|
@@ -57,7 +57,7 @@ Arguments marked `?` are optional. Encoding options (`quality` `1..100`, default
 | `map_edit` | `ops`, `ifRevision?` — commit one atomic v2 map transaction (supports document, brush, cell-elevation, semantic v2, selection, and collection ops listed below). |
 | `map_pick` | `x`, `y`, `surface?`, `layer?`, `hiddenLayers?`, `hiddenDecks?` — return terrain, support elevation, placement indices, top-to-bottom cell `stack`, other occupied `decks` counts, nearby geometry, and controls at a cell. |
 | `map_validate` | `from?` — validate schema, assets, ground painter's order (`painter_order`), unlinked toggles (`unlinked_toggle`), active light budget (`> 64` lights), links, overrides, and switches. Pass `{x, y, surface}` in `from` for reachability checks. |
-| `map_export` | `out`, `overwrite?` — write a validated deterministic v2 `.isomap.webp` map bundle (splicing only `ISOM` when sheet entries are unchanged). Returns `{out, bytes, sha256, spliced}`. Accepts no encoding options. |
+| `map_export` | `out`, `overwrite?` — write a validated deterministic v2 `.isomap.webp` map bundle (splicing only `ISOM` when sheet entries are unchanged). Returns `{out, revision, bytes, sha256, spliced}`. Accepts no encoding options. |
 | `tileset_export` | `out`, `overwrite?`, `sheet?` — extract a standalone reusable `.webp` tileset (normalized v2 `ISOT` with no `image` field, zero pixel re-encoding) from the open map. `out` must end in `.webp` (not `.isomap.webp`). `sheet` selects the nested entry path and is required when the map contains multiple image entries (errors list the available candidates). Never marks the map clean. |
 | `token_import` | `files`, `names?`, `replace?` — register tagged token sheets (`.webp` or legacy `.png`) into the sandbox token library. Raw untagged images must first be confirmed via `sheet_edit`. |
 | `token_edit` | `ops`, `ifRevision?` — `add`, `spawn`, `update`, `remove`, `move`, `step`, `traverse`, or `turn` sandbox tokens; returns evaluated positions, routes, and viewer state. |
@@ -127,7 +127,7 @@ Example atomic edit:
 | Tool | Arguments and effect |
 |---|---|
 | `history` | `target` (`map`, `sandbox`, or `sheet`), `op` (`undo` or `redo`), `count?` (default `1`). |
-| `session` | `mode?` (`editor` or `tuner`), `reset?` (`map`, `sandbox`, `sheet`, or `all`), `discardDirty?` — inspect workspace state or reset a target document. |
+| `session` | `mode?` (`editor`, `tokens`, or `tuner`), `reset?` (`map`, `sandbox`, `sheet`, or `all`), `discardDirty?` — inspect workspace state or reset a target document. |
 
 ## Capture limits and example workflow
 

@@ -8,7 +8,7 @@ Este guia explica como transformar uma spritesheet bruta ou desalinhada (`.webp`
 
 ## 1. Abra uma spritesheet bruta ou já configurada
 
-Abra o [Editor de Tokens](/pt-br/tokens/) (ou clique em **Edit spritesheet** na configuração de Token no Foundry) e clique em **Abrir** — ou arraste um arquivo `.webp` ou `.png` diretamente sobre a janela no desktop. Para praticar primeiro em exemplos prontos, abra [Aventureiro Kenney](/pt-br/tokens/?sample=kenney) ou [Duster (8 direções)](/pt-br/tokens/?sample=duster).
+Abra o [Editor de Tokens](/pt-br/tokens/) (ou clique em **Edit spritesheet** na configuração de Token no Foundry) e clique em **Abrir Folha** — ou arraste um arquivo `.webp` ou `.png` diretamente sobre a janela no desktop. Para praticar primeiro em exemplos prontos, abra [Aventureiro Kenney](/pt-br/tokens/?sample=kenney) ou [Duster (8 direções)](/pt-br/tokens/?sample=duster).
 
 - **Folhas com metadados** (com chunk WebP `ISOS` ou chunk PNG legado `tEXt`/`iTXt` `isomap`) abrem direto no palco preservando `frame`, `frameGrid`, `anchor`, `tile_size`, `facings`, `animations` e chaves desconhecidas.
 - **Folhas brutas** (sem metadados `ISOS` / `isomap`) executam uma análise não destrutiva do canal alpha e exibem um **assistente guiado em 3 passos**:
@@ -60,7 +60,7 @@ No desktop (`>= 860 pt`), expanda **Avançado** na base do painel direito (omiti
 
 ## 6. Salve em WebP e teste em um mapa
 
-1. Clique em **Salvar / Exportar WebP** para gravar um arquivo `.webp` com o chunk `ISOS` atualizado. Em folhas `.webp` existentes, apenas o chunk `ISOS` é emendado — fluxos de pixels, canal alpha sem perda, `EXIF`, `XMP ` e chunks desconhecidos são copiados byte a byte. Dentro do Editor de Tokens embutido no Foundry, salvar envia `<slug>-<sha8>.webp` para a pasta **Editor asset folder** do mundo e atualiza o campo de spritesheet automaticamente.
+1. Clique em **Exportar WebP** para gravar um arquivo `.webp` com o chunk `ISOS` atualizado. Em folhas `.webp` existentes, apenas o chunk `ISOS` é emendado — fluxos de pixels, canal alpha sem perda, `EXIF`, `XMP ` e chunks desconhecidos são copiados byte a byte. Dentro do Editor de Tokens embutido no Foundry, salvar envia `<slug>-<sha8>.webp` para a pasta **Editor asset folder** do mundo e atualiza o campo de spritesheet automaticamente.
 2. Preserve o `.webp` salvo intacto — recompressores de imagem que removem chunks RIFF desconhecidos apagam os metadados `ISOS` de alinhamento.
 3. Para testar caminhada, sombras e recorte de paredes em uma masmorra real, arraste o `.webp` exportado direto sobre o canvas do [Editor de Mapas](/pt-br/editor/?sample=scifi) no modo **Testar Visão**.
 
