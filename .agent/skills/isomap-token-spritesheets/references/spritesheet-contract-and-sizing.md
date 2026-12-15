@@ -1,16 +1,16 @@
-# Foundry-Isomap Token Spritesheet Technical Contract & Sizing Guide (`v0.2.0`–`v0.5.0`)
+# Foundry-Isomap Token Spritesheet Technical Contract & Sizing Guide (`v0.2.0`–`v0.6.0`)
 
-Code-verified contract for authoring animated isometric token spritesheets for `foundry-isomap` (`v0.2.0`–`v0.5.0`, Foundry VTT V14). Applies to all genres, humanoid PCs/NPCs, and multi-cell creatures or quadrupeds.
+Code-verified contract for authoring animated isometric token spritesheets for `foundry-isomap` (`v0.2.0`–`v0.6.0`, Foundry VTT V14). Applies to all genres, humanoid PCs/NPCs, and multi-cell creatures or quadrupeds.
 
-Since `v0.3.1`: `frameGrid` for spaced sheets (`v0.4.0`), the standalone **Isomap Token Editor** and `isomap-editor --mcp` sheet tools (`v0.4.0`–`v0.5.0`), and `loop: false` honored on an authored `teleport` clip (`v0.5.0` fix).
+Since `v0.3.1`: `frameGrid` for spaced sheets (`v0.4.0`), the standalone **Isomap Token Editor** and `isomap-editor --mcp` sheet tools (`v0.4.0`–`v0.6.0`), and `loop: false` honored on an authored `teleport` clip (`v0.5.0` fix).
 
 ---
 
-## 1. PNG Container & Embedded `tEXt` (`isomap`) Metadata Contract
+## 1. WebP Container & Embedded `ISOS` Metadata Contract
 
-A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2, 3, 4, 6`, optional `tRNS`, RGBA recommended) with an **uncompressed PNG `tEXt` chunk** whose keyword is literally `"isomap"` containing ASCII JSON (escape non-ASCII as `\uXXXX`). The renderer also reads a UTF-8 `iTXt` chunk, but write `tEXt`: it is what the Token Editor writes and what `compile_spritesheets.py` verifies. Never use `zTXt`. The map tileset keyword `isomap.tileset` is a different chunk.
+A token spritesheet is a **single WebP** with one **`ISOS` chunk** containing UTF-8 JSON, at most **4 MiB** decoded. Its envelope is little-endian `<BBHI>`: format `1`, codec `0` (stored) or `1` (zlib), name length `0`, and exact decoded size, followed by the body. The converter uses q90 lossy RGB with lossless alpha by default. Legacy PNG `tEXt`/`iTXt` keyword `isomap` remains readable. Tilesets use a separate `ISOT` chunk. Raw art, guides, QC sheets, and captures stay PNG.
 
-**Straight alpha, zeroed.** Every pixel with `alpha == 0` must have RGB `(0, 0, 0)`. Image models return grey RGB under transparent pixels; the compiler zeroes it on each raw strip before slicing or resizing and fails the build if the final sheet still has any.
+**Straight alpha, zeroed before encoding.** Every authored pixel with `alpha == 0` has RGB `(0, 0, 0)`. Image models return grey RGB under transparent pixels; the compiler zeroes it before slicing, resizing, and conversion. Lossy WebP decoding may reconstruct RGB under zero alpha, so pixel audits normalize that invisible RGB rather than treating it as authored contamination.
 
 ```json
 {
@@ -29,7 +29,7 @@ A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2,
 ```
 
 ### Hard image & chunk limits
-- **PNG dimensions:** `<= 8,192 × 8,192` px per side and **`<= 16,777,216` total pixels** (`width * height`).
+- **Image dimensions:** `<= 8,192 × 8,192` px per side and **`<= 16,777,216` total pixels** (`width * height`).
 - **Frame grid:** `columns = floor(img_w / frame_w)`, `rows = floor(img_h / frame_h)`, **`columns * rows <= 4,096`** (`sheetfit.MAX_FRAMES`). No manual padding between cells is needed — the renderer slices each frame and packs it into a mipmapped GPU atlas with 4 px alignment and 4 px transparent gutters.
 - **Spaced sheets (`frameGrid`, module `0.4.0+`):** A sheet with margins or gaps between cells declares `"frameGrid": { "cols": 4, "rows": 4, "margin": [left, top], "gap": [horizontal, vertical] }` next to `frame`. Frame `(column, row)` starts at `left + column × (frame_w + horizontal)`, `top + row × (frame_h + vertical)`; `anchor` stays relative to the frame. `cols × rows <= 4,096`, margins and gaps `<= 8,192`, and an invalid grid is an error, not a fallback. **Clients older than `0.4.0` cannot read it**, so `compile_spritesheets.py` always writes tight sheets and omits the field. Use `frameGrid` only to adopt third-party art without repacking it.
 - **`anchor`:** `[ax, ay]` pixel inside each cell that sits on the token's ground center (between the character's planted feet). Defaults to `[frame_w / 2, frame_h]` if omitted/invalid.
@@ -64,7 +64,7 @@ A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2,
 
 ### `v0.3.1` engine behaviors that affect sprite authoring
 1. **Rest-pose frame-0 picking stability (`v0.3.1`):** For pointer hover and click picking on stationary tokens, `v0.3.1` samples the sprite at **`idle` frame 0 (`F0`)** (plus the full occupied floor footprint diamond) so lively idle animations never cause hover flicker or missed clicks. **Always make `idle` Frame 0 (`start + 0`) a clean, centered, upright rest pose** solidly planted on `anchor`!
-2. **Angular pose cycling (`v0.3.1`):** `Ctrl+ArrowLeft` / `Ctrl+ArrowRight` cycles through authored facings in **angular order** (45° for 8-facing sheets, 90° for 4-facing sheets), independent of PNG row order, and persists rotation even when `lockRotation` is enabled.
+2. **Angular pose cycling (`v0.3.1`):** `Ctrl+ArrowLeft` / `Ctrl+ArrowRight` cycles through authored facings in **angular order** (45° for 8-facing sheets, 90° for 4-facing sheets), independent of sheet row order, and persists rotation even when `lockRotation` is enabled.
 
 ---
 
@@ -95,7 +95,7 @@ When `tile_size` is present, `Sheet:pack` checks all limits below **before** all
 
 Given `ratio = target_tile_w / tile_size`, `new_fw = round(frame_w * ratio)`, `new_fh = round(frame_h * ratio)`:
 
-| Sheet Layout | Frame Size | Source PNG | Total Frames | Hard `tile_size` Floor (`@256`) | Safe Recommended `tile_size` | Packed Atlas @ `4096` Limit |
+| Sheet Layout | Frame Size | Source image | Total Frames | Hard `tile_size` Floor (`@256`) | Safe Recommended `tile_size` | Packed Atlas @ `4096` Limit |
 |---|---|---|---|---|---|---|
 | **PC `16×8`** (`idle:4, run:6, jump:4, prone:1, unc:1`) | `192 × 224` | `3072 × 1792` (`5.51M` px) | `128` | `>= 208` | `>= 220` | `4096 × 1596` |
 | **PC `20×8`** (`idle:8, run:6, jump:4, prone:1, unc:1`) | `192 × 224` | `3840 × 1792` (`6.88M` px) | `160` | `>= 232` | `>= 240` | `4096 × 1824–2232` |
@@ -108,14 +108,14 @@ Given `ratio = target_tile_w / tile_size`, `new_fw = round(frame_w * ratio)`, `n
 
 ---
 
-## 4. Token Editor and Headless MCP Verification (`v0.4.0`–`v0.5.0`)
+## 4. Token Editor and Headless MCP Verification (`v0.4.0`–`v0.6.0`)
 
-- **Isomap Token Editor** (`isomap-token-editor <sheet>.png`, or `/tokens/` in the browser) previews every animation, Foundry condition (`Normal`, `Prone`, `Unconscious`, `Stunned`, `Defeated · Splat`), and facing on a `1×1` / `2×2` / `3×3` footprint diamond. Its **Scale** slider rewrites `tile_size` (`1.00×` means opaque height = one tile width) and its foot handle rewrites `anchor`; **Export PNG** replaces only the `isomap` `tEXt` chunk and leaves pixels byte-identical. Use it for final grounding tweaks instead of recompiling.
+- **Isomap Token Editor** (`isomap-token-editor <sheet>.webp`, or `/tokens/` in the browser) previews every animation, Foundry condition (`Normal`, `Prone`, `Unconscious`, `Stunned`, `Defeated · Splat`), and facing on a `1×1` / `2×2` / `3×3` footprint diamond. Its **Scale** slider rewrites `tile_size` (`1.00×` means opaque height = one tile width) and its foot handle rewrites `anchor`; **Export WebP** replaces only `ISOS` and leaves encoded pixel chunks byte-identical. Use it for final grounding tweaks instead of recompiling.
 - **`isomap-editor --mcp`** exposes the same checks headlessly. `scripts/verify_mcp.py sheet` runs them:
 
   ```sh
-  python3 scripts/verify_mcp.py sheet build/guard.png --tile-width 256 --capture build/qc/guard_contact.png
-  python3 scripts/verify_mcp.py sheet build/beast.png --footprint 2 --animation run --facing sw --frame 3 --capture build/qc/beast_run_sw_3.png
+  python3 scripts/verify_mcp.py sheet build/guard.webp --tile-width 256 --capture build/qc/guard_contact.png
+  python3 scripts/verify_mcp.py sheet build/beast.webp --footprint 2 --animation run --facing sw --frame 3 --capture build/qc/beast_run_sw_3.png
   ```
 
   | Tool | What to read |
@@ -132,13 +132,13 @@ Given `ratio = target_tile_w / tile_size`, `new_fw = round(frame_w * ratio)`, `n
 ## 5. Foundry VTT Wiring, Cache Revalidation, and Live-Test Safety
 
 ### Zero Actor flag edits when recompiling spritesheets
-- On Foundry VTT `Actor#prototypeToken` and placed `TokenDocument`, `flags.foundry-isomap.spritesheet` stores **ONLY the asset path string** (e.g., `"tokens/isomap/hero.png"`).
-- Foundry does **not** store `frame`, `anchor`, `tile_size`, `facings`, or `animations` in document flags — the renderer reads all metadata fresh from the PNG's `isomap` `tEXt` chunk.
+- On Foundry VTT `Actor#prototypeToken` and placed `TokenDocument`, `flags.foundry-isomap.spritesheet` stores **ONLY the asset path string** (e.g., `"tokens/isomap/hero.webp"`).
+- Foundry does **not** store `frame`, `anchor`, `tile_size`, `facings`, or `animations` in document flags — the renderer reads all metadata fresh from the WebP's `ISOS` chunk.
 - Therefore, upgrading an existing spritesheet in place (for example expanding `idle` from 4 → 8 frames or `run` from 6 → 8 frames) requires **zero Actor or Token flag updates**.
 
 ### HTTP & OPFS cache invalidation (`v0.3.0+`)
-- `foundry-isomap` fetches spritesheets using `CacheMode.no_cache()` (conditional HTTP revalidation) and keys its OPFS atlas cache by a hash + fingerprint of the exact fetched PNG bytes.
-- Overwriting a PNG on a local Foundry server invalidates OPFS automatically on reload. Behind a caching reverse proxy or CDN (e.g., Cloudflare), perform a hard reload (`Ctrl+Shift+R`) or purge edge cache after replacing a PNG.
+- `foundry-isomap` fetches spritesheets using `CacheMode.no_cache()` (conditional HTTP revalidation) and keys its OPFS atlas cache by a hash + fingerprint of the exact fetched WebP bytes.
+- Overwriting a WebP on a local Foundry server invalidates OPFS automatically on reload. Behind a caching reverse proxy or CDN (e.g., Cloudflare), perform a hard reload (`Ctrl+Shift+R`) or purge edge cache after replacing a WebP.
 
 ### Live-test World Actor safety (HP auto-roll / system hooks!)
 Many Foundry VTT game systems execute `preCreateToken` or `createToken` hooks that auto-roll hit points or mutate linked/synthetic Actor fields when a test token is created on a Scene. Before running any automated Playwright or script-driven live verification against a real campaign World:

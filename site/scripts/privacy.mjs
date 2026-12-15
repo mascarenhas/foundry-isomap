@@ -8,6 +8,10 @@ const sdkPath = /^\/tmp\/luarocks_titan-browser-0\.6\.7-1-\d+\/titan\/vendor\/lp
 const maxExpanded = 256 * MiB;
 // Verbatim upstream OFL notice; the copyright line includes the author's address.
 const interLicense = "cc36dd53b88f8c7f138b9708e0c4b598816e4e52c7e252859e67e1e7edbcf117";
+const webpLicenses = new Map([
+  ["licenses/libwebp-COPYING.txt", "5aec868f669e384a22372a4e8a1a6cd7d44c64cd451f960ca69cc170d1e13acf"],
+  ["licenses/libwebp-PATENTS.txt", "cc3273e0694ea5896145e0677699b53471b03ea43021ddc50e7923fbb9f5023c"],
+]);
 
 const studioForbidden = [
   "isomap.state", "isomap.flags", "isomap.pose", "isomap.bridge",
@@ -132,10 +136,113 @@ function scanZip(bytes, name, budget, depth) {
   if (pos !== end) throw Error(`Unexpected ZIP data in ${name}`);
 }
 
+function isWebp(bytes) {
+  return bytes.length >= 12 && bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP";
+}
+
+// ICC profiles carry ASCII descriptions and UTF-16BE multilingual text, not pixels.
+function scanIcc(bytes, name) {
+  scanText(bytes.toString("latin1"), name);
+  for (let alignment = 0; alignment < 2; ++alignment) {
+    let run = "";
+    for (let at = alignment; at + 1 < bytes.length; at += 2) {
+      const code = bytes.readUInt16BE(at);
+      if (code >= 32 && code <= 126 || code === 9 || code === 10 || code === 13) {
+        run += String.fromCharCode(code);
+      } else if (run) {
+        scanText(run, name);
+        run = "";
+      }
+    }
+    if (run) scanText(run, name);
+  }
+}
+
+function scanWebp(bytes, name, budget, depth) {
+  const damaged = () => Error(`Invalid WebP framing in ${name}`);
+  if (depth > 2 || !isWebp(bytes) || bytes.readUInt32LE(4) % 2 || bytes.readUInt32LE(4) + 8 !== bytes.length) {
+    throw damaged();
+  }
+  let pos = 12, count = 0, image = false, alpha = false, extended = false, icc = false;
+  const roles = new Set(), files = new Set();
+  while (pos < bytes.length) {
+    if (pos + 8 > bytes.length) throw damaged();
+    const kind = bytes.toString("latin1", pos, pos + 4);
+    const size = bytes.readUInt32LE(pos + 4), start = pos + 8, end = start + size;
+    const next = end + (size & 1);
+    if (next > bytes.length || size & 1 && bytes[end] !== 0) throw damaged();
+    const chunk = bytes.subarray(start, end), label = `${name} ${kind}`;
+    if (alpha && kind !== "VP8 ") throw damaged();
+    if (kind === "VP8X") {
+      if (pos !== 12 || size !== 10 || chunk[0] & 2) throw damaged();
+      extended = true;
+    } else if (kind === "VP8 " || kind === "VP8L") {
+      if (image || alpha && kind !== "VP8 ") throw damaged();
+      image = true;
+      alpha = false;
+    } else if (kind === "ALPH") {
+      if (!extended || image || alpha) throw damaged();
+      alpha = true;
+    } else if (kind === "ANIM" || kind === "ANMF") {
+      throw damaged();
+    } else if (kind === "ICCP") {
+      if (!extended || image || icc) throw damaged();
+      icc = true;
+      scanIcc(chunk, label);
+    } else {
+      if (!extended || !image) throw damaged();
+      if (["ISOM", "ISOS", "ISOT", "ISOF"].includes(kind)) {
+        if (depth && (kind === "ISOM" || kind === "ISOF")) throw Error(`Nested ${kind} in ${name}`);
+        if (size < 8 || chunk[0] !== 1 || chunk[1] > 1) throw Error(`Invalid WebP envelope in ${label}`);
+        const codec = chunk[1], len = chunk.readUInt16LE(2), decodedSize = chunk.readUInt32LE(4);
+        const limit = (kind === "ISOF" ? 64 : kind === "ISOM" ? 16 : 4) * MiB;
+        if (8 + len > size || (kind === "ISOF" ? len < 1 || len > 1024 : len !== 0)
+            || decodedSize > limit || decodedSize > budget.left) throw Error(`Invalid WebP envelope in ${label}`);
+        budget.left -= decodedSize;
+        const file = chunk.toString("utf8", 8, 8 + len);
+        if (kind === "ISOF") {
+          scanText(file, `${label} name`);
+          if (files.has(file) || file === "map.json" || /[\\:\0]|^\/|(?:^|\/)\.{0,2}(?:\/|$)/.test(file)) {
+            throw Error(`Invalid WebP entry name in ${label}`);
+          }
+          files.add(file);
+        } else {
+          if (roles.has(kind)) throw Error(`Duplicate ${kind} in ${name}`);
+          roles.add(kind);
+          if (roles.size > 1) throw Error(`Conflicting WebP roles in ${name}`);
+        }
+        const body = chunk.subarray(8 + len);
+        let contents = body;
+        if (codec === 1) {
+          const inflated = inflateSync(body, { maxOutputLength: decodedSize, info: true });
+          contents = inflated.buffer;
+          if (inflated.engine.bytesWritten !== body.length) throw Error(`Trailing WebP zlib data in ${label}`);
+        }
+        if (contents.length !== decodedSize) throw Error(`Invalid WebP decoded size in ${label}`);
+        if (kind === "ISOF" && /\.webp$/i.test(file) && !isWebp(contents)) throw Error(`Invalid file header: ${file}`);
+        if (kind === "ISOF" && isWebp(contents)) scanWebp(contents, `${name}/${file}`, budget, depth + 1);
+        else if (kind === "ISOF" && contents.subarray(0, 8).equals(png)) scanPng(contents, `${name}/${file}`);
+        else {
+          if (kind === "ISOF" && /\.(?:png|webp)$/i.test(file)) throw Error(`Invalid file header: ${file}`);
+          scanText(contents.toString("latin1"), label);
+        }
+      } else {
+        scanText(chunk.toString("latin1"), label);
+      }
+    }
+    ++count;
+    pos = next;
+  }
+  if (!image || alpha || !extended && count !== 1) throw damaged();
+}
+
 function inspect(bytes, name, budget, depth) {
+  if (/\.webp$/i.test(name) && !isWebp(bytes)) throw Error(`Invalid file header: ${name}`);
   if (bytes.subarray(0, 8).equals(png)) return scanPng(bytes, name);
+  // WebP nesting is independent of any surrounding ZIP nesting.
+  if (isWebp(bytes)) return scanWebp(bytes, name, budget, 0);
   if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) return scanZip(bytes, name, budget, depth);
-  if (/\.(?:png|zip)$/i.test(name)) throw Error(`Invalid file header: ${name}`);
+  if (/\.(?:png|zip|webp)$/i.test(name)) throw Error(`Invalid file header: ${name}`);
   scanText(bytes.toString("latin1"), name);
 }
 
@@ -144,6 +251,10 @@ export function scanAsset(name, bytes) {
   scanText(name, "asset name");
   if (name === "licenses/LICENSE-Inter.txt") {
     if (createHash("sha256").update(bytes).digest("hex") !== interLicense) throw Error("Unexpected Inter license content");
+    return;
+  }
+  if (webpLicenses.has(name)) {
+    if (createHash("sha256").update(bytes).digest("hex") !== webpLicenses.get(name)) throw Error(`Unexpected libwebp license content: ${name}`);
     return;
   }
   const wasmMatch = /^apps\/(map|token)\/[0-9a-f]{64}\/(map|token)-editor\.wasm\.bin$/.exec(name);

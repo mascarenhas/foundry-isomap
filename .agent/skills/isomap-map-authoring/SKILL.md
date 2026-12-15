@@ -1,25 +1,25 @@
 ---
 name: isomap-map-authoring
 description: >-
-  Guides end-to-end authoring of isometric map bundles (Map Format v2, .zip) and
+  Guides end-to-end authoring of isometric map bundles (Map Format v2, .isomap.webp) and
   custom 2:1 isometric tilesets for foundry-isomap (Foundry VTT V14), supporting
   both overhead map conversion (including Dungeondraft / Universal VTT .dd2vtt
   extraction) and designing locations from scratch from a room key and rough
   geometry in any genre. Covers GM switches, directional light optics,
-  self-describing tileset PNGs, Nano Banana 3 tile generation, and headless
+  self-describing tileset WebPs, Nano Banana 3 tile generation, and headless
   verification with isomap-editor --mcp.
 ---
 
 # Isometric Map & Tileset Authoring (`foundry-isomap` v2)
 
 Use this skill to design, illustrate, compile, validate, and deploy a `foundry-isomap`
-**Map Format v2** (`"version": 2`, Foundry VTT V14, module `v0.3.0`–`v0.5.0`) isometric map
-bundle (`.zip`) for **any genre** (fantasy dungeon, sci-fi facility, cyberpunk street, gothic
+**Map Format v2** (`"version": 2`, Foundry VTT V14, module `v0.6.0+`) isometric map
+bundle (`.isomap.webp`) for **any genre** (fantasy dungeon, sci-fi facility, cyberpunk street, gothic
 manor, cavern, wilderness, or modern compound).
 
 Module additions this skill covers beyond the base v2 format: in-world GM `switches[]` and
 `Alt` + click doors (`v0.3.4`), `lights[].optics` and the Map Editor with its MCP server
-(`v0.4.0`), and self-describing tileset PNGs with `studio.tileDefaults` (`v0.5.0`).
+(`v0.4.0`), and self-describing tilesets with `studio.tileDefaults` (`v0.5.0`), now emitted as WebP (`v0.6.0`).
 
 It supports two authoring modes using the same deterministic pipeline:
 - **Mode A — Overhead Map Conversion:** Decompose an existing overhead VTT map or schematic
@@ -44,12 +44,12 @@ Read the focused reference doc for the phase you are executing:
 | [`references/v2-format-pitfalls.md`](references/v2-format-pitfalls.md) | **Phase 2 & 5:** Strict `version: 2` parser rules, `2×` HiDPI scaling (`lights[].height ×2` vs `haloRadius ×1`), post-`flipX` anchors, stacked support invariants, diagonal spans, quality-scaled lighting budgets (`256/480/640`), and `v0.3.1` runtime behavior. |
 | [`references/art-direction-and-prompting.md`](references/art-direction-and-prompting.md) | **Phase 3–4:** Writing a genre style bible, `512×512` canonical guide discipline, single-pass `1024→2×` Lanczos calibration, `±10px near_guide` lock, `0px`-pop state swaps, `clipHalf` floor trims, seamless additive curtains, and alpha/visual QC. |
 | [`references/nano-banana-3-generation.md`](references/nano-banana-3-generation.md) | **Phase 4:** The exact `generate_image --model google/gemini-nano-banana-3` request contract, the shared job manifest, transparency wording, prompt fields, waves, and fixes. |
-| [`references/switches-optics-tilesets-and-mcp.md`](references/switches-optics-tilesets-and-mcp.md) | **Phase 2, 5 & 6:** `switches[]` (Rule 10d), `lights[].optics`, `tileset` blocks → `studio.tileDefaults` + `tEXt` `isomap.tileset` v2 sheets, ground painter's order `(x + y, y, x)`, and verification with `isomap-editor --mcp`. |
+| [`references/switches-optics-tilesets-and-mcp.md`](references/switches-optics-tilesets-and-mcp.md) | **Phase 2, 5 & 6:** `switches[]` (Rule 10d), `lights[].optics`, `tileset` blocks → `studio.tileDefaults` + `ISOT` tileset v2 sheets, ground painter's order `(x + y, y, x)`, and verification with `isomap-editor --mcp`. |
 | [`scripts/extract_dd2vtt.py`](scripts/extract_dd2vtt.py) | **Phase 1 (Mode A):** Parses a Dungeondraft / Universal VTT export (`resolution`, `line_of_sight`, `portals`, `lights`) into cell-space JSON, ASCII grid overlays, and a labelled overlay PNG; votes the half-cell lattice shift that puts walls on cell edges. |
 | [`scripts/make_tile_guides.py`](scripts/make_tile_guides.py) | **Phase 3:** Generates canonical `512×512` RGBA `2:1` wireframe guides for floors, orthogonal walls, corners, doors, props, midpoint bevels, full-cell diagonals, and railings. |
 | [`scripts/generate_assets_gemini.py`](scripts/generate_assets_gemini.py) | **Phase 4 (fallback):** Standalone Nano Banana 3 batch runner for when no harness `generate_image` tool exists (reads `GEMINI_API_KEY` from `.env`/environment without logging secrets). Reads the same `jobs` manifest; `--dry-run` validates one offline. |
 | [`scripts/compile_isomap_v2.py`](scripts/compile_isomap_v2.py) | **Phase 5:** Shared-tilesheet packer (`--scale 1\|2`), strict 11-rule v2 validator (`--validate-only`) including switches, optics, `studio`, and embedded tileset chunks, door-occlusion & multi-band BFS verifier, painter's-order sort, self-describing sheet writer, and offline multi-band preview compositor (`--preview`). |
-| [`scripts/verify_mcp.py`](scripts/verify_mcp.py) | **Phase 5–6:** Drives `isomap-editor --mcp` (`map_open`, `map_validate`, `map_preview`, `map_capture`, `map_tileset`) to validate and capture a bundle or a single tileset PNG with the real engine. |
+| [`scripts/verify_mcp.py`](scripts/verify_mcp.py) | **Phase 5–6:** Drives `isomap-editor --mcp` (`map_open`, `map_validate`, `map_preview`, `map_capture`, `map_tileset`) to validate and capture a bundle or a single tileset WebP with the real engine. |
 
 ---
 
@@ -92,7 +92,7 @@ Read [`references/art-direction-and-prompting.md`](references/art-direction-and-
 4. **Mandatory visual & alpha QC:** Inspect raw contact sheets on a dark checkerboard. Confirm transparent corners (`alpha == 0`), zero guide lines leaked into the art, exact baseline alignment on bevels/walls, true translucency on glass/windows, and clean `0px`-aligned silhouettes on state-swap prop pairs (e.g., closed vs open pod/chest/trap). Raw transparent pixels carry grey RGB; the compiler zeroes it, so never resample raw tiles with another tool first.
 
 ### Phase 5 — Compile, Strictly Validate & Offline-Preview
-Compile shared tilesheets (`sheets/terrain.png`, `sheets/props.png`, each `<= 4096×2048` and `ZIP_STORED`), pack `<slug>.zip`, and run the strict 11-rule validator + multi-band BFS + offline multi-band compositor:
+Compile shared tilesheets (`sheets/terrain.webp`, `sheets/props.webp`, each `<= 4096×2048`), pack `<slug>.isomap.webp`, and run the strict 11-rule validator + multi-band BFS + offline multi-band compositor:
 
 ```bash
 python3 .agent/skills/isomap-map-authoring/scripts/compile_isomap_v2.py \
@@ -107,14 +107,18 @@ python3 .agent/skills/isomap-map-authoring/scripts/compile_isomap_v2.py \
 
 Use `--partial-fallback` during early design iteration to test geometry and multi-band pathfinding with placeholder sprites before art arrives. Do **not** proceed until validation reports **`0` errors, `0` warnings**, all doors pass occlusion/reachability checks, all feature bridges unlock routes when toggled ON, and offline `Top` + `Base` + feature-toggle preview strips pass visual inspection.
 
-The compiler also sorts every non-additive ground layer into painter's order `(x + y, y, x)`, copies `switches[]`, and writes the self-describing tileset metadata (`studio.tileDefaults` + `studio.palette` in `map.json`, a `tEXt` `isomap.tileset` v2 chunk in each `sheets/*.png`). Read its `[tileset]` notes: they list door pairs split across sheets and tiles still missing a `pt-BR` label.
+The compiler also sorts every non-additive ground layer into painter's order `(x + y, y, x)`, copies `switches[]`, and writes self-describing tileset metadata (`studio.tileDefaults` + `studio.palette` in `map.json`, an `ISOT` tileset v2 chunk in each `sheets/*.webp`). Standalone sheets are byte-identical to the nested `ISOF` entries. Read its `[tileset]` notes: they list door pairs split across sheets and tiles still missing a `pt-BR` label.
+
+Requires Python 3.10+, Pillow with WebP support, and `isomap-convert`. Lookup order is `$ISOMAP_CONVERT`, `isomap-convert` on `PATH`, then `<repo>/build/studio/native/isomap-convert`. If absent, run `make studio-native` or `make studio-install`. PNG sheets and the ZIP used by the converter live in a private per-run temporary directory, removed even on failure. `--keep-intermediate` preserves it and prints its path. Unrelated output files and any existing `<out>/.intermediate` directory are untouched. Raw art, QC sheets, and preview/capture images stay PNG.
+
+Use `scripts/isomap_webp.py extract <slug>.isomap.webp <dir>` for verbatim sheets, `validate <slug>.isomap.webp --sheets-dir <dir>` to check the container and extracted bytes, and `meta <sheet>.webp` to read embedded metadata. `--validate-only` also accepts legacy `.zip` bundles.
 
 Then verify with the real engine (see [`references/switches-optics-tilesets-and-mcp.md`](references/switches-optics-tilesets-and-mcp.md) §5):
 
 ```bash
-python3 .agent/skills/isomap-map-authoring/scripts/verify_mcp.py map <map-dir>/build/<slug>.zip --strict \
+python3 .agent/skills/isomap-map-authoring/scripts/verify_mcp.py map <map-dir>/build/<slug>.isomap.webp --strict \
   --capture <map-dir>/build/qc/full.png --region <x>,<y>,<w>,<h>:<map-dir>/build/qc/<area>.png --overlays switches,doors,lights
-python3 .agent/skills/isomap-map-authoring/scripts/verify_mcp.py tileset <map-dir>/build/sheets/terrain.png
+python3 .agent/skills/isomap-map-authoring/scripts/verify_mcp.py tileset <map-dir>/build/sheets/terrain.webp
 ```
 
 `map_validate` must return no issues (no `painter_order`, `covered_switch`, `no_support`, or `light_budget`), and every keyed area must look right in a `map_capture` region, once fully lit and once with `--no-global-light`.
@@ -122,10 +126,10 @@ python3 .agent/skills/isomap-map-authoring/scripts/verify_mcp.py tileset <map-di
 Prove movement with the engine, not by reading the plan: `--walk 'X,Y>X,Y'` routes a test token and must succeed, `--walk '!X,Y>X,Y'` must be blocked. Run one for every keyed route, every door, every `links[]` entry (a link skips the step limit, never a wall), and every feature that opens or closes a path (`--feature id=true --walk ...`); add `#2` for each 2×2 creature's route. Use `--viewer X,Y --mode sight` to check that areas separated only by void are also separated by a sight wall.
 
 ### Phase 6 — Deploy & Verify Live in Foundry VTT V14 (`v0.3.0+`)
-1. Copy `<map-dir>/build/<slug>.zip` into Foundry's `Data/maps/<slug>.zip`.
-2. Create or edit a Square-grid Scene, set the Level's **Background Image** to `#maps/<slug>.zip` (Foundry's virtual `#` prefix), and save — `foundry-isomap` auto-resizes the Scene to `cols × rows`.
+1. Copy `<map-dir>/build/<slug>.isomap.webp` into Foundry's `Data/maps/<slug>.isomap.webp`.
+2. Create or edit a Square-grid Scene, set the Level's **Background Image** to `#maps/<slug>.isomap.webp` (Foundry's virtual `#` prefix), and save — `foundry-isomap` auto-resizes the Scene to `cols × rows`.
 3. Verify live: hardware WebGL2 load & FPS, all doors (`open`/`closed`/`locked` + GM reveal/re-conceal on `"secret"` doors; `Alt` + left-click opens and closes, `Alt` + right-click locks as GM), every GM switch (hold `Alt` to show markers, `Alt` + left-click to use), **Surface** selector (`Top` / `Base` / deck) & swim-under occlusion, vertical `links[]`, **Map Features** toggles (and `cellOverrides`), directional `optics` cones (all clients on `v0.4.0+`), dynamic token lights & GM Global Light (`v0.3.1+`), and **Reset Fog of War** before play.
-4. Remember `v0.3.0+` caches packed atlases in browser OPFS keyed by exact fetched bytes; if serving behind a caching proxy/CDN after replacing a `.zip`, perform a hard reload (`Ctrl+Shift+R`).
+4. Remember `v0.3.0+` caches packed atlases in browser OPFS keyed by exact fetched bytes; if serving behind a caching proxy/CDN after replacing a `.isomap.webp`, perform a hard reload (`Ctrl+Shift+R`).
 
 ### Phase 7 — Optional GM Table Cheat Sheet
 For complex multi-band or feature-heavy adventure maps, write a concise companion Markdown cheat sheet (see [`references/from-scratch-vs-overhead.md`](references/from-scratch-vs-overhead.md) §8) summarizing Surface bar usage, every `feature` toggle, every GM switch (cell, target, default), every door & `"secret"` reveal, every vertical `link`, placed token coordinates, and optional UI-cropped live scene excerpts (`map_capture` regions work well).
@@ -141,6 +145,6 @@ For complex multi-band or feature-heavy adventure maps, write a concise companio
 - **Materials & gates:** Never combine `unlit` and `emissive` on the same object; never set `invertFeature` without `feature`; `features.<id>` uses `"active"` (never `"default"`).
 - **Geometry & lights:** Non-degenerate `walls[]`, `doors[]`, `span`, `sortLine`; `footprint: [w, h]` only on `prop`/`pillar` inside bounds; `links[]` strictly cardinal or same-cell (`|dx| + |dy| <= 1`); `lights[].shape` omitted or `"point"` only (`"segment"` rejected); every light authored `>= 0.5` cells clear of all `sight: true` walls (`>= 0.75` ideal where practical; compiler hard error `< 0.30`); `lights[].optics` uses only `bright` (`0..radius`), `intensity` (`0..16`), `angle` (`(0, 360]`), `direction` (degrees, `0` toward `+y`).
 - **Switches (Rule 10d):** At most `256`; safe unique `id`; unique `(surface, x, y)`; support `#`, `x`, or `~`; not covered by an upper deck; not on a door's cell; exactly one of `feature` or `secretDoor` (a door authored `"secret"`).
-- **Self-describing sheets:** Every `sheets/*.png` carries one uncompressed `tEXt` `isomap.tileset` v2 chunk matching `studio.tileDefaults`; door pairs share a sheet; labels carry `en` and `pt-BR`.
-- **Painter's order & alpha:** Non-additive ground layers are in `(x + y, y, x)` order; no packed sheet has non-zero RGB under `alpha == 0`.
+- **Self-describing sheets:** Every `sheets/*.webp` carries one `ISOT` tileset v2 chunk matching `studio.tileDefaults`; door pairs share a sheet; labels carry `en` and `pt-BR`.
+- **Painter's order & alpha:** Non-additive ground layers are in `(x + y, y, x)` order; authored PNG sheets have zero RGB under `alpha == 0` before WebP conversion.
 - **Upright ties:** Walls and props on one cell share depth `x + y` and are drawn in file order. Keep a room's walls and furniture in one upright layer (the compiler orders it back walls, props, front walls) and clear every `upright draw-order fault` warning, or furniture floats over the building's outside wall.

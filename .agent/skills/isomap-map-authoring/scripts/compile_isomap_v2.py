@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Genre-agnostic compiler, shared-tilesheet packer, strict validator, and offline multi-band
-preview renderer for foundry-isomap Map Format v2 (`"version": 2`, Foundry VTT V14 v0.3.0-v0.5.0).
+preview renderer for foundry-isomap Map Format v2 (`"version": 2`, Foundry VTT V14 v0.6.0+).
 
 Features:
   - Single-pass Lanczos calibration from 1024x1024 (or 512x512) raw RGBA art to native 2x
@@ -17,13 +17,13 @@ Features:
     in-world GM `switches[]` (v0.3.4, Rule 10d), and optional data-driven multi-band wall-aware
     BFS `qaRoutes`).
   - Self-describing tilesets (v0.5.0): emits `studio.tileDefaults` + `studio.palette` in map.json
-    and an uncompressed PNG `tEXt` `isomap.tileset` v2 manifest inside every `sheets/*.png`
+    and an `ISOT` tileset v2 manifest inside every final `sheets/*.webp`
     (semantics inferred from how the plan uses each tile, overridable per tile via a `tileset`
     block in tile-manifest.json). Disable with --no-tileset-metadata.
   - Authoring painter's order: non-additive ground layers are stably sorted by `(x + y, y, x)`
     so the Map Editor reports zero `painter_order` warnings.
   - Straight-alpha hygiene: RGB is zeroed wherever `alpha == 0` on every raw tile before any
-    resampling and again on the packed sheets (verified on --validate-only).
+    resampling and again on the packed PNG intermediates before WebP conversion.
   - Offline multi-band + premultiplied-additive + feature-toggle compositor (--preview).
 
 Usage:
@@ -36,7 +36,7 @@ Usage:
     --scale 2 \\
     --preview
 
-  python3 compile_isomap_v2.py --validate-only build/my-dungeon.zip
+  python3 compile_isomap_v2.py --validate-only build/my-dungeon.isomap.webp
 """
 from __future__ import annotations
 
@@ -56,6 +56,8 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
+
+import isomap_webp
 
 # Canonical 2x authoring canvas geometry (ground center = (256, 352), 1x = 128x64)
 CANVAS_W, CANVAS_H = 512, 512
@@ -1964,6 +1966,7 @@ def validate_v2_bundle(
     doc: dict[str, Any],
     zip_path: str | None = None,
     qa_routes: dict[str, Any] | None = None,
+    bundle_path: str | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -2096,6 +2099,30 @@ def validate_v2_bundle(
                         tileset_chunks[img_path] = _validate_tileset_manifest(
                             manifest, f"{img_path}:{TILESET_KEY}", (w, h), sheet_tiles, (tw, th), errors, warnings
                         )
+
+    if bundle_path is not None:
+        try:
+            bundle = isomap_webp.validate(bundle_path)
+            for img_path, data in bundle["entries"].items():
+                if not isomap_webp.is_image(data):
+                    continue
+                with Image.open(io.BytesIO(data)) as image:
+                    w, h = image.size
+                    img_dims[img_path] = (w, h)
+                    image.load()
+                if not data.startswith(isomap_webp.PNG):
+                    metadata = isomap_webp.read(data, nested=True)["metadata"].get("ISOT")
+                else:
+                    chunk = read_png_text_chunks(data).get(TILESET_KEY)
+                    metadata = json.loads(chunk[1]) if chunk else None
+                if metadata is not None:
+                    tileset_manifests[img_path] = metadata
+                    sheet_tiles = {n: t for n, t in tiles_def.items() if isinstance(t, dict) and t.get("image") == img_path}
+                    tileset_chunks[img_path] = _validate_tileset_manifest(
+                        metadata, f"{img_path}:ISOT", (w, h), sheet_tiles, (tw, th), errors, warnings
+                    )
+        except (OSError, ValueError, zlib.error) as exc:
+            errors.append(f"Invalid WebP bundle: {exc}")
 
     unique_slots: dict[tuple[str, tuple[int, int, int, int]], tuple[int, int]] = {}
     for tname, tdef in tiles_def.items():
@@ -3364,20 +3391,21 @@ def find_raw_tile(raw_dirs: list[str], subdir: str, base_id: str) -> str | None:
     return None
 
 
-def main() -> None:
+def main(work_dir: str) -> None:
     ap = argparse.ArgumentParser(description="Compile, pack, strictly validate, and preview a foundry-isomap v2 bundle.")
     ap.add_argument("--plan", default=None, help="Path to grid-plan.json blueprint.")
     ap.add_argument("--manifest", default=None, help="Path to tile-manifest.json.")
     ap.add_argument("--raw-dir", action="append", default=[], help="Directory containing raw_tiles/{terrain,props}/<id>.png (repeatable for fallback search order).")
     ap.add_argument("--out-dir", default=None, help="Output build directory.")
-    ap.add_argument("--name", default=None, help="Output bundle slug (writes <out-dir>/<name>.zip; default derived from plan).")
+    ap.add_argument("--name", default=None, help="Output bundle slug (writes <out-dir>/<name>.isomap.webp; default derived from plan).")
+    ap.add_argument("--keep-intermediate", action="store_true", help="Keep the private temporary PNG/ZIP directory and print its path.")
     ap.add_argument("--scale", type=int, choices=(1, 2), default=2, help="Projection scale: 2 = native 2x HiDPI 256x128 (default), 1 = 128x64.")
     ap.add_argument("--overrides", default=None, help="Optional JSON file mapping base tile_id -> {dx, dy, scale, exactDiamondFit}.")
     ap.add_argument("--placeholder", action="store_true", help="Synthesize procedural placeholders for all base tiles.")
     ap.add_argument("--partial-fallback", action="store_true", help="Use real raw tiles where present and placeholders for missing ones.")
     ap.add_argument("--preview", action="store_true", help="Render offline multi-band preview PNGs & labeled tilesheet QC.")
     ap.add_argument("--no-tileset-metadata", action="store_true", help="Skip studio.tileDefaults/palette in map.json and the tEXt 'isomap.tileset' v2 chunk in sheets/*.png.")
-    ap.add_argument("--validate-only", default=None, help="Validate an existing v2 map.json or .zip bundle and exit.")
+    ap.add_argument("--validate-only", default=None, help="Validate an existing v2 map.json, .zip or .isomap.webp bundle and exit.")
     args = ap.parse_args()
 
     if args.validate_only:
@@ -3386,7 +3414,10 @@ def main() -> None:
         if args.plan and os.path.exists(args.plan):
             with open(args.plan, "r", encoding="utf-8") as f:
                 qa_routes = json.load(f).get("qaRoutes")
-        if target.endswith(".zip"):
+        if target.endswith(".webp"):
+            doc = isomap_webp.validate(target)["metadata"]["ISOM"]
+            report = validate_v2_bundle(doc, bundle_path=target, qa_routes=qa_routes)
+        elif target.endswith(".zip"):
             with zipfile.ZipFile(target, "r") as z:
                 doc = json.loads(z.read("map.json").decode("utf-8"))
             report = validate_v2_bundle(doc, zip_path=target, qa_routes=qa_routes)
@@ -3400,6 +3431,7 @@ def main() -> None:
     if not (args.plan and args.manifest and args.out_dir):
         ap.error("--plan, --manifest, and --out-dir are required unless --validate-only is used.")
 
+    isomap_webp.converter()
     with open(args.plan, "r", encoding="utf-8") as f:
         gp = json.load(f)
     with open(args.manifest, "r", encoding="utf-8") as f:
@@ -3493,8 +3525,13 @@ def main() -> None:
 
     max_sw = 4096 if scale_factor >= 2 else 2048
     sheets_png, base_placements = pack_shared_tilesheets(base_sprites, max_sheet_w=max_sw, max_sheet_h=2048)
+    # Clean only the bucket names this compiler authors, never arbitrary art in the output.
+    buckets = {str(spec.get("sheet") or ("terrain" if spec.get("group") == "terrain-arch" else "props"))
+               for _image, _ax, _ay, spec in base_sprites.values()}
+    generated_name = re.compile(r"(?:" + "|".join(re.escape(bucket) for bucket in buckets) + r")(?:_[0-9]+)?\.(?:png|webp)$")
+    expected = {os.path.basename(path).removesuffix(".png") + ".webp" for path in sheets_png}
     for fn in os.listdir(sheets_dir):
-        if fn.endswith(".png") and f"sheets/{fn}" not in sheets_png:
+        if generated_name.fullmatch(fn) and fn not in expected:
             os.remove(os.path.join(sheets_dir, fn))
 
     tiles_json_dict = build_v2_tile_definitions(runtime_index, base_placements, scale_factor=scale_factor)
@@ -3504,10 +3541,11 @@ def main() -> None:
         studio_block, sheet_manifests, tileset_notes = build_tileset_metadata(gp, tm, runtime_index, base_specs, tiles_json_dict, scale_factor)
         for note in tileset_notes:
             print(f"[tileset] {note}")
-    # Each sheet is a reusable self-describing tileset PNG: identical bytes on disk and in the .zip
+    # PNGs exist only in the private staging directory; the converter authors final WebP bytes.
     sheet_bytes = {spath: encode_sheet_png(sim, sheet_manifests.get(spath)) for spath, sim in sheets_png.items()}
+    os.makedirs(os.path.join(work_dir, "sheets"), exist_ok=True)
     for spath, data in sheet_bytes.items():
-        with open(os.path.join(out_dir, spath), "wb") as f:
+        with open(os.path.join(work_dir, spath), "wb") as f:
             f.write(data)
     with open(os.path.join(out_dir, "calibration_report.json"), "w", encoding="utf-8") as f:
         json.dump(calibration_report, f, indent=2)
@@ -3515,26 +3553,32 @@ def main() -> None:
         json.dump({
             "scale": scale_factor,
             "projection": [TILE_W * scale_factor, TILE_H * scale_factor],
-            "sheets": {k: [im.width, im.height] for k, im in sheets_png.items()},
+            "sheets": {k.removesuffix(".png") + ".webp": [im.width, im.height] for k, im in sheets_png.items()},
             "baseSprites": len(base_sprites),
             "runtimeTiles": len(tiles_json_dict),
-            "tiles": tiles_json_dict,
+            "tiles": {name: {**tile, "image": tile["image"].removesuffix(".png") + ".webp"} for name, tile in tiles_json_dict.items()},
         }, f, indent=2)
 
     map_doc = compile_map_doc(gp, tiles_json_dict, floor_trims=floor_trims, scale_factor=scale_factor, studio=studio_block)
-    with open(os.path.join(out_dir, "map.json"), "w", encoding="utf-8") as f:
-        json.dump(map_doc, f, indent=2)
-
-    zip_path = os.path.join(out_dir, f"{slug}.zip")
+    zip_path = os.path.join(work_dir, f"{slug}.zip")
     package_v2_zip(map_doc, sheet_bytes, zip_path)
 
-    report = validate_v2_bundle(map_doc, zip_path=zip_path, qa_routes=gp.get("qaRoutes"))
+    bundle_path = os.path.join(out_dir, f"{slug}.isomap.webp")
+    isomap_webp.convert(zip_path, bundle_path)
+    isomap_webp.extract(bundle_path, sheets_dir)
+    converted_doc = isomap_webp.validate(bundle_path, sheets_dir)["metadata"]["ISOM"]
+    report = validate_v2_bundle(converted_doc, bundle_path=bundle_path, qa_routes=gp.get("qaRoutes"))
+    with open(os.path.join(out_dir, "map.json"), "w", encoding="utf-8") as f:
+        json.dump(converted_doc, f, indent=2)
     with open(os.path.join(out_dir, "validation_report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     print("=== V2 VALIDATION REPORT ===")
     print(json.dumps(report, indent=2))
     if not report["ok"]:
-        sys.exit(f"v2 Validation FAILED with {len(report['errors'])} errors!")
+        sys.exit(f"WebP validation FAILED: {report['errors']}")
+    legacy_zip = os.path.join(out_dir, f"{slug}.zip")
+    if os.path.isfile(legacy_zip):
+        os.remove(legacy_zip)
 
     if args.preview:
         compose_labeled_qc(tiles_json_dict, sheets_png, os.path.join(out_dir, "tilesheet_labeled.png"), map_doc.get("name", slug), scale_factor=scale_factor)
@@ -3563,4 +3607,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with isomap_webp.intermediate("--keep-intermediate" in sys.argv) as work_dir:
+        main(work_dir)

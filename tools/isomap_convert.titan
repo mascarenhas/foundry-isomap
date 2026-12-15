@@ -1,0 +1,533 @@
+--- isomap-convert: batch conversion of legacy foundry-isomap assets to WebP (plan §5.4).
+--   map bundle .zip (map.json + PNG sheets)  -> <stem>.isomap.webp   (schema kept: v1 stays v1)
+--   token sheet .png (tEXt "isomap")          -> <stem>.webp
+--   tileset .png (tEXt "isomap.tileset")      -> <stem>.webp            (metadata normalized to v2)
+-- Every output is staged beside its target, optionally re-read and checked (--verify), then
+-- published atomically; nothing is left behind on failure.
+local fs = import "fs"
+local io = import "io"
+local iteration = import "iteration"
+local json = import "json"
+local math = import "math"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local buf = import "archive.bytes"
+local zip = import "archive.zip"
+local image = import "image"
+local png = import "image.png"
+local bundle = import "isomap.bundle"
+local bundle_writer = import "isomap.bundle_writer"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
+local model = import "isomap.model"
+local sheets = import "isomap.sheet"
+local core = import "studio.core"
+local nativeio = import "studio.nativeio"
+local tilesets = import "studio.tilesets"
+
+local const VERSION = "0.6.0"
+local const USAGE = [[usage: isomap-convert [options] <input>...
+
+Converts legacy foundry-isomap assets to WebP:
+  map bundle .zip               -> <stem>.isomap.webp
+  token sheet .png (isomap)     -> <stem>.webp
+  tileset .png (isomap.tileset) -> <stem>.webp
+
+  <input>              a file, or a directory with --recursive
+  -o, --out <path>     one input file: the output file; otherwise an output directory that
+                       mirrors input-relative paths (default: beside each input)
+  -r, --recursive      walk directories (never follows symlinks; skips the --out directory)
+  -q, --quality <n>    lossy quality 1..100 (default 90); alpha is always lossless
+      --lossless       lossless VP8L for every image
+      --hash           append -<sha8> (output SHA-256) before .isomap.webp / .webp
+      --overwrite      replace existing outputs (default: that item fails)
+      --verify         re-read each staged output and check it before publishing
+      --json           machine-readable report on stdout; messages on stderr
+  -h, --help           this text
+      --version        print the version
+
+Exit status: 0 when every item converted or was skipped, 1 when any item failed,
+2 on a usage error.]]
+
+type Obj = {string: value}
+
+local record Options
+  out: string?
+  recursive: boolean
+  quality: integer?
+  lossless: boolean
+  hash: boolean
+  overwrite: boolean
+  verify: boolean
+  json: boolean
+  const inputs: {string}
+end
+
+local record Item
+  const input: string        -- as reported (path given or found)
+  const file: string         -- path used to read
+  const explicit: boolean    -- named on the command line
+  const rel: string          -- path relative to its input root (for --out mirroring)
+  kind: string?
+  status: string             -- pending | converted | skipped | failed
+  output: string?
+  key: string?               -- case-folded output path (collision detection)
+  bytes_in: integer
+  bytes_out: integer
+  sha256: string?
+  verified: boolean
+  reason: string?
+  data: string?
+end
+
+local function Item.of(input: string, file: string, explicit: boolean, rel: string): Item
+  return Item { input = input, file = file, explicit = explicit, rel = rel, status = "pending",
+                bytes_in = 0, bytes_out = 0, verified = false }
+end
+
+local function Item:fail(reason: string)
+  self.status, self.reason, self.data = "failed", reason, nil
+end
+
+local function Item:skip(reason: string)
+  self.status, self.reason, self.data = "skipped", reason, nil
+end
+
+local function message_of(err: value): string
+  if err is core.Issue then
+    const issue = err as core.Issue
+    return issue.message
+  end
+  return strings.tostring(err)
+end
+
+-- Command line ---------------------------------------------------------------------------------
+
+local record Usage
+  const message: string
+end
+
+local function usage_error(text: string)
+  raise Usage(text)
+end
+
+local function value_of(args: {string}, i: integer, name: string): string
+  if i > #args then usage_error("missing argument to " .. name) end
+  return args[i]
+end
+
+local function parse_quality(text: string): integer
+  const n? = math.tointeger(text)
+  if n == nil or n < 1 or n > 100 then usage_error("--quality expects an integer 1..100, got '" .. text .. "'") end
+  return n as integer
+end
+
+-- Returns nil for --help/--version (already printed).
+local function parse(args: {string}): Options?
+  const opts = Options { recursive = false, lossless = false, hash = false, overwrite = false, verify = false,
+                         json = false, inputs = {} }
+  local i = 1
+  local positional = false
+  while i <= #args do
+    const a = args[i]
+    if positional or strings.sub(a, 1, 1) ~= "-" or a == "-" then
+      opts.inputs[#opts.inputs + 1] = a
+    elseif a == "--" then
+      positional = true
+    elseif a == "-h" or a == "--help" then
+      io.print(USAGE)
+      return nil
+    elseif a == "--version" then
+      io.print("isomap-convert " .. VERSION)
+      return nil
+    elseif a == "-o" or a == "--out" then
+      i = i + 1
+      opts.out = value_of(args, i, a)
+    elseif strings.sub(a, 1, 6) == "--out=" then
+      opts.out = strings.sub(a, 7)
+    elseif a == "-q" or a == "--quality" then
+      i = i + 1
+      opts.quality = parse_quality(value_of(args, i, a))
+    elseif strings.sub(a, 1, 10) == "--quality=" then
+      opts.quality = parse_quality(strings.sub(a, 11))
+    elseif a == "-r" or a == "--recursive" then
+      opts.recursive = true
+    elseif a == "--lossless" then
+      opts.lossless = true
+    elseif a == "--hash" then
+      opts.hash = true
+    elseif a == "--overwrite" then
+      opts.overwrite = true
+    elseif a == "--verify" then
+      opts.verify = true
+    elseif a == "--json" then
+      opts.json = true
+    else
+      usage_error("unknown option " .. a)
+    end
+    i = i + 1
+  end
+  if #opts.inputs == 0 then usage_error("no input given") end
+  const out? = opts.out
+  if out ~= nil and #out == 0 then usage_error("--out needs a path") end
+  return opts
+end
+
+-- Discovery ------------------------------------------------------------------------------------
+
+local function lower_ext(name: string): string
+  return strings.lower(path.extension(name))
+end
+
+local function candidate(name: string): boolean
+  const e = lower_ext(name)
+  return e == ".zip" or e == ".png" or e == ".webp"
+end
+
+local function sorted(names: {string}): {string}
+  for i = 2, #names do
+    const v = names[i]
+    local j = i - 1
+    while j >= 1 and names[j] > v do
+      names[j + 1] = names[j]
+      j = j - 1
+    end
+    names[j + 1] = v
+  end
+  return names
+end
+
+local function real_or_nil(p: string): string?
+  return fs.realpath(p)
+catch
+  return nil
+end
+
+-- Depth-first, sorted, lstat-based: symlinks are never followed, so loops cannot occur.
+local function walk(dir: string, rel: string, root: string, skip: string?, items: {Item})
+  const real? = real_or_nil(dir)
+  if skip ~= nil and real == skip then return end
+  const names = sorted(fs.list(dir))
+  for k = 1, #names do
+    const name = names[k]
+    const full = path.join(dir, name)
+    const sub = rel == "" and name or path.join(rel, name)
+    const st? = fs.lstat(full)
+    if st ~= nil then
+      if st.kind == "directory" then
+        walk(full, sub, root, skip, items)
+      elseif st.kind == "file" and candidate(name) then
+        items[#items + 1] = Item.of(full, full, false, sub)
+      end
+    end
+  end
+end
+
+local function discover(opts: Options): {Item}
+  const items: {Item} = {}
+  local skip: string? = nil
+  const out? = opts.out
+  if out ~= nil then skip = real_or_nil(out) end
+  for i = 1, #opts.inputs do
+    const input = opts.inputs[i]
+    const st? = fs.stat(input)
+    if st == nil then
+      const item = Item.of(input, input, true, path.basename(input))
+      item:fail("no such file or directory")
+      items[#items + 1] = item
+    elseif st.kind == "directory" then
+      if not opts.recursive then usage_error(input .. " is a directory (use --recursive)") end
+      walk(input, "", input, skip, items)
+    else
+      items[#items + 1] = Item.of(input, input, true, path.basename(input))
+    end
+  end
+  return items
+end
+
+-- Classification and naming --------------------------------------------------------------------
+
+local function stem_of(name: string): string
+  const e = lower_ext(name)
+  if e == ".zip" or e == ".png" then return strings.sub(name, 1, #name - 4) end
+  return name
+end
+
+local function suffix_of(kind: string): string
+  return kind == "map" and ".isomap.webp" or ".webp"
+end
+
+local function classify(item: Item, data: string)
+  const format = imagefile.sniff(data)
+  if format == "webp" then
+    item:skip("already WebP")
+  elseif format == "zip" then
+    const archive = zip.open(data)
+    if archive:entry("map.json") == nil then
+      if item.explicit then item:fail("ZIP without map.json is not a map bundle") else item:skip("ZIP without map.json") end
+    else
+      item.kind = "map"
+    end
+  elseif format == "png" then
+    const tagged = imagefile.tags(data)
+    if tagged.sheet ~= nil then
+      item.kind = "sheet"
+    elseif tagged.tileset ~= nil then
+      item.kind = "tileset"
+    elseif item.explicit then
+      item:fail("PNG without isomap or isomap.tileset metadata")
+    else
+      item:skip("PNG without isomap metadata")
+    end
+  else
+    item:fail("not a ZIP, PNG or WebP file")
+  end
+catch
+  const text = message_of(error)
+  if strings.find(text, "ambiguous") ~= nil then
+    item:fail("ambiguous: carries both isomap and isomap.tileset metadata")
+  else
+    item:fail("malformed input: " .. text)
+  end
+end
+
+local function target_of(opts: Options, item: Item, single: boolean): string
+  const kind = item.kind as string
+  const suffix = suffix_of(kind)
+  const out? = opts.out
+  if out ~= nil and single then
+    const lower = strings.lower(out)
+    if kind == "map" then
+      if strings.sub(lower, -12) ~= ".isomap.webp" then raise "the output of a map must end in .isomap.webp" end
+    elseif strings.sub(lower, -5) ~= ".webp" or strings.sub(lower, -12) == ".isomap.webp" then
+      raise "the output of a " .. kind .. " must end in .webp (not .isomap.webp)"
+    end
+    return out
+  end
+  const rel = stem_of(item.rel) .. suffix
+  if out ~= nil then return path.join(out, rel) end
+  return path.join(path.dirname(item.file), path.basename(stem_of(item.file)) .. suffix)
+end
+
+local function with_hash(target: string, kind: string, sha256: string): string
+  const suffix = suffix_of(kind)
+  return strings.sub(target, 1, #target - #suffix) .. "-" .. strings.sub(sha256, 1, 8) .. suffix
+end
+
+-- Verification ---------------------------------------------------------------------------------
+
+-- Lossless: premultiplied pixels identical. Lossy: dimensions and alpha identical, RGB 0 where
+-- alpha is 0 (premultiplied RGB never exceeds alpha).
+local function check_pixels(source: image.Image, out: image.Image, lossless: boolean, what: string)
+  if source.width ~= out.width or source.height ~= out.height then raise what .. ": dimensions differ" end
+  if lossless then
+    if source.pixels ~= out.pixels then raise what .. ": lossless pixels differ" end
+    return
+  end
+  const sp: foreign const *char = source.pixels
+  const op: foreign const *char = out.pixels
+  const s = sp as foreign const *unsigned char
+  const o = op as foreign const *unsigned char
+  for i = 3, #out.pixels - 1, 4 do
+    const a = o[i] as integer
+    if a ~= (s[i] as integer) then raise what .. ": alpha differs" end
+    if (o[i - 3] as integer) > a or (o[i - 2] as integer) > a or (o[i - 1] as integer) > a then
+      raise what .. ": color exceeds alpha"
+    end
+  end
+end
+
+local function verify_map(source: string, out: string, renames: {string: string}, lossless: boolean)
+  const b = bundle.open(out)
+  if b.format ~= "webp" then raise "output is not a WebP bundle" end
+  model.parse(b.manifest)
+  const src = bundle.open(source)
+  const names = src:paths()
+  if #b:paths() ~= #names then raise "entry count differs" end
+  for i = 1, #names do
+    const name = names[i]
+    const target = renames[name] or name
+    if not b:has(target) then raise "missing entry " .. target end
+    const body = src:read(name)
+    if imagefile.sniff(body) == "png" then
+      const got? = b:image(target)
+      if got == nil then raise "missing image " .. target end
+      check_pixels(png.decode(body), got as image.Image, lossless, target)
+    elseif b:read(target) ~= body then
+      raise "entry " .. target .. " differs"
+    end
+  end
+end
+
+local function verify_image(source: string, out: string, kind: string, lossless: boolean)
+  const src = png.decode(source)
+  const got, tagged = imagefile.decode(out)
+  if tagged.format ~= "webp" then raise "output is not WebP" end
+  check_pixels(src, got, lossless, kind)
+  if kind == "sheet" then
+    const text? = tagged.sheet
+    if text == nil or text ~= src.text[imagefile.SHEET_KEY] then raise "sheet metadata differs" end
+    -- The runtime tolerates unusable metadata (one frame); a verified conversion does not.
+    const doc: value = json.decode(text as string)
+    if not (doc is Obj) then raise "sheet metadata is not a JSON object" end
+    sheets.Sheet.from_meta(got.width, got.height, text)
+  else
+    const text? = tagged.tileset
+    if text == nil or tagged.sheet ~= nil then raise "tileset metadata missing" end
+    -- Normalized metadata is a fixed point: it validates against the image and names no file, so
+    -- it compiles under any file name.
+    if tilesets.normalize_embedded(text as string, got) ~= text then raise "tileset metadata is not normalized" end
+  end
+end
+
+-- Conversion -----------------------------------------------------------------------------------
+
+local function ensure_dir(dir: string)
+  const st? = fs.stat(dir)
+  if st ~= nil then
+    if st.kind ~= "directory" then raise "not a directory: " .. dir end
+    return
+  end
+  const parent = path.dirname(dir)
+  if parent == dir then raise "missing root directory: " .. dir end
+  ensure_dir(parent)
+  fs.mkdir(dir)
+end
+
+local function convert(opts: Options, item: Item, source: string)
+  const lossless = opts.lossless
+  local options: imagefile_writer.Options? = nil
+  if opts.quality ~= nil or lossless then
+    options = imagefile_writer.Options(opts.quality or 90, lossless)
+  end
+  local data = ""
+  local renames: {string: string} = {}
+  if item.kind == "map" then
+    const converted = bundle_writer.from_zip(source, options, tilesets.normalize_embedded)
+    data, renames = converted.data, converted.renames
+  else
+    data = imagefile_writer.from_png(source, options, tilesets.normalize_embedded)
+  end
+  const sha = buf.sha256_hex(data)
+  local target = item.output as string
+  if opts.hash then target = with_hash(target, item.kind as string, sha) end
+  if not opts.overwrite and fs.lstat(target) ~= nil then raise "output exists (use --overwrite): " .. target end
+  const dir = path.dirname(target)
+  ensure_dir(dir)
+  const root = nativeio.Root(dir)
+  defer root:close()
+  const staged = root:stage(path.basename(target), data)
+  defer staged:discard()
+  if opts.verify then
+    if staged:read() ~= data then raise "staged bytes differ on readback" end
+    if item.kind == "map" then
+      verify_map(source, data, renames, lossless)
+    else
+      verify_image(source, data, item.kind as string, lossless)
+    end
+    item.verified = true
+  end
+  staged:publish(opts.overwrite)
+  item.status, item.output, item.sha256, item.bytes_out = "converted", target, sha, #data
+catch
+  item.verified = false
+  item:fail(message_of(error))
+end
+
+-- Reporting ------------------------------------------------------------------------------------
+
+local function human(item: Item): string
+  if item.status == "converted" then
+    return "converted " .. item.input .. " -> " .. (item.output as string) .. " (" .. item.bytes_in .. " -> "
+      .. item.bytes_out .. " B" .. (item.verified and ", verified" or "") .. ")"
+  end
+  return item.status .. " " .. item.input .. ": " .. (item.reason or "")
+end
+
+local function report(items: {Item}, ok: boolean): string
+  const list: {value} = {}
+  for i = 1, #items do
+    const it = items[i]
+    const o: Obj = { ["input"] = it.input, ["status"] = it.status, ["bytesIn"] = it.bytes_in,
+                     ["verified"] = it.verified }
+    if it.kind ~= nil then o["kind"] = it.kind end
+    if it.status == "converted" then
+      o["output"], o["bytesOut"], o["sha256"] = it.output, it.bytes_out, it.sha256
+    end
+    if it.reason ~= nil then o["reason"] = it.reason end
+    list[i] = o
+  end
+  return json.encode({ ["tool"] = "isomap-convert", ["version"] = VERSION, ["ok"] = ok, ["items"] = list } as Obj)
+end
+
+local function run(opts: Options): integer
+  const items = discover(opts)
+  const single = #opts.inputs == 1 and #items == 1 and items[1].explicit
+  if opts.out ~= nil and not single then
+    const st? = fs.stat(opts.out as string)
+    if st ~= nil and st.kind ~= "directory" then usage_error("--out must be a directory for several inputs") end
+  end
+  -- Read and classify, then fix every output path before anything is written.
+  const sources: {string} = {}
+  for i = 1, #items do
+    const item = items[i]
+    if item.status == "pending" then
+      const st? = fs.stat(item.file)
+      if st ~= nil and st.size > bundle.MAX_FILE then raise "input exceeds 64 MiB" end
+      const data = fs.read_file(item.file)
+      item.bytes_in = #data
+      classify(item, data)
+      if item.status == "pending" then
+        item.output = target_of(opts, item, single)
+        sources[i] = data
+      end
+    catch
+      item:fail(message_of(error))
+    end
+  end
+  const owners: {string: {integer}} = {}
+  for i = 1, #items do
+    const item = items[i]
+    if item.status == "pending" then
+      const abs = path.normalize(path.is_absolute(item.output as string) and item.output as string
+                                 or path.join(fs.pwd(), item.output as string))
+      const key = strings.lower(abs)
+      item.key = key
+      const list = owners[key] or {}
+      list[#list + 1] = i
+      owners[key] = list
+    end
+  end
+  for _, list in iteration.pairs(owners) do
+    if #list > 1 then
+      for k = 1, #list do items[list[k]]:fail("output collides with another input: " .. (items[list[k]].output as string)) end
+    end
+  end
+  local failed = false
+  for i = 1, #items do
+    const item = items[i]
+    if item.status == "pending" then
+      convert(opts, item, sources[i])
+      sources[i] = ""
+    end
+    if item.status == "failed" then failed = true end
+    if opts.json then os.stderr:write(human(item) .. "\n") else io.print(human(item)) end
+  end
+  if opts.json then io.print(report(items, not failed)) end
+  return failed and 1 or 0
+end
+
+function main(args: {string}): integer
+  const opts? = parse(args)
+  if opts == nil then return 0 end
+  return run(opts)
+catch
+  if error is Usage then
+    const u = error as Usage
+    os.stderr:write("isomap-convert: " .. u.message .. "\n" .. "Try 'isomap-convert --help'.\n")
+    return 2
+  end
+  os.stderr:write("isomap-convert: " .. message_of(error) .. "\n")
+  return 1
+end
