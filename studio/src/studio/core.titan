@@ -14,6 +14,8 @@ const NULL: value = Null()
 const MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_BATCH_BYTES = 128 * 1024 * 1024
 const MAX_BATCH_FILES = 256
+--- Batch key of the embedding host's initial document (webio `receive`); every other batch is local.
+const PRELOAD = "preload"
 const FACINGS: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
 
 record File
@@ -146,9 +148,12 @@ record Handler
   const perform: function (Op): Reply
 end
 
+--- One delivery of local files. `preload` marks the embedding host's initial document: only it may
+-- publish `preload-failed`, and it never replaces a document the user already opened.
 record Batch
   const action: string
   const files: {File}
+  const preload: boolean?
 end
 
 --- Validate both incremental browser deliveries and the assembled command.

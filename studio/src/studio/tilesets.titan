@@ -95,7 +95,12 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
   local total = 0
   local embedded = false
   local metadata: Obj? = nil
-  if options["metadata"] ~= nil then metadata = types.object(options["metadata"], "metadata") end
+  if options["metadata"] ~= nil then
+    metadata = types.object(options["metadata"], "metadata")
+    -- The single image's own (possibly edited) embedded catalog: every tile lies in that image,
+    -- whatever file name its `image` fields recorded. Companion catalogs keep exact-name lookups.
+    embedded = types.flag(options["embedded"], "embedded", false)
+  end
   for i = 1, #files do
     const f = files[i]
     types.check_size(i, total, #f.bytes)
@@ -117,6 +122,7 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
   if #names == 0 then types.invalid("files", "Select a tilesheet or individual tile images") end
   const bake = types.flag(options["bake"], "bake", #names > 1)
   if not bake and #names ~= 1 then types.invalid("files", "A shared tileset needs exactly one image") end
+  if embedded and #names ~= 1 then types.invalid("files", "Embedded metadata describes exactly one image") end
   if metadata == nil and #names == 1 then
     const name = names[1]
     const im, tagged = imagefile.decode(sources[name])
@@ -632,7 +638,7 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
       const decoded_im, tagged = imagefile.decode(raw)
       im = decoded_im
       input.images[file] = decoded_im
-      if tagged.tileset ~= nil then
+      if tagged.tileset ~= nil and not input.embedded then
         catalog.issues[#catalog.issues + 1] = types.Issue("warning", "metadata_precedence", path,
           "Using the companion catalog instead of embedded metadata in " .. file)
       end

@@ -91,7 +91,9 @@ local function make_harness(w: integer, h: integer): Harness
     end,
     status = function (topic: string, data: Obj)
       if #out_ref > 0 then
-        if topic == "dirty" or topic == "saved" then out_ref[1].events = out_ref[1].events .. topic .. ";" end
+        if topic == "dirty" or topic == "saved" or topic == "preload-failed" then
+          out_ref[1].events = out_ref[1].events .. topic .. ";"
+        end
         if topic == "selection" then out_ref[1].last_selection = data
         elseif topic == "issues" then
           const msg = data["message"]
@@ -200,6 +202,27 @@ function test_safe_swipe_and_explicit_foot_handle(_: test.Context)
   hr.ui:input_key(cui.KEY_Z, false, 0)
   step(hr, 2)
   test.assert(hr.session:dirty(), "Ctrl+Shift+Z redid foot drag")
+end
+
+function test_only_the_host_preload_reports_preload_failed(_: test.Context)
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  hr.app:receive_batch(t.Batch("sheet", { t.File("broken.webp", "RIFF") }, true))
+  step(hr, 2)
+  test.assert(hr.session.sheet == nil and hr.events == "preload-failed;", hr.events)
+
+  -- A failed local file keeps the open sheet, and a later preload never replaces it.
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.webp", make_sheet(true)) }))
+  step(hr, 2)
+  const sheet? = hr.session.sheet
+  hr.events = ""
+  hr.app:receive_batch(t.Batch("sheet", { t.File("broken.webp", "RIFF") }))
+  step(hr, 2)
+  test.assert(sheet ~= nil and hr.session.sheet == sheet and hr.events == "", hr.events)
+  hr.app:receive_batch(t.Batch("sheet", { t.File("other.webp", make_sheet(true)) }, true))
+  step(hr, 2)
+  test.assert(hr.session.sheet == sheet and hr.events == "", hr.events)
 end
 
 function test_host_save_cancel_and_retry(_: test.Context)
