@@ -1,12 +1,16 @@
-# Foundry-Isomap Token Spritesheet Technical Contract & Sizing Guide (`v0.3.1`)
+# Foundry-Isomap Token Spritesheet Technical Contract & Sizing Guide (`v0.2.0`–`v0.5.0`)
 
-Code-verified contract for authoring animated isometric token spritesheets for `foundry-isomap` (`v0.2.0`–`v0.3.1`, Foundry VTT V14). Applies to all genres, humanoid PCs/NPCs, and multi-cell creatures or quadrupeds.
+Code-verified contract for authoring animated isometric token spritesheets for `foundry-isomap` (`v0.2.0`–`v0.5.0`, Foundry VTT V14). Applies to all genres, humanoid PCs/NPCs, and multi-cell creatures or quadrupeds.
+
+Since `v0.3.1`: `frameGrid` for spaced sheets (`v0.4.0`), the standalone **Isomap Token Editor** and `isomap-editor --mcp` sheet tools (`v0.4.0`–`v0.5.0`), and `loop: false` honored on an authored `teleport` clip (`v0.5.0` fix).
 
 ---
 
 ## 1. PNG Container & Embedded `tEXt` (`isomap`) Metadata Contract
 
-A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2, 3, 4, 6`, optional `tRNS`, RGBA recommended) with an **uncompressed PNG `tEXt` chunk** whose keyword is literally `"isomap"` containing UTF-8 JSON (do **not** use `zTXt` or `iTXt`).
+A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2, 3, 4, 6`, optional `tRNS`, RGBA recommended) with an **uncompressed PNG `tEXt` chunk** whose keyword is literally `"isomap"` containing ASCII JSON (escape non-ASCII as `\uXXXX`). The renderer also reads a UTF-8 `iTXt` chunk, but write `tEXt`: it is what the Token Editor writes and what `compile_spritesheets.py` verifies. Never use `zTXt`. The map tileset keyword `isomap.tileset` is a different chunk.
+
+**Straight alpha, zeroed.** Every pixel with `alpha == 0` must have RGB `(0, 0, 0)`. Image models return grey RGB under transparent pixels; the compiler zeroes it on each raw strip before slicing or resizing and fails the build if the final sheet still has any.
 
 ```json
 {
@@ -27,12 +31,13 @@ A token spritesheet is a **single 8-bit non-interlaced PNG** (color types `0, 2,
 ### Hard image & chunk limits
 - **PNG dimensions:** `<= 8,192 × 8,192` px per side and **`<= 16,777,216` total pixels** (`width * height`).
 - **Frame grid:** `columns = floor(img_w / frame_w)`, `rows = floor(img_h / frame_h)`, **`columns * rows <= 4,096`** (`sheetfit.MAX_FRAMES`). No manual padding between cells is needed — the renderer slices each frame and packs it into a mipmapped GPU atlas with 4 px alignment and 4 px transparent gutters.
+- **Spaced sheets (`frameGrid`, module `0.4.0+`):** A sheet with margins or gaps between cells declares `"frameGrid": { "cols": 4, "rows": 4, "margin": [left, top], "gap": [horizontal, vertical] }` next to `frame`. Frame `(column, row)` starts at `left + column × (frame_w + horizontal)`, `top + row × (frame_h + vertical)`; `anchor` stays relative to the frame. `cols × rows <= 4,096`, margins and gaps `<= 8,192`, and an invalid grid is an error, not a fallback. **Clients older than `0.4.0` cannot read it**, so `compile_spritesheets.py` always writes tight sheets and omits the field. Use `frameGrid` only to adopt third-party art without repacking it.
 - **`anchor`:** `[ax, ay]` pixel inside each cell that sits on the token's ground center (between the character's planted feet). Defaults to `[frame_w / 2, frame_h]` if omitted/invalid.
 - **Core vs. optional `animations`:**
   - `start` (`0 <= start < columns`), `count` (`1 <= count <= columns - start`), `fps` (any finite float `> 0`; defaults: `6.0` for `idle`, `12.0` for `run`/`fly`/`jump`/`teleport`/`swim`/`burrow`/`crawl`/`climb`, `6.0` for other keys), `loop` (bool; defaults: `false` for `jump` and `teleport`, `true` for others).
   - **Failure isolation trap:** If `frame`, `idle`, or `run` is malformed, the **entire spritesheet silently falls back to a single static image** (`[img_w / 2, img_h]`). Malformed optional entries (`jump`, `fly`, `teleport`, `stun`/`stunned`, `prone`, `unconscious`, custom Foundry status IDs) are skipped individually without breaking `idle`/`run`.
 - **Playback priority (`v0.2.0+`):**
-  1. Active teleport: `"teleport"` forward at origin, reversed at destination (fallback: `0.22 s` fade/materialize).
+  1. Active teleport: `"teleport"` plays forward (`0 .. count − 1`) at the origin for `count / fps` seconds, the token moves, then the clip plays in reverse at the destination: one vanish strip gives both halves. Author it as vanish-only with `"loop": false` (the default for `teleport` and `jump`); the Token Editor previews the same forward-then-reverse ping-pong and stops on the final frame. Without a `teleport` clip the renderer uses a `0.22 s`-per-phase fade over the `idle` frame.
   2. Moving: `TokenDocument.movementAction` (`"fly"`, `"jump"`, `"swim"`, `"burrow"`, `"crawl"`, `"climb"`), falling back to `"run"`.
   3. Stationary: `"unconscious"` → `"prone"` → `"stun"` / `"stunned"` (symmetric fallback) → any matching active `actor.statuses` key → `"fly_idle"` / `"fly"` (when movement action is `"fly"`) → `"idle"`. Defeated/dead tokens render procedural animated ground bloodsplats.
 
@@ -103,7 +108,28 @@ Given `ratio = target_tile_w / tile_size`, `new_fw = round(frame_w * ratio)`, `n
 
 ---
 
-## 4. Foundry VTT Wiring, Cache Revalidation, and Live-Test Safety
+## 4. Token Editor and Headless MCP Verification (`v0.4.0`–`v0.5.0`)
+
+- **Isomap Token Editor** (`isomap-token-editor <sheet>.png`, or `/tokens/` in the browser) previews every animation, Foundry condition (`Normal`, `Prone`, `Unconscious`, `Stunned`, `Defeated · Splat`), and facing on a `1×1` / `2×2` / `3×3` footprint diamond. Its **Scale** slider rewrites `tile_size` (`1.00×` means opaque height = one tile width) and its foot handle rewrites `anchor`; **Export PNG** replaces only the `isomap` `tEXt` chunk and leaves pixels byte-identical. Use it for final grounding tweaks instead of recompiling.
+- **`isomap-editor --mcp`** exposes the same checks headlessly. `scripts/verify_mcp.py sheet` runs them:
+
+  ```sh
+  python3 scripts/verify_mcp.py sheet build/guard.png --tile-width 256 --capture build/qc/guard_contact.png
+  python3 scripts/verify_mcp.py sheet build/beast.png --footprint 2 --animation run --facing sw --frame 3 --capture build/qc/beast_run_sw_3.png
+  ```
+
+  | Tool | What to read |
+  |---|---|
+  | `sheet_open` | `hasFileMetadata: true`, `raw: false` (the chunk parsed), `frame`, `cols`, `rows`, `facingRows` (which row each of the 8 facings borrows). |
+  | `sheet_validate` (`tileWidth`, `footprint`) | No issues: frame and anchor in bounds, `sheetfit` packing limits met at the target map `tileWidth`. |
+  | `sheet_inspect` | `clamped: false` (no `SheetRescaleClamped` at that `tileWidth`), `opaqueHeight`, `scaleFactor` (opaque height ÷ tile width: about `0.55–0.62` for a human, about `0.45–0.50` for a 1-cell-authored `2×2` beast before the engine doubles it). |
+  | `sheet_capture` | Default view with `contact: true` is one frame per authored facing on the footprint diamond with a height ruler: feet on the centre cross in every facing. Add `animation`, `facing`, `frame` to inspect one pose; `condition: "splat"` previews the defeat bloodsplat. |
+
+  Paths are relative to the server root; symlinks and dot-directories are refused. `verify_mcp.py` roots the server at the sheet's folder. A raw PNG without an `isomap` chunk opens with an unconfirmed grid proposal: that is a compile failure, not something to confirm by hand.
+
+---
+
+## 5. Foundry VTT Wiring, Cache Revalidation, and Live-Test Safety
 
 ### Zero Actor flag edits when recompiling spritesheets
 - On Foundry VTT `Actor#prototypeToken` and placed `TokenDocument`, `flags.foundry-isomap.spritesheet` stores **ONLY the asset path string** (e.g., `"tokens/isomap/hero.png"`).

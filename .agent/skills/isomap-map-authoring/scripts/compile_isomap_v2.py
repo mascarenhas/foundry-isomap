@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Genre-agnostic compiler, shared-tilesheet packer, strict validator, and offline multi-band
-preview renderer for foundry-isomap Map Format v2 (`"version": 2`, Foundry VTT V14 v0.3.0+).
+preview renderer for foundry-isomap Map Format v2 (`"version": 2`, Foundry VTT V14 v0.3.0-v0.5.0).
 
 Features:
   - Single-pass Lanczos calibration from 1024x1024 (or 512x512) raw RGBA art to native 2x
@@ -13,8 +13,17 @@ Features:
   - Strict 11-rule v2 validator (finite numbers, safe ASCII IDs, ZIP_STORED PNGs / ZIP_DEFLATED
     map.json, 5-level deep mip atlas preflight, exhaustive feature-combination stacked elevation
     check, symmetric door-edge exclusivity & wall clearance, light clearance & quality-scaled
-    soft-shadow budget, cellOverrides, cardinal/same-cell links[], and optional data-driven
-    multi-band wall-aware BFS `qaRoutes`).
+    soft-shadow budget, `lights[].optics` (v0.4.0), cellOverrides, cardinal/same-cell links[],
+    in-world GM `switches[]` (v0.3.4, Rule 10d), and optional data-driven multi-band wall-aware
+    BFS `qaRoutes`).
+  - Self-describing tilesets (v0.5.0): emits `studio.tileDefaults` + `studio.palette` in map.json
+    and an uncompressed PNG `tEXt` `isomap.tileset` v2 manifest inside every `sheets/*.png`
+    (semantics inferred from how the plan uses each tile, overridable per tile via a `tileset`
+    block in tile-manifest.json). Disable with --no-tileset-metadata.
+  - Authoring painter's order: non-additive ground layers are stably sorted by `(x + y, y, x)`
+    so the Map Editor reports zero `painter_order` warnings.
+  - Straight-alpha hygiene: RGB is zeroed wherever `alpha == 0` on every raw tile before any
+    resampling and again on the packed sheets (verified on --validate-only).
   - Offline multi-band + premultiplied-additive + feature-toggle compositor (--preview).
 
 Usage:
@@ -42,9 +51,11 @@ import re
 import struct
 import sys
 import zipfile
+import zlib
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL.PngImagePlugin import PngInfo
 
 # Canonical 2x authoring canvas geometry (ground center = (256, 352), 1x = 128x64)
 CANVAS_W, CANVAS_H = 512, 512
@@ -77,6 +88,21 @@ V2_BASE_TERRAINS = frozenset({".", "#", "x", "~", "_"})
 V2_DECK_TERRAINS = frozenset({"#", "x", "~", "_"})
 V2_DOOR_STATES = frozenset({"open", "closed", "locked", "secret"})
 V2_BLENDS = frozenset({"normal", "additive"})
+V2_OPTICS_KEYS = frozenset({"bright", "intensity", "angle", "direction"})
+MAX_SWITCHES = 256
+EDITOR_LIGHT_BUDGET = 64
+
+# Self-describing tileset (foundry-isomap-tileset v2) vocabulary, see doc/tileset-format.md
+TILESET_FORMAT = "foundry-isomap-tileset"
+TILESET_KEY = "isomap.tileset"
+TILESET_CATEGORIES = frozenset({"floor", "wall", "door", "prop", "light"})
+TILESET_ROLES = frozenset({"openLeaf", "toggleOn"})
+TILESET_PIECES = frozenset({"prop", "pillar", "corner-s", "corner-n", "column-top", "column-left", "column-right"})
+TILESET_SIDES = frozenset({"n", "s", "w", "e", "nw", "ne", "sw", "se", "custom"})
+WALL_KIND_SIDE = {
+    "wall-s": "s", "wall-e": "e", "wall-n": "n", "wall-w": "w",
+    "wall-nw": "nw", "wall-ne": "ne", "wall-se": "se", "wall-sw": "sw", "wall-custom": "custom",
+}
 
 # Default canonical 2x bounding boxes for v2 bevel/diagonal suffixes (overridable via canonicalBox2x)
 DEFAULT_BEVEL_BOX_PATTERNS: list[tuple[str, tuple[int, int, int, int]]] = [
@@ -190,6 +216,42 @@ def parse_png_ihdr(png_bytes: bytes) -> tuple[int, int, int, int, int]:
     return w, h, bd, ct, interlace
 
 
+def read_png_text_chunks(png_bytes: bytes) -> dict[str, tuple[str, str]]:
+    """Return {keyword: (chunk_type, text)} for every tEXt / iTXt chunk (first occurrence wins)."""
+    out: dict[str, tuple[str, str]] = {}
+    pos = 8
+    while pos + 8 <= len(png_bytes):
+        length, ctype = struct.unpack(">I4s", png_bytes[pos:pos + 8])
+        body = png_bytes[pos + 8:pos + 8 + length]
+        if ctype == b"tEXt":
+            kw, _, txt = body.partition(b"\0")
+            out.setdefault(kw.decode("latin-1"), ("tEXt", txt.decode("latin-1")))
+        elif ctype == b"iTXt":
+            kw, _, rest = body.partition(b"\0")
+            if len(rest) >= 2:
+                compressed = rest[0] == 1
+                _lang, _, rest = rest[2:].partition(b"\0")
+                _translated, _, txt = rest.partition(b"\0")
+                out.setdefault(kw.decode("latin-1"), ("iTXt", (zlib.decompress(txt) if compressed else txt).decode("utf-8")))
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+    return out
+
+
+def encode_sheet_png(im: Image.Image, tileset_manifest: dict[str, Any] | None = None) -> bytes:
+    """Encode a packed sheet; optionally embed an uncompressed ASCII tEXt `isomap.tileset` chunk."""
+    buf = io.BytesIO()
+    if tileset_manifest is None:
+        im.save(buf, "PNG", optimize=True)
+    else:
+        info = PngInfo()
+        # json.dumps escapes non-ASCII as \uXXXX, matching the Map Editor's png_writer.replace_text
+        info.add_text(TILESET_KEY, json.dumps(tileset_manifest, separators=(",", ":"), sort_keys=True))
+        im.save(buf, "PNG", optimize=True, pnginfo=info)
+    return buf.getvalue()
+
+
 def parse_anchor_shift(transform: str) -> tuple[bool, float, float]:
     do_flip = "flipX" in transform
     dx = dy = 0.0
@@ -216,13 +278,30 @@ def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
 # ---------------------------------------------------------------------------
 
 def zero_transparent_rgb(im: Image.Image) -> Image.Image:
+    """Zero RGB wherever alpha == 0 (image models leave grey noise under transparent pixels)."""
     if im.mode != "RGBA":
         im = im.convert("RGBA")
-    raw = bytearray(im.tobytes())
-    for i in range(0, len(raw), 4):
-        if raw[i + 3] == 0:
-            raw[i] = raw[i + 1] = raw[i + 2] = 0
-    return Image.frombytes("RGBA", im.size, bytes(raw))
+    alpha = im.getchannel("A")
+    if alpha.getextrema()[0] > 0:
+        return im
+    out = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    out.paste(im, (0, 0), alpha.point(lambda a: 255 if a else 0))
+    return out
+
+
+def count_dirty_transparent(im: Image.Image) -> int:
+    """Count alpha == 0 pixels that still carry non-zero RGB."""
+    if im.mode != "RGBA":
+        return 0
+    r, g, b, a = im.split()
+    has_rgb = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v else 0)
+    return ImageChops.multiply(has_rgb, a.point(lambda v: 255 if v == 0 else 0)).histogram()[255]
+
+
+def load_raw_rgba(path: str) -> Image.Image:
+    """Open a raw generated tile as straight-alpha RGBA with RGB zeroed under alpha == 0."""
+    with Image.open(path) as src:
+        return zero_transparent_rgb(src.convert("RGBA"))
 
 
 def alpha_bbox(im: Image.Image, threshold: int = 24) -> tuple[int, int, int, int] | None:
@@ -979,6 +1058,437 @@ def build_v2_tile_definitions(
 
 
 # ---------------------------------------------------------------------------
+# Authoring Painter's Order (Map Editor `painter_order`)
+# ---------------------------------------------------------------------------
+
+def is_sortable_ground(layer: dict[str, Any]) -> bool:
+    return layer.get("kind") == "ground" and layer.get("blend") != "additive"
+
+
+def sort_ground_painter_order(layers: list[dict[str, Any]]) -> int:
+    """Stably sort every non-additive ground layer by canonical `(x + y, y, x)`; return layers changed."""
+    changed = 0
+    for layer in layers:
+        tiles = layer.get("tiles")
+        if not is_sortable_ground(layer) or not isinstance(tiles, list):
+            continue
+        ordered = sorted(tiles, key=lambda t: (int(t["x"]) + int(t["y"]), int(t["y"]), int(t["x"])))
+        if any(a is not b for a, b in zip(ordered, tiles)):
+            layer["tiles"] = ordered
+            changed += 1
+    return changed
+
+
+def painter_order_inversions(tiles: list[Any], cols: int) -> int:
+    """Port of the Map Editor partial-order check: a tile is inverted when an earlier tile in the
+    same layer sits in front of it (px >= x and py >= y, different cell). `(x + y, y, x)`,
+    row-major and column-major orders all score 0."""
+    if cols < 1:
+        return 0
+    bit = [-1] * (cols + 1)
+    max_at_x = [-1] * cols
+    inversions = 0
+    for t in tiles:
+        if not isinstance(t, dict) or not (is_strict_int(t.get("x")) and is_strict_int(t.get("y"))):
+            continue
+        x, y = t["x"], t["y"]
+        if not 0 <= x < cols:
+            continue
+        best = -1
+        ri = cols - x - 1
+        while ri > 0:
+            best = max(best, bit[ri])
+            ri -= ri & -ri
+        if best >= y or max_at_x[x] > y:
+            inversions += 1
+        max_at_x[x] = max(max_at_x[x], y)
+        ui = cols - x
+        while ui <= cols:
+            bit[ui] = max(bit[ui], y)
+            ui += ui & -ui
+    return inversions
+
+
+# ---------------------------------------------------------------------------
+# Self-Describing Tilesets: studio.tileDefaults, studio.palette & `isomap.tileset` v2
+# ---------------------------------------------------------------------------
+
+_UPRIGHT_EDGE_OFFSETS: dict[str, tuple[float, float, float, float]] = {
+    "wall-s": (-0.5, -0.5, 0.5, -0.5),
+    "wall-n": (-0.5, 0.5, 0.5, 0.5),
+    "wall-e": (-0.5, -0.5, -0.5, 0.5),
+    "wall-w": (0.5, -0.5, 0.5, 0.5),
+    "wall-nw": (-0.5, 0.0, 0.0, -0.5),
+    "wall-ne": (0.0, -0.5, 0.5, 0.0),
+    "wall-se": (0.5, 0.0, 0.0, 0.5),
+    "wall-sw": (0.0, 0.5, -0.5, 0.0),
+}
+
+
+def _humanize_tile_name(name: str) -> str:
+    words = re.sub(r"[_\-]+", " ", name).split()
+    return " ".join(w if w.isupper() else w.capitalize() for w in words) or name
+
+
+def _majority(values: list[Any], default: Any = None) -> Any:
+    return collections.Counter(values).most_common(1)[0][0] if values else default
+
+
+def _upright_ground_segment(kind: str, x: int, y: int, span: Any) -> tuple[float, float, float, float] | None:
+    if kind == "wall-custom":
+        if isinstance(span, list) and len(span) == 2 and segment_len_sq(span[0], span[1]) > 1e-12:
+            return float(span[0][0]), float(span[0][1]), float(span[1][0]), float(span[1][1])
+        return None
+    off = _UPRIGHT_EDGE_OFFSETS.get(kind)
+    return (x + off[0], y + off[1], x + off[2], y + off[3]) if off else None
+
+
+def _relative_span(seg: tuple[float, float, float, float], x: int, y: int) -> list[list[float]]:
+    return [[round(seg[0] - x, 4), round(seg[1] - y, 4)], [round(seg[2] - x, 4), round(seg[3] - y, 4)]]
+
+
+def _collision_on_segment(
+    seg: tuple[float, float, float, float],
+    walls: list[tuple[float, float, float, float, Any, bool]],
+) -> tuple[Any, bool]:
+    """Return (move, sight) of the walls[] segment lying under an upright's ground edge, else (False, False)."""
+    ax, ay, bx, by = seg
+    mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
+    dx, dy = bx - ax, by - ay
+    dl = math.hypot(dx, dy)
+    for wax, way, wbx, wby, w_move, w_sight in walls:
+        wdx, wdy = wbx - wax, wby - way
+        if abs(dx * wdy - dy * wdx) > 1e-4 * dl * math.hypot(wdx, wdy):
+            continue
+        if point_segment_dist(mx, my, wax, way, wbx, wby) <= 1e-3:
+            return w_move, w_sight
+    return False, False
+
+
+def infer_tile_semantics(
+    gp: dict[str, Any],
+    runtime_index: dict[str, dict[str, Any]],
+    base_specs: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Derive `foundry-isomap-tileset` v2 semantics for every runtime tile from how the plan uses it.
+
+    Priority per tile: closed door leaf > wall art (move/sight copied from the walls[] segment under
+    it) > upright prop > ground. A `tileset` object on the base tile or on the runtime tile entry in
+    tile-manifest.json overrides the inferred block key by key (label, tags, wall, door, prop,
+    lights, toggle, category, role, floor, terrain).
+    """
+    cells = gp.get("cells", [])
+    walls = [
+        (float(w["a"][0]), float(w["a"][1]), float(w["b"][0]), float(w["b"][1]), w.get("move", True), bool(w.get("sight", True)))
+        for w in gp.get("walls", [])
+        if isinstance(w, dict) and segment_len_sq(w.get("a"), w.get("b")) > 1e-12
+    ]
+    ground_use: dict[str, list[tuple[bool, str]]] = collections.defaultdict(list)
+    upright_use: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for layer in gp.get("layers", []):
+        tiles = layer.get("tiles", [])
+        if layer.get("kind") == "ground":
+            pass_under = bool(layer.get("passUnder", False))
+            l_floor = bool(layer.get("floor", True))
+            for t in tiles:
+                x, y = int(t["x"]), int(t["y"])
+                is_floor = bool(t.get("floor", l_floor))
+                if pass_under:
+                    terr = t.get("terrain", layer.get("terrain", "#"))
+                else:
+                    terr = cells[y][x] if 0 <= y < len(cells) and 0 <= x < len(cells[y]) else "#"
+                ground_use[t.get("tile", "")].append((is_floor, terr if terr in V2_DECK_TERRAINS else "#"))
+        elif layer.get("kind") == "upright":
+            for t in tiles:
+                upright_use[t.get("tile", "")].append(t)
+    door_closed: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    door_open: set[str] = set()
+    for d in gp.get("doors", []):
+        dt = d.get("tiles", {})
+        if isinstance(dt, dict) and dt.get("closed") and dt.get("open") and dt["closed"] != dt["open"]:
+            door_closed[dt["closed"]].append(d)
+            door_open.add(dt["open"])
+
+    out: dict[str, dict[str, Any]] = {}
+    for tid, rinfo in runtime_index.items():
+        spec = base_specs.get(rinfo.get("source", ""), {})
+        sem: dict[str, Any] = {}
+        uses = upright_use.get(tid, [])
+        wall_uses = [t for t in uses if t.get("kind") in WALL_KIND_SIDE]
+        prop_uses = [t for t in uses if t.get("kind") in TILESET_PIECES]
+        if tid in door_closed:
+            doors = door_closed[tid]
+            d0 = doors[0]
+            side = WALL_KIND_SIDE.get(d0.get("kind"), "s")
+            ddef: dict[str, Any] = {
+                "pair": d0["tiles"]["open"],
+                "side": side,
+                "defaultState": _majority([d.get("state", "closed") for d in doors], "closed"),
+                "move": bool(_majority([d.get("blockMove", True) for d in doors], True)),
+                "sight": bool(_majority([d.get("blockSight", True) for d in doors], True)),
+                "cutaway": bool(_majority([d.get("cutaway", True) for d in doors], True)),
+                "twoSided": bool(_majority([d.get("twoSided", False) for d in doors], False)),
+            }
+            if side == "custom":
+                sp = d0.get("span") or [d0.get("a"), d0.get("b")]
+                seg = _upright_ground_segment("wall-custom", int(d0["x"]), int(d0["y"]), sp)
+                if seg:
+                    ddef["span"] = _relative_span(seg, int(d0["x"]), int(d0["y"]))
+            sem["door"] = ddef
+        elif wall_uses:
+            kind = _majority([t["kind"] for t in wall_uses])
+            same = [t for t in wall_uses if t["kind"] == kind]
+            flags = []
+            for t in same[:48]:
+                seg = _upright_ground_segment(kind, int(t["x"]), int(t["y"]), t.get("span"))
+                if seg:
+                    flags.append(_collision_on_segment(seg, walls))
+            w_move, w_sight = _majority(flags, (True, True))
+            wdef: dict[str, Any] = {
+                "side": WALL_KIND_SIDE[kind],
+                "twoSided": bool(_majority([t.get("twoSided", False) for t in same], False)),
+                "move": w_move,
+                "sight": w_sight,
+                "cutaway": bool(_majority([t.get("cutaway", False) for t in same], False)),
+            }
+            if kind == "wall-custom":
+                t0 = same[0]
+                seg = _upright_ground_segment(kind, int(t0["x"]), int(t0["y"]), t0.get("span"))
+                if seg:
+                    wdef["span"] = _relative_span(seg, int(t0["x"]), int(t0["y"]))
+            sem["wall"] = wdef
+        elif tid in door_open:
+            sem["category"] = "door"
+            sem["role"] = "openLeaf"
+        elif prop_uses:
+            blocked = [
+                0 <= int(t["y"]) < len(cells) and 0 <= int(t["x"]) < len(cells[int(t["y"])]) and cells[int(t["y"])][int(t["x"])] == "x"
+                for t in prop_uses
+            ]
+            sem["prop"] = {
+                "piece": _majority([t["kind"] for t in prop_uses], "prop"),
+                "footprint": list(next((t["footprint"] for t in prop_uses if "footprint" in t), [1, 1])),
+                "cutaway": bool(_majority([t.get("cutaway", False) for t in prop_uses], False)),
+                "move": bool(_majority(blocked, False)),
+                "sight": False,
+            }
+        elif tid in ground_use:
+            is_floor = bool(_majority([f for f, _ in ground_use[tid]], True))
+            sem["category"] = "floor"
+            sem["floor"] = is_floor
+            if is_floor:
+                sem["terrain"] = _majority([terr for f, terr in ground_use[tid] if f], "#")
+        else:
+            hint = rinfo.get("uprightKind") or spec.get("uprightKind")
+            if hint in WALL_KIND_SIDE and hint != "wall-custom":
+                sem["wall"] = {"side": WALL_KIND_SIDE[hint], "twoSided": False, "move": True, "sight": True, "cutaway": bool(spec.get("cutaway", True))}
+            elif hint in TILESET_PIECES or hint == "wall-custom":
+                sem["prop"] = {"piece": hint if hint in TILESET_PIECES else "prop", "footprint": [1, 1], "cutaway": False, "move": False, "sight": False}
+            else:
+                sem["category"] = "floor"
+                sem["floor"] = rinfo.get("layer", spec.get("layer")) != "floor_overlays"
+
+        explicit: dict[str, Any] = {}
+        explicit.update(spec.get("tileset", {}) if isinstance(spec.get("tileset"), dict) else {})
+        explicit.update(rinfo.get("tileset", {}) if isinstance(rinfo.get("tileset"), dict) else {})
+        structural = {"wall", "door", "prop"}
+        if structural & explicit.keys() or explicit.get("category") == "floor" or explicit.get("role"):
+            for k in structural - explicit.keys():
+                sem.pop(k, None)
+            if structural & explicit.keys():
+                for k in ("category", "role", "floor", "terrain"):
+                    sem.pop(k, None)
+        for k, v in explicit.items():
+            if isinstance(v, dict) and isinstance(sem.get(k), dict) and k in structural | {"label"}:
+                sem[k] = {**sem[k], **v}
+            else:
+                sem[k] = v
+        label = sem.get("label")
+        if isinstance(label, str):
+            sem["label"] = {"en": label}
+        elif not isinstance(label, dict) or not label:
+            sem["label"] = {"en": _humanize_tile_name(tid)}
+        if "tags" not in sem:
+            tags = [str(v) for v in (spec.get("category"), rinfo.get("layer", spec.get("layer"))) if isinstance(v, str) and v]
+            if tags:
+                sem["tags"] = list(dict.fromkeys(tags))
+        out[tid] = sem
+    return out
+
+
+def _normalize_tileset_light(light: dict[str, Any], scale_factor: int) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "offset": [float(c) for c in light.get("offset", [0.0, 0.0])],
+        "height": round(float(light.get("height", 0.0)) * scale_factor, 2),
+        "radius": light.get("radius"),
+        "color": light.get("color"),
+        "flicker": light.get("flicker", True),
+        "halo": light.get("halo", True),
+        "haloRadius": light.get("haloRadius", 1.0),
+    }
+    if "optics" in light:
+        opt = light["optics"] if isinstance(light["optics"], dict) else {}
+        out["optics"] = {
+            "bright": opt.get("bright", 0.0),
+            "intensity": opt.get("intensity", 1.0),
+            "angle": opt.get("angle", 360.0),
+            "direction": opt.get("direction", 0.0),
+        }
+    return out
+
+
+def normalize_tile_semantics(sem: dict[str, Any], scale_factor: int) -> dict[str, Any]:
+    """Fill tileset v2 defaults exactly like the Map Editor importer (light heights are authored at
+    1x like plan `lights[].height` and scaled here)."""
+    has_wall, has_door, has_prop = (isinstance(sem.get(k), dict) for k in ("wall", "door", "prop"))
+    cat = sem.get("category") or (
+        "door" if has_door else "wall" if has_wall else "prop" if (has_prop or "toggle" in sem) else "light" if sem.get("lights") else "floor"
+    )
+    out: dict[str, Any] = {"category": cat}
+    for k in ("role", "label", "tags", "terrain"):
+        if k in sem:
+            out[k] = sem[k]
+    if "floor" in sem:
+        out["floor"] = sem["floor"]
+    elif cat == "floor" and not (has_wall or has_door or has_prop):
+        out["floor"] = True
+    if out.get("floor") is True and cat == "floor":
+        out.setdefault("terrain", "#")
+    if has_wall:
+        w = sem["wall"]
+        out["wall"] = {"side": w.get("side"), "twoSided": w.get("twoSided", False), "move": w.get("move", True), "sight": w.get("sight", True), "cutaway": w.get("cutaway", True)}
+        if "span" in w:
+            out["wall"]["span"] = w["span"]
+    if has_door:
+        d = sem["door"]
+        out["door"] = {
+            "pair": d.get("pair"), "side": d.get("side"), "defaultState": d.get("defaultState", "closed"),
+            "move": d.get("move", True), "sight": d.get("sight", True), "cutaway": d.get("cutaway", True), "twoSided": d.get("twoSided", True),
+        }
+        if "span" in d:
+            out["door"]["span"] = d["span"]
+    if has_prop:
+        p = sem["prop"]
+        out["prop"] = {"piece": p.get("piece", "prop"), "footprint": list(p.get("footprint", [1, 1])), "cutaway": p.get("cutaway", False), "move": p.get("move", False), "sight": p.get("sight", False)}
+    if isinstance(sem.get("lights"), list):
+        out["lights"] = [_normalize_tileset_light(l, scale_factor) for l in sem["lights"] if isinstance(l, dict)]
+    if isinstance(sem.get("toggle"), dict):
+        tg = sem["toggle"]
+        geom = "wall" if has_wall else "footprint"
+
+        def state(raw: Any) -> dict[str, Any]:
+            st = raw if isinstance(raw, dict) else {}
+            return {
+                "move": st.get("move", False), "sight": st.get("sight", False), "geometry": st.get("geometry", geom),
+                "lights": [_normalize_tileset_light(l, scale_factor) for l in st.get("lights", []) if isinstance(l, dict)],
+            }
+        out["toggle"] = {
+            "off": tg.get("off"), "on": tg.get("on"), "defaultState": tg.get("defaultState", "off"),
+            "offState": state(tg.get("offState")), "onState": state(tg.get("onState")),
+        }
+    return out
+
+
+def _palette_hint(tdef: dict[str, Any], order: int) -> dict[str, Any]:
+    pal: dict[str, Any] = {"category": tdef["category"], "order": order}
+    for k in ("role", "label", "tags"):
+        if k in tdef:
+            pal[k] = tdef[k]
+    block = tdef.get("door") or tdef.get("wall")
+    if block:
+        pal["side"], pal["twoSided"] = block.get("side"), block.get("twoSided", False)
+        if "span" in block:
+            pal["span"] = block["span"]
+        if "door" in tdef:
+            pal["isDoor"] = True
+    if "prop" in tdef:
+        pal["piece"] = tdef["prop"].get("piece", "prop")
+    toggle = tdef.get("toggle")
+    if tdef.get("lights") or (toggle and (toggle["onState"]["lights"] or toggle["offState"]["lights"])):
+        pal["hasLights"] = True
+    if toggle:
+        pal["isToggle"] = True
+    if "wall" in tdef or "door" in tdef:
+        pal["kind"] = "wall"
+    elif tdef["category"] == "floor" and "prop" not in tdef and not toggle:
+        pal["kind"] = "ground"
+    else:
+        pal["kind"] = "upright"
+        pal.setdefault("piece", "prop")
+    return pal
+
+
+def build_tileset_metadata(
+    gp: dict[str, Any],
+    tm: dict[str, Any],
+    runtime_index: dict[str, dict[str, Any]],
+    base_specs: dict[str, dict[str, Any]],
+    tiles_json: dict[str, dict[str, Any]],
+    scale_factor: int,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[str]]:
+    """Build (`studio` block, {sheet path: `isomap.tileset` v2 manifest}, compile notes)."""
+    notes: list[str] = []
+    semantics = infer_tile_semantics(gp, runtime_index, base_specs)
+    tile_defaults: dict[str, dict[str, Any]] = {}
+    palette: dict[str, dict[str, Any]] = {}
+    for order, tid in enumerate(tiles_json):
+        tdef = normalize_tile_semantics(semantics.get(tid, {"label": {"en": _humanize_tile_name(tid)}}), scale_factor)
+        tile_defaults[tid] = tdef
+        palette[tid] = _palette_hint(tdef, order)
+    missing_pt = sum(1 for d in tile_defaults.values() if "pt-BR" not in d.get("label", {}))
+    if missing_pt:
+        notes.append(f"{missing_pt}/{len(tile_defaults)} tiles have no 'pt-BR' label (add tileset.label in tile-manifest.json)")
+
+    plan_studio = gp.get("studio") if isinstance(gp.get("studio"), dict) else {}
+    studio: dict[str, Any] = {"version": 2, "elevationStep": 0.25, "gridDistance": 5, "gridUnits": "ft", "nextId": 1}
+    if is_strict_num(gp.get("scaleMetersPerCell")) and float(gp["scaleMetersPerCell"]) > 0:
+        studio["gridDistance"], studio["gridUnits"] = gp["scaleMetersPerCell"], "m"
+    studio.update({k: v for k, v in plan_studio.items() if k not in ("palette", "tileDefaults")})
+    studio["version"] = 2
+    studio["palette"] = palette
+    studio["tileDefaults"] = tile_defaults
+
+    proj_w = int(gp.get("projection", {}).get("tileWidth", TILE_W)) * scale_factor
+    proj_h = int(gp.get("projection", {}).get("tileHeight", TILE_H)) * scale_factor
+    base_name = (tm.get("tileset") or {}).get("name") if isinstance(tm.get("tileset"), dict) else None
+    base_name = base_name or tm.get("name") or gp.get("name") or "Isomap Tileset"
+    by_sheet: dict[str, list[str]] = collections.defaultdict(list)
+    for tid, tdef in tiles_json.items():
+        by_sheet[tdef["image"]].append(tid)
+    manifests: dict[str, dict[str, Any]] = {}
+    for sheet, tids in by_sheet.items():
+        on_sheet = set(tids)
+        items: list[dict[str, Any]] = []
+        for tid in tids:
+            item: dict[str, Any] = {"name": tid, "rect": list(tiles_json[tid]["rect"]), "anchor": list(tiles_json[tid]["anchor"])}
+            if tiles_json[tid].get("flipX"):
+                item["flipX"] = True
+            sem = json.loads(json.dumps(tile_defaults[tid]))
+            door = sem.get("door")
+            if door and door.get("pair") not in on_sheet:
+                notes.append(f"{sheet}: door '{tid}' and its open leaf '{door.get('pair')}' live on different sheets; exported as a plain wall in this sheet's tileset (set the same 'sheet' on both base tiles)")
+                sem.pop("door")
+                sem["category"] = "wall"
+                sem["wall"] = {k: door[k] for k in ("side", "twoSided", "move", "sight", "cutaway", "span") if k in door}
+            toggle = sem.get("toggle")
+            if toggle and not {toggle.get("off"), toggle.get("on")} <= on_sheet:
+                notes.append(f"{sheet}: toggle '{tid}' references tiles on another sheet; toggle dropped from this sheet's tileset")
+                sem.pop("toggle")
+            item.update(sem)
+            items.append(item)
+        suffix = os.path.splitext(os.path.basename(sheet))[0]
+        manifests[sheet] = {
+            "format": TILESET_FORMAT,
+            "version": 2,
+            "name": f"{base_name} - {suffix}",
+            "tileWidth": proj_w,
+            "tileHeight": proj_h,
+            "tiles": items,
+        }
+    return studio, manifests, notes
+
+
+# ---------------------------------------------------------------------------
 # Strict 11-Rule foundry-isomap v2 Validator + Multi-Band BFS
 # ---------------------------------------------------------------------------
 
@@ -1027,6 +1537,230 @@ def _gate_active(layer_feat: str | None, layer_inv: bool, item_feat: str | None,
     if item_feat is not None and state.get(item_feat, True) == item_inv:
         return False
     return True
+
+
+def _is_move_flag(v: Any) -> bool:
+    return v is True or v is False or v == "walk"
+
+
+def _validate_optics(opt: Any, radius: Any, path: str, errors: list[str], warnings: list[str]) -> None:
+    """`optics` (module 0.4.0+): bright 0..radius, intensity 0..16, angle (0, 360], direction degrees."""
+    if not isinstance(opt, dict):
+        errors.append(f"{path} must be an object")
+        return
+    unknown = sorted(set(opt) - V2_OPTICS_KEYS)
+    if unknown:
+        warnings.append(f"{path}: unknown keys {unknown} are ignored by the engine (valid: bright, intensity, angle, direction)")
+    vals: dict[str, float] = {}
+    for k in sorted(V2_OPTICS_KEYS & opt.keys()):
+        if is_strict_num(opt[k]):
+            vals[k] = float(opt[k])
+        else:
+            errors.append(f"{path}.{k} must be a finite number, got {opt[k]!r}")
+    if "bright" in vals and is_strict_num(radius) and not (0.0 <= vals["bright"] <= float(radius)):
+        errors.append(f"{path}.bright must be between 0 and radius ({radius}), got {vals['bright']}")
+    if "intensity" in vals and not (0.0 <= vals["intensity"] <= 16.0):
+        errors.append(f"{path}.intensity must be between 0 and 16, got {vals['intensity']}")
+    if "angle" in vals and not (0.0 < vals["angle"] <= 360.0):
+        errors.append(f"{path}.angle must be greater than 0 and at most 360, got {vals['angle']}")
+
+
+def _validate_tileset_light(light: Any, path: str, errors: list[str], warnings: list[str]) -> None:
+    if not isinstance(light, dict):
+        errors.append(f"{path} must be an object")
+        return
+    rad = light.get("radius")
+    if not is_strict_num(rad) or not (0.0 < float(rad) <= 10000.0):
+        errors.append(f"{path}.radius must be in (0, 10000], got {rad!r}")
+    col = light.get("color")
+    if not (isinstance(col, list) and len(col) == 3 and all(is_strict_num(c) and 0.0 <= float(c) <= 16.0 for c in col)):
+        errors.append(f"{path}.color must be [r, g, b] with channels in [0, 16]")
+    off = light.get("offset", [0, 0])
+    if not (isinstance(off, list) and len(off) == 2 and all(is_strict_num(c) for c in off)):
+        errors.append(f"{path}.offset must be [dx, dy]")
+    if "height" in light and not is_strict_num(light["height"]):
+        errors.append(f"{path}.height must be a finite number")
+    for bk in ("flicker", "halo"):
+        if bk in light and not is_strict_bool(light[bk]):
+            errors.append(f"{path}.{bk} must be boolean")
+    hr = light.get("haloRadius", 1.0)
+    if not is_strict_num(hr) or not (0.0 < float(hr) <= 100.0):
+        errors.append(f"{path}.haloRadius must be in (0, 100], got {hr!r}")
+    if "optics" in light:
+        _validate_optics(light["optics"], rad, f"{path}.optics", errors, warnings)
+
+
+def _validate_tile_semantics(sem: Any, path: str, tile_names: set[str], errors: list[str], warnings: list[str]) -> None:
+    """Validate one `studio.tileDefaults` entry / `isomap.tileset` v2 tile (doc/tileset-format.md)."""
+    if not isinstance(sem, dict):
+        errors.append(f"{path} must be an object")
+        return
+    if "category" in sem and sem["category"] not in TILESET_CATEGORIES:
+        errors.append(f"{path}.category must be one of {sorted(TILESET_CATEGORIES)}, got {sem['category']!r}")
+    if "role" in sem and sem["role"] not in TILESET_ROLES:
+        errors.append(f"{path}.role must be 'openLeaf' or 'toggleOn', got {sem['role']!r}")
+    if "label" in sem and not (isinstance(sem["label"], dict) and all(isinstance(v, str) for v in sem["label"].values())):
+        errors.append(f"{path}.label must map locale -> string (e.g. {{'en': ..., 'pt-BR': ...}})")
+    if "tags" in sem and not (isinstance(sem["tags"], list) and all(isinstance(v, str) for v in sem["tags"])):
+        errors.append(f"{path}.tags must be a list of strings")
+    if "terrain" in sem and sem["terrain"] not in V2_BASE_TERRAINS:
+        errors.append(f"{path}.terrain invalid value {sem['terrain']!r}")
+    if "floor" in sem and not is_strict_bool(sem["floor"]):
+        errors.append(f"{path}.floor must be boolean")
+
+    def check_side(block: dict[str, Any], bpath: str) -> None:
+        side = block.get("side")
+        if side not in TILESET_SIDES:
+            errors.append(f"{bpath}.side must be one of {sorted(TILESET_SIDES)}, got {side!r}")
+        if side == "custom" or "span" in block:
+            sp = block.get("span")
+            if not (isinstance(sp, list) and len(sp) == 2 and segment_len_sq(sp[0], sp[1]) > 1e-12):
+                errors.append(f"{bpath}.span must be two distinct cell-relative endpoints (required for side 'custom')")
+
+    wall = sem.get("wall")
+    if wall is not None:
+        if not isinstance(wall, dict):
+            errors.append(f"{path}.wall must be an object")
+        else:
+            check_side(wall, f"{path}.wall")
+            if not _is_move_flag(wall.get("move", True)):
+                errors.append(f"{path}.wall.move must be true, false, or 'walk'")
+            for bk in ("sight", "twoSided", "cutaway"):
+                if bk in wall and not is_strict_bool(wall[bk]):
+                    errors.append(f"{path}.wall.{bk} must be boolean")
+    door = sem.get("door")
+    if door is not None:
+        if not isinstance(door, dict):
+            errors.append(f"{path}.door must be an object")
+        else:
+            check_side(door, f"{path}.door")
+            pair = door.get("pair")
+            if not isinstance(pair, str) or not pair:
+                errors.append(f"{path}.door.pair must name the open-leaf tile")
+            elif pair not in tile_names:
+                errors.append(f"{path}.door.pair references unknown tile {pair!r}")
+            if door.get("defaultState", "closed") not in V2_DOOR_STATES:
+                errors.append(f"{path}.door.defaultState invalid value {door.get('defaultState')!r}")
+            for bk in ("move", "sight", "twoSided", "cutaway"):
+                if bk in door and not is_strict_bool(door[bk]):
+                    errors.append(f"{path}.door.{bk} must be boolean")
+    prop = sem.get("prop")
+    if prop is not None:
+        if not isinstance(prop, dict):
+            errors.append(f"{path}.prop must be an object")
+        else:
+            if prop.get("piece", "prop") not in TILESET_PIECES:
+                errors.append(f"{path}.prop.piece must be one of {sorted(TILESET_PIECES)}, got {prop.get('piece')!r}")
+            fp = prop.get("footprint", [1, 1])
+            if not (isinstance(fp, list) and len(fp) == 2 and all(is_strict_int(c) and 1 <= c <= 16 for c in fp)):
+                errors.append(f"{path}.prop.footprint must be [w, h] integers in 1..16")
+            if not _is_move_flag(prop.get("move", False)):
+                errors.append(f"{path}.prop.move must be true, false, or 'walk'")
+            for bk in ("sight", "cutaway"):
+                if bk in prop and not is_strict_bool(prop[bk]):
+                    errors.append(f"{path}.prop.{bk} must be boolean")
+    if "lights" in sem:
+        if not isinstance(sem["lights"], list):
+            errors.append(f"{path}.lights must be a list")
+        else:
+            for i, light in enumerate(sem["lights"]):
+                _validate_tileset_light(light, f"{path}.lights[{i}]", errors, warnings)
+    toggle = sem.get("toggle")
+    if toggle is not None:
+        if not isinstance(toggle, dict):
+            errors.append(f"{path}.toggle must be an object")
+        else:
+            for k in ("off", "on"):
+                if not isinstance(toggle.get(k), str) or toggle.get(k) not in tile_names:
+                    errors.append(f"{path}.toggle.{k} references unknown tile {toggle.get(k)!r}")
+            if toggle.get("defaultState", "off") not in ("off", "on"):
+                errors.append(f"{path}.toggle.defaultState must be 'off' or 'on'")
+            for k in ("offState", "onState"):
+                st = toggle.get(k)
+                if st is None:
+                    continue
+                if not isinstance(st, dict):
+                    errors.append(f"{path}.toggle.{k} must be an object")
+                    continue
+                if not _is_move_flag(st.get("move", False)):
+                    errors.append(f"{path}.toggle.{k}.move must be true, false, or 'walk'")
+                if "sight" in st and not is_strict_bool(st["sight"]):
+                    errors.append(f"{path}.toggle.{k}.sight must be boolean")
+                if st.get("geometry", "footprint") not in ("footprint", "wall"):
+                    errors.append(f"{path}.toggle.{k}.geometry must be 'footprint' or 'wall'")
+                for i, light in enumerate(st.get("lights", []) if isinstance(st.get("lights", []), list) else []):
+                    _validate_tileset_light(light, f"{path}.toggle.{k}.lights[{i}]", errors, warnings)
+
+
+def _validate_tileset_manifest(
+    manifest: Any,
+    path: str,
+    png_dims: tuple[int, int],
+    map_tiles: dict[str, dict[str, Any]] | None,
+    projection: tuple[Any, Any] | None,
+    errors: list[str],
+    warnings: list[str],
+) -> int:
+    """Validate an embedded `isomap.tileset` manifest against its own PNG; returns the tile count."""
+    if not isinstance(manifest, dict):
+        errors.append(f"{path} must be a JSON object")
+        return 0
+    if manifest.get("format") != TILESET_FORMAT:
+        errors.append(f"{path}.format must be '{TILESET_FORMAT}', got {manifest.get('format')!r}")
+    ver = manifest.get("version")
+    if not is_strict_int(ver) or ver not in (1, 2):
+        errors.append(f"{path}.version must be 1 or 2, got {ver!r}")
+        return 0
+    tsize = (manifest.get("tileWidth", TILE_W), manifest.get("tileHeight", TILE_H))
+    if projection is not None and all(is_strict_num(c) for c in (*tsize, *projection)) and (float(tsize[0]), float(tsize[1])) != (float(projection[0]), float(projection[1])):
+        warnings.append(f"{path}: tileWidth/tileHeight {list(tsize)} differ from map projection {list(projection)}")
+    tiles = manifest.get("tiles")
+    if not isinstance(tiles, list) or not tiles:
+        errors.append(f"{path}.tiles must be a non-empty list")
+        return 0
+    names: set[str] = set()
+    for i, item in enumerate(tiles):
+        name = item.get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name or name in names:
+            errors.append(f"{path}.tiles[{i}]: missing or duplicate tile name {name!r}")
+        else:
+            names.add(name)
+    grid = manifest.get("grid") if isinstance(manifest.get("grid"), dict) else None
+    for i, item in enumerate(tiles):
+        if not isinstance(item, dict):
+            errors.append(f"{path}.tiles[{i}] must be an object")
+            continue
+        name = item.get("name")
+        ipath = f"{path}.tiles[{i}]({name})"
+        rect = item.get("rect")
+        if "cell" in item:
+            cell, frame = item["cell"], (grid or {}).get("frame")
+            if rect is not None or frame is None:
+                errors.append(f"{ipath}: 'cell' requires manifest 'grid' and excludes 'rect'")
+            elif isinstance(cell, list) and len(cell) == 2 and all(is_strict_int(c) and c >= 0 for c in cell):
+                margin, gap = grid.get("margin", [0, 0]), grid.get("gap", [0, 0])
+                rect = [margin[0] + cell[0] * (frame[0] + gap[0]), margin[1] + cell[1] * (frame[1] + gap[1]), frame[0], frame[1]]
+            else:
+                errors.append(f"{ipath}.cell must be [column, row] non-negative integers")
+        if rect is not None:
+            if not (isinstance(rect, list) and len(rect) == 4 and all(is_strict_int(c) for c in rect)) or rect[0] < 0 or rect[1] < 0 or rect[2] < 1 or rect[3] < 1:
+                errors.append(f"{ipath}.rect must be [x, y, w, h] integers with w, h >= 1")
+            elif rect[0] + rect[2] > png_dims[0] or rect[1] + rect[3] > png_dims[1]:
+                errors.append(f"{ipath}.rect {rect} lies outside its {png_dims[0]}x{png_dims[1]} PNG")
+        anc = item.get("anchor")
+        if anc is not None and not (isinstance(anc, list) and len(anc) == 2 and all(is_strict_num(c) for c in anc)):
+            errors.append(f"{ipath}.anchor must be [ax, ay]")
+        if "flipX" in item and not is_strict_bool(item["flipX"]):
+            errors.append(f"{ipath}.flipX must be boolean")
+        if ver == 2:
+            _validate_tile_semantics(item, ipath, names, errors, warnings)
+        if map_tiles is not None and isinstance(name, str):
+            mt = map_tiles.get(name)
+            if mt is None:
+                warnings.append(f"{ipath}: tile is not defined in map.json tiles for this sheet")
+            elif "rect" in item and "rect" in mt and list(item["rect"]) != list(mt["rect"]):
+                warnings.append(f"{ipath}.rect {item['rect']} differs from map.json tiles rect {mt['rect']}")
+    return len(tiles)
 
 
 def validate_v2_bundle(
@@ -1105,6 +1839,7 @@ def validate_v2_bundle(
         tiles_def = {}
 
     img_dims: dict[str, tuple[int, int]] = {}
+    tileset_chunks: dict[str, int] = {}
     if zip_path is not None:
         with zipfile.ZipFile(zip_path, "r") as z:
             infos = {zi.filename: zi for zi in z.infolist()}
@@ -1140,7 +1875,27 @@ def validate_v2_bundle(
                     errors.append(f"{img_path} invalid PNG format (bd={bd}, ct={ct}, interlace={interlace})")
                 if w > MAX_PNG_SIDE or h > MAX_PNG_SIDE or w * h > MAX_PNG_PIXELS:
                     errors.append(f"{img_path} exceeds PNG cap ({w}x{h})")
+                    continue
                 img_dims[img_path] = (w, h)
+                try:
+                    with Image.open(io.BytesIO(data)) as sheet_im:
+                        dirty = count_dirty_transparent(sheet_im.convert("RGBA")) if sheet_im.mode in ("RGBA", "LA", "P") else 0
+                except Exception as exc:
+                    errors.append(f"{img_path} failed to decode: {exc}")
+                    dirty = 0
+                if dirty:
+                    warnings.append(f"{img_path}: {dirty} transparent pixels carry non-zero RGB (zero RGB where alpha == 0 before packing)")
+                chunk = read_png_text_chunks(data).get(TILESET_KEY)
+                if chunk is not None:
+                    try:
+                        manifest = json.loads(chunk[1])
+                    except ValueError as exc:
+                        errors.append(f"{img_path}: {chunk[0]} '{TILESET_KEY}' is not valid JSON: {exc}")
+                    else:
+                        sheet_tiles = {n: t for n, t in tiles_def.items() if isinstance(t, dict) and t.get("image") == img_path}
+                        tileset_chunks[img_path] = _validate_tileset_manifest(
+                            manifest, f"{img_path}:{TILESET_KEY}", (w, h), sheet_tiles, (tw, th), errors, warnings
+                        )
 
     unique_slots: dict[tuple[str, tuple[int, int, int, int]], tuple[int, int]] = {}
     for tname, tdef in tiles_def.items():
@@ -1215,6 +1970,7 @@ def validate_v2_bundle(
         errors.append(f"Too many surface bands ({len(band_order)} > {MAX_BANDS}): {band_order}")
     declared_surfaces = set(band_index.keys())
 
+    layers_out_of_order = 0
     cell_supports: dict[tuple[int, int], list[tuple[int, float, str | None, bool, str | None, bool, str, str]]] = collections.defaultdict(list)
     referenced_tiles: set[str] = set()
     edge_sprites: dict[tuple[str, tuple[str, int, int]], list[tuple[str, str, int, int, str | None, bool]]] = collections.defaultdict(list)
@@ -1242,6 +1998,14 @@ def validate_v2_bundle(
             continue
 
         if kind == "ground":
+            if is_sortable_ground(layer):
+                inversions = painter_order_inversions(tiles_list, cols)
+                if inversions:
+                    layers_out_of_order += 1
+                    warnings.append(
+                        f"{lpath} ({layer.get('name', '')}): {inversions} ground painter-order inversions; "
+                        "sort tiles by (x + y, y, x) (Map Editor `painter_order`)"
+                    )
             l_floor = layer.get("floor", True)
             if not is_strict_bool(l_floor):
                 errors.append(f"{lpath}.floor must be boolean")
@@ -1540,6 +2304,9 @@ def validate_v2_bundle(
         errors.append("lights must be a list")
         lights = []
     min_light_clearance = 999.0
+    lights_with_optics = directional_lights = 0
+    if len(lights) > EDITOR_LIGHT_BUDGET:
+        warnings.append(f"lights: {len(lights)} map lights exceed the Map Editor budget of {EDITOR_LIGHT_BUDGET} (`light_budget`); target <= 30")
     for li, l in enumerate(lights):
         lpath = f"lights[{li}]"
         if not isinstance(l, dict):
@@ -1566,6 +2333,13 @@ def validate_v2_bundle(
             errors.append(f"{lpath}.surface references undeclared surface")
         if "elevation" in l and not is_strict_num(l["elevation"]):
             errors.append(f"{lpath}.elevation must be finite number")
+        if "height" in l and not is_strict_num(l["height"]):
+            errors.append(f"{lpath}.height must be finite number")
+        if "optics" in l:
+            lights_with_optics += 1
+            _validate_optics(l["optics"], rad, f"{lpath}.optics", errors, warnings)
+            if isinstance(l["optics"], dict) and is_strict_num(l["optics"].get("angle")) and float(l["optics"]["angle"]) < 360.0:
+                directional_lights += 1
         _validate_feature_gate(l, lpath, declared_features, errors)
         if sight_walls:
             md = min(point_segment_dist(float(lx), float(ly), ax, ay, bx, by) for ax, ay, bx, by in sight_walls)
@@ -1621,6 +2395,122 @@ def validate_v2_bundle(
                 errors.append(f"{kpath}: identical endpoints")
             if abs(fx - tx) + abs(fy - ty) > 1:
                 errors.append(f"{kpath}: |dx|+|dy| must be <= 1")
+
+    # Rule 10d: in-world GM switches (module 0.3.4+)
+    switches = doc.get("switches", [])
+    if not isinstance(switches, list):
+        errors.append("switches must be a list")
+        switches = []
+    if len(switches) > MAX_SWITCHES:
+        errors.append(f"switches: at most {MAX_SWITCHES} switches are supported, got {len(switches)}")
+    secret_door_ids = {d.get("id") for d in doors if isinstance(d, dict) and d.get("state") == "secret"}
+    door_cells: dict[tuple[str, int, int], list[str]] = collections.defaultdict(list)
+    for d in doors:
+        if isinstance(d, dict) and is_strict_int(d.get("x")) and is_strict_int(d.get("y")):
+            door_cells[(d.get("surface", "base"), d["x"], d["y"])].append(str(d.get("id")))
+    seen_switch_ids: set[str] = set()
+    seen_switch_slots: dict[tuple[str, int, int], str] = {}
+    for si, sw in enumerate(switches):
+        spath = f"switches[{si}]"
+        if not isinstance(sw, dict):
+            errors.append(f"{spath} must be an object")
+            continue
+        sid = sw.get("id")
+        if not is_safe_id(sid):
+            errors.append(f"{spath}.id {sid!r}: invalid or reserved identifier")
+        elif sid in seen_switch_ids:
+            errors.append(f"{spath}: duplicate switch id {sid!r}")
+        else:
+            seen_switch_ids.add(sid)
+        has_feat, has_door = "feature" in sw, "secretDoor" in sw
+        if has_feat == has_door:
+            errors.append(f"{spath} ({sid}): specify exactly one of 'feature' and 'secretDoor'")
+        elif has_feat:
+            if not isinstance(sw["feature"], str) or sw["feature"] not in declared_features:
+                errors.append(f"{spath} ({sid}).feature references undeclared feature {sw['feature']!r}")
+        elif sw["secretDoor"] not in secret_door_ids:
+            errors.append(f"{spath} ({sid}).secretDoor must name a door authored with state 'secret', got {sw['secretDoor']!r}")
+        sx, sy = sw.get("x"), sw.get("y")
+        if not (is_strict_int(sx) and is_strict_int(sy) and 0 <= sx < cols and 0 <= sy < rows):
+            errors.append(f"{spath} ({sid}): x/y must be integer cells inside the grid, got ({sx!r},{sy!r})")
+            continue
+        ssurf = sw.get("surface", "base")
+        if ssurf not in band_index:
+            errors.append(f"{spath} ({sid}).surface references undeclared surface {ssurf!r}")
+            continue
+        slot = (ssurf, sx, sy)
+        if slot in seen_switch_slots:
+            errors.append(f"{spath} ({sid}): switch '{seen_switch_slots[slot]}' already occupies ({sx},{sy}) on '{ssurf}'")
+        else:
+            seen_switch_slots[slot] = str(sid)
+        sband = band_index[ssurf]
+        revive = any(
+            isinstance(ov, dict) and ov.get("surface", "base") == ssurf and ov.get("x") == sx and ov.get("y") == sy and ov.get("terrain") in ("#", "x", "~")
+            for ov in cell_overrides
+        )
+        supports_here = cell_supports.get((sx, sy), [])
+        if sband == 1:
+            base_char = cells[sy][sx] if (sy < len(cells) and isinstance(cells[sy], str) and sx < len(cells[sy])) else "."
+            possible = base_char in ("#", "x", "~") or revive
+        else:
+            deck_terrains = [terr for b, _e, _lf, _li, _tf, _ti, terr, _sp in supports_here if b == sband]
+            possible = any(t != "_" for t in deck_terrains) or (bool(deck_terrains) and revive)
+        if not possible:
+            errors.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}': no possible support (needs #, x or ~; never void or pit)")
+        covering = sorted({
+            band_order[b - 1] for b, _e, lf, li_, tf, ti_, _tr, _sp in supports_here
+            if b > sband and _gate_active(lf, li_, tf, ti_, default_feature_state)
+        })
+        if covering:
+            errors.append(f"{spath} ({sid}) at ({sx},{sy}) on '{ssurf}' is covered by upper deck {covering}; covered switches cannot be used from the Top view")
+        if door_cells.get(slot):
+            errors.append(f"{spath} ({sid}) shares cell ({sx},{sy}) on '{ssurf}' with door {door_cells[slot]}; the switch would take the door's Alt+click")
+
+    # Optional authoring metadata (`studio`, ignored by the Foundry renderer; used by the Map Editor)
+    studio = doc.get("studio")
+    studio_defaults = 0
+    if studio is not None:
+        if not isinstance(studio, dict):
+            errors.append("studio must be an object")
+        else:
+            sver = studio.get("version", 2)
+            if not is_strict_int(sver) or sver not in (1, 2):
+                errors.append(f"studio.version must be 1 or 2, got {sver!r}")
+            for nk in ("elevationStep", "gridDistance"):
+                if nk in studio and (not is_strict_num(studio[nk]) or float(studio[nk]) <= 0.0):
+                    errors.append(f"studio.{nk} must be a positive number")
+            if "gridUnits" in studio and not isinstance(studio["gridUnits"], str):
+                errors.append("studio.gridUnits must be a string")
+            if "nextId" in studio and (not is_strict_int(studio["nextId"]) or studio["nextId"] < 1):
+                errors.append("studio.nextId must be an integer >= 1")
+            preview = studio.get("preview")
+            if preview is not None:
+                if not isinstance(preview, dict):
+                    errors.append("studio.preview must be an object")
+                else:
+                    if "darkness" in preview and (not is_strict_num(preview["darkness"]) or not (0.0 <= float(preview["darkness"]) <= 1.0)):
+                        errors.append("studio.preview.darkness must be in [0, 1]")
+                    if "globalLight" in preview and not is_strict_bool(preview["globalLight"]):
+                        errors.append("studio.preview.globalLight must be boolean")
+                    sky = preview.get("sky")
+                    if sky is not None and not (isinstance(sky, list) and len(sky) == 3 and all(is_strict_num(c) and 0.0 <= float(c) <= 1.0 for c in sky)):
+                        errors.append("studio.preview.sky must be [r, g, b] in [0, 1]")
+            tile_names = set(tiles_def.keys())
+            for sk in ("palette", "tileDefaults", "owned", "toggles"):
+                block = studio.get(sk, {})
+                if not isinstance(block, dict):
+                    errors.append(f"studio.{sk} must be an object")
+                    continue
+                for name, entry in block.items():
+                    if not isinstance(entry, dict):
+                        errors.append(f"studio.{sk}.{name} must be an object")
+                    elif sk == "palette" and name not in tile_names:
+                        errors.append(f"studio.palette.{name}: unknown tile (the Map Editor rejects palette hints for undefined tiles)")
+                    elif sk == "tileDefaults":
+                        studio_defaults += 1
+                        if name not in tile_names:
+                            warnings.append(f"studio.tileDefaults.{name}: no such tile in map.json tiles")
+                        _validate_tile_semantics(entry, f"studio.tileDefaults.{name}", tile_names, errors, warnings)
 
     # Optional data-driven multi-band BFS route & swim-under verification (from plan.qaRoutes)
     route_stats: dict[str, Any] = {}
@@ -1832,7 +2722,13 @@ def validate_v2_bundle(
             "features": len(declared_features),
             "cellOverrides": len(cell_overrides),
             "links": len(links),
+            "switches": len(switches),
+            "groundLayersOutOfPainterOrder": layers_out_of_order,
+            "studioTileDefaults": studio_defaults,
+            "tilesetChunks": tileset_chunks,
             "lights": len(lights),
+            "lightsWithOptics": lights_with_optics,
+            "directionalLights": directional_lights,
             "v2SamplesPerLightMedium": max(4, min(16, 480 // max(1, len(lights)))),
             "v2SamplesPerLightHigh": max(4, min(16, 640 // max(1, len(lights)))),
             "minLightClearanceCells": round(min_light_clearance, 3) if min_light_clearance < 999 else None,
@@ -2104,18 +3000,16 @@ def _compose_side_by_side(title: str, panels: list[tuple[str, Image.Image]], out
     out.save(out_path, "PNG", optimize=True)
 
 
-def package_v2_zip(map_doc: dict[str, Any], sheets_png: dict[str, Image.Image], zip_path: str) -> None:
+def package_v2_zip(map_doc: dict[str, Any], sheet_bytes: dict[str, bytes], zip_path: str) -> None:
     stamp = (2026, 1, 1, 0, 0, 0)
     with zipfile.ZipFile(zip_path, "w", allowZip64=False) as z:
         zi = zipfile.ZipInfo("map.json", stamp)
         zi.compress_type = zipfile.ZIP_DEFLATED
         z.writestr(zi, json.dumps(map_doc, separators=(",", ":"), sort_keys=True), compresslevel=9)
-        for spath in sorted(sheets_png.keys()):
-            buf = io.BytesIO()
-            sheets_png[spath].save(buf, "PNG", optimize=True)
+        for spath in sorted(sheet_bytes.keys()):
             zi = zipfile.ZipInfo(spath, stamp)
             zi.compress_type = zipfile.ZIP_STORED
-            z.writestr(zi, buf.getvalue())
+            z.writestr(zi, sheet_bytes[spath])
 
 
 def compile_map_doc(
@@ -2123,8 +3017,10 @@ def compile_map_doc(
     tiles_json_dict: dict[str, dict[str, Any]],
     floor_trims: dict[tuple[str, int, int], str] | None,
     scale_factor: int,
+    studio: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     layers_out = json.loads(json.dumps(gp.get("layers", [])))
+    sort_ground_painter_order(layers_out)
     if floor_trims:
         for layer in layers_out:
             if layer.get("kind") != "ground" or layer.get("floor", True) is False:
@@ -2145,7 +3041,15 @@ def compile_map_doc(
 
     base_tw = int(gp.get("projection", {}).get("tileWidth", TILE_W))
     base_th = int(gp.get("projection", {}).get("tileHeight", TILE_H))
+    extras: dict[str, Any] = {}
+    if gp.get("switches"):
+        extras["switches"] = gp["switches"]
+    if studio is None and isinstance(gp.get("studio"), dict):
+        studio = gp["studio"]
+    if studio is not None:
+        extras["studio"] = studio
     return {
+        **extras,
         "format": "foundry-isomap",
         "version": 2,
         "name": gp.get("name", "Isometric Map (v2)"),
@@ -2186,6 +3090,7 @@ def main() -> None:
     ap.add_argument("--placeholder", action="store_true", help="Synthesize procedural placeholders for all base tiles.")
     ap.add_argument("--partial-fallback", action="store_true", help="Use real raw tiles where present and placeholders for missing ones.")
     ap.add_argument("--preview", action="store_true", help="Render offline multi-band preview PNGs & labeled tilesheet QC.")
+    ap.add_argument("--no-tileset-metadata", action="store_true", help="Skip studio.tileDefaults/palette in map.json and the tEXt 'isomap.tileset' v2 chunk in sheets/*.png.")
     ap.add_argument("--validate-only", default=None, help="Validate an existing v2 map.json or .zip bundle and exit.")
     args = ap.parse_args()
 
@@ -2255,7 +3160,7 @@ def main() -> None:
             raw_path = find_raw_tile(raw_dirs, subdir, base_id)
             if raw_path:
                 src_im, bg_mode = remove_accidental_background(
-                    Image.open(raw_path).convert("RGBA"),
+                    load_raw_rgba(raw_path),
                     preserve_soft_alpha=bool(spec.get("softAlpha", False)),
                 )
             elif args.partial_fallback:
@@ -2284,7 +3189,7 @@ def main() -> None:
         subdir = "terrain" if base_specs.get(src_id, {}).get("group") == "terrain-arch" else "props"
         raw_p = None if args.placeholder else find_raw_tile(raw_dirs, subdir, src_id)
         if raw_p:
-            b_src, _ = remove_accidental_background(Image.open(raw_p).convert("RGBA"))
+            b_src, _ = remove_accidental_background(load_raw_rgba(raw_p))
         else:
             b_src = make_placeholder_tile(src_id, base_specs.get(src_id, {}))
         b_bb = alpha_bbox(b_src, threshold=24) or b_src.getbbox()
@@ -2305,10 +3210,19 @@ def main() -> None:
     for fn in os.listdir(sheets_dir):
         if fn.endswith(".png") and f"sheets/{fn}" not in sheets_png:
             os.remove(os.path.join(sheets_dir, fn))
-    for spath, sim in sheets_png.items():
-        sim.save(os.path.join(out_dir, spath), "PNG", optimize=True)
 
     tiles_json_dict = build_v2_tile_definitions(runtime_index, base_placements, scale_factor=scale_factor)
+    studio_block: dict[str, Any] | None = None
+    sheet_manifests: dict[str, dict[str, Any]] = {}
+    if not args.no_tileset_metadata:
+        studio_block, sheet_manifests, tileset_notes = build_tileset_metadata(gp, tm, runtime_index, base_specs, tiles_json_dict, scale_factor)
+        for note in tileset_notes:
+            print(f"[tileset] {note}")
+    # Each sheet is a reusable self-describing tileset PNG: identical bytes on disk and in the .zip
+    sheet_bytes = {spath: encode_sheet_png(sim, sheet_manifests.get(spath)) for spath, sim in sheets_png.items()}
+    for spath, data in sheet_bytes.items():
+        with open(os.path.join(out_dir, spath), "wb") as f:
+            f.write(data)
     with open(os.path.join(out_dir, "calibration_report.json"), "w", encoding="utf-8") as f:
         json.dump(calibration_report, f, indent=2)
     with open(os.path.join(out_dir, "tilesheet.json"), "w", encoding="utf-8") as f:
@@ -2321,12 +3235,12 @@ def main() -> None:
             "tiles": tiles_json_dict,
         }, f, indent=2)
 
-    map_doc = compile_map_doc(gp, tiles_json_dict, floor_trims=floor_trims, scale_factor=scale_factor)
+    map_doc = compile_map_doc(gp, tiles_json_dict, floor_trims=floor_trims, scale_factor=scale_factor, studio=studio_block)
     with open(os.path.join(out_dir, "map.json"), "w", encoding="utf-8") as f:
         json.dump(map_doc, f, indent=2)
 
     zip_path = os.path.join(out_dir, f"{slug}.zip")
-    package_v2_zip(map_doc, sheets_png, zip_path)
+    package_v2_zip(map_doc, sheet_bytes, zip_path)
 
     report = validate_v2_bundle(map_doc, zip_path=zip_path, qa_routes=gp.get("qaRoutes"))
     with open(os.path.join(out_dir, "validation_report.json"), "w", encoding="utf-8") as f:

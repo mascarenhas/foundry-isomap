@@ -116,14 +116,16 @@ Never generate a separate base tile when a zero-cost transform reproduces it cle
 
 ## 4. Prompt Engineering Playbook & Anti-Patterns
 
-Structure every image prompt (in `prompts/*.json` fed to `scripts/generate_assets_gemini.py`) in five deterministic blocks:
+Structure every image prompt in five deterministic blocks. With Nano Banana 3 (`google/gemini-nano-banana-3`) these map onto the `subject`, `composition`, `lighting`, and `style` fields of a `generate_image` job; [`nano-banana-3-generation.md`](nano-banana-3-generation.md) has the request contract, the job manifest, and the exact transparency wording.
 
 1. **Exact Geometry & Guide Lock:** Reference 1 (`guide_*.png`) orientation, pixel width/height proportions, and what must remain transparent.
 2. **Hero Style Reference Lock:** Reference 2 (and optional Reference 3) matching material palette, wear level, line weight, and seam continuity.
 3. **Specific Gameplay / Structural Details:** Exact functional cues (open vs closed state, translucent pane %, underside girders, hazard markings, micro-tells).
 4. **Projection & Lighting Lock:** Exact `2:1` orthographic isometric (`26.565°`, zero perspective convergence), centered neutral top-down diffuse lighting (`flipX`-safe), balanced mid-value diffuse albedo.
 5. **Strict Alpha & Anti-Guide Clause:**
-   > *"Isolated single 512×512 RGBA PNG isometric VTT game tile sprite on a 100% PURE TRANSPARENT background (zero white/black/gray fill, NO checkerboard, NO drop shadow onto background, NO border frame, NO text/labels). Treat Reference 1 strictly as an invisible spatial geometry guide: NEVER paint any pale cyan floor diamond, '+' crosshair, magenta baseline, orange dots, black diagram outlines, or wireframe colors into the final art."*
+   > *"One isometric game tile sprite, isolated on a transparent background. No cast shadow, no border, no text. Image 1 is an invisible geometry guide: match its position, angle and proportions, and paint none of its lines, dots, diamond, or colours."*
+
+   Nano Banana 3 returns real alpha from that wording. **Do not name a background colour and do not write "checkerboard"**, even to forbid them: either word can make the model paint the squares or leave a pale fringe. (Older image models needed the opposite, a shouted list of forbidden backdrops.)
 
 ### Five High-Impact Prompt Traps & How to Prevent Them
 
@@ -132,7 +134,7 @@ Structure every image prompt (in `prompts/*.json` fed to `scripts/generate_asset
 | **Horizontal bevel drawn slanted** | `bevel_NW`, `bevel_SE`, or `diag_LR` comes out tilted at `26.5°` like a normal `S`/`E` wall instead of flat horizontal. | Explicitly lead with: *"Paint ONLY the PURELY HORIZONTAL (0-degree straight across, NO diagonal isometric slant!) wall slab matching the flat level bottom base and flat top cap of Reference 1."* |
 | **Edge-on vertical bevel drawn too wide** | `bevel_NE` or `diag_TB_right` widens into a `90px` angled wall, overlapping the adjacent floor and triggering height shrink during calibration. | Explicitly lead with: *"Paint ONLY the VERY NARROW PURELY VERTICAL EDGE-ON (90-degree straight front-to-back!) wall blade matching the ultra-slim 28px-wide vertical bar in Reference 1 — STRICTLY stay inside that exact 28px-wide vertical column (DO NOT widen into an angled face!)."* |
 | **Secret door telegraphs itself** | `door_secret_*_closed` glows or has bright contrasting trim, spoiling the secret for players. | Pass the host wall (`wall_*_S`) as Reference 2 and require it to *"blend seamlessly into Reference 2 with identical masonry/plating and palette — add ONLY a subtle, low-contrast micro-tell (recessed dusty louver with loose screws / hairline mortar crack / slight bookcase seam), ZERO glowing highlights."* |
-| **Opaque background or fake checkerboard** | Generator paints a gray/white grid behind the tile, requiring destructive chroma-keying that eats metallic highlights. | Require `"100% PURE TRANSPARENT RGBA PNG background, NO checkerboard, NO studio backdrop, NO cast ground shadow"` and verify `corners_a == [0, 0, 0, 0]` automatically. |
+| **Opaque background or fake checkerboard** | Generator paints a gray/white grid behind the tile, requiring destructive chroma-keying that eats metallic highlights. | Write `"isolated on a transparent background, no cast shadow"`, delete every background colour word and the word "checkerboard" from the prompt, and verify `corners_a == [0, 0, 0, 0]` automatically. |
 | **Guide colors bleeding into art** | Faint cyan diamond floor or bright magenta baseline strip gets painted under walls or props. | List every guide color explicitly in the negative clause (`cyan floor diamond`, `magenta baseline`, `orange dots`, `'+' crosshair`, `yellow/blue/salmon wireframe faces`) and tell the model to leave the floor diamond area 100% pure transparent on upright tiles. |
 
 ---
@@ -189,7 +191,7 @@ Naive canonical-box width fitting (`scale = target_width / raw_width`) works poo
 
 ### 5.3 Soft-Alpha Preservation & Straight-Alpha Hygiene
 
-- **Zero RGB on transparent pixels (`alpha == 0`):** Always clear `(r, g, b)` to `(0, 0, 0)` wherever `alpha == 0` before packing shared tilesheets. Stray non-zero RGB under `alpha == 0` leaks dark or white halos during mipmap generation.
+- **Zero RGB on transparent pixels (`alpha == 0`):** Always clear `(r, g, b)` to `(0, 0, 0)` wherever `alpha == 0` **before the first resample** and again before packing shared tilesheets. Image models return grey noise, not black, under transparent pixels (measured `(139, 140, 136, 0)` at a Nano Banana 3 corner); a resize that does not premultiply drags it into the edge, and mipmap generation leaks it as a pale halo. `compile_isomap_v2.py` zeroes on load (`load_raw_rgba`) and on pack, and `--validate-only` reports any sheet that still has dirty transparent pixels.
 - **Soft-Alpha Allowlist (`PRESERVE_SOFT_ALPHA`):** Standard opaque walls/props strip stray noise (`alpha <= 6 → 0`) and compute bboxes at `alpha >= 24`. For glowing overlays, glass cabinets, translucent windows, and feathered floor decals, lower the bbox threshold to `alpha >= 10` and disable the `alpha <= 6` hard cutoff so soft optical halos stay smooth.
 
 ---
@@ -298,5 +300,6 @@ Render raw batches onto a medium-dark checkerboard (`#38383c` / `#4a4a50`) AND i
 - [ ] **Bevel & Diagonal Seam Test:** Confirm `0°` horizontal `bevel_NW/SE` and `diag_LR` walls sit flat and level, `90°` narrow `bevel_NE/SW` and `diag_TB` blades match adjacent wall roof heights, and `clipHalf` floor trims show zero floor overhang outside diagonal rooms.
 - [ ] **State-Swap Toggle Test:** Compare `closed` vs `open` (and `before` vs `after` feature toggle previews) side-by-side—zero horizontal/vertical chassis shift (`0px` pop!).
 - [ ] **Secret Door Camouflage:** Confirm closed secret doors blend naturally with host walls at gameplay zoom without bright glowing tells.
+- [ ] **Engine Capture (`verify_mcp.py map`):** Repeat the seam, stitch, and toggle checks on `map_capture` regions rendered by `isomap-editor --mcp`, once with full illumination and once with `--no-global-light`; the offline preview does not light, cut away, or depth-sort exactly like the engine.
 - [ ] **Elevated Deck Readability:** Confirm upper catwalks/bridges visibly float with underside girders/pylons, transparent railing gaps, and clear separation from lower bands.
 - [ ] **Continuous Additive Curtains:** Inspect zoomed `NE`/`NW` runs and intersections for zero dark hairlines, zero seam knots, and clean stopping at solid walls or multi-cell obstacles.

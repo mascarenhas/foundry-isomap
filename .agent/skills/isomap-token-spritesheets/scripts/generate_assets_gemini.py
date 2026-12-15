@@ -1,11 +1,32 @@
 #!/usr/bin/env python3
-"""Reusable Gemini Image API (Nano Banana 3: `models/gemini-nano-banana-3`) batch asset generator
+"""Standalone Gemini Image API (Nano Banana 3: `models/gemini-nano-banana-3`) batch asset generator
 for foundry-isomap tilesets and animated character token spritesheets.
+
+This is the API-key FALLBACK. Inside an agent harness that exposes `generate_image`, run the same
+`jobs` manifest through `generate_image --model google/gemini-nano-banana-3` instead (see the
+skill's art-direction reference); `--dry-run` here still validates any manifest offline.
 
 SECURITY: Reads `GEMINI_API_KEY` from the process environment or an optional `.env` file.
 Never accepts keys on the command line and never logs or echoes credentials.
 
 Supported manifest schemas:
+  0. Harness job manifest (one `generate_image` request per job; preferred, works for both paths):
+     {
+       "jobs": [
+         {
+           "id": "floor_stone",
+           "output_path": "/abs/raw_tiles/terrain/floor_stone.png",
+           "request": {
+             "model": "google/gemini-nano-banana-3",
+             "subject": "...",                  // required; name inputs as Image 1, Image 2, ...
+             "action": "...", "scene": "...", "composition": "...", "lighting": "...", "style": "...",
+             "image_size": "1024x1024",          // 1024x1024 | 1536x1024 | 1024x1536
+             // OR "aspect_ratio": "1:1"         // 1:1 3:4 4:3 9:16 16:9 3:2 2:3 -- NEVER both (HTTP 400)
+             "input": [{"path": "/abs/guides/guide_floor_diamond.png"}]
+           }
+         }
+       ]
+     }
   1. Tile manifest:
      {
        "output_dir": "raw_tiles/terrain",   // optional default relative to --base-dir
@@ -59,11 +80,51 @@ DEFAULT_MODEL = "gemini-nano-banana-3"
 ASPECT_MAP = {
     "2:1": "16:9",
     "16:9": "16:9",
+    "9:16": "9:16",
     "1:1": "1:1",
     "3:2": "3:2",
     "4:3": "4:3",
+    "3:4": "3:4",
     "2:3": "2:3",
 }
+JOB_IMAGE_SIZES = {"1024x1024": "1:1", "1536x1024": "3:2", "1024x1536": "2:3"}
+JOB_ASPECT_RATIOS = ("1:1", "3:4", "4:3", "9:16", "16:9", "3:2", "2:3")
+JOB_PROMPT_FIELDS = ("subject", "action", "scene", "composition", "lighting", "style")
+MAX_REFERENCES = 14
+
+
+def job_to_task(job: dict[str, Any], base_dir: str) -> dict[str, Any]:
+    """Translate one harness `generate_image` job into an API task, enforcing the request contract."""
+    jid = job.get("id")
+    req = job.get("request")
+    if not jid or not job.get("output_path") or not isinstance(req, dict):
+        raise ValueError(f"Job needs 'id', 'output_path' and a 'request' object: {job!r}")
+    if not isinstance(req.get("subject"), str) or not req["subject"].strip():
+        raise ValueError(f"Job '{jid}': request.subject is required")
+    size, ratio = req.get("image_size"), req.get("aspect_ratio")
+    if size and ratio:
+        raise ValueError(f"Job '{jid}': pass EITHER image_size OR aspect_ratio, never both (the API answers HTTP 400)")
+    if size and size not in JOB_IMAGE_SIZES:
+        raise ValueError(f"Job '{jid}': image_size must be one of {sorted(JOB_IMAGE_SIZES)}, got {size!r}")
+    if ratio and ratio not in JOB_ASPECT_RATIOS:
+        raise ValueError(f"Job '{jid}': aspect_ratio must be one of {list(JOB_ASPECT_RATIOS)}, got {ratio!r}")
+    inputs = req.get("input", [])
+    if not isinstance(inputs, list) or any(not isinstance(i, dict) or not i.get("path") for i in inputs):
+        raise ValueError(f"Job '{jid}': request.input must be a list of {{'path': ...}} objects")
+    if len(inputs) > MAX_REFERENCES:
+        raise ValueError(f"Job '{jid}': at most {MAX_REFERENCES} input images")
+    prompt = " ".join(str(req[k]).strip() for k in JOB_PROMPT_FIELDS if req.get(k))
+    for change in req.get("changes", []):
+        prompt += f" {str(change).strip()}"
+    if req.get("text"):
+        prompt += f' Render this text, sharp, legible and correctly spelled: "{req["text"]}". No other text.'
+    return {
+        "id": jid,
+        "output_path": resolve_path(job["output_path"], base_dir),
+        "references": [resolve_path(i["path"], base_dir) for i in inputs],
+        "aspect_ratio": ratio or JOB_IMAGE_SIZES.get(size, "1:1"),
+        "prompt": prompt,
+    }
 
 
 def load_api_key(env_path: str | None) -> str:
@@ -111,7 +172,7 @@ def call_gemini_image(
     max_retries: int = 5,
 ) -> tuple[bytes, str]:
     """Invoke Gemini generateContent with IMAGE output and exponential backoff on transient failures."""
-    parts: list[dict[str, Any]] = [encode_image_part(p) for p in references[:3]]
+    parts: list[dict[str, Any]] = [encode_image_part(p) for p in references[:MAX_REFERENCES]]
     parts.append({"text": prompt})
 
     mapped_ar = ASPECT_MAP.get(aspect_ratio, "1:1")
@@ -203,6 +264,11 @@ def load_manifest_tasks(
     raw_items: list[dict[str, Any]] = []
     default_out_dir = doc.get("output_dir")
 
+    job_tasks = [
+        job_to_task(job, base_dir) for job in doc.get("jobs", [])
+        if only_ids is None or job.get("id") in only_ids
+    ]
+
     if "tiles" in doc:
         raw_items.extend(doc["tiles"])
     if stage in ("turnarounds", "all"):
@@ -243,7 +309,7 @@ def load_manifest_tasks(
             "aspect_ratio": item.get("aspect_ratio", "1:1"),
             "prompt": item["prompt"],
         })
-    return tasks
+    return job_tasks + tasks
 
 
 def inspect_png_alpha(img_bytes: bytes) -> tuple[tuple[int, int], str, list[int]]:

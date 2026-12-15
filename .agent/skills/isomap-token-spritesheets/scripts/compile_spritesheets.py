@@ -27,7 +27,7 @@ import struct
 import sys
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
 
 FACINGS_4 = ["sw", "se", "nw", "ne"]
@@ -39,13 +39,29 @@ MIRROR_MAP_8 = {"sw": "se", "w": "e", "nw": "ne"}
 
 
 def zero_transparent_rgb(im: Image.Image) -> Image.Image:
+    """Zero RGB wherever alpha == 0 (image models leave grey noise under transparent pixels)."""
     if im.mode != "RGBA":
         im = im.convert("RGBA")
-    raw = bytearray(im.tobytes())
-    for i in range(0, len(raw), 4):
-        if raw[i + 3] == 0:
-            raw[i] = raw[i + 1] = raw[i + 2] = 0
-    return Image.frombytes("RGBA", im.size, bytes(raw))
+    alpha = im.getchannel("A")
+    if alpha.getextrema()[0] > 0:
+        return im
+    out = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    out.paste(im, (0, 0), alpha.point(lambda a: 255 if a else 0))
+    return out
+
+
+def count_dirty_transparent(im: Image.Image) -> int:
+    """Count alpha == 0 pixels that still carry non-zero RGB."""
+    r, g, b, a = im.convert("RGBA").split()
+    has_rgb = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v else 0)
+    return ImageChops.multiply(has_rgb, a.point(lambda v: 255 if v == 0 else 0)).histogram()[255]
+
+
+def load_raw_rgba(path: str) -> Image.Image:
+    """Open a raw generated strip as straight-alpha RGBA with RGB zeroed under alpha == 0, so no
+    later crop, Lanczos resize, or mirror can drag hidden colour into a visible edge."""
+    with Image.open(path) as src:
+        return zero_transparent_rgb(src.convert("RGBA"))
 
 
 def clean_sheet_alpha(im: Image.Image) -> tuple[Image.Image, str]:
@@ -531,8 +547,7 @@ def verify_spritesheet_png(path: str, spec: dict[str, Any], expected_facings: li
     im = Image.open(path)
     if im.mode != "RGBA":
         errors.append(f"Expected RGBA mode, got {im.mode}")
-    raw = im.tobytes()
-    dirty_trans = sum(1 for i in range(0, len(raw), 4) if raw[i + 3] == 0 and (raw[i] or raw[i + 1] or raw[i + 2]))
+    dirty_trans = count_dirty_transparent(im)
     if dirty_trans > 0:
         errors.append(f"Found {dirty_trans} transparent pixels with non-zero RGB")
 
@@ -800,7 +815,7 @@ def compile_character(
             if placeholder:
                 grid_im, mode = make_placeholder_grid(eff_spec, sk, facing, idle_frames, run_frames), "placeholder"
             elif os.path.exists(fpath):
-                grid_im, mode = clean_sheet_alpha(Image.open(fpath).convert("RGBA"))
+                grid_im, mode = clean_sheet_alpha(load_raw_rgba(fpath))
             elif partial_fallback:
                 grid_im, mode = make_placeholder_grid(eff_spec, sk, facing, idle_frames, run_frames), "placeholder_fallback"
             else:
