@@ -200,7 +200,7 @@ local function draw_actions(ui: cui.Context): string
   layout.end_row(ui)
   layout.begin_row { ui = ui, width = cui.FILL, gap = 5.0 }
   if chrome.button(ui, "sum.fit", i18n.t("summary.fit") .. " (F)") then action = "fit" end
-  if chrome.button(ui, "sum.export", i18n.t("map.export_zip")) then action = "export" end
+  if chrome.button(ui, "sum.export", i18n.t("map.export")) then action = "export" end
   layout.end_row(ui)
   return action
 end

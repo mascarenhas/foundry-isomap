@@ -1,12 +1,12 @@
---- Standalone CLI to convert a legacy foundry-isomap v1 map ZIP to v2.
--- Usage: upgrade_v1_map [--rename old=new]... <input.zip> <output.zip>
+--- Standalone CLI to upgrade a legacy foundry-isomap v1 map (`.zip` or `.isomap.webp`) to a v2
+-- `.isomap.webp`. Usage: upgrade_v1_map [--rename old=new]... <input> <output.isomap.webp>
 local fs = import "fs"
 local os = import "os"
 local strings = import "string"
 local upgrade = import "studio.upgrade"
 
 local function usage()
-  os.stderr:write("usage: upgrade_v1_map [--rename old=new]... <input.zip> <output.zip>\n")
+  os.stderr:write("usage: upgrade_v1_map [--rename old=new]... <input.zip|input.isomap.webp> <output.isomap.webp>\n")
 end
 
 function main(args: {string}): integer
@@ -49,11 +49,16 @@ function main(args: {string}): integer
     return 2
   end
   const input_path, output_path = pos[1], pos[2]
+  if not upgrade.valid_output(output_path) then
+    os.stderr:write("error: the upgraded map must be written to a .isomap.webp file\n")
+    return 2
+  end
   const raw = fs.read_file(input_path)
   const converted?, issues = upgrade.convert(raw, renames)
   for k = 1, #issues do
     const iss = issues[k]
-    os.stderr:write(iss.severity .. " [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n")
+    if iss.code == "renamed_door" then os.stdout:write(iss.message .. "\n")
+    else os.stderr:write(iss.severity .. " [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n") end
   end
   if converted == nil then return 1 end
   const tmp = output_path .. ".tmp"
@@ -65,5 +70,6 @@ function main(args: {string}): integer
     raise
   end
   os.stdout:write("upgraded v1 -> v2: " .. output_path .. " (" .. #converted .. " bytes)\n")
+  os.stdout:write(upgrade.DOOR_STATE_NOTICE .. "\n")
   return 0
 end

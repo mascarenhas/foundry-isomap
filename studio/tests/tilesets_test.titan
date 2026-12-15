@@ -2,6 +2,9 @@ local test = import "test"
 local image = import "image"
 local png = import "image.png"
 local writer = import "image.png_writer"
+local webp = import "image.webp"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
 local bundle = import "isomap.bundle"
 local zw = import "archive.zip_writer"
 local model = import "isomap.model"
@@ -10,6 +13,7 @@ local ts = import "studio.tilesets"
 local types = import "studio.core"
 local mt = import "studio.types"
 local iter = import "iteration"
+local strings = import "string"
 local type Obj = types.Obj
 local const RED = "\xff\0\0\xff"
 local const BLUE = "\0\0\xff\xff"
@@ -115,12 +119,27 @@ function test_v2_semantics_export_and_grid_slice(_: test.Context)
   test.assert(types.object(cat.palette["lever_off"], "lever")["isToggle"] == true)
   test.assert(types.object(cat.palette["lever_on"], "lever_on")["role"] == "toggleOn")
 
-  -- Lossless v2 PNG round-trip preserves pixels bit-for-bit and escapes UTF-8 labels cleanly.
-  const exported = ts.export_tileset_png(cat)
-  const orig_im = png.decode(file.bytes)
-  const round_im = png.decode(exported)
-  test.assert(round_im.pixels == orig_im.pixels and round_im.text["isomap.tileset"] ~= nil)
-  const reparsed = ts.compile({ types.File("exported.png", exported) })
+  -- A WebP tileset exports verbatim apart from ISOT: the pixel chunks are copied, never re-encoded,
+  -- and UTF-8 labels round-trip.
+  const orig_im, tagged = imagefile.decode(file.bytes)
+  const source = imagefile_writer.write(orig_im, nil, tagged.tileset, imagefile_writer.Options(100, true))
+  const from_webp = ts.compile({ types.File("set.webp", source) })
+  const out = ts.export_tileset(from_webp, nil)
+  test.assert(out.name == "studio-0001.webp")
+  const exported = out.bytes
+  const pixels = function (data: string): string
+    const c = webp.parse(data)
+    return webp.payload(data, c:find("VP8L") as webp.Chunk)
+  end
+  test.assert(pixels(exported) == pixels(source))
+  const round_im, round_tags = imagefile.decode(exported)
+  test.assert(round_im.pixels == orig_im.pixels and round_tags.tileset ~= nil)
+  test.assert(ts.export_tileset(ts.compile({ types.File("again.webp", exported) }), nil).bytes == exported,
+    "re-exporting an exported tileset is byte-identical")
+  -- A legacy PNG catalog is encoded once, keeping the exact alpha.
+  const from_png = ts.export_tileset(cat, nil).bytes
+  test.assert(imagefile.sniff(from_png) == "webp" and imagefile.tags(from_png).tileset ~= nil)
+  const reparsed = ts.compile({ types.File("exported.webp", exported) })
   const water2 = types.object(reparsed.defaults["shallow_water"], "water2")
   test.assert(types.object(water2["label"], "label")["pt-BR"] == "Água Rasa")
   test.assert(types.object(reparsed.defaults["lever_off"], "lever2")["toggle"] ~= nil)
@@ -131,9 +150,10 @@ function test_v2_semantics_export_and_grid_slice(_: test.Context)
   const sliced = ts.slice_grid(stripped, 1, 1)
   test.assert(sliced.tiles["tile_00_00"] ~= nil and sliced.tiles["tile_00_01"] ~= nil)
   test.assert(sliced.tiles["tile_00_02"] == nil and sliced.tiles["tile_00_03"] ~= nil)
-  const reembedded = ts.export_tileset_png(sliced)
+  const reembedded = ts.export_tileset(sliced, nil).bytes
   test.assert(ts.has_metadata(reembedded))
-  test.assert(png.decode(reembedded).pixels == png.decode(stripped.bytes).pixels)
+  const sliced_im = (imagefile.decode(reembedded))
+  test.assert(sliced_im.width == 4 and sliced_im.height == 1)
 end
 
 function test_companion_and_bake(_: test.Context)
@@ -143,13 +163,21 @@ function test_companion_and_bake(_: test.Context)
   const second = ts.compile({ b, a })
   const path = types.text(field(first, "b")["image"], "image")
   test.assert(first.assets[path] == second.assets[path] and types.encode(first.tiles) == types.encode(second.tiles))
-  const page = png.decode(first.assets[path])
-  test.assert(page.width == 5 and page.height == 1 and page.pixels == GREEN .. BLUE .. CLEAR .. CLEAR .. RED)
+  -- Bake pages are WebP, encoded once (q90 lossy colour, lossless alpha).
+  test.assert(path == "sheets/studio-0001.webp" and imagefile.sniff(first.assets[path]) == "webp")
+  const page = (imagefile.decode(first.assets[path]))
+  test.assert(page.width == 5 and page.height == 1)
+  for i = 0, 4 do
+    test.assert(strings.byte(page.pixels, i * 4 + 4) == strings.byte(GREEN .. BLUE .. CLEAR .. CLEAR .. RED, i * 4 + 4),
+      "baked alpha is exact")
+  end
+  const lossless = ts.compile({ a, b }, { ["lossless"] = true })
+  test.assert((imagefile.decode(lossless.assets[path])).pixels == GREEN .. BLUE .. CLEAR .. CLEAR .. RED)
   const json = types.File("set.json", [[{"format":"foundry-isomap-tileset","version":1,"tiles":[
       {"name":"a2","image":"a.png","anchor":[-2,3]},
       {"name":"b2","image":"b.png","kind":"wall","side":"se"}]}]])
   const result = ts.compile({ json, b, a }, { ["bake"] = true, ["prefix"] = "sheets/test" })
-  test.assert(result.issues[1].code == "anchor_outside" and result.assets["sheets/test-0001.png"] ~= nil)
+  test.assert(result.issues[1].code == "anchor_outside" and result.assets["sheets/test-0001.webp"] ~= nil)
   const explicit = ts.compile({ sample_v1(), types.File("tiles.json", [[{"format":"foundry-isomap-tileset",
       "version":1,"tiles":[{"name":"override"}]}]]) })
   test.assert(explicit.issues[1].code == "metadata_precedence" and explicit.tiles["ice"] == nil)

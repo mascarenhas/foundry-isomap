@@ -11,7 +11,7 @@ local prefs = import "studio.prefs"
 local sv = import "studio.sheet_view"
 local token_app = import "studio.token_app"
 
-local const USAGE = "Usage: isomap-token-editor [--lang <en|pt-BR>] [sheet.png]"
+local const USAGE = "Usage: isomap-token-editor [--lang <en|pt-BR>] [sheet.webp|sheet.png]"
 
 local function parse_args(args: {string}): (string?, string?)
   local cli_lang: string? = nil

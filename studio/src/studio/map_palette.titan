@@ -504,19 +504,21 @@ function Panel:draw(ui: cui.Context, s: session.Session, port: t.Port, w: chrome
   return picked, export_ts
 end
 
---- Export reusable self-describing Tileset PNG from current open map.
-function export_map_tileset(s: session.Session, port: t.Port): t.Reply
+--- Export a reusable self-describing tileset WebP from the open map: the nested sheet verbatim,
+-- with ISOT spliced when the map's tile defaults differ. `sheet` picks one of several sheets.
+-- Never marks the map clean.
+function export_map_tileset(s: session.Session, port: t.Port, sheet: string?): t.Reply
   const doc? = s.map
   if doc == nil then return t.failure("no_map", "map", i18n.t("issue.no_map")) end
-  const file = tilesets.export_from_map(doc.source, doc.assets)
-  local sheet = ""
-  for _, tile in iter.pairs(t.object(doc.source["tiles"], "tiles")) do
-    sheet = t.text(t.object(tile, "tile")["image"], "image")
-    break
+  const file = tilesets.export_from_map(doc.source, doc.assets, sheet)
+  local chosen = sheet or ""
+  if chosen == "" then
+    const all = tilesets.map_sheets(doc.source)
+    if #all > 0 then chosen = all[1] end
   end
-  const facts: t.Obj = { ["kind"] = "tileset", ["sheet"] = sheet,
+  const facts: t.Obj = { ["kind"] = "tileset", ["sheet"] = chosen,
                          ["sha256"] = bytes.sha256_hex(file.bytes) }
-  case port.save(file, "image/png", facts)
+  case port.save(file, "image/webp", facts)
   when saved(name) then
     port.status("tileset-saved", { ["ticket"] = "", ["name"] = name })
     return t.success({ ["saved"] = name })

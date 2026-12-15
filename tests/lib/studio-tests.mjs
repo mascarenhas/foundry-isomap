@@ -1,5 +1,6 @@
-// A clean Foundry run uses only Node-built fixtures. The Studio interop gate supplies
-// both exported pairs, so a missing, invalid or empty artifact can never use the fixture instead.
+// A clean Foundry run uses only Node-built legacy fixtures (.zip + .png, still readable). The Studio
+// interop gate supplies both exported WebP pairs (.isomap.webp + .webp), so a missing, invalid or
+// empty artifact can never use the fixture instead.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,7 +58,7 @@ export function studioFixtures() {
       { x: 4, y: 2, radius: 3, color: [1, 0, 1], optics: { intensity: 0 } },
     ],
   });
-  return { map, art: sheet(true) };
+  return { map, art: sheet(true), mapName: "optics.zip", artName: "grid.png" };
 }
 
 async function sample(page, im, x, y, lift = 0, radius = 3) {
@@ -105,16 +106,16 @@ async function sheetChecks(page, id, x, red) {
 
 async function exercise(page, player, ids, pair, suffix) {
   const dir = `isomap-tests/studio-${suffix}`;
-  publish(dataPath, `${dir}/grid.png`, pair.art);
+  publish(dataPath, `${dir}/${pair.artName}`, pair.art);
   publish(dataPath, `${dir}/tight.png`, sheet(false));
   const pawn = { actorId: ids.goblin, sheet: "", sightEnabled: false };
   await sceneHarness(page, ids)({
-    name: tag, cols, rows, bundle: pair.map, relPath: `${dir}/optics.zip`, globalLight: false, darkness: 1, fog: true,
+    name: tag, cols, rows, bundle: pair.map, relPath: `${dir}/${pair.mapName}`, globalLight: false, darkness: 1, fog: true,
     tokens: [
       { key: "eye", x: 2, y: 6, actorId: ids.hero, sightRange: 0, sheet: "" },
       { ...pawn, key: "lit", x: 4, y: 6 }, { ...pawn, key: "rear", x: 1, y: 6 },
       { ...pawn, key: "dark", x: 4, y: 3 }, { ...pawn, key: "beyond", x: 9, y: 6 },
-      { ...pawn, key: "grid", x: 9, y: 9, surface: "deck", rotation: 270, sheet: `${dir}/grid.png` },
+      { ...pawn, key: "grid", x: 9, y: 9, surface: "deck", rotation: 270, sheet: `${dir}/${pair.artName}` },
       { ...pawn, key: "tight", x: 11, y: 9, surface: "deck", rotation: 270, sheet: `${dir}/tight.png` },
     ],
   }, async ({ tokens, sceneId }) => {
@@ -164,7 +165,8 @@ export async function runStudioTests({ run, browser, page, ids, reset }) {
         assert.ok(root, "STUDIO_INTEROP_DIR must name an artifact directory");
         for (const source of ["native", "browser"]) {
           const input = file => readFileSync(join(root, source, file));
-          await exercise(page, player.page, ids, { map: input("optics.zip"), art: input("grid.png") }, source);
+          await exercise(page, player.page, ids, { map: input("optics.isomap.webp"), art: input("grid.webp"),
+            mapName: "optics.isomap.webp", artName: "grid.webp" }, source);
         }
       }
     } finally {

@@ -10,9 +10,11 @@ import { createInterface } from "node:readline";
 import { diamond, mapBundle, panelPng, png, v2Bundle } from "../../tests/lib/bundle.mjs";
 import { at, count, decode, difference, luma, mean } from "../../tests/lib/png.mjs";
 import { stackedDungeonFixture, switchFixture } from "../../tests/lib/v2-fixtures.mjs";
+import { changed as changedChunks, chunks, entries, meta, pixels as pixelChunks } from "./riff.mjs";
+import crypto from "node:crypto";
 
 const names = ["map_open", "map_new", "map_tileset", "map_bake", "map_inspect", "map_edit", "map_pick",
-  "map_validate", "map_export", "token_import", "token_edit", "map_preview", "map_capture", "sheet_open",
+  "map_validate", "map_export", "tileset_export", "token_import", "token_edit", "map_preview", "map_capture", "sheet_open",
   "sheet_detect", "sheet_inspect", "sheet_edit", "sheet_validate", "sheet_preview", "sheet_capture",
   "sheet_export", "history", "session"];
 const init = version => ({ protocolVersion: version, clientInfo: { name: "Studio interchange", version: "1" }, capabilities: {} });
@@ -79,7 +81,7 @@ export async function connect(root, { software = false, version = "2025-11-25", 
     assert.equal(result.protocolVersion, negotiated);
     assert.equal(result.capabilities.tools.listChanged, false);
     assert.equal(result.serverInfo.name, "isomap-editor");
-    assert.equal(result.serverInfo.version, "0.5.0");
+    assert.equal(result.serverInfo.version, "0.6.0");
   } catch (error) { child.kill(); throw error; }
   return { write, read, request, tool, call, close, ids, pid: child.pid };
 }
@@ -142,9 +144,13 @@ async function wire(c) {
 function fixtures(root) {
   const put = (name, data) => fs.writeFileSync(path.join(root, name), data);
   const copy = (name, from) => fs.copyFileSync(from, path.join(root, name));
-  copy("library.zip", "module/maps/arcane-library.zip");
-  copy("kenney.png", "module/tokens/kenney-adventurer.png");
-  copy("mine.zip", "examples/scifi-dungeon/map/build/scifi-dungeon.zip");
+  copy("library.isomap.webp", "module/maps/arcane-library.isomap.webp");
+  copy("kenney.webp", "module/tokens/kenney-adventurer.webp");
+  copy("mine.isomap.webp", "examples/scifi-dungeon/map/build/scifi-dungeon.isomap.webp");
+  // Legacy inputs stay readable: Studio converts their pixels to WebP once, on open/import.
+  copy("library.zip", "tests/fixtures/legacy/arcane-library.zip");
+  copy("kenney.png", "tests/fixtures/legacy/kenney-adventurer.png");
+  copy("v1.isomap.webp", "tests/fixtures/legacy/v1-synthetic.isomap.webp");
   put("switch.zip", switchFixture());
   put("stack.zip", stackedDungeonFixture());
   // Legacy v1 bundle (with an unsafe door id) for v1_unsupported + --upgrade-v1 CLI verification.
@@ -184,6 +190,8 @@ function fixtures(root) {
   const tiles = { format: "foundry-isomap-tileset", version: 1, tileWidth: 128, tileHeight: 64,
     grid: { frame: [128, 64] }, tiles: [{ name: "stone", cell: [0, 0], kind: "ground", anchor: [64,32] }] };
   put("sheet.png", png(128, 64, () => [120,100,90,255], { "isomap.tileset": JSON.stringify(tiles) }));
+  // v1 metadata naming its own file: the exported WebP must carry v2 ISOT without any `image`.
+  put("old.png", png(128, 64, () => [90,120,100,255], { "isomap.tileset": JSON.stringify({ ...tiles, image: "old.png" }) }));
   put("stone.png", diamond([100,105,110,255]));
   put("grate.png", diamond([50,140,130,255]));
   put("rect.json", JSON.stringify({ ...tiles, grid: undefined, tiles: [{ name: "ice", rect: [0,0,128,64], anchor:[64,32] }] }));
@@ -218,6 +226,8 @@ async function negative(c, root, outer) {
   fs.symlinkSync("../secret.zip", path.join(root,"alias.zip"));
   fs.symlinkSync("..", path.join(root,"dirlink"));
   fs.symlinkSync("library.zip", path.join(root,"inside.zip"));
+  fs.symlinkSync("../secret.zip", path.join(root,"alias.isomap.webp"));
+  fs.symlinkSync("library.isomap.webp", path.join(root,"inside.isomap.webp"));
   execFileSync("mkfifo", [path.join(root,"pipe.zip")]);
   fs.closeSync(fs.openSync(path.join(root,"big.zip"),"w"));
   fs.truncateSync(path.join(root,"big.zip"),64*1024*1024+1);
@@ -227,9 +237,13 @@ async function negative(c, root, outer) {
     await refuse(c,"map_open",{path:filename,discardDirty:true});
   }
   await c.call("map_new",{cols:8,rows:6,name:"Unsaved"});
-  for (const out of ["../other.zip","/absolute.zip","invalid.bin","misleading.png","dirlink/esc.zip",".private/state.zip",
-    "alias.zip","inside.zip","unknown/sub.zip"]) await refuse(c,"map_export",{out,overwrite:true});
-  await refuse(c,"map_export",{out:"library.zip"});
+  // Studio saves WebP only: a map is always .isomap.webp, never .zip, .png or a plain .webp.
+  for (const out of ["../other.isomap.webp","/absolute.isomap.webp","invalid.bin","misleading.png","plain.webp","legacy.zip",
+    "dirlink/esc.isomap.webp",".private/state.isomap.webp","alias.isomap.webp","inside.isomap.webp",
+    "unknown/sub.isomap.webp"]) await refuse(c,"map_export",{out,overwrite:true});
+  await refuse(c,"map_export",{out:"library.isomap.webp"});
+  for (const out of ["sheet.isomap.webp","sheet.png","sheet.zip"]) await refuse(c,"tileset_export",{out,overwrite:true});
+  for (const out of ["sheet.isomap.webp","sheet.png"]) await refuse(c,"sheet_export",{out,overwrite:true});
   assert.equal((await c.call("session")).mapDirty,true);
   assert.deepEqual(fs.readdirSync(root,{recursive:true}).sort(),before);
   assert.deepEqual(fs.readdirSync(outer).sort(),["data","secret.zip"]);
@@ -270,29 +284,86 @@ async function capture(c, name, args, root) {
 
 async function editAndBake(c, root) {
   const {call} = c;
-  // Upgraded v2 Arcane Library opens cleanly with studio.owned parents.
-  await refuse(c,"map_open",{path:"library.zip"});
-  const lib = await call("map_open",{path:"library.zip",discardDirty:true});
+  // The v2 Arcane Library sample opens cleanly with studio.owned parents.
+  await refuse(c,"map_open",{path:"library.isomap.webp"});
+  const lib = await call("map_open",{path:"library.isomap.webp",discardDirty:true});
   assert.deepEqual([lib.version,lib.walls,lib.doors,lib.lights,lib.dirty],[2,101,4,8,false]);
   assert(lib.owned > 0, `expected v2 arcane-library studio.owned > 0, got ${lib.owned}`);
+  // An unchanged map re-exports byte for byte (only ISOM is ever rewritten).
+  const same = await call("map_export",{out:"exports/library-same.isomap.webp"});
+  assert.equal(same.spliced,true);
+  const libraryBytes = fs.readFileSync(path.join(root,"library.isomap.webp"));
+  const sameBytes = fs.readFileSync(path.join(root,same.out));
+  assert.deepEqual(changedChunks(libraryBytes,sameBytes).filter(f => f !== "ISOM"),[],"re-export keeps every non-manifest chunk");
+  assert.equal(same.sha256,crypto.createHash("sha256").update(sameBytes).digest("hex"));
+  assert.equal(same.bytes,sameBytes.length);
+  await call("map_open",{path:same.out});
+  assert(fs.readFileSync(path.join(root,(await call("map_export",{out:"exports/library-again.isomap.webp"})).out)).equals(sameBytes),
+    "an unchanged reopened map re-exports byte-identically");
+  // Pixels are encoded only where they enter Studio: quality on a WebP input is refused.
+  await refuse(c,"map_open",{path:"library.isomap.webp",quality:80,discardDirty:true});
 
-  // Legacy v1 bundle rejected with v1_unsupported; --upgrade-v1 CLI upgrades cleanly to v2.
-  const v1Err = await refuse(c,"map_open",{path:"legacy_v1.zip",discardDirty:true});
-  assert(v1Err.issues.some(i => i.code === "v1_unsupported"), `expected v1_unsupported, got ${JSON.stringify(v1Err.issues)}`);
+  // A legacy v2 .zip converts its pixels to WebP once on open (dirty, empty history), exactly like
+  // isomap-convert produced the committed sample: every nested sheet and the cover are identical.
+  const legacy = await call("map_open",{path:"library.zip",discardDirty:true});
+  assert.deepEqual([legacy.version,legacy.dirty],[2,true]);
+  assert(legacy.issues.some(i => i.code === "legacy_converted"));
+  const noUndo = await refuse(c,"history",{target:"map",op:"undo"});
+  assert(noUndo.issues.some(i => i.code === "history_range"),"the conversion is not an undoable edit");
+  const assets = (await call("map_inspect",{section:"assets"})).items.map(a => a.id);
+  assert(assets.every(name => !String(name).endsWith(".png")),`converted entries are WebP: ${assets}`);
+  const fromZip = await call("map_export",{out:"exports/library-from-zip.isomap.webp"});
+  assert.equal(fromZip.spliced,true,"the converted bundle is the splice donor");
+  const converted = fs.readFileSync(path.join(root,fromZip.out));
+  assert.deepEqual(changedChunks(libraryBytes,converted).filter(f => f !== "ISOM"),[]);
+  assert.equal((await call("session")).mapDirty,false);
+
+  // Legacy v1 bundles (.zip and .isomap.webp) are rejected with v1_unsupported; only the explicit
+  // --upgrade-v1 tool writes v2, as .isomap.webp, listing every renamed door.
+  for (const v1 of ["legacy_v1.zip","v1.isomap.webp"]) {
+    const v1Err = await refuse(c,"map_open",{path:v1,discardDirty:true});
+    assert(v1Err.issues.some(i => i.code === "v1_unsupported"), `expected v1_unsupported, got ${JSON.stringify(v1Err.issues)}`);
+  }
   const bin = path.resolve(process.env.STUDIO_BIN || "build/studio/native/isomap-editor");
-  execFileSync(bin, ["--upgrade-v1", "--rename", "old/door=main_door",
-    path.join(root, "legacy_v1.zip"), path.join(root, "exports/upgraded_v2.zip")], { encoding: "utf8" });
-  const up = await call("map_open",{path:"exports/upgraded_v2.zip",discardDirty:true});
+  const report = execFileSync(bin, ["--upgrade-v1", "--rename", "old/door=main_door",
+    path.join(root, "legacy_v1.zip"), path.join(root, "exports/upgraded_v2.isomap.webp")], { encoding: "utf8" });
+  assert.match(report,/Renamed door old\/door -> main_door/);
+  assert.match(report,/door at its map default/);
+  const up = await call("map_open",{path:"exports/upgraded_v2.isomap.webp",discardDirty:true});
   assert.deepEqual([up.version,up.doors,up.dirty],[2,1,false]);
+  execFileSync(bin, ["--upgrade-v1", path.join(root, "v1.isomap.webp"), path.join(root, "exports/v1-upgraded.isomap.webp")]);
+  const v1Up = fs.readFileSync(path.join(root,"exports/v1-upgraded.isomap.webp"));
+  assert.equal(meta(v1Up,"ISOM").version,2);
+  assert.deepEqual(entries(v1Up),entries(fs.readFileSync(path.join(root,"v1.isomap.webp"))),"upgrade keeps every entry");
+  assert.deepEqual([(await call("map_open",{path:"exports/v1-upgraded.isomap.webp"})).version],[2]);
+  assert.throws(() => execFileSync(bin, ["--upgrade-v1", path.join(root, "legacy_v1.zip"),
+    path.join(root, "exports/upgraded.zip")], { stdio: "pipe" }), error => error.status === 2);
+  assert(!fs.existsSync(path.join(root,"exports/upgraded.zip")));
 
   // Sci-Fi Dungeon v2: 13 in-world GM switches + open-time free-wall adoption (not dirty).
-  const mine = await call("map_open",{path:"mine.zip"});
+  const mine = await call("map_open",{path:"mine.isomap.webp",discardDirty:true});
   assert.deepEqual([mine.cols,mine.rows,mine.tiles,mine.lights,mine.switches,mine.dirty],[76,54,110,29,13,false]);
   assert(mine.owned > 0, `expected open-time free-wall adoption on mine.zip, got owned=${mine.owned}`);
   assert.equal((await call("map_inspect",{section:"assets"})).total,2);
   const mineSwitch = await call("map_preview",{switch:"lever_harvester_a"});
-  assert.equal(mineSwitch.features.harvester_bank_a, false, "mine.zip switch toggles harvester_bank_a");
+  assert.equal(mineSwitch.features.harvester_bank_a, false, "mine switch toggles harvester_bank_a");
   assert.equal((await call("map_preview",{reset:true})).features.harvester_bank_a, true);
+
+  // tileset_export: a multi-sheet map needs `sheet`; the export is the nested WebP with its ISOT
+  // and never saves the map.
+  const mineBytes = fs.readFileSync(path.join(root,"mine.isomap.webp"));
+  const pick = await refuse(c,"tileset_export",{out:"exports/terrain.webp"});
+  assert(pick.issues.some(i => i.message.includes("sheets/terrain.webp") && i.message.includes("sheets/props.webp")),
+    `the sheet error lists the candidates: ${JSON.stringify(pick.issues)}`);
+  await refuse(c,"tileset_export",{out:"exports/terrain.webp",sheet:"sheets/missing.webp"});
+  const terrain = await call("tileset_export",{out:"exports/terrain.webp",sheet:"sheets/terrain.webp"});
+  const terrainBytes = fs.readFileSync(path.join(root,terrain.out));
+  const nested = entries(mineBytes)["sheets/terrain.webp"];
+  assert(pixelChunks(terrainBytes).equals(pixelChunks(nested)),"tileset_export never re-encodes pixels");
+  assert.equal(meta(terrainBytes,"ISOT").version,2);
+  assert.equal(meta(terrainBytes,"ISOM"),undefined);
+  assert.equal(terrain.sha256,crypto.createHash("sha256").update(terrainBytes).digest("hex"));
+  assert.equal((await call("session")).mapDirty,false);
 
   // Semantic authoring ops: paint_semantic, toggle_place/update, feature_crud, delete_selection, normalize_layer_order.
   const sem = await call("map_tileset",{png:"semset.png",grid:{cols:6,rows:5},discardDirty:true});
@@ -328,12 +399,27 @@ async function editAndBake(c, root) {
   const postNorm = await call("map_validate",{});
   assert(!(postNorm.issues || []).some(i => i.code === "painter_order"), "normalize_layer_order clears painter_order");
 
-  await call("map_open",{path:"mine.zip",discardDirty:true});
+  await call("map_open",{path:"mine.isomap.webp",discardDirty:true});
   await refuse(c,"map_open",{path:"repair.zip"});
   assert.equal((await call("map_inspect")).name,mine.name);
   const repaired = await call("map_open",{path:"repair.zip",repair:[{op:"update",collection:"placements",layer:0,index:0,set:{tile:"stone"}}]});
   assert(repaired.dirty);
   const grid = {cols:6,rows:5};
+  // A v1-metadata PNG naming itself: imported once (encoded to WebP at q90 here), exported as a
+  // renamed standalone tileset with v2 ISOT and no `image`, then re-imported verbatim.
+  await call("map_tileset",{png:"old.png",grid,quality:90,discardDirty:true});
+  const renamed = await call("tileset_export",{out:"exports/renamed.webp"});
+  const renamedBytes = fs.readFileSync(path.join(root,renamed.out));
+  const renamedMeta = meta(renamedBytes,"ISOT");
+  assert.equal(renamedMeta.version,2);
+  assert(!JSON.stringify(renamedMeta).includes('"image"'),`no image field: ${JSON.stringify(renamedMeta)}`);
+  await refuse(c,"map_tileset",{png:"exports/renamed.webp",grid,quality:50,discardDirty:true});
+  assert.equal((await call("map_tileset",{png:"exports/renamed.webp",grid,discardDirty:true})).tiles,1);
+  const stored = entries((await (async () => {
+    await call("map_export",{out:"exports/renamed-map.isomap.webp"});
+    return fs.readFileSync(path.join(root,"exports/renamed-map.isomap.webp"));
+  })()));
+  assert(Object.values(stored).some(body => body.equals(renamedBytes)),"a WebP tileset import is stored verbatim");
   await call("map_tileset",{png:"sheet.png",grid,discardDirty:true});
   const tile = await call("map_tileset",{png:"stone.png",metadata:"rect.json",target:"append"});
   assert.equal(tile.tiles,2);
@@ -352,19 +438,28 @@ async function editAndBake(c, root) {
   await call("history",{target:"map",op:"redo"});
   assert.equal((await picked()).placements.at(-1).value.tile,"grate");
   await call("map_validate",{from:{x:1,y:1,surface:"base"}});
-  const save = await call("map_export",{out:"exports/baked.zip"});
+  const save = await call("map_export",{out:"exports/baked.isomap.webp"});
   assert.equal(save.bytes,fs.statSync(path.join(root,save.out)).size);
+  assert.equal(save.spliced,false,"a new map has no donor bundle");
   assert.equal((await call("session")).mapDirty,false);
+  const baked1 = fs.readFileSync(path.join(root,save.out));
+  assert(Object.keys(entries(baked1)).every(name => name.endsWith(".webp")),"bake pages are WebP");
   await call("map_open",{path:save.out});
   assert.equal((await picked()).placements.at(-1).value.tile,"grate");
-  await call("map_export",{out:"exports/again.zip"});
-  assert(fs.readFileSync(path.join(root,save.out)).equals(fs.readFileSync(path.join(root,"exports/again.zip"))));
-  await call("map_open",{path:"switch.zip"});
+  const again = await call("map_export",{out:"exports/again.isomap.webp"});
+  assert.equal(again.spliced,true);
+  assert(baked1.equals(fs.readFileSync(path.join(root,again.out))),"re-export of an unchanged map is byte-identical");
+  // A map-only edit rewrites ISOM and nothing else.
+  await call("map_edit",{ops:[{op:"terrain",rect:[0,0,1,1],value:"x"}]});
+  const edited = await call("map_export",{out:"exports/edited.isomap.webp"});
+  assert.equal(edited.spliced,true);
+  assert.deepEqual(changedChunks(baked1,fs.readFileSync(path.join(root,edited.out))),["ISOM"]);
+  await call("map_open",{path:"switch.zip",discardDirty:true});
   const lever = await call("map_preview",{switch:"lever"});
   assert.equal(lever.features.lift,true);
   assert.equal((await call("map_preview",{switch:"panel"})).doors.vent,"closed");
   assert.equal((await call("map_preview",{reset:true})).doors.vent,"secret");
-  await call("map_open",{path:"stack.zip"});
+  await call("map_open",{path:"stack.zip",discardDirty:true});
   await call("token_edit",{ops:[{op:"add",id:"climber",value:{x:7,y:5,surface:"base",action:"swim"}}]});
   const step = await call("token_edit",{ops:[{op:"traverse",id:"climber",surface:"catwalk",action:"walk"}]});
   assert.equal(step.routes.length,1);
@@ -380,7 +475,7 @@ async function editAndBake(c, root) {
 async function scifi(c) {
   const {call} = c;
   const page = {limit:200};
-  const opened = await call("map_open",{path:"mine.zip",discardDirty:true});
+  const opened = await call("map_open",{path:"mine.isomap.webp",discardDirty:true});
   assert.deepEqual([opened.cols,opened.rows,opened.dirty],[76,54,false]);
 
   const surfaces = (await call("map_inspect",{section:"surfaces",...page})).items;
@@ -482,24 +577,25 @@ async function scifi(c) {
   console.log("MCP scifi: deck/layer usage, 110 explicit tile defaults, (49,13) stack + elevate, landing == paint, spawn, resize impact");
 }
 
-function idat(buf) {
-  const chunks = [];
-  for (let i=8;i<buf.length;) {
-    const n=buf.readUInt32BE(i);
-    if (buf.toString("ascii",i+4,i+8)==="IDAT") chunks.push(buf.subarray(i,i+12+n));
-    i+=n+12;
-  }
-  return Buffer.concat(chunks);
-}
-
 async function sheets(c, root) {
   const {call} = c;
-  await call("sheet_open",{path:"kenney.png"});
+  await call("sheet_open",{path:"kenney.webp"});
   assert.equal((await call("sheet_inspect",{section:"animations"})).run.count,10);
+  assert.equal((await call("session")).sheetDirty,false);
+  await refuse(c,"sheet_open",{path:"kenney.webp",quality:70,discardDirty:true});
+  // A legacy PNG sheet converts once on open (dirty) with the same pixels as the committed sample.
+  const legacy = await call("sheet_open",{path:"kenney.png",discardDirty:true});
+  assert.equal(legacy.dirty,true);
+  assert.equal((await call("sheet_inspect",{section:"animations"})).run.count,10);
+  await call("sheet_export",{out:"exports/kenney-from-png.webp"});
+  const fromPng = fs.readFileSync(path.join(root,"exports/kenney-from-png.webp"));
+  assert(pixelChunks(fromPng).equals(pixelChunks(fs.readFileSync(path.join(root,"kenney.webp")))),
+    "legacy PNG conversion matches isomap-convert pixels");
+  assert.equal((await call("session")).sheetDirty,false);
   const raw = await call("sheet_open",{path:"raw.png"});
   assert.equal(raw.raw,true);
   assert((await call("sheet_detect",{candidateCount:3})).candidates.length>0);
-  await refuse(c,"sheet_export",{out:"unsliced.png"});
+  await refuse(c,"sheet_export",{out:"unsliced.webp"});
   const patch={frame:[32,48],frameGrid:{cols:2,rows:2,margin:[1,1],gap:[2,2]},anchor:[16,42],
     tile_size:128,facings:["se","nw"],animations:{idle:{start:0,count:2,fps:6,loop:true}}};
   const changed = await call("sheet_edit",{patch});
@@ -521,19 +617,28 @@ async function sheets(c, root) {
   await call("sheet_edit",{offset:[7,0]});
   const moved=await pose({});
   assert(red(at(a,175,106)) && !red(at(moved,175,106)) && red(at(moved,220,106)),"anchor offset projects 14 px to the right");
-  await refuse(c,"sheet_export",{out:"kenney.png",registerAs:"phantom"});
+  await refuse(c,"sheet_export",{out:"kenney.webp",registerAs:"phantom"});
   const pending=await call("session");
   assert(pending.sheetDirty && !pending.library.includes("phantom"));
-  await call("sheet_export",{out:"tuned.png",registerAs:"red"});
-  assert(idat(fs.readFileSync(path.join(root,"raw.png"))).equals(idat(fs.readFileSync(path.join(root,"tuned.png")))));
+  await call("sheet_export",{out:"tuned.webp",registerAs:"red"});
+  const tuned = fs.readFileSync(path.join(root,"tuned.webp"));
+  assert.equal(meta(tuned,"ISOS").anchor[0],9);
   assert.equal((await call("session")).sheetDirty,false);
   assert.deepEqual((await call("sheet_open",{id:"red"})).anchor,[9,42]);
-  assert.deepEqual((await call("sheet_open",{path:"tuned.png"})).gap,[2,2]);
+  assert.deepEqual((await call("sheet_open",{path:"tuned.webp"})).gap,[2,2]);
+  // Re-export is byte-identical; a metadata edit rewrites ISOS only, never the pixels.
+  await call("sheet_export",{out:"exports/tuned-again.webp"});
+  assert(tuned.equals(fs.readFileSync(path.join(root,"exports/tuned-again.webp"))));
+  await call("sheet_edit",{offset:[1,0]});
+  await call("sheet_export",{out:"exports/tuned-moved.webp"});
+  assert.deepEqual(changedChunks(tuned,fs.readFileSync(path.join(root,"exports/tuned-moved.webp"))),["ISOS"]);
+  assert(chunks(tuned).every(c => c.fourcc !== "ISOM" && c.fourcc !== "ISOT"));
+  await call("sheet_open",{path:"tuned.webp"});
 }
 
 async function pixels(c, root) {
   const {call}=c;
-  await call("map_open",{path:"rig.zip"});
+  await call("map_open",{path:"rig.zip",discardDirty:true});
   const view={width:768,height:512,fit:false,center:[4,3],zoom:1,mode:"gm",darkness:1,flicker:false};
   const camera=await call("map_preview",{view});
   assert.deepEqual(camera.camera,[64,224,1]);
@@ -547,7 +652,7 @@ async function pixels(c, root) {
   const marker=await render({overlays:["lights","grid","doors"]});
   assert(difference(dark,marker)>0.5,"authoring guides not rendered");
   await call("map_preview",{view:{globalLight:true},features:{lamp:true}});
-  await call("token_import",{files:["kenney.png"],names:["hero"]});
+  await call("token_import",{files:["kenney.webp","kenney.png"],names:["hero","legacy-hero"]});
   await call("token_edit",{ops:[
     {op:"add",id:"eye",value:{x:2,y:3,sheet:"hero",selected:true,sight:{range:10,angle:360}}},
     {op:"add",id:"other",value:{x:6,y:3,sheet:"red"}}]});
@@ -555,7 +660,7 @@ async function pixels(c, root) {
   const eyeX=256,eyeY=192;
   const cut=await render({cutaway:true});
   assert(difference(gm,cut,eyeX-48,eyeY-76,eyeX+48,eyeY+38)>2,"cutaway must expose selected test-token art");
-  // Tuned PNG has an anchor displaced to x=9, so body lies at x=509..529, y=284..320.
+  // The tuned sheet has an anchor displaced to x=9, so body lies at x=509..529, y=284..320.
   assert(at(gm,519,302)[0]>210,"the tuned sheet is visible at the projected cell");
   const closed=await call("map_preview",{view:{mode:"sight",viewer:"eye"},explore:true});
   assert.deepEqual(closed.visible,["eye"]);
@@ -586,14 +691,16 @@ async function main() {
       await sheets(c,root);
       await pixels(c,root);
       assert.deepEqual([...c.ids].sort(),names.slice().sort());
-      console.log("MCP all 23 tools passed; v2 arcane-library, v1 rejection + --upgrade-v1, semantic ops, switches, IO confinement, captures and pixel-preserving PNG verified");
+      console.log("MCP all 24 tools passed; WebP-only saves (byte-identical re-export, ISOM/ISOS-only splices), "
+        + "legacy .zip/.png converted once, tileset_export selector, v1 rejection + --upgrade-v1, semantic ops, "
+        + "switches, IO confinement and PNG captures verified");
     } finally { await c.close(); }
     fs.unlinkSync(path.join(root,"exports/shot.png"));
     fs.unlinkSync(path.join(root,"exports/large.png"));
     const soft=await connect(root,{software:true,version:"2025-06-18"});
     try {
-      await soft.call("sheet_open",{path:"tuned.png"});
-      await soft.call("sheet_export",{out:"soft.png",registerAs:"red"});
+      await soft.call("sheet_open",{path:"tuned.webp"});
+      await soft.call("sheet_export",{out:"soft.webp",registerAs:"red"});
       await pixels(soft,root);
       console.log("MCP Mesa software repeat passed");
     } finally { await soft.close(); }

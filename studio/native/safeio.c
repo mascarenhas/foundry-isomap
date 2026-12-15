@@ -136,7 +136,7 @@ int studio_stage(int root, const char *relative, const void *data, int size, int
     tmp[0] = '\0';
     if (!valid_relative(relative) || size < 0) return -EINVAL;
     const char *ext = strrchr(relative, '.');
-    if (!ext || (strcasecmp(ext, ".png") && strcasecmp(ext, ".zip") && strcasecmp(ext, ".webp"))) return -EINVAL;
+    if (!ext || (strcasecmp(ext, ".png") && strcasecmp(ext, ".webp"))) return -EINVAL;
     const char *slash = strrchr(relative, '/');
     char path[PATH_MAX];
     const char *leaf = relative;

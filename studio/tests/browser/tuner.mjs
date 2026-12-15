@@ -26,7 +26,7 @@ export async function tuner(page, { dir }) {
   assert.equal(downloads.length, 0, "no raw export without explicit confirmation");
   assert.equal(rawFacts.raw, true);
 
-  // 2. Tagged PNG loads directly on the isometric diamond with exact source pixels preserved.
+  // 2. A tagged legacy PNG loads directly on the isometric diamond (its pixels are encoded to WebP once).
   await drop(page, [source]);
   const loaded = await waitFor(page, f => f.raw === false && f.anchor?.[0] === 16 && f.anchor[1] === 48 && f.viewport, "tagged sheet loaded");
   const initial = await shot(page, "grounding");
@@ -46,10 +46,10 @@ export async function tuner(page, { dir }) {
   assert.equal(afterSwipe.revision, revBefore, "dragging outside foot handle must not mutate anchor");
   assert.deepEqual(afterSwipe.anchor, [16, 48]);
 
-  // 4. Lossless export preserves all non-isomap PNG chunks and frameGrid byte-for-byte,
+  // 4. Export writes WebP with the sheet metadata in ISOS (frameGrid and custom clips intact),
   //    and #studio-save hides automatically when clicking or editing again.
   await healthy(page);
-  const edited = await save(page, dir, "edited.png");
+  const edited = await save(page, dir, "edited.webp");
   sameArt(source.buffer, edited);
   await page.locator("#studio-save").click();
   await page.waitForFunction(() => document.getElementById("studio-save")?.hidden === true, null, { timeout: 2000 });

@@ -1,5 +1,6 @@
---- Map Editor import staging (v2 maps, self-describing tileset PNGs, loose tile baking,
--- sandbox test token PNGs, stripped-tEXt grid slicing fallback, and native typed path dialog).
+--- Map Editor import staging (v2 maps, self-describing tileset WebP/PNG sheets, loose tile baking,
+-- sandbox test token sheets, untagged-sheet grid slicing fallback, and native typed path dialog).
+-- Files are classified by magic bytes, never by extension.
 -- Strictly map-only (zero sheet_open / studio.tuner imports).
 local cui = import "cui"
 local controls = import "cui.controls"
@@ -7,7 +8,9 @@ local inputs = import "cui.inputs"
 local layout = import "cui.layout"
 local math = import "math"
 local str = import "string"
-local zip = import "archive.zip"
+local webp = import "image.webp"
+local bundle = import "isomap.bundle"
+local imagefile = import "isomap.imagefile"
 local t = import "studio.core"
 local i18n = import "studio.i18n"
 local chrome = import "studio.map_chrome"
@@ -28,8 +31,9 @@ local function stem(name: string): string
     start = next_slash + 1
   end
   const lower = str.lower(name)
+  if str.sub(lower, -12) == ".isomap.webp" then return str.sub(name, start, -13) end
+  if str.sub(lower, -5) == ".webp" or str.sub(lower, -5) == ".json" then return str.sub(name, start, -6) end
   if str.sub(lower, -4) == ".png" or str.sub(lower, -4) == ".zip" then return str.sub(name, start, -5) end
-  if str.sub(lower, -5) == ".json" then return str.sub(name, start, -6) end
   return str.sub(name, start)
 end
 
@@ -65,11 +69,48 @@ local function probe_png(data: string): (boolean, boolean, string?)
   return is_token, has_ts, embedded
 end
 
+--- Whether a WebP is a map bundle (carries `ISOM`), read from the RIFF index without decoding.
+local function webp_map(data: string): boolean
+  return webp.parse(data):find(imagefile.ISOM) ~= nil
+catch
+  return false
+end
+
+--- WebP metadata probe without decoding pixels: (is_token, has_tileset, embedded tileset JSON).
+local function probe_webp(data: string): (boolean, boolean, string?)
+  const tagged = imagefile.tags(data)
+  return tagged.sheet ~= nil, tagged.tileset ~= nil, tagged.tileset
+catch
+  return false, false, nil
+end
+
+--- (is_token, has_tileset, embedded tileset JSON) for a WebP or legacy PNG image.
+local function probe_image(data: string): (boolean, boolean, string?)
+  if imagefile.sniff(data) == "webp" then return probe_webp(data) end
+  return probe_png(data)
+end
+
+local function is_bundle(data: string): boolean
+  const kind = imagefile.sniff(data)
+  return kind == "zip" or kind == "webp" and webp_map(data)
+end
+
+--- Pixel dimensions of a WebP or PNG image without decoding it (0, 0 when unknown).
+local function dims(data: string): (integer, integer)
+  if imagefile.sniff(data) == "webp" then
+    const c = webp.parse(data)
+    return c.width, c.height
+  end
+  if #data >= 24 then return u32(data, 17), u32(data, 21) end
+  return 0, 0
+catch
+  return 0, 0
+end
+
 local function peek_v1_map(bytes: string): boolean
-  const arc = zip.open(bytes)
-  const ent? = arc:entry("map.json")
-  if ent == nil or ent.size > 16 * 1024 * 1024 then return false end
-  const src = t.object(t.decode(arc:read("map.json")), "map.json")
+  const b = bundle.open(bytes)
+  if #b.manifest > 16 * 1024 * 1024 then return false end
+  const src = t.object(t.decode(b.manifest), "map.json")
   return src["version"] == 1
 catch
   return false
@@ -77,14 +118,14 @@ end
 
 function classify(batch: t.Batch): string
   if batch.action ~= "auto" then return batch.action end
-  if #batch.files == 1 and str.lower(str.sub(batch.files[1].name, -4)) == ".zip" then return "map" end
+  if #batch.files == 1 and is_bundle(batch.files[1].bytes) then return "map" end
   local pngs, tokens, has_ts, companion = 0, 0, false, false
   for i = 1, #batch.files do
     const f = batch.files[i]
     if str.lower(str.sub(f.name, -5)) == ".json" then
       companion = true
     else
-      const is_tok, ts = probe_png(f.bytes)
+      const is_tok, ts = probe_image(f.bytes)
       pngs = pngs + 1
       if is_tok then tokens = tokens + 1 end
       if ts then has_ts = true end
@@ -199,7 +240,7 @@ local function Panel:build_loose_defaults()
 end
 
 local function Panel:build_grid_slice(): t.Reply?
-  if #self.images < 1 then return t.failure("missing_image", "files", "Choose a PNG first") end
+  if #self.images < 1 then return t.failure("missing_image", "files", "Choose an image first") end
   const f = self.images[1]
   const cat = tilesets.slice_grid(f, self.fw, self.fh, {
     ["tileWidth"] = self.tw, ["tileHeight"] = self.th,
@@ -298,30 +339,35 @@ function Panel:offer(s: session.Session, batch: t.Batch): t.Reply?
     const f = files[i]
     t.check_size(i, bytes, #f.bytes)
     bytes = bytes + #f.bytes
-    if str.lower(str.sub(f.name, -5)) == ".json" then
+    const json = str.lower(str.sub(f.name, -5)) == ".json"
+    if not json and imagefile.sniff(f.bytes) == "" then
+      t.invalid("files", "Unsupported file " .. stem(f.name) .. ": expected WebP, PNG or a map bundle")
+    end
+    if json then
       if self.companion then t.invalid("files", "Only one companion JSON is allowed") end
       manifest_text, self.companion = f.bytes, true
     else
       self.images[#self.images + 1] = f
       if self.action == "tileset" and #self.images == 1 then
-        const _, has_ts, raw? = probe_png(f.bytes)
+        const _, has_ts, raw? = probe_image(f.bytes)
         self.embedded = has_ts
         if not self.companion and raw ~= nil then manifest_text = raw end
-        if #f.bytes >= 24 then
-          self.fw = math.imax(1, math.imin(8192, u32(f.bytes, 17)))
-          self.fh = math.imax(1, math.imin(8192, u32(f.bytes, 21)))
+        const iw, ih = dims(f.bytes)
+        if iw > 0 and ih > 0 then
+          self.fw = math.imax(1, math.imin(8192, iw))
+          self.fh = math.imax(1, math.imin(8192, ih))
         end
       end
     end
   end
-  if #self.images == 0 then t.invalid("files", "Choose one or more PNGs or a v2 map .zip") end
+  if #self.images == 0 then t.invalid("files", "Choose one or more images or a v2 .isomap.webp map") end
 
   if self.action == "map" then
     if #files ~= 1 then t.invalid("files", "Open one map bundle at a time") end
     if peek_v1_map(files[1].bytes) then
       self:cancel()
       return t.failure("v1_unsupported", "version",
-        "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.zip first.")
+        "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.isomap.webp first.")
     end
     if not self:is_dirty_conflict(s) then return self:accept(s) end
     return nil
@@ -369,9 +415,9 @@ local function Panel:draw_path_entry(ui: cui.Context, port: t.Port): t.Reply?
   end
   const flags = inputs.input {
     ui = ui, id = self.action, width = cui.FILL, buffer = self.filename,
-    placeholder = saving and "/path/to/map.zip" or "/path/to/map.zip"
+    placeholder = saving and "/path/to/map.isomap.webp" or "/path/to/map.isomap.webp"
   }
-  const submit = chrome.button(ui, "path.submit", saving and i18n.t("map.export_zip") or i18n.t("app.action.confirm"),
+  const submit = chrome.button(ui, "path.submit", saving and i18n.t("map.export") or i18n.t("app.action.confirm"),
                                false, self.filename:is_empty(), true)
                  or ((flags & cui.SUBMITTED) ~= 0 and not self.filename:is_empty())
   if submit then
@@ -410,7 +456,7 @@ function Panel:draw(ui: cui.Context, s: session.Session, port: t.Port): t.Reply?
   end
 
   -- Compact 44 pt header block above primary CTA -> primary CTA lands at y = 106..140!
-  const file_summary = #self.images == 1 and self.images[1].name or (#self.images .. " PNGs")
+  const file_summary = #self.images == 1 and self.images[1].name or (#self.images .. " images")
   chrome.section(ui, self.action == "tileset" and "TILESET" or (self.action == "tiles" and "BAKE TILES" or "IMPORT"))
   controls.text { ui = ui, text = chrome.clipped(file_summary, 32), size = 12.0, color = chrome.FG_MUTED, nowrap = true }
 

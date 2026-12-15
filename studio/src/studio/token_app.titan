@@ -662,7 +662,7 @@ local function AppState:save_result(result: t.SaveResult, ticket: string, revisi
   self.port.status("busy", { ["busy"] = false })
 end
 
-function AppState:export_png(ui: cui.Context)
+function AppState:export_sheet(ui: cui.Context)
   if self.save_ticket ~= "" then return end
   const doc? = self.session.sheet
   if doc == nil or doc.raw then return end
@@ -671,7 +671,7 @@ function AppState:export_png(ui: cui.Context)
   const file = r.files[1]
   const rev = t.whole(r.data["revision"], "revision", doc.revision)
   const facts: Obj = { ["kind"] = "sheet", ["revision"] = rev, ["sha256"] = bytes.sha256_hex(file.bytes) }
-  self:save_result(self.port.save(file, "image/png", facts), "", rev)
+  self:save_result(self.port.save(file, "image/webp", facts), "", rev)
   ui:request_redraw()
 end
 
@@ -891,7 +891,7 @@ function AppState:handle_action(ui: cui.Context, action: string)
   elseif action == "open" then
     self.port.choose("sheet")
   elseif action == "export" then
-    self:export_png(ui)
+    self:export_sheet(ui)
   elseif action == "quit" then
     self:request_quit()
   elseif action == "path_open" and self.native then
@@ -1157,7 +1157,7 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
 
   if not narrow then
     ui:push_id("bar.open")
-    if controls.button { ui = ui, label = i18n.t("token.open_png"), variant = cui.BUTTON_SECONDARY,
+    if controls.button { ui = ui, label = i18n.t("token.open"), variant = cui.BUTTON_SECONDARY,
                          size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.FIT } then
       self.port.choose("sheet")
     end
@@ -1206,16 +1206,16 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
     end
 
     ui:push_id("bar.export")
-    const exp_lbl = (s:dirty() and "* " or "") .. i18n.t("token.export_png")
+    const exp_lbl = (s:dirty() and "* " or "") .. i18n.t("token.export")
     if controls.button { ui = ui, label = exp_lbl, variant = cui.BUTTON_PRIMARY,
                          size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.px(140.0),
                          disabled = doc == nil or doc.raw } then
-      self:export_png(ui)
+      self:export_sheet(ui)
     end
     ui:pop_id()
   else
     -- Compact phone bar: Title + 44x44 Open + 44x44 More + rightmost primary 78x44 Export.
-    if pcui.icon_button(ui, "bar.open", "action.open", i18n.t("token.open_png"), false, false, 44.0, 44.0) then
+    if pcui.icon_button(ui, "bar.open", "action.open", i18n.t("token.open"), false, false, 44.0, 44.0) then
       self.port.choose("sheet")
     end
     if pcui.icon_button(ui, "bar.more", "action.more", i18n.t("app.action.more"), false, false, 44.0, 44.0) then
@@ -1262,8 +1262,8 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
       overlay.end_popover(ui)
     end
     const exp_short = (s:dirty() and "* " or "") .. i18n.t("map.export_short")
-    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw and s:dirty(), doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export_png")) then
-      if doc ~= nil and not doc.raw then self:export_png(ui) end
+    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw and s:dirty(), doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export")) then
+      if doc ~= nil and not doc.raw then self:export_sheet(ui) end
     end
   end
 end
@@ -2050,7 +2050,7 @@ local function AppState:draw_controls_panel(ui: cui.Context, compact: boolean, t
     controls.text { ui = ui, text = i18n.t("token.empty.title"), size = 14.0, color = FG_CYAN, width = cui.FILL }
     controls.text { ui = ui, text = i18n.t("token.empty.body"), size = 12.5, color = FG_MUTED, width = cui.FILL }
     ui:push_id("empty.open")
-    if controls.button { ui = ui, label = i18n.t("token.open_png"), variant = cui.BUTTON_PRIMARY,
+    if controls.button { ui = ui, label = i18n.t("token.open"), variant = cui.BUTTON_PRIMARY,
                          full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
       self.port.choose("sheet")
     end
@@ -2164,7 +2164,7 @@ local function AppState:draw_modals(ui: cui.Context, touch: boolean)
         ui:focus_id(ui:make_id("token.path.input"))
       end
       const flags = inputs.input { ui = ui, id = "token.path.input", buffer = self.path_buf,
-                                   placeholder = "/path/to/token.png", width = cui.FILL }
+                                   placeholder = "/path/to/token.webp", width = cui.FILL }
       overlay.begin_dialog_footer(ui)
       ui:push_id("path.cancel")
       if controls.button { ui = ui, label = i18n.t("app.action.cancel"), variant = cui.BUTTON_SECONDARY } then
@@ -2181,7 +2181,7 @@ local function AppState:draw_modals(ui: cui.Context, touch: boolean)
         self.path_mode = ""
         if saving then
           self.port.choose("save:" .. p)
-          self:export_png(ui)
+          self:export_sheet(ui)
         else
           self.port.choose("path:" .. p)
         end

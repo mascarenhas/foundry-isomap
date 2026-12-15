@@ -3,7 +3,10 @@ local strings = import "string"
 local image = import "image"
 local png = import "image.png"
 local writer = import "image.png_writer"
+local webp = import "image.webp"
 local sheets = import "isomap.sheet"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
 local tuner = import "studio.tuner"
 local types = import "studio.core"
 local type Obj = types.Obj
@@ -23,7 +26,7 @@ catch
   return error is types.Issue
 end
 
-local function padded(): types.File
+local function padded_png(): types.File
   const bg = strings.rep(GREEN, 7)
   const row = GREEN .. RED .. RED .. GREEN .. BLUE .. BLUE .. GREEN
   const alt = GREEN .. BLUE .. BLUE .. GREEN .. RED .. RED .. GREEN
@@ -31,8 +34,29 @@ local function padded(): types.File
       { ["isomap"] = GRID, ["credit"] = "preserve" })))
 end
 
+--- The same sheet as a lossless WebP with ISOS, as isomap-convert --lossless writes it.
+local function padded(): types.File
+  return types.File("actor.webp", imagefile_writer.from_png(padded_png().bytes, imagefile_writer.Options(100, true)))
+end
+
+local function pixel_chunks(data: string): string
+  const c = webp.parse(data)
+  local out = ""
+  for i = 1, #c.chunks do
+    const fourcc = c.chunks[i].fourcc
+    if fourcc ~= "ISOS" then out = out .. fourcc .. webp.payload(data, c.chunks[i]) end
+  end
+  return out
+end
+
+--- (image, runtime sheet) of exported bytes.
+local function exported(data: string): (image.Image, sheets.Sheet)
+  const im, tags = imagefile.decode(data)
+  return im, sheets.Sheet.from_meta(im.width, im.height, tags.sheet)
+end
+
 function test_runtime_frame_grid(_: test.Context)
-  const f = padded()
+  const f = padded_png()
   const sheet = sheets.Sheet(png.decode(f.bytes))
   const frames = sheet:frames({})
   test.assert(#frames == 4 and frames[1].pixels == strings.rep(RED, 4) and frames[3].pixels == strings.rep(BLUE, 4))
@@ -66,12 +90,12 @@ function test_metadata_history_scale_and_reset(_: test.Context)
   doc:apply(obj('{"scale":2,"offset":[0.25,-0.5],"patch":{"animations":{"run":{"fps":15}}}}'))
   const rev = doc.revision
   const data = doc:export()
-  const art = png.decode(data)
-  test.assert(doc.dirty and not doc:at_file_metadata() and data == doc:export() and art.pixels == doc.image.pixels and art.text["credit"] == "preserve")
-  const s = sheets.Sheet(art)
+  const art, s = exported(data)
+  test.assert(doc.dirty and not doc:at_file_metadata() and data == doc:export() and art.pixels == doc.image.pixels)
+  test.assert(pixel_chunks(data) == pixel_chunks(f.bytes), "only ISOS changes; pixels are never re-encoded")
   test.assert(s.anchor_x == 0.75 and s.anchor_y == 2.5 and s.tile_size == 32.0)
   test.assert(s:fps_of("run") == 15.0 and s:count_of("run") == 2 and not s:loops("stun"))
-  const meta = obj(art.text["isomap"])
+  const meta = obj(imagefile.tags(data).sheet as string)
   test.assert(meta["credit"] == "María" and types.array(meta["extra"], "extra")[2] == types.NULL)
 
   -- Reset scale only restores tile_size from file as an undoable edit while keeping anchor/run changes.
@@ -94,12 +118,13 @@ function test_metadata_history_scale_and_reset(_: test.Context)
   -- Live absolute scale round-trip + auto_feet / center_feet.
   doc:apply(obj('{"heightTiles":1.25,"remove":["animations.stun"]}'))
   test.assert(not doc:redo() and doc.meta["tile_size"] == 1.6 and doc:scale_of() == 1.25)
-  test.assert(not sheets.Sheet(png.decode(doc:export())):has("stun"))
+  const _, stunless = exported(doc:export())
+  test.assert(not stunless:has("stun"))
   doc:apply(obj('{"centerFeet":true}'))
-  const centered = sheets.Sheet(png.decode(doc:export()))
+  const _, centered = exported(doc:export())
   test.assert(centered.anchor_x == 1.0 and centered.anchor_y == 2.0)
   doc:apply(obj('{"autoFeet":true}'))
-  const auto = sheets.Sheet(png.decode(doc:export()))
+  const _, auto = exported(doc:export())
   test.assert(auto.anchor_x == 1.0 and auto.anchor_y == 2.0)
 end
 
@@ -110,7 +135,9 @@ function test_raw_grid_and_confirmation(_: test.Context)
     for col = 0, 1 do source:blit(art, 8 * col + 2, 8 * row + 2) end
   end
   const raw = writer.encode(source:finish())
-  const doc = tuner.open(types.File("raw.png", raw))
+  -- A legacy PNG is encoded once on open; lossless keeps these test pixels exact.
+  const doc = tuner.open(types.File("raw.png", raw), obj('{"lossless":true}'))
+  test.assert(doc.file.name == "raw.webp" and imagefile.sniff(doc.file.bytes) == "webp")
   const list = doc:detect()
   test.assert(doc.raw and list[1]["cols"] == 2 and list[1]["rows"] == 4)
   test.assert(rejected(function () doc:export() end))
@@ -118,8 +145,7 @@ function test_raw_grid_and_confirmation(_: test.Context)
   test.assert(not doc.raw and doc.dirty and doc:undo() and doc.raw and rejected(function () doc:export() end))
   test.assert(doc:redo())
   test.assert(not doc:has_file_metadata() and rejected(function () doc:reset_to_file() end))
-  const im = png.decode(doc:export())
-  const s = sheets.Sheet(im)
+  const im, s = exported(doc:export())
   test.assert(im.pixels == source:finish().pixels and s.anchor_x == 4.0 and s.anchor_y == 7.0)
   const diag = doc:inspect(obj('{"section":"bounds","row":3,"column":1}'))
   const row = types.object(types.array(diag["frames"], "frames")[1], "row")
@@ -127,6 +153,18 @@ function test_raw_grid_and_confirmation(_: test.Context)
   const empty = tuner.open(types.File("empty.png", writer.encode(image.Image(1, 1, CLEAR))))
   test.assert(empty.raw and empty:detect()[1]["confidence"] == 0)
   test.assert(rejected(function () empty:apply(obj('{"candidate":0,"heightTiles":1}')) end))
+end
+
+function test_legacy_png_converts_once_and_webp_refuses_quality(_: test.Context)
+  const legacy = tuner.open(padded_png())
+  test.assert(legacy.dirty and legacy.revision == 0 and legacy:undo_count() == 0, "converted sheets open dirty")
+  test.assert(legacy.file.name == "actor.webp" and imagefile.tags(legacy.file.bytes).sheet == nil)
+  test.assert(legacy.issues[#legacy.issues].code == "legacy_converted")
+  const first = legacy:export()
+  legacy:mark_saved(legacy.revision)
+  test.assert(not legacy.dirty and legacy:export() == first, "after the save, exports are byte-identical")
+  test.assert(rejected(function () tuner.open(padded(), obj('{"quality":80}')) end))
+  test.assert(rejected(function () tuner.open(padded_png(), obj('{"quality":0}')) end))
 end
 
 function test_invalid_edit_is_atomic(_: test.Context)
