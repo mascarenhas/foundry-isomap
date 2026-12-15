@@ -31,9 +31,9 @@ LINT           := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hint
 # titanc --lint checks named modules, not all imports. main and isomap.renderer are folder modules.
 APP_MODULES    := main isomap.renderer $(addprefix isomap.,$(patsubst %.browser,%,$(basename $(notdir $(wildcard src/isomap/*.titan)))))
 PKG_MODULES    := $(foreach dir,$(PACKAGE_DIRS),$(subst /,.,$(patsubst $(dir)/src/%.titan,%,$(filter $(dir)/%,$(PACKAGE_SRC)))))
-# upgrade_v1_map and attach_tile_defaults use Studio modules and are linted/built under Studio's
-# native trees, not ART_TOOLS.
-TOOL_MODULES   := $(filter-out upgrade_v1_map attach_tile_defaults,$(basename $(notdir $(wildcard tools/*.titan))))
+# upgrade_v1_map, attach_tile_defaults and isomap_convert use Studio modules and are linted/built
+# under Studio's native trees, not ART_TOOLS.
+TOOL_MODULES   := $(filter-out upgrade_v1_map attach_tile_defaults isomap_convert,$(basename $(notdir $(wildcard tools/*.titan))))
 UNIT_MODULES   := $(filter-out cache_unit_test,$(basename $(notdir $(wildcard tests/*_test.titan))))
 NATIVE         := build/native
 KENNEY_DIR     ?= $(HOME)/Downloads
