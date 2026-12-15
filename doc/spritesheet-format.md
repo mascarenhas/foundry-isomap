@@ -1,8 +1,23 @@
 # Token Spritesheet Format Reference
 
-A token's **Isometric Spritesheet** (`flags.foundry-isomap.spritesheet`, configured under **Appearance** in Token Configuration or Prototype Token Configuration) is an **8-bit non-interlaced PNG**. It follows the same PNG decoding limits as [map bundle tiles](map-format.md#archive-and-image-constraints) (`8,192 × 8,192` px max per side, `16,777,216` max total pixels), plus a hard limit of **4,096 frames** per spritesheet (`columns × rows <= 4096`).
+A token's **Isometric Spritesheet** (`flags.foundry-isomap.spritesheet`, configured under **Appearance** in Token Configuration or Prototype Token Configuration) is a **WebP image (`.webp`)**—or a legacy **8-bit non-interlaced PNG** (supported for read and import). Both follow the same image decoding limits as [map bundle tiles](map-format.md#archive-and-image-constraints) (`8,192 × 8,192` px max per side, `16,777,216` max total pixels, `64 MiB` max file size), plus a hard limit of **4,096 frames** per spritesheet (`columns × rows <= 4096`). Map art uses a [separate tileset format](tileset-format.md).
 
-Frame layout, facing rows, named animations, and optional auto-rescaling are stored as JSON in a PNG `tEXt` chunk (or UTF-8 `iTXt` chunk on read) with keyword `isomap`. The **Isomap Token Editor** writes a single uncompressed `tEXt` chunk with ASCII `\uXXXX`-escaped JSON via `image.png_writer.replace_text`—preserving `IDAT` pixels, palette, alpha, color profile, and unrelated chunks byte for byte—while continuing to read both `tEXt` and UTF-8 `iTXt` chunks. Map art uses a [separate tileset format](tileset-format.md).
+## WebP container (`ISOS`) and legacy PNG compatibility
+
+Token spritesheets written by the **Isomap Token Editor** (standalone or embedded inside Foundry VTT), MCP (`sheet_export`), and `isomap-convert` are **RFC 9649 Extended WebP (`.webp`)** files carrying an **`ISOS`** application chunk at the end of the RIFF stream (using the shared [8-byte binary envelope](map-format.md#binary-envelope-and-fourccs), decoded limit **4 MiB**):
+
+```text
+RIFF/WEBP
+├── VP8X                 flags: ALPHA (+ICC/EXIF/XMP if preserved), canvas = sheet size
+├── ALPH + VP8  | VP8L   q90 lossy + lossless alpha (default) or VP8L lossless bitstream
+├── [EXIF] [XMP ]        preserved if present
+├── ISOS                 envelope(UTF-8 JSON metadata, decoded <= 4 MiB)
+└── [unknown chunks, preserved in original order]
+```
+
+- **Zero-reencode metadata edits:** Editing metadata on an existing `.webp` spritesheet splices only the `ISOS` chunk via RIFF chunk splicing—copying `ALPH`, `VP8 `/`VP8L`, `EXIF`, `XMP `, and unrelated chunks byte for byte (a simple-format WebP is promoted once to `VP8X` without touching its bitstream).
+- **Legacy PNG read/import:** Legacy 8-bit PNG spritesheets storing JSON in a `tEXt` (or UTF-8 `iTXt`) chunk with keyword `isomap` remain readable everywhere (Foundry runtime, Token Editor, MCP, and `isomap-convert`). Opening a legacy PNG in the Token Editor encodes its pixels to WebP **once** (default lossy q90 + lossless alpha, or optional lossless `VP8L`); subsequent saves splice `ISOS` only. Batch-convert existing PNG sheets with `isomap-convert`.
+- **Conflict rules:** Readers sniff file magic (`RIFF????WEBP` or `\x89PNG\r\n\x1a\n`), never filename extensions. A `.webp` carrying both `ISOS` and `ISOT` is rejected as ambiguous; a file carrying `ISOM` is a map bundle and must not carry top-level `ISOS`.
 
 ```json
 {
@@ -50,7 +65,7 @@ A 136 × 199 px sheet with four 32 × 48 px frames across and four down can reta
 
 - `cols` and `rows` are required positive integers. Their product must not exceed 4,096.
 - `margin: [left, top]` and `gap: [horizontal, vertical]` are pairs of nonnegative pixel counts up to 8,192. Each pair defaults to `[0,0]`.
-- A frame at zero-based `(column,row)` starts at `left + column × (width + horizontal)` and `top + row × (height + vertical)`. Its entire rectangle must fit inside the PNG. Extra pixels at the right or bottom are ignored. The anchor is measured **inside the frame**, not from the PNG's origin.
+- A frame at zero-based `(column,row)` starts at `left + column × (width + horizontal)` and `top + row × (height + vertical)`. Its entire rectangle must fit inside the image. Extra pixels at the right or bottom are ignored. The anchor is measured **inside the frame**, not from the image's origin.
 - Invalid explicit grids are errors. `frameGrid` requires Foundry module **0.4.0+**; older renderers slice strictly by `floor(image_size / frame)` and cannot read spaced grids. Tight layouts matching the default grid omit `frameGrid` automatically.
 
 ## Grounding and scale in the Token Editor
@@ -61,7 +76,7 @@ In the **Isomap Token Editor**, the live **Scale** slider uses a stable physical
 
 Without usable metadata, the Token Editor runs a non-destructive alpha scan and guides you through a 3-step onboarding card (confirming up to three ranked grid candidates, labeling facing rows and animations, and opening the stage). The suggested ground point uses the first nonempty frame in each row. Opaque backgrounds, empty art, or irregular gaps may require a manual grid. A suggestion alone is not exportable until confirmed or entered manually.
 
-Exporting replaces only the `isomap` text chunk (removing duplicate `tEXt`/`iTXt` chunks for that keyword and writing one uncompressed `tEXt` chunk right after `IHDR`). The image data, palette, transparency, color profile, unrelated text, and unknown metadata fields on valid sheets survive metadata edits. Animation column spans apply to every row.
+Exporting an existing `.webp` spritesheet splices only the `ISOS` chunk at the end of the RIFF stream, preserving pixel bitstreams, alpha, `EXIF`, `XMP `, unknown chunks, and unknown JSON metadata fields byte for byte. On first conversion from a legacy PNG, pixels are encoded once to WebP (q90 + lossless alpha by default, or lossless `VP8L`) and subsequent edits splice `ISOS` only. Animation column spans apply to every row.
 
 ## `animations`
 
@@ -123,14 +138,12 @@ If the desired resampled size exceeds any preflight limit (or shrinks a side bel
 
 ## Fallback and gutters
 
-- An image without an `isomap` `tEXt` chunk—or with malformed JSON, invalid legacy `frame`, or malformed `idle`/`run`—falls back to a **single static frame** anchored at `[image_w / 2, image_h]`. An explicit `frameGrid` requires a valid `frame` and valid grid dimensions.
-- At load time, the renderer slices each grid cell into its own atlas entry aligned to a 4 px grid with at least 4 px of transparent gutter between adjacent frames, so linear texture filtering and mipmaps never bleed pixels from neighbors. Manual padding between frames in the source PNG is unnecessary.
+- An image without an `ISOS` (or legacy `isomap` `tEXt`/`iTXt`) chunk—or with malformed JSON, invalid legacy `frame`, or malformed `idle`/`run`—falls back to a **single static frame** anchored at `[image_w / 2, image_h]`. An explicit `frameGrid` requires a valid `frame` and valid grid dimensions.
+- At load time, the renderer slices each grid cell into its own atlas entry aligned to a 4 px grid with at least 4 px of transparent gutter between adjacent frames, so linear texture filtering and mipmaps never bleed pixels from neighbors. Manual padding between frames in the source image is unnecessary.
 
 ## Sample generators
 
-`make assets` runs two native Titan tools. Both use [`sample_art.titan`](../tools/sample_art.titan)
-to crop the Kenney sources and halve their dimensions with Lanczos-3 in premultiplied sRGB
-byte space. Runtime `tile_size` resampling uses linear light instead.
+`make assets` runs two native Titan tools (`make_sample_token` and `make_sample_map`, sharing [`sample_art.titan`](../tools/sample_art.titan) to crop the Kenney sources and halve their dimensions with Lanczos-3 in premultiplied sRGB byte space; runtime `tile_size` resampling uses linear light instead) to build legacy intermediates under `build/assets/`, then runs `isomap-convert --verify --overwrite` to produce the published WebP samples:
 
-- [`make_sample_token.titan`](../tools/make_sample_token.titan) builds `module/tokens/kenney-adventurer.png` and embeds its `isomap` `tEXt` chunk with `image.png_writer`.
-- [`make_sample_map.titan`](../tools/make_sample_map.titan) builds the v2 `module/maps/arcane-library.zip` bundle (with an embedded self-describing `sheets/kenney.png` tileset) from a plain-text floorplan and Kenney's CC0 tiles (see [Map Bundle Format Reference](map-format.md)).
+- [`make_sample_token.titan`](../tools/make_sample_token.titan) → `module/tokens/kenney-adventurer.webp` (with embedded `ISOS` metadata).
+- [`make_sample_map.titan`](../tools/make_sample_map.titan) → `module/maps/arcane-library.isomap.webp` (v2 bundle embedding the self-describing `sheets/kenney.webp` tileset with normalized v2 `ISOT`; see [Map Bundle Format Reference](map-format.md)).

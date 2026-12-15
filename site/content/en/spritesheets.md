@@ -1,12 +1,11 @@
 ---
-{"title":"Token Spritesheet Format","description":"PNG tEXt isomap metadata schema for Foundry VTT isometric token spritesheets, including facing rows, animation playback priority, tile_size rescaling, and v0.4.0+ frameGrid support.","reference":"spritesheet-format.md"}
+{"title":"Token Spritesheet Format","description":"RFC 9649 WebP ISOS container and legacy PNG isomap metadata schema for Foundry VTT isometric token spritesheets, including facing rows, animation priority, tile_size rescaling, and frameGrid.","reference":"spritesheet-format.md"}
 ---
 
 ## Authoring and compatibility overview
 
-An isometric token spritesheet is a single 8-bit non-interlaced PNG carrying its frame layout, foot anchor, directional facing rows, named animations, and optional `tile_size` scale inside a PNG `tEXt` chunk (or UTF-8 `iTXt` chunk on read) named `isomap`.
+An isometric token spritesheet is an RFC 9649 Extended WebP (`.webp`) image carrying its frame layout, foot anchor, directional facing rows, named animations, and optional `tile_size` scale inside an **`ISOS`** RIFF chunk (~69% smaller than PNG with lossless alpha). Legacy 8-bit PNG spritesheets (`tEXt`/`iTXt` `isomap`) remain readable everywhere and convert cleanly via the Token Editor or `isomap-convert`.
 
-- **Interactive alignment without repacking:** Open any raw or tagged PNG in the browser [Token Editor](/tokens/) (or native `isomap-token-editor`)—or try [Kenney Adventurer](/tokens/?sample=kenney) or [Duster (8-dir)](/tokens/?sample=duster)—to preview animations, Foundry conditions, procedural `Defeated · Splat` bloodsplats, live `1.00×` scale, and foot grounding, then export updated `tEXt` metadata while copying original pixel chunks byte for byte. For a step-by-step workflow, read the [Token Tuning Guide](/docs/tuning/).
-- **v0.4.0+ `frameGrid` margins and gutters:** Starting with Foundry module **v0.4.0**, spritesheets may include an optional `frameGrid` object (`{ "cols", "rows", "margin": [mx, my], "gap": [gx, gy] }`) alongside `frame` so artist sheets with non-zero outer margins or inter-frame gutters load directly without slicing or re-encoding pixels. Tightly packed sheets omit `frameGrid` automatically and remain compatible with older module versions.
+- **Interactive alignment inside Foundry or standalone:** Click **Edit spritesheet** in Foundry's Token Configuration, open the browser [Token Editor](/tokens/) (try [Kenney Adventurer](/tokens/?sample=kenney) or [Duster (8-dir)](/tokens/?sample=duster)), or run native `isomap-token-editor`. Metadata edits on `.webp` sheets splice only `ISOS` with zero pixel re-encoding. For a step-by-step workflow, read the [Token Tuning Guide](/docs/tuning/).
 
 The complete spritesheet format specification follows below.

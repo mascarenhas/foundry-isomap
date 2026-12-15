@@ -1,6 +1,6 @@
 # Sci-Fi Dungeon — Complete CC0 1.0 `foundry-isomap` v2 Example
 
-A complete, reproducible **CC0 1.0 Universal (Public Domain)** reference project demonstrating both `.agent/skills/isomap-map-authoring` and `.agent/skills/isomap-token-spritesheets` for **`foundry-isomap` v0.3.0+ (Map Format v2, Foundry VTT V14)**.
+A complete, reproducible **CC0 1.0 Universal (Public Domain)** reference project demonstrating both `.agent/skills/isomap-map-authoring` and `.agent/skills/isomap-token-spritesheets` for **`foundry-isomap` v0.6.0 (RFC 9649 WebP containers, Map Format v2, Foundry VTT V14)**.
 
 Everything in this directory — raw `1024×1024` tiles, canonical `512×512` geometry guides, 5 directional color-coded Preston Blair `4×2` gait guides, raw multi-facing character animation strips, design blueprints, prompt manifests, and final compiled map + token bundles — is dedicated to the public domain under [`LICENSE`](./LICENSE).
 
@@ -25,11 +25,11 @@ examples/scifi-dungeon/
 │   │   ├── terrain/                # 43 generated 1024×1024 RGBA floor, wall, bevel, glass & railing tiles
 │   │   └── props/                  # 30 generated 1024×1024 RGBA doors, props, machinery & overlays
 │   └── build/
-│       ├── scifi-dungeon.zip       # Ready-to-load 2x HiDPI (256×128) v2 map bundle (~4.9 MB)
-│       ├── map.json                # Compiled v2 map document
-│       ├── sheets/                 # Packed shared RGBA tilesheets (terrain.png, props.png)
-│       ├── tilesheet_labeled.png   # Labeled runtime tile & anchor QC sheet
-│       └── preview_*.png           # Offline multi-band & feature-toggle verification composites
+│       ├── scifi-dungeon.isomap.webp # Ready-to-load 2x HiDPI (256×128) v2 WebP map bundle (~1.0 MB)
+│       ├── map.json                  # Compiled v2 map document
+│       ├── sheets/                   # Standalone WebP tilesheets (terrain.webp, props.webp, byte-identical to ISOF entries)
+│       ├── tilesheet_labeled.png     # Labeled runtime tile & anchor QC sheet
+│       └── preview_*.png             # Offline multi-band & feature-toggle verification composites
 └── tokens/
     ├── design/
     │   ├── roster.json             # 7-character compiler roster (3 PCs + 3 bipedal NPCs + 1 2×2 quadruped)
@@ -46,22 +46,22 @@ examples/scifi-dungeon/
     │   ├── smoca/                  # 4-facing maintenance android NPC raw strips
     │   └── sparky/                 # 4-facing 2×2 quadruped beast raw strips
     └── build/
-        ├── duster.png              # 4224×1792 (22×8, 8-dir, tEXt isomap, ts=246)
-        ├── wraith.png              # 4224×1792 (22×8, 8-dir, tEXt isomap, ts=259)
-        ├── doc.png                 # 4224×1792 (22×8, 8-dir, tEXt isomap, ts=249)
-        ├── preserved.png           # 3072×896  (16×4, 4-dir, tEXt isomap, ts=278)
-        ├── preserved_mercenary.png # 3072×896  (16×4, 4-dir, tEXt isomap, ts=237)
-        ├── smoca.png               # 3072×896  (16×4, 4-dir, tEXt isomap, ts=267)
-        ├── sparky.png              # 3136×672  (14×4, 4-dir, 2×2 quadruped, ts=256)
-        ├── all_spritesheets_qc.png # Combined dark-checkerboard visual QC overview
-        └── scale_lineup.png        # Proportional tabletop scale lineup
+        ├── duster.webp              # 4224×1792 (22×8, 8-dir, ISOS metadata, ts=246)
+        ├── wraith.webp              # 4224×1792 (22×8, 8-dir, ISOS metadata, ts=259)
+        ├── doc.webp                 # 4224×1792 (22×8, 8-dir, ISOS metadata, ts=249)
+        ├── preserved.webp           # 3072×896  (16×4, 4-dir, ISOS metadata, ts=278)
+        ├── preserved_mercenary.webp # 3072×896  (16×4, 4-dir, ISOS metadata, ts=237)
+        ├── smoca.webp               # 3072×896  (16×4, 4-dir, ISOS metadata, ts=267)
+        ├── sparky.webp              # 3136×672  (14×4, 4-dir, 2×2 quadruped, ts=256)
+        ├── all_spritesheets_qc.png  # Combined dark-checkerboard visual QC overview
+        └── scale_lineup.png         # Proportional tabletop scale lineup
 ```
 
 ---
 
-## Map Highlights (`map/build/scifi-dungeon.zip`)
+## Map Highlights (`map/build/scifi-dungeon.isomap.webp`)
 
-- **Grid & Projection:** `76 × 54` (`2 m` / cell), native **`2×` HiDPI (`256 × 128`)** packed into `2` shared sheets (`sheets/terrain.png`, `sheets/props.png`, `79` unique atlas slots / `110` runtime tile definitions, 5-level mip atlas `3072 × 1600`).
+- **Grid & Projection:** `76 × 54` (`2 m` / cell), native **`2×` HiDPI (`256 × 128`)** packed into `2` shared WebP sheets (`sheets/terrain.webp`, `sheets/props.webp`, `79` unique atlas slots / `110` runtime tile definitions, 5-level mip atlas `3072 × 1600`, ~79% smaller than the legacy PNG ZIP with lossless alpha).
 - **Multi-Elevation & Swim-Under (`passUnder: true`):**
   - Band 1 (`"base"`): Continuous flooded subterranean lake (`-1.5` = `-3 m`), sunken red-lit cistern (`-2.5` = `-5 m`), perimeter caverns, beast den, pump room, storage, and surveillance wing (`0.0`).
   - Band 2 (`"catwalk"`): Elevated industrial catwalks, viewing platform, pentagonal pod bay, circular translucent-glass control tower, and harvester banks (`0.0`) passing **directly over** the flooded lake so aquatic threats swim beneath catwalks unseen until revealed via the Surface bar.
@@ -78,9 +78,9 @@ examples/scifi-dungeon/
 
 ---
 
-## Token Roster (`tokens/build/*.png`)
+## Token Roster (`tokens/build/*.webp`)
 
-All 7 tokens embed uncompressed PNG **`tEXt` `isomap`** metadata, pass strict `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at `256 × 128`, preserve detached VFX islands (`keep_thresh = 0.003`), and pass automated half-cycle leg-alternation verification (`check_gait.py`):
+All 7 tokens are RFC 9649 Extended WebP spritesheets (lossy q90 + lossless alpha, ~69% smaller combined than PNG) embedding **`ISOS`** metadata, passing strict `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at `256 × 128`, preserving detached VFX islands (`keep_thresh = 0.003`), and passing automated half-cycle leg-alternation verification (`check_gait.py`):
 
 | Slug | Role & Tier | Layout | Frame & Anchor | `tile_size` | Animations |
 |---|---|---|---|---|---|
@@ -96,7 +96,7 @@ All 7 tokens embed uncompressed PNG **`tEXt` `isomap`** metadata, pass strict `s
 
 ## Exact Rebuild Commands (Run from Repository Root)
 
-Requires **Python 3.10+** and **Pillow** (`pip install pillow`).
+Requires **Python 3.10+**, **Pillow** (`pip install pillow`), and `isomap-convert` (built via `make studio-native` or installed via `make studio-install`).
 
 ### 1. Rebuild Map Guides, `2×` HiDPI Bundle & Validation Previews
 
@@ -115,22 +115,24 @@ python3 .agent/skills/isomap-map-authoring/scripts/compile_isomap_v2.py \
   --scale 2 \
   --preview
 
-# Standalone bundle validation check
+# Standalone bundle validation check (accepts .isomap.webp or legacy .zip)
 python3 .agent/skills/isomap-map-authoring/scripts/compile_isomap_v2.py \
-  --validate-only examples/scifi-dungeon/map/build/scifi-dungeon.zip \
+  --validate-only examples/scifi-dungeon/map/build/scifi-dungeon.isomap.webp \
   --plan examples/scifi-dungeon/map/design/grid-plan.json
 ```
 
 ### 1b. Make the Bundle Self-Describing for the Map Editor
 
 ```sh
-# Write the curated tile semantics into map.json (studio.palette / studio.tileDefaults) and embed a
-# matching isomap.tileset tEXt chunk in sheets/terrain.png and sheets/props.png (pixels untouched)
+# Write the curated tile semantics into map.json (studio.palette / studio.tileDefaults) and splice a
+# matching v2 ISOT chunk into nested sheets/terrain.webp and sheets/props.webp (zero re-encoding)
 make scifi-studio
 ```
 
 Run it after every step 1 compile. It is idempotent (rerunning reproduces the same bytes) and changes
-nothing the Foundry runtime reads: `studio` is editor-only metadata and the sheet pixels stay identical.
+nothing the Foundry runtime reads: `studio` is editor-only metadata and the sheet pixel bitstreams stay
+byte-identical. Both standalone `build/sheets/{terrain,props}.webp` files match their nested `ISOF`
+entries byte for byte.
 
 ### 2. Rebuild Sprite Guides, All 7 Token Spritesheets & Gait Audit
 
@@ -139,7 +141,7 @@ nothing the Foundry runtime reads: `studio` is editor-only metadata and the shee
 python3 .agent/skills/isomap-token-spritesheets/scripts/make_sprite_guides.py \
   --out-dir examples/scifi-dungeon/tokens/guides
 
-# Compile, embed tEXt isomap metadata, enforce resample <= 8.39M & gait alternation, render QC & scale lineup
+# Compile, convert via isomap-convert --verify into WebP with ISOS metadata, enforce resample <= 8.39M & gait alternation, render QC & scale lineup
 python3 .agent/skills/isomap-token-spritesheets/scripts/compile_spritesheets.py \
   --roster examples/scifi-dungeon/tokens/design/roster.json \
   --raw-dir examples/scifi-dungeon/tokens/raw \
@@ -152,9 +154,9 @@ python3 .agent/skills/isomap-token-spritesheets/scripts/check_gait.py \
 
 ---
 
-## Loading in Foundry VTT V14 (`foundry-isomap v0.3.0+`)
+## Loading in Foundry VTT V14 (`foundry-isomap v0.6.0+`)
 
-1. Copy `examples/scifi-dungeon/map/build/scifi-dungeon.zip` to `<foundry-data>/Data/maps/scifi-dungeon.zip`.
-2. Copy `examples/scifi-dungeon/tokens/build/{duster,wraith,doc,preserved,preserved_mercenary,smoca,sparky}.png` to `<foundry-data>/Data/tokens/isomap/`.
-3. Create a Square-grid Scene, set its Level **Background Image** to `#maps/scifi-dungeon.zip`, and save.
-4. On each Actor's Prototype Token, set `flags["foundry-isomap"].spritesheet` to `"tokens/isomap/<slug>.png"` (e.g., `"tokens/isomap/duster.png"`). For `sparky`, set token dimensions to `2 × 2`.
+1. Copy (or upload directly through Foundry's FilePicker) `examples/scifi-dungeon/map/build/scifi-dungeon.isomap.webp` to `<foundry-data>/Data/maps/scifi-dungeon.isomap.webp`.
+2. Copy or upload `examples/scifi-dungeon/tokens/build/{duster,wraith,doc,preserved,preserved_mercenary,smoca,sparky}.webp` to `<foundry-data>/Data/tokens/isomap/`.
+3. Create a Square-grid Scene, set its Level **Background Image** to `#maps/scifi-dungeon.isomap.webp`, and save.
+4. On each Actor's Prototype Token, set `flags["foundry-isomap"].spritesheet` to `"tokens/isomap/<slug>.webp"` (e.g., `"tokens/isomap/duster.webp"`). For `sparky`, set token dimensions to `2 × 2`.

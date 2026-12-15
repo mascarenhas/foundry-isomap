@@ -1,19 +1,36 @@
 # Tileset format reference
 
-A tileset describes reusable, self-describing map art for the **Isomap Map Editor**. It is not a map or a token. Importing a tileset populates a [version 2 map](map-format.md) palette and semantic tile defaults (`studio.tileDefaults`); the exported map bundle contains its own PNG sheets and tile definitions, so Foundry VTT never needs the original tileset manifest at runtime.
+A tileset describes reusable, self-describing map art for the **Isomap Map Editor**. It is not a map or a token. Importing a tileset populates a [version 2 map](map-format.md) palette and semantic tile defaults (`studio.tileDefaults`); the exported `.isomap.webp` map bundle contains its own nested WebP sheets and tile definitions, so Foundry VTT never needs the original tileset manifest at runtime.
 
-## Sources and PNG text chunks
+## WebP container (`ISOT`) and supported sources
 
-- **Self-describing PNG (`isomap.tileset`):** Embed the JSON manifest directly in a tilesheet PNG using a `tEXt` chunk (or UTF-8 `iTXt` chunk) with keyword `isomap.tileset`. Dropping a single self-describing PNG into the Map Editor populates the semantic palette (`All`, `Floors`, `Walls`, `Doors`, `Props`—with light-emitting tiles grouped under `Props` with light badges) immediately with zero extra dialogs. Opening a v2 map bundle whose sheet PNGs embed `isomap.tileset` (such as `arcane-library.zip`'s `sheets/kenney.png` or `scifi-dungeon.zip`'s `sheets/terrain.png` and `sheets/props.png`, built with `make scifi-studio` / [`tools/attach_tile_defaults.titan`](../tools/attach_tile_defaults.titan)) also populates missing `studio.tileDefaults` and `studio.palette` entries ahead of heuristic inference. When exporting a reusable tileset PNG, the editor rewrites only the `isomap.tileset` chunk as ASCII `\uXXXX`-escaped `tEXt` via `image.png_writer.replace_text`—preserving `IDAT` pixels, alpha, and unrelated chunks byte for byte. The [token spritesheet](spritesheet-format.md) keyword `isomap` is separate.
-- **Shared PNG + companion JSON:** Supply a companion UTF-8 `.json` manifest alongside the PNG. If both a companion JSON and an embedded `isomap.tileset` chunk are present, the companion takes precedence and the editor emits a `metadata_precedence` warning.
-- **Individual loose PNGs:** Supply individual tile PNGs with or without a JSON manifest to bake them into packed v2 tilesheet PNGs separated by 2 px transparent gutters. Without a manifest, baking creates one walkable `floor` tile per PNG in sorted filename order using the stem (filename without `.png`) and a centered anchor.
-- **Stripped-metadata fallback:** If an image optimizer stripped the `isomap.tileset` chunk from a shared PNG, the Map Editor offers assisted grid slicing (`frame`, `margin`, `gap`, skipping empty transparent cells) so you can classify and re-export it as a self-describing v2 PNG.
+Standalone tilesets written by Studio, MCP (`tileset_export`), and `isomap-convert` are **RFC 9649 Extended WebP (`.webp`)** files carrying an **`ISOT`** application chunk at the end of the RIFF stream (using the shared [8-byte binary envelope](map-format.md#binary-envelope-and-fourccs), decoded limit **4 MiB**, lossless alpha always preserved):
 
-Every PNG must satisfy the [map image limits](map-format.md#archive-and-image-constraints): non-interlaced, 8 bits per channel, at most `8,192` pixels per side, and `16,777,216` pixels total. One import batch accepts at most `256` files, `64 MiB` per file, and `128 MiB` total. Image names are case-sensitive relative names referring only to files supplied in the same batch (never URLs, traversal segments, or external disk paths). Duplicate basenames are rejected.
+```text
+RIFF/WEBP
+├── VP8X                 flags: ALPHA (+ICC/EXIF/XMP if preserved), canvas = sheet size
+├── ALPH + VP8  | VP8L   q90 lossy + lossless alpha (default) or VP8L lossless bitstream
+├── [EXIF] [XMP ]        preserved if present
+├── ISOT                 envelope(foundry-isomap-tileset v2 JSON, decoded <= 4 MiB)
+└── [unknown chunks, preserved in original order]
+```
+
+- **Self-contained v2 `ISOT` normalization:** Every `ISOT` chunk written by Studio, MCP, or `isomap-convert` is normalized to **`version: 2`** and carries **no `image` field** (neither top-level nor per tile). Embedded metadata always describes its containing image, so renaming a tileset file or appending a content hash (`--hash`) never breaks it. Readers remain tolerant of legacy embedded metadata that includes an `image` field by resolving it to the containing image.
+- **Zero-reencode guarantees:** Editing tileset metadata splices only the `ISOT` chunk, keeping `ALPH`, `VP8 `/`VP8L`, `EXIF`, `XMP `, and unknown chunks byte-identical. Importing a `.webp` tileset into a map inserts its bytes verbatim as an `ISOF` entry; exporting a tileset from a `.isomap.webp` map extracts that `ISOF` body verbatim (splicing `ISOT` only when `studio.tileDefaults` differ).
+- **Conflict rules:** A `.webp` file carrying both `ISOT` and `ISOS` is rejected as ambiguous; a file carrying `ISOM` (a map bundle) must not also carry top-level `ISOT`.
+
+### Supported import sources (WebP + legacy PNG)
+
+- **Self-describing WebP (`ISOT`) or legacy PNG (`isomap.tileset`):** Drop a single self-describing `.webp` tileset—or a legacy `.png` carrying a `tEXt` or UTF-8 `iTXt` chunk with keyword `isomap.tileset`—into the Map Editor to populate the semantic palette (`All`, `Floors`, `Walls`, `Doors`, `Props`—with light-emitting tiles grouped under `Props` with light badges) immediately with zero extra dialogs. Opening a v2 map bundle whose nested sheets embed `ISOT` (such as `arcane-library.isomap.webp`'s `sheets/kenney.webp` or `scifi-dungeon.isomap.webp`'s `sheets/terrain.webp` and `sheets/props.webp`, built with `make scifi-studio` / [`tools/attach_tile_defaults.titan`](../tools/attach_tile_defaults.titan)) also populates missing `studio.tileDefaults` and `studio.palette` entries ahead of heuristic inference. The [token spritesheet](spritesheet-format.md) chunk (`ISOS` / legacy `isomap`) is separate.
+- **Shared WebP/PNG + companion JSON:** Supply a companion UTF-8 `.json` manifest alongside the sheet image. If both a companion JSON and embedded `ISOT` / `isomap.tileset` metadata are present, the companion takes precedence and the editor emits a `metadata_precedence` warning.
+- **Individual loose images (WebP or PNG):** Supply individual tile images with or without a JSON manifest to bake them once into packed v2 WebP tilesheets separated by 2 px transparent gutters. Without a manifest, baking creates one walkable `floor` tile per image in sorted filename order using the stem (filename without extension) and a centered anchor.
+- **Stripped-metadata fallback:** If an image optimizer stripped the `ISOT` or `isomap.tileset` metadata from a shared sheet, the Map Editor offers assisted grid slicing (`frame`, `margin`, `gap`, skipping empty transparent cells) so you can classify and re-export it as a self-describing v2 `.webp` tileset.
+
+Every image must satisfy the [map image limits](map-format.md#archive-and-image-constraints): WebP or non-interlaced 8-bit PNG, at most `8,192` pixels per side, and `16,777,216` pixels total. One import batch accepts at most `256` files, `64 MiB` per file, and `128 MiB` total. Image names in companion manifests are case-sensitive relative names referring only to files supplied in the same batch (never URLs, traversal segments, or external disk paths). Duplicate basenames are rejected.
 
 ## Version 2 self-describing example
 
-`dungeon.png` packs floors, a solid stone wall, a see-through iron grate, a paired door with its open leaf, a candle stand with a coupled warm point light, and a feature-linked ON/OFF brazier:
+`dungeon.webp` packs floors, a solid stone wall, a see-through iron grate, a paired door with its open leaf, a candle stand with a coupled warm point light, and a feature-linked ON/OFF brazier (note the absence of any `image` field inside self-contained `ISOT` metadata):
 
 ```json
 {
@@ -141,7 +158,7 @@ Every PNG must satisfy the [map image limits](map-format.md#archive-and-image-co
 | `version` | Required | `2` (recommended) or `1` (automatically upgraded on read to the internal v2 model). |
 | `name` | Optional | Human-readable tileset name. |
 | `tileWidth`, `tileHeight` | `128`, `64` | Width and height of the isometric ground diamond in pixels. Subject to the same projection limits as `map.json` (`tileWidth >= 8`, `tileHeight >= 4`, max `4,096` per side, area `<= 4,194,304`). |
-| `image` | Single supplied PNG, if unambiguous | Default relative PNG filename for tile items that omit `image`. |
+| `image` | Omitted in embedded `ISOT`; single supplied image in companion JSON | Default relative image filename for companion-JSON tile items that omit `image` (stripped automatically when writing embedded `ISOT`). |
 | `grid` | Required when any tile uses `cell` | `{ "frame": [w, h], "margin": [left, top], "gap": [horizontal, vertical] }`. `frame` entries are positive integers; `margin` and `gap` default to `[0, 0]`. |
 | `tiles` | Required | Nonempty ordered array of tile definitions. Palette order follows this array exactly. |
 
@@ -150,7 +167,7 @@ Every PNG must satisfy the [map image limits](map-format.md#archive-and-image-co
 | Field | Required or default | Meaning |
 |---|---|---|
 | `name` | Required | Unique nonempty logical tile name used in `map.json`. |
-| `image` | Manifest default | Relative source PNG filename. |
+| `image` | Manifest default | Relative source image filename (companion JSON only; stripped when embedded in `ISOT`). |
 | `cell` | Optional | Zero-based `[column, row]` integer pair. Requires `grid`; mutually exclusive with `rect`. |
 | `rect` | Optional | `[x, y, w, h]` integer rectangle in source pixels (`w, h >= 1`). Without `cell` or `rect`, the full image is used. |
 | `anchor` | Ground: `[w/2, h/2]`; upright/wall: `[w/2, h]` | `[ax, ay]` in pixels relative to the crop. Fractional values are allowed; anchors outside the crop produce an `anchor_outside` warning. |
@@ -167,7 +184,7 @@ Every PNG must satisfy the [map image limits](map-format.md#archive-and-image-co
 | `toggle` | Optional | Feature-linked ON/OFF paired object descriptor (see below). |
 | `tags` | Optional | Array of search strings for palette filtering. |
 
-Grid cells start at `x = left + column * (w + horizontal)` and `y = top + row * (h + vertical)`. Crops must lie completely inside their PNG. Anchor and `flipX` may vary across aliases that share one physical source rectangle.
+Grid cells start at `x = left + column * (w + horizontal)` and `y = top + row * (h + vertical)`. Crops must lie completely inside their image. Anchor and `flipX` may vary across aliases that share one physical source rectangle.
 
 ### Semantic block fields
 
@@ -245,7 +262,7 @@ Existing `foundry-isomap-tileset` version `1` manifests remain readable with det
 | `kind: "wall"` + `side` (`n..sw` or `"custom"`) + `span?` + `twoSided?` | `category: "wall"`, `wall: { side, span?, twoSided, move: true, sight: true, cutaway: true }`. |
 | `kind: "upright"` + `piece` (all 7 piece values) | `category: "prop"`, `prop: { piece, footprint: [1, 1], cutaway: false, move: false, sight: false }`. |
 
-Exporting a reusable tileset PNG always writes a clean `version: 2` `isomap.tileset` `tEXt` chunk.
+Exporting a reusable tileset always writes a `.webp` file carrying a normalized `version: 2` `ISOT` chunk with no `image` field. Legacy `.png` tilesets can also be batch-converted via `isomap-convert`.
 
 ## Loose-file baking and runtime atlas limits
 
@@ -260,6 +277,6 @@ Exporting a reusable tileset PNG always writes a clean `version: 2` `isomap.tile
 }
 ```
 
-Shared-sheet import stores the original PNG once inside the map bundle. Baking loose PNGs packs their crops onto deterministic PNG pages (`<= 4,096` px per side) sorted by descending height, descending width, then name, separated by 2 transparent pixels, reusing one physical rectangle for aliases of the same source region. Runtime `map.tiles` definitions emit only `image`, `rect`, `anchor`, and optional `flipX`; semantic defaults travel in `studio.tileDefaults` and palette hints in `studio.palette`.
+Shared-sheet import of an existing `.webp` tileset stores its bytes verbatim once inside the `.isomap.webp` bundle; a legacy `.png` sheet is encoded to WebP once on import. Baking loose images packs their crops onto deterministic WebP pages (`prefix-%04d.webp`, `<= 4,096` px per side, encoded once) sorted by descending height, descending width, then name, separated by 2 transparent pixels, reusing one physical rectangle for aliases of the same source region. Runtime `map.tiles` definitions emit only `image`, `rect`, `anchor`, and optional `flipX`; semantic defaults travel in `studio.tileDefaults` and palette hints in `studio.palette`.
 
-All sheets referenced by a map must still fit inside the map's single runtime GPU texture atlas together with the placeholder pawns, selection ring, and mipmap gutters. Splitting tiles across multiple PNG pages does not increase the graphics device's texture limit.
+All sheets referenced by a map must still fit inside the map's single runtime GPU texture atlas together with the placeholder pawns, selection ring, and mipmap gutters. Splitting tiles across multiple sheet pages does not increase the graphics device's texture limit.

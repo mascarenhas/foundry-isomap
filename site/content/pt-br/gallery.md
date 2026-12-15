@@ -18,13 +18,13 @@ Projeto completo de referência em CC0 1.0: mapa HiDPI `76 × 54` com passarelas
 
 ## Biblioteca Arcana e renderização base
 
-O mapa de exemplo CC0 v2 embutido no módulo, criado com os pacotes *Isometric Dungeon* e *Isometric Library* do [Kenney](https://www.kenney.nl) e tileset autodescritivo `sheets/kenney.png`. [Abrir Biblioteca Arcana no Editor de Mapas](/pt-br/editor/?sample=library).
+O mapa de exemplo CC0 v2 `.isomap.webp` embutido no módulo, criado com os pacotes *Isometric Dungeon* e *Isometric Library* do [Kenney](https://www.kenney.nl) e tileset autodescritivo `sheets/kenney.webp`. [Abrir Biblioteca Arcana no Editor de Mapas](/pt-br/editor/?sample=library).
 
 ![Visão geral do Mestre no mapa isométrico completo da Biblioteca Arcana com luz quente de velas e paredes de pedra](/shots/01-gm-full-map.png)
 
 ![Token do Herói usando spritesheet isométrica ao lado de um peão direcional vermelho hostil](/shots/03-placeholder-and-sprite.png)
 
-![Token do Goblin atualizado ao vivo após atribuir uma spritesheet PNG isométrica](/shots/03-goblin-with-spritesheet.png)
+![Token do Goblin atualizado ao vivo após atribuir uma spritesheet isométrica](/shots/03-goblin-with-spritesheet.png)
 
 ![Ferramenta Régua medindo 15 pés em três células quadradas com apenas o grupo de controles Tokens ativo](/shots/05-measure-15ft.png)
 

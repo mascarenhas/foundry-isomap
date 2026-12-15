@@ -1,64 +1,76 @@
 # Isometric Maps for Foundry VTT
 
-A Foundry VTT **V14** module that renders a Scene from an isometric map bundle (`.zip`) with
-dynamic linear lighting, soft penumbra shadows, token sightlines, distance-based wall cutaway,
-exact occlusion silhouettes, fog exploration, spell area templates, and grid-accurate movement in
-the Scene's own units.
+A Foundry VTT **V14** module that renders a Scene from a self-contained **`.isomap.webp`**
+isometric map bundle (with full read/import support for legacy `.zip` bundles) with dynamic linear
+lighting, soft penumbra shadows, token sightlines, distance-based wall cutaway, exact occlusion
+silhouettes, fog exploration, spell area templates, grid-accurate movement, and **embedded in-Foundry
+Map and Token Editors**.
 
 The renderer runs inside WebGL2 as a WebAssembly program written in
 [Titan](https://titan-lang.dev), mounted over Foundry's canvas while keeping Foundry's documents
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.5.0).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.6.0).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
 
 ![The sample Arcane Library map rendered isometrically as the Gamemaster sees it](shots/01-gm-full-map.png)
 
-## Build maps and align token art
+## Build maps and align token art (Embedded in Foundry, Browser, or Native Linux)
 
-Two separate pure-`titan-cui` authoring apps run locally in your browser (in **English** and
-**Brazilian Portuguese** at [foundry-isomap.mascarenhas.site](https://foundry-isomap.mascarenhas.site/)
-and [/pt-br/](https://foundry-isomap.mascarenhas.site/pt-br/)) or natively on Linux—without
-Foundry, a server, or file uploads:
+Two separate pure-`titan-cui` authoring apps run **directly inside Foundry VTT V14 (`0.6.0+`)**,
+standalone in your browser (in **English** and **Brazilian Portuguese** at
+[foundry-isomap.mascarenhas.site](https://foundry-isomap.mascarenhas.site/) and
+[/pt-br/](https://foundry-isomap.mascarenhas.site/pt-br/)), or natively on Linux alongside the
+`isomap-convert` batch converter. Both editors **save WebP exclusively** (`.isomap.webp` maps,
+`.webp` tilesets, and `.webp` token sheets—shrinking real assets by ~70–79% with lossless alpha
+and zero pixel re-encoding on metadata/map edits via RFC 9649 RIFF chunk splicing), while reading
+and importing legacy `.zip` bundles and `.png` sheets:
 
 - **[Map Editor](https://foundry-isomap.mascarenhas.site/editor/?sample=scifi)** (`isomap-editor`
-  on Linux, `/editor/` and `/pt-br/editor/` in the browser on desktop and `>= 9"` landscape
-  tablets): author `version: 2` map bundles with four universal tools (`Select`, `Paint`,
-  `Fill`, `Rect`), a **Target bar** (Active Deck, `All levels` / `Focus deck`, Lower decks,
-  auto/pinned target layer, Paint Elevation, `Snap to floor`), tabbed **Tiles** and **Decks &
-  Layers** panels, an always-available right sidebar (**Map Summary** + grid resize, **`At this
-  cell`** stack, isometric grid-rectangle multi-select bulk editor), self-describing tileset PNGs
-  (`isomap.tileset` v2, including `scifi-dungeon.zip`), colorblind-safe overlays with **Flat
-  plane** / **Follow floor** grid modes, and one-click **Test Sight** (auto-spawning a preview
-  viewer). Convert legacy v1 map ZIPs on the CLI with `isomap-editor --upgrade-v1 input.zip
-  output.zip` (or `tools/upgrade_v1_map.titan`).
+  on Linux, `/editor/` and `/pt-br/editor/` in the browser, or **embedded fullscreen GM overlay**
+  inside Foundry via **Edit map** in Scene Controls or `SceneConfig`/`LevelConfig`): author
+  `version: 2` `.isomap.webp` map bundles with four universal tools (`Select`, `Paint`, `Fill`,
+  `Rect`), a **Target bar**, tabbed **Tiles** and **Decks & Layers** panels, an always-available
+  right sidebar (**Map Summary** + grid resize, **`At this cell`** stack, multi-select bulk
+  editor), self-describing `.webp` tilesets (`ISOT` v2, including multi-sheet export),
+  colorblind-safe overlays with **Flat plane** / **Follow floor** grid modes, and one-click
+  **Test Sight**. Embedded saves upload content-addressed `<slug>-<sha8>.isomap.webp` files to the
+  world's **Editor asset folder** (`foundry-isomap.assetFolder`), clamp out-of-bounds tokens, and
+  clean up removed-band `surface` flags while keeping surviving door/feature flags intact. Upgrade
+  legacy v1 maps on the CLI with `isomap-editor --upgrade-v1 <in.zip|in.isomap.webp>
+  <out.isomap.webp>` (or `tools/upgrade_v1_map.titan`).
 - **[Token Editor](https://foundry-isomap.mascarenhas.site/tokens/?sample=kenney)**
   (`isomap-token-editor` on Linux, `/tokens/` and `/pt-br/tokens/` in the browser on desktop and
-  mobile; `/tuner/` redirects `301` to `/tokens/`): preview icon-based Animation and Foundry
-  Condition chips (including procedural `Defeated · Splat` bloodsplats), 8-way directions, live
-  absolute `1.00×` scale with **Reset to file**, and an explicit amber foot handle (`>= 44 × 44 pt`)
-  with lossless `tEXt` PNG export and 3-step raw PNG onboarding.
-
-The native `isomap-editor` executable also embeds the display-free 23-tool MCP server
-(`isomap-editor --mcp --root ./project`, covering both maps and spritesheets). See the
-[Editors & CLI guide](doc/studio.md), [tileset format](doc/tileset-format.md), and
-[MCP tool reference](doc/mcp.md). Module **0.4.0+** adds v2 light `optics` and explicit
-spritesheet `frameGrid` spacing (older **0.3.4** clients ignore `optics` and require tightly
-packed sheets without `frameGrid`).
+  mobile, or **embedded compact `ApplicationV2` dialog** via **Edit spritesheet** beside
+  `flags.foundry-isomap.spritesheet` in `TokenConfig`/`PrototypeTokenConfig` for users with
+  `FILES_UPLOAD`): preview icon-based Animation and Foundry Condition chips (including procedural
+  `Defeated · Splat` bloodsplats), 8-way directions, live absolute `1.00×` scale with **Reset to
+  file**, and an explicit amber foot handle (`>= 44 × 44 pt`) with 3-step raw sheet onboarding and
+  zero-reencode `ISOS` WebP export.
+- **Batch converter CLI (`isomap-convert`) & 24-tool MCP server:** `make studio-install` installs
+  `isomap-editor`, `isomap-token-editor`, and `isomap-convert` (schema-preserving batch converter
+  from legacy `.zip`/`.png` to `.isomap.webp`/`.webp` with `--verify`, `--hash`, `--lossless`,
+  and `--json`). The native `isomap-editor --mcp --root ./project` executable embeds the
+  display-free **24-tool** MCP server (including `tileset_export`, `serverInfo.version = "0.6.0"`).
+  See the [Editors & CLI guide](doc/studio.md), [tileset format](doc/tileset-format.md), and
+  [MCP tool reference](doc/mcp.md).
 
 ## Highlights
 
 **Rendering, spritesheets, and effects**
-- **Map bundles (`.zip`, v1 & v2):** Any Scene whose viewed Level uses a `#path/to/map.zip`
-  background renders isometrically from the bundle's tiles, layers, walls, doors, and lights.
-  Opt-in **`version: 2`** bundles add signed multi-elevation floors and up to four surface bands
-  including `base` (at most three stacked `passUnder` decks), diagonal bevels and `twoSided`
-  interior partitions, emissive/unlit/additive materials, per-light flicker and halo controls,
-  shared tilesheet sub-rects and `flipX`, secret doors, toggleable map features, richer terrain
-  (`~` water, `_` open drops, `"walk"` low railings), and up to 5-level map mipmaps
+- **Unified WebP containers (`.isomap.webp` & `.webp`, plus legacy `.zip`/`.png` read support):**
+  Any Scene whose viewed Level uses `#path/to/map.isomap.webp` (or legacy `#path/to/map.zip`)
+  renders isometrically from the bundle's tiles, layers, walls, doors, and lights. RFC 9649
+  Extended WebP (`VP8X`) containers upload natively through Foundry V14's `FilePicker`, show cover
+  thumbnails in browsers and file pickers, and shrink map and token assets by ~70–79% with
+  lossless alpha. Opt-in **`version: 2`** bundles add signed multi-elevation floors and up to four
+  surface bands including `base` (at most three stacked `passUnder` decks), diagonal bevels and
+  `twoSided` interior partitions, emissive/unlit/additive materials, per-light flicker, halo, and
+  `optics` controls, shared tilesheet sub-rects and `flipX`, secret doors, toggleable map features,
+  richer terrain (`~` water, `_` open drops, `"walk"` low railings), and up to 5-level map mipmaps
   ([format reference](doc/map-format.md)).
 - **Dynamic linear lighting, soft shadows, and Graphics quality presets:** Map lights are
   disc-sampled for soft shadow penumbras, incremental per-door light invalidation, optional flame
@@ -107,7 +119,7 @@ packed sheets without `frameGrid`).
   doors, a Gamemaster toolbar button opens **Map Features & Secret Doors** to switch encounter
   elements (retractable bridges, barriers, lights, cell overrides) and reveal or re-conceal
   secret doors via authenticated active-GM `User#query` requests, suppressing all unrevealed
-  secret-door gameplay/UI affordances for non-GM players (the `.zip` bundle itself is still
+  secret-door gameplay/UI affordances for non-GM players (the map bundle itself is still
   fetched by clients for local rendering).
 - **Teleportation, semi-ghost movement, and facing persistence:** Teleport (including across
   stacked v2 surfaces) via `Ctrl+Left-Drag`, formation-preserving `Ctrl+X`/`Ctrl+V`, or HUD
@@ -151,27 +163,33 @@ the repository, not in the module ZIP.
    Alternatively, download `foundry-isomap.zip` from a release and unpack its contents directly
    into `Data/modules/foundry-isomap/`.
 
-Every release includes the compiled WebAssembly renderer, the sample map bundle
-(`modules/foundry-isomap/maps/arcane-library.zip`), and the sample token spritesheet
-(`modules/foundry-isomap/tokens/kenney-adventurer.png`).
+Every release includes the compiled WebAssembly renderer, the lazily loaded embedded editors
+(`module/wasm/studio/`, zero bytes fetched during ordinary play), the sample map bundle
+(`modules/foundry-isomap/maps/arcane-library.isomap.webp`), and the sample token spritesheet
+(`modules/foundry-isomap/tokens/kenney-adventurer.webp`).
 
 ## Quick start
 
-1. Enable **Isometric Maps** in your world's **Manage Modules** dialog.
+1. Enable **Isometric Maps** in your world's **Manage Modules** dialog. Optionally set the world's
+   **Editor asset folder** (`foundry-isomap.assetFolder`, default `worlds/<world-id>/isomap`) if
+   you plan to use the embedded Map or Token Editors.
 2. Create a Scene with a **Square** grid and set its grid size, distance, and units (for example,
    `100` px and `5 ft`). Diagonal movement follows the world's **Grid Diagonals** setting
    (`core.gridDiagonals`, which requires a reload when changed).
 3. In the Scene (or Level) configuration's **Background Image** field, press the cube button
-   (**Browse for an isometric map bundle (.zip)**) and pick a bundle—for example,
-   `modules/foundry-isomap/maps/arcane-library.zip`. The module stores it with Foundry's `#`
-   virtual-source prefix (`#modules/foundry-isomap/maps/arcane-library.zip`) so Foundry accepts
-   the `.zip` path without trying to decode it as a flat image.
+   (**Browse for an isometric map bundle (.isomap.webp or legacy .zip)**) and pick a bundle—for
+   example, `modules/foundry-isomap/maps/arcane-library.isomap.webp` (or click **Create map** /
+   **Edit map** as GM to launch the embedded fullscreen Map Editor directly). The module stores
+   bundles with Foundry's `#` virtual-source prefix
+   (`#modules/foundry-isomap/maps/arcane-library.isomap.webp`) so Foundry distinguishes isometric
+   map bundles from flat background images.
 4. Save and view the Scene. The active Gamemaster client automatically resizes the Scene to the
    map's cell dimensions (one grid space per cell).
-5. Drag Actors from the sidebar onto the map to place Tokens on cells. To assign an isometric
-   spritesheet or enable semi-ghost routing, open a Token or Prototype Token configuration, switch
-   to **Appearance**, and configure **Isometric Spritesheet** (for example,
-   `modules/foundry-isomap/tokens/kenney-adventurer.png`) or **Semi-Ghost Movement**.
+5. Drag Actors from the sidebar onto the map to place Tokens on cells. To assign or edit an
+   isometric spritesheet or enable semi-ghost routing, open a Token or Prototype Token
+   configuration, switch to **Appearance**, and configure **Isometric Spritesheet** (for example,
+   `modules/foundry-isomap/tokens/kenney-adventurer.webp`, or click **Edit spritesheet** to open
+   the embedded Token Editor) or **Semi-Ghost Movement**.
 6. For **Player** testing: enable **Token Vision** (and optionally **Fog Exploration**) in Scene
    configuration, give a Player user **Owner** permission on an Actor, and enable **Vision** on
    that Token. On load, a player automatically selects an owned token when available (otherwise
@@ -532,9 +550,12 @@ Foundry owns the documents. The JavaScript host in `module/scripts/` connects Fo
 hooks, controls, and document APIs to the Titan view in `src/main/`. Titan interprets gestures,
 plans routes, and renders the Scene.
 
-- **Mounting:** On `canvasReady`, if the viewed Level's background points to a `.zip` bundle,
-  the module mounts `#isomap-stage` over `#board` (at `--z-index-canvas`, beneath Foundry's
-  interface) and launches the Wasm renderer plus the lightweight DOM overlay manager (`hud.mjs`).
+- **Mounting:** On `canvasReady`, if the viewed Level's background points to a `.isomap.webp` (or
+  legacy `.zip`) bundle, the module mounts `#isomap-stage` over `#board` (at `--z-index-canvas`,
+  beneath Foundry's interface) and launches the Wasm renderer plus the lightweight DOM overlay
+  manager (`hud.mjs`). Opening the embedded fullscreen Map Editor acquires a single `StageGate`
+  that suspends and disposes the live Stage cleanly and restores it when the editor saves or
+  closes.
   On `canvasTearDown`, it flushes pending fog exploration, disposes the Wasm instance and HUD, and
   removes the stage. Foundry's `#board` stays alive and hidden underneath so `canvas.tokens`
   remains authoritative for selection.
@@ -567,7 +588,8 @@ plans routes, and renders the Scene.
   to `256` token spritesheets, `24 MiB` / up to `32` map atlases with `map.json` still parsed
   fresh, and `4 MiB` / up to `6` entries across bloodsplat tiers `1..3`); reduced GPU mipmaps are
   still generated on upload via `HALVE_FS`. Spritesheet and map-bundle fetches use `no-cache`
-  conditional revalidation and hash exact fetched bytes so edited PNGs or `.zip` bundles rebuild
+  conditional revalidation and hash exact fetched bytes so edited `.isomap.webp`/`.webp` or legacy
+  `.zip`/`.png` assets rebuild
   automatically, while procedural bloodsplats are keyed by tier, GPU texture limit, and
   codec/algorithm revision with no source file. Before reporting ready, live stages pre-warm
   unique initial token spritesheets concurrently using up to `4` cooperative Titan Tasks under a
@@ -625,10 +647,12 @@ make install FOUNDRY_DATA=~/foundrydata   # symlinks module/ into a Foundry data
 make package      # creates build/release/foundry-isomap.zip and build/release/module.json
 ```
 
-`make build` uses the native Titan tool `tools/strip_source_map.titan` to remove
-`sourceMappingURL` from the staged Wasm. The generated `module/wasm/` directory contains
-`isomap.{mjs,wasm,wasm.trace,worker.mjs}` and `*.bindings.mjs`, not source maps or build locks.
-`make package` requires `zip` and ships only `module/`, not the examples or tools.
+`make build` builds the runtime WebAssembly image (linked against the decoder-only vendored
+`libwebpdec.a` archive, keeping all WebP encoder code out of `isomap.wasm`), strips
+`sourceMappingURL` via `tools/strip_source_map.titan`, stages the six allowlisted lazily loaded
+embedded editor files under `module/wasm/studio/` (zero `.wasm.trace` and zero raw `.wasm`), and
+copies third-party licenses (`libwebp`, `titan-cui`, `titan-gpu`) under `module/wasm/licenses/`.
+`make package` requires `zip` and ships only `module/`, not the examples, tools, or MCP binaries.
 
 Builds and tests use the checked-in samples. To regenerate them, unpack `kenney_isometricDungeon`
 and `kenney_isometricLibrary` under `~/Downloads`, or run `make assets KENNEY_DIR=/path/to/packs`
@@ -644,7 +668,7 @@ desktop and MCP builds. Linux offscreen rendering uses Mesa's `libEGL.so.1` and 
 it works without a display. Install Node dependencies with `npm ci` to generate the site.
 
 ```sh
-make studio-native       # build/studio/native/{isomap-editor,isomap-token-editor}
+make studio-native       # build/studio/native/{isomap-editor,isomap-token-editor,isomap-convert,...}
 make studio-install      # binaries and notices under the Titan prefix; override with PREFIX=...
 make studio-gen-check    # verify Studio's web bindings and generated en/pt-BR i18n catalogs
 make studio-browser      # isolated map-editor.wasm and token-editor.wasm browser bundles
@@ -656,7 +680,8 @@ Both browser apps load zero `.wasm.trace.bin` bytes on normal boot (`?debug=trac
 share one deduplicated set of binaries, CC0 samples, and gallery PNGs across `/` (`en`) and
 `/pt-br/` (`pt-BR`). Serve `build/site/` over HTTP with its `_headers` and `_redirects` rules,
 not as local `file:` URLs. `make site-dry` uses the Cloudflare `cf` CLI for an assets-only dry
-run without publishing. Neither editor nor the site is ever packaged into the Foundry module ZIP.
+run without publishing. The Foundry module ZIP ships only the six lazily loaded files under
+`wasm/studio/` (never the static site, MCP server, or native CLI tools).
 
 ### Reusable Titan packages
 
@@ -665,8 +690,8 @@ and independent native and browser-target tests.
 
 | Package | Public modules and purpose |
 |---|---|
-| [titan-archive](packages/titan-archive/) | `archive.bytes`, ZIP, DEFLATE, and zlib readers and writers |
-| [titan-image](packages/titan-image/) | `image`, `image.png`, `image.png_writer`, and `image.resample` for RGBA manipulation, metadata, and filtering; depends on `titan-archive` |
+| [titan-archive](packages/titan-archive/) | `archive.bytes`, SHA-256 (`sha256_hex`), ZIP, DEFLATE, and zlib readers and writers |
+| [titan-image](packages/titan-image/) | `image`, `image.png`, `image.png_writer`, `image.webp` (runtime decoder-only + RIFF reader), `image.webp_writer` (encoder + lossless RIFF chunk splicer over vendored `libwebp v1.6.0`), and `image.resample`; depends on `titan-archive` |
 | [titan-visibility](packages/titan-visibility/) | `visibility.segments` splits intersecting walls; `visibility` computes visibility polygons and point containment |
 
 ## Testing
@@ -675,24 +700,27 @@ and independent native and browser-target tests.
 npm install
 export TITAN_CHROME=/path/to/chrome
 make test                   # build, native package and application tests, then the Foundry suite
-make test-packages          # 22 native tests across the three packages
-make test-packages-browser  # the same 22 tests compiled to Wasm and run in Node.js
-make test-unit              # Native Titan application tests and Node host-policy tests
+make test-packages          # native tests across archive, image (PNG + WebP), and visibility
+make test-packages-browser  # the same package tests compiled to Wasm and run in Node.js
+make test-unit              # Native Titan application/container tests and Node host-policy tests
 make test-scifi             # build and run just the Sci-Fi Dungeon case
 make studio-lint test-studio-unit test-studio-unit-browser
 make test-studio-mcp test-studio-desktop  # real Linux binary, headless EGL and Xvfb
 make test-studio-browser test-site        # real browser UI, downloads, links and privacy
 make test-studio-interop                  # MCP → browser → MCP → Foundry artifact checks
+make test-convert test-skills             # isomap-convert CLI + authoring-skill repeatability gates
 ```
 
-The Foundry runner has **76 cases**, including multi-client tests for movement rollback,
-conditions, shared pointers and paths, map switches, Combat Tracker actions and facing.
-Case 69 checks beam lighting and spaced animation frames using independent fixtures, so
-`make test` needs no Studio installation. The interop target repeats that case on exports
+The Foundry runner covers all core, v2, WebP container, legacy ZIP/PNG compatibility, and embedded
+Token/Map Editor cases, including multi-client tests for movement rollback, conditions, shared
+pointers and paths, map switches, Combat Tracker actions, facing, atomic map saves, and reload
+leak checks. Case 69 checks beam lighting and spaced animation frames using independent fixtures,
+so `make test` needs no Studio installation. The interop target repeats that case on WebP exports
 from both Studio hosts. Native desktop checks also require `xvfb-run` and `xdotool`.
 `reset()` deletes scratch Combats, restores token and user permissions and clears
-temporary controls. Cache case 45 also runs seven native cache tests. After building,
-pass one or more name substrings, for example `node tests/run.mjs "61." "62."`.
+temporary controls. Cache case 45 also runs native cache tests (covering both WebP and legacy
+fixtures). After building, pass one or more name substrings, for example `node tests/run.mjs
+"61." "62."`.
 
 Use a free port for the scratch Foundry VTT **V14** server (default `30614`, override with
 `ISOMAP_FOUNDRY_PORT`). The runner reuses a server already listening there. Set:
@@ -707,12 +735,13 @@ Use a free port for the scratch Foundry VTT **V14** server (default `30614`, ove
 GM switches, 10 features, 12 doors, and 29 lights) and all seven spritesheets. It checks cold and
 warm atlas loads, token picking and lighting, swimming under the catwalk, live `Alt+Click` GM
 switches, feature toggles, and secret doors. A full, unfiltered run also checks the upgraded v2
-Kenney Arcane Library sample (`module/maps/arcane-library.zip`, embedding `sheets/kenney.png`),
-legacy v1 runtime fixtures, and synthetic fixtures, refreshing all 70 [gallery screenshots](shots/README.md).
+Kenney Arcane Library sample (`module/maps/arcane-library.isomap.webp`, embedding
+`sheets/kenney.webp`), legacy `.zip`/`.png` runtime fixtures, and synthetic fixtures, refreshing
+all 70 [gallery screenshots](shots/README.md).
 
 ## Credits
 
-The sample map (`arcane-library.zip`) and sample spritesheet (`kenney-adventurer.png`) are built
+The sample map (`arcane-library.isomap.webp`) and sample spritesheet (`kenney-adventurer.webp`) are built
 from Kenney's [Isometric Dungeon and Isometric Library packs](https://www.kenney.nl) (CC0 1.0).
 The Sci-Fi Dungeon map and character art shown here come from the
 [CC0 1.0 example project](examples/scifi-dungeon/README.md).
