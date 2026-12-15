@@ -229,7 +229,7 @@ export async function runCacheTests({ run, browser, ids }) {
         encoding: "utf8",
       });
       const match = out.match(/\[==========\]\s+(\d+)\s+tests?\s+ran\./);
-      assert.ok(match && Number(match[1]) >= 7, `expected >= 7 native unit tests to run:\n${out}`);
+      assert.ok(match && Number(match[1]) >= 9, `expected >= 9 native unit tests to run:\n${out}`);
       assert.ok(!/\[  FAILED  \]/.test(out), `native unit tests reported failure:\n${out}`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -1275,7 +1275,7 @@ export async function runCacheTests({ run, browser, ids }) {
         const leaked = GM_ONLY_CACHE_KEYS.filter(k => k in pState.stats);
         assert.deepEqual(leaked, [], `Player One must NOT receive any GM-only cache counters (leaked=${leaked.join(",")})`);
         const serialized = JSON.stringify({ stats: pState.stats, map: pState.map });
-        assert.ok(!/kenney-adventurer|\.png|\.zip|\bHero\b|\bGoblin\b|\bScout\b|\bClampedNpc\b/.test(serialized),
+        assert.ok(!/kenney-adventurer|\.png|\.webp|\.zip|\bHero\b|\bGoblin\b|\bScout\b|\bClampedNpc\b/.test(serialized),
           `Player One stats/map leak zero URLs, filenames, or actor names: ${serialized}`);
 
         // Finding #1 negative: hidden NPC sheet is NEVER fetched, and hidden + unseen 404/clamped NPCs emit 0 notices!

@@ -1,5 +1,5 @@
---- Token spritesheets: one PNG holding a grid of equally sized frames, one row per facing, with
--- its layout as JSON in a `tEXt` chunk named `isomap`:
+--- Token spritesheets: one image holding a grid of equally sized frames, one row per facing, with
+-- its layout as JSON in the WebP `ISOS` chunk (or, in a legacy PNG, a `tEXt` chunk named `isomap`):
 --
 --   {"frame": [w, h], "anchor": [x, y], "tile_size": 128,
 --    "facings": ["nw", "w", "sw", "s", "se", "e", "ne", "n"],
@@ -17,7 +17,7 @@
 -- `anchor` is the frame pixel on the token's ground point. `tile_size` (or `tileSize`) is the
 -- isometric tile width in pixels the spritesheet assumes; when present and valid, `Sheet:pack`
 -- preflights and resamples the frames to match the active map's tile size. An image without the
--- chunk (or with invalid core fields) falls back to a single frame standing on its bottom center.
+-- metadata (or with invalid core fields) falls back to a single frame standing on its bottom center.
 -- Malformed optional animation entries are skipped without breaking `idle`/`run`.
 -- @module isomap.sheet
 local async = import "async"
@@ -45,10 +45,10 @@ record Anim
 end
 
 record Sheet
-  --- Original source PNG dimensions (pixels).
+  --- Original source image dimensions (pixels).
   const orig_w: integer
   const orig_h: integer
-  --- Raw `isomap` PNG `tEXt` chunk string (`""` when absent).
+  --- Raw sheet metadata JSON (`ISOS` or the PNG `isomap` `tEXt`; `""` when absent).
   const meta_text: string
   const frame_w: integer
   const frame_h: integer
@@ -70,11 +70,11 @@ record Sheet
   rescaled: boolean
   --- Whether `pack` had to clamp or ignore `tile_size` due to preflight limits.
   clamped: boolean
-  -- Optional source PNG (present for `Sheet(image)`, `nil` for `Sheet.from_meta` / warm cache hits).
+  -- Optional source image (present for `Sheet(image)`, `nil` for `Sheet.from_meta` / warm cache hits).
   local const image: img.Image?
   -- The row of each facing (1 .. 8).
   local const rows: {integer}
-  -- Authored facings in clockwise order, independent of PNG row order.
+  -- Authored facings in clockwise order, independent of image row order.
   local const poses: {integer}
   -- Named animations; always contains `"idle"` and `"run"`.
   local const anims: {string: Anim}
@@ -412,16 +412,17 @@ function Sheet:pack(target_tile_w: float, limit: integer, yield_ns: integer?): a
   return self:pack_image(im, target_tile_w, limit, yield_ns)
 end
 
---- Cold-path helper: decodes `raw_png`, builds a source-free runtime `Sheet` (never retaining the
--- full uncompressed source PNG after packing), and packs it into an `atlas.Layout`.
-function decode_pack(raw_png: string, target_tile_w: float, limit: integer, yield_ns: integer?): (Sheet, atlas.Layout)
-  const im, tagged = imagefile.decode(raw_png, yield_ns)
+--- Cold-path helper: decodes the WebP or PNG file `raw` (WebP in `yield_ns` slices), builds a
+-- source-free runtime `Sheet` (never retaining the full uncompressed source image after packing),
+-- and packs it into an `atlas.Layout`.
+function decode_pack(raw: string, target_tile_w: float, limit: integer, yield_ns: integer?): (Sheet, atlas.Layout)
+  const im, tagged = imagefile.decode(raw, yield_ns)
   const s = Sheet.from_meta(im.width, im.height, tagged.sheet)
   const layout = s:pack_image(im, target_tile_w, limit, yield_ns)
   return s, layout
 end
 
--- An invalid cached grid is a cache miss; a bad source PNG still gets the original diagnostic.
+-- An invalid cached grid is a cache miss; a bad source image still gets the original diagnostic.
 local function cached_sheet(w: integer, h: integer, text: string?): Sheet?
   return Sheet.from_meta(w, h, text)
 catch

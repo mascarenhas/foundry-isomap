@@ -256,7 +256,7 @@ try {
     assert.equal((await stageState(page)).phase.state, "ready");
   });
 
-  await run("2. reads the map from the Scene background's .zip bundle", async () => {
+  await run("2. reads the map from the Scene background's .isomap.webp bundle", async () => {
     await reset();
     const state = await stageState(page);
     assert.equal(state.map.name, "The Arcane Library");
@@ -858,9 +858,9 @@ try {
       const group = document.querySelector(sel).closest(".form-group");
       return { hint: group.querySelector(".isomap-hint")?.textContent ?? "", browse: !!group.querySelector(".isomap-browse") };
     }, picker);
-    assert.match(form.hint, /map bundle \(\.zip\)/);
+    assert.match(form.hint, /\.isomap\.webp map bundle/);
     assert.equal(form.browse, true);
-    // A typed .zip path becomes a bundle source.
+    // A typed .isomap.webp path becomes a bundle source.
     await page.evaluate(([sel, path]) => {
       const el = document.querySelector(sel);
       el.value = path;

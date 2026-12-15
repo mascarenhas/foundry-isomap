@@ -74,7 +74,7 @@ local const ICON_SIZE: integer = 32
 local const PRELOAD_BUDGET_MS: integer = 2250
 --- Concurrent cooperative preload worker Tasks for initial unique token spritesheets.
 local const PRELOAD_WORKERS: integer = 4
---- Cooperative yield tranche (ns) during cold spritesheet PNG decode/resample.
+--- Cooperative yield tranche (ns) during cold spritesheet decode (WebP slices or PNG)/resample.
 local const SHEET_YIELD_NS: integer = 8000000
 
 -- Pointer gestures (mirrored in module/scripts/stage.mjs).
