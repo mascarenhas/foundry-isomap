@@ -946,6 +946,10 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
         assert.equal(await page.locator(MAP).count(), 1, `${name}: the editor stays open`);
         const now = await facts(page, MAP);
         assert.deepEqual([now.revision, now.dirty, now.cols, now.rows], [edited.revision, true, 16, 12], `${name}: the edited map stays`);
+        // The editor explains the refusal in a centered notice; its Close button sits 84 px below the middle.
+        const box = await page.locator(`${MAP} .isomap-editor-panel canvas`).boundingBox();
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2 + 84);
+        await page.waitForTimeout(300);
       }
       assert.ok(!(await notifications(page)).some(n => n.includes("requires a v2 map")), "no preload failure");
       await save(page, MAP);
