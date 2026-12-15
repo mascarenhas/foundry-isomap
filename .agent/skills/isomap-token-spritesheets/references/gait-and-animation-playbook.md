@@ -2,7 +2,7 @@
 
 Practical art-direction, animation choreography, Preston Blair gait engineering, and QC manual for producing production-grade isometric token spritesheets for `foundry-isomap` in any tabletop genre.
 
-For binary PNG/JSON format rules, `tile_size` resampling math, and GPU atlas limits, see [Spritesheet Contract & Sizing](./spritesheet-contract-and-sizing.md). For the `generate_image --model google/gemini-nano-banana-3` request contract, job manifests, and transparency wording, see [Nano Banana 3 Generation](./nano-banana-3-generation.md).
+For binary WebP/JSON format rules, `tile_size` resampling math, and GPU atlas limits, see [Spritesheet Contract & Sizing](./spritesheet-contract-and-sizing.md). For the `generate_image --model google/gemini-nano-banana-3` request contract, job manifests, and transparency wording, see [Nano Banana 3 Generation](./nano-banana-3-generation.md).
 
 ---
 
@@ -35,7 +35,7 @@ Always document explicit **canon corrections** in the brief so stale portrait ar
 Player tokens are constantly rotated, zoomed in on, and toggled through jump/status states. Author **5 unique base facings** and mirror the remaining 3 deterministically:
 - **Base facings authored:** `sw` (front-left 3/4), `nw` (back-left 3/4), `s` (front-on), `w` (pure left profile), `n` (rear-on).
 - **Mirrored via `flipX`:** `se = flipX(sw)`, `e = flipX(w)`, `ne = flipX(nw)`.
-- **Recommended row order (`facings`):** `["sw", "w", "nw", "n", "ne", "e", "se", "s"]` (clockwise starting at Foundry `0° = sw`; `v0.3.1` `Ctrl+ArrowLeft/Right` cycles facings in angular order regardless of PNG row order).
+- **Recommended row order (`facings`):** `["sw", "w", "nw", "n", "ne", "e", "se", "s"]` (clockwise starting at Foundry `0° = sw`; `v0.3.1` `Ctrl+ArrowLeft/Right` cycles facings in angular order regardless of sheet row order).
 - **Column layout (`22` columns):**
   - `0..7`: `idle` (`8` frames, `6 fps`, `loop: true`)
   - `8..15`: `run` (`8` frames, `12 fps`, `loop: true`)
@@ -175,5 +175,5 @@ Inspect **every raw strip on a dark checkerboard with red cell dividers** (`read
 | **Weapon & Prop Continuity** | Primary weapon(s) visible and consistently handed on **8/8** run frames and **8/8** idle frames; zero unintended chairs/den props/lightsabers. | Apply empty-fist weapon-carry override and re-roll. |
 | **Bipedal Gait Alternation (`check_gait.py`)** | `SW`/`NW`: `leg_IoU` avg **`< 0.50`** (target `0.17–0.42`), `shin_IoU` avg **`< 0.40`**. `S`/`N`/`W`: `leg_IoU` avg **`< 0.58`**, `shin_IoU` avg **`< 0.48`**, AND `rgb_diff >= 0.70` + `2×` hip/boot visual confirmation of true near/far L↔R swap (`F1↔F5..F4↔F8`). | Reject immediately if any half-cycle pair duplicates the same lead leg (`IoU >= 0.70` or visual hop) and re-roll with tightened leg trace. |
 | **Idle Expressiveness & Anchor** | Clean, centered, upright `F1` rest pose on `anchor` (`v0.3.1` picking stability); standing feet steady (`dy1 <= 6px`); clear silhouette/VFX motion (`dw >= 25px` or peak `sil_diff >= 15%`); smooth loop closure (`F8→F1 <= 16%`). | Recenter `F1` if tilted/off-anchor; amplify `F3–F5` beat choreography and re-roll if frames look static (`dw < 10px`). |
-| **Compiled Sheet & Scale** | Per-facing (`sw`, `nw`, `s`, `w`, `n`) idle heights match within `~2%`; `tEXt` `isomap` parses cleanly; `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at target map `tileWidth` (`tile_size >= 246` for `22×8` PCs at `256px`); proportional scale lineup looks right across all tokens. | Adjust `roster.json` target heights or `tile_size` and recompile. |
+| **Compiled Sheet & Scale** | Per-facing (`sw`, `nw`, `s`, `w`, `n`) idle heights match within `~2%`; `ISOS` metadata parses cleanly; `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at target map `tileWidth` (`tile_size >= 246` for `22×8` PCs at `256px`); proportional scale lineup looks right across all tokens. | Adjust `roster.json` target heights or `tile_size` and recompile. |
 | **Engine Check (`verify_mcp.py sheet`)** | `sheet_validate` returns no issues, `clamped` is `false`, and the `sheet_capture` contact strip shows feet on the footprint centre in every facing (`--footprint 2` for `2×2` creatures). | Fix `anchor` or `tile_size` in `roster.json` and recompile, or nudge them in the Token Editor and export. |

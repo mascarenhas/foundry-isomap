@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Roster-driven compiler, slicer, anti-jitter normalizer, uncompressed tEXt 'isomap' embedder,
+"""Roster-driven compiler, slicer, anti-jitter normalizer, WebP ISOS metadata embedder,
 strict binary + resample-cap + gait-alternation verifier, and QC/scale-lineup renderer for
 foundry-isomap character token spritesheets.
 
@@ -23,12 +23,13 @@ import math
 import os
 import shutil
 import statistics
-import struct
 import sys
 from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
+
+import isomap_webp
 
 FACINGS_4 = ["sw", "se", "nw", "ne"]
 FACINGS_8 = ["ne", "e", "se", "s", "sw", "w", "nw", "n"]
@@ -48,13 +49,6 @@ def zero_transparent_rgb(im: Image.Image) -> Image.Image:
     out = Image.new("RGBA", im.size, (0, 0, 0, 0))
     out.paste(im, (0, 0), alpha.point(lambda a: 255 if a else 0))
     return out
-
-
-def count_dirty_transparent(im: Image.Image) -> int:
-    """Count alpha == 0 pixels that still carry non-zero RGB."""
-    r, g, b, a = im.convert("RGBA").split()
-    has_rgb = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v else 0)
-    return ImageChops.multiply(has_rgb, a.point(lambda v: 255 if v == 0 else 0)).histogram()[255]
 
 
 def load_raw_rgba(path: str) -> Image.Image:
@@ -485,42 +479,13 @@ def check_gait_alternation(im: Image.Image, spec: dict[str, Any], facings: list[
     return gait_report, gait_errors
 
 
-def verify_spritesheet_png(path: str, spec: dict[str, Any], expected_facings: list[str], enforce_gait: bool = True, target_map_tile_w: int = 256) -> dict[str, Any]:
+def verify_spritesheet(path: str, spec: dict[str, Any], expected_facings: list[str], enforce_gait: bool = True, target_map_tile_w: int = 256) -> dict[str, Any]:
     errors: list[str] = []
     data = open(path, "rb").read()
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return {"ok": False, "errors": ["Invalid PNG signature"]}
-
-    pos, ihdr, isomap_text, found_ztxt = 8, None, None, False
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos : pos + 4])[0]
-        ctype = data[pos + 4 : pos + 8]
-        cdata = data[pos + 8 : pos + 8 + length]
-        pos += 12 + length
-        if ctype == b"IHDR":
-            ihdr = struct.unpack(">IIBBBBB", cdata)
-        elif ctype == b"tEXt":
-            nul = cdata.find(b"\x00")
-            if nul != -1 and cdata[:nul] == b"isomap":
-                isomap_text = cdata[nul + 1 :].decode("utf-8")
-        elif ctype in (b"zTXt", b"iTXt") and cdata.startswith(b"isomap\x00"):
-            found_ztxt = True
-        elif ctype == b"IEND":
-            break
-
-    if ihdr is None:
-        return {"ok": False, "errors": ["Missing IHDR"]}
-    w, h, bd, ct, _comp, _filt, interlace = ihdr
-    if bd != 8 or ct != 6 or interlace != 0:
-        errors.append(f"Invalid PNG format: bit_depth={bd}, color_type={ct}, interlace={interlace}")
-    if w > 8192 or h > 8192 or w * h > 16_777_216:
-        errors.append(f"Exceeds PNG size cap: {w}x{h}")
-    if found_ztxt:
-        errors.append("Found compressed zTXt/iTXt isomap chunk instead of uncompressed tEXt")
-    if isomap_text is None:
-        return {"ok": False, "errors": errors + ["Missing uncompressed tEXt 'isomap' chunk"]}
-
-    meta = json.loads(isomap_text)
+    meta = isomap_webp.meta(path)
+    with Image.open(path) as image:
+        w, h = image.size
+    isomap_webp.dimensions(w, h)
     fw, fh = spec["frame"]
     cols, rows = int(spec["cols"]), len(expected_facings)
     if meta.get("frame") != [fw, fh]:
@@ -544,12 +509,10 @@ def verify_spritesheet_png(path: str, spec: dict[str, Any], expected_facings: li
         if adef["fps"] <= 0:
             errors.append(f"Animation '{aname}' invalid fps: {adef['fps']}")
 
-    im = Image.open(path)
-    if im.mode != "RGBA":
-        errors.append(f"Expected RGBA mode, got {im.mode}")
-    dirty_trans = count_dirty_transparent(im)
-    if dirty_trans > 0:
-        errors.append(f"Found {dirty_trans} transparent pixels with non-zero RGB")
+    # Lossy WebP's YUV reconstruction can assign RGB to invisible pixels. Normalize the
+    # decoded view before pixel checks; authored PNGs were zeroed before conversion.
+    with Image.open(path) as source:
+        im = zero_transparent_rgb(source.convert("RGBA"))
 
     empty_frames = []
     for r in range(rows):
@@ -740,6 +703,7 @@ def compile_character(
     placeholder: bool,
     partial_fallback: bool,
     overrides: dict[str, Any],
+    intermediate_dir: str,
     pc_8dir: bool | None = None,
     idle_frames_arg: int | None = None,
     run_frames_arg: int | None = None,
@@ -930,24 +894,30 @@ def compile_character(
     pnginfo = PngInfo()
     pnginfo.add_text("isomap", json.dumps(meta, separators=(",", ":")))
 
-    out_png = os.path.join(out_dir, f"{cid}.png")
+    out_png = os.path.join(intermediate_dir, f"{cid}.png")
+    out_webp = os.path.join(out_dir, f"{cid}.webp")
     sheet = zero_transparent_rgb(sheet)
     sheet.save(out_png, "PNG", optimize=True, pnginfo=pnginfo)
+    isomap_webp.convert(out_png, out_webp)
 
-    verify = verify_spritesheet_png(out_png, eff_spec, facings, enforce_gait=enforce_gait, target_map_tile_w=target_map_tile_w)
+    verify = verify_spritesheet(out_webp, eff_spec, facings, enforce_gait=enforce_gait, target_map_tile_w=target_map_tile_w)
+    legacy_png = os.path.join(out_dir, f"{cid}.png")
+    if verify["ok"] and os.path.isfile(legacy_png):
+        os.remove(legacy_png)
     render_individual_qc(sheet, eff_spec, facings, os.path.join(out_dir, f"{cid}_qc.png"))
     return sheet, facings, eff_spec, {
-        "id": cid, "output": out_png, "idle_frames": idle_frames, "run_frames": run_frames,
+        "id": cid, "output": out_webp, "idle_frames": idle_frames, "run_frames": run_frames,
         "cols": cols, "facings": facings, "cleanup_modes": cleanup_modes,
         "med_idle_norm": [round(med_idle_w, 1), round(med_idle_h, 1)], "verify": verify, "frames": frame_logs,
     }
 
 
-def main() -> None:
+def main(work_dir: str) -> None:
     ap = argparse.ArgumentParser(description="Compile, verify, and render QC sheets for foundry-isomap token spritesheets from roster.json.")
     ap.add_argument("--roster", required=True, help="Path to roster.json describing character specs.")
     ap.add_argument("--raw-dir", required=True, help="Directory containing <character_id>/<facing>_<strip>.png raw strips.")
-    ap.add_argument("--out-dir", required=True, help="Output build directory for compiled PNGs & QC sheets.")
+    ap.add_argument("--out-dir", required=True, help="Output build directory for compiled WebP spritesheets & PNG QC sheets.")
+    ap.add_argument("--keep-intermediate", action="store_true", help="Keep the private temporary PNG directory and print its path.")
     ap.add_argument("--only", nargs="+", default=None, help="Optional subset of character IDs (space- or comma-separated).")
     ap.add_argument("--idle-frames", type=int, choices=(4, 8), default=None, help="Force 4f or 8f idle (default: auto-detect).")
     ap.add_argument("--run-frames", type=int, choices=(6, 8), default=None, help="Force 6f or 8f bipedal run (default: auto-detect).")
@@ -957,8 +927,9 @@ def main() -> None:
     ap.add_argument("--partial-fallback", action="store_true", help="Use raw grids where present and placeholders where missing.")
     ap.add_argument("--overrides", default=None, help="Optional JSON file with per-character scale overrides.")
     ap.add_argument("--allow-gait-warnings", action="store_true", help="Report gait failures as warnings instead of hard errors.")
-    ap.add_argument("--deploy-dir", default=None, help="Optional Foundry Data directory to deploy final <id>.png files.")
+    ap.add_argument("--deploy-dir", default=None, help="Optional Foundry Data directory to deploy final <id>.webp files.")
     args = ap.parse_args()
+    isomap_webp.converter()
 
     with open(args.roster, "r", encoding="utf-8") as f:
         roster_doc = json.load(f)
@@ -982,6 +953,7 @@ def main() -> None:
             spec, args.raw_dir, args.out_dir, args.placeholder, args.partial_fallback, overrides,
             pc_8dir=args.pc_8dir, idle_frames_arg=args.idle_frames, run_frames_arg=args.run_frames,
             enforce_gait=(not args.allow_gait_warnings), target_map_tile_w=args.map_tile_width,
+            intermediate_dir=work_dir,
         )
         built_sheets[spec["id"]] = (sheet, facings, eff_spec)
         full_report["characters"][spec["id"]] = rep
@@ -1005,11 +977,12 @@ def main() -> None:
         ddir = os.path.expanduser(args.deploy_dir)
         os.makedirs(ddir, exist_ok=True)
         for spec in targets:
-            src = os.path.join(args.out_dir, f"{spec['id']}.png")
-            dst = os.path.join(ddir, f"{spec['id']}.png")
+            src = os.path.join(args.out_dir, f"{spec['id']}.webp")
+            dst = os.path.join(ddir, f"{spec['id']}.webp")
             shutil.copy2(src, dst)
             print(f"Deployed {dst} ({os.path.getsize(dst)} bytes)")
 
 
 if __name__ == "__main__":
-    main()
+    with isomap_webp.intermediate("--keep-intermediate" in sys.argv) as work_dir:
+        main(work_dir)

@@ -991,7 +991,7 @@ local function load_sprite(kenney: string, name: string): Sprite
 end
 
 function main(args: {string}): integer
-  const opts? = art.options(args, "make_sample_map", "module/maps/arcane-library.zip")
+  const opts? = art.options(args, "make_sample_map", "build/assets/arcane-library.zip")
   if opts == nil then return 0 end
   const p = parse(LEVEL)
   const layout = build(p)

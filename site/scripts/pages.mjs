@@ -245,7 +245,7 @@ export function rewrite(href, source, image = false) {
   if (target === "shots/README.md") return `/gallery/${fragment}`;
   if (target.startsWith("doc/") && references.has(target.slice(4))) return references.get(target.slice(4)) + fragment;
   if (/^shots\/[\w.-]+\.png$/.test(target)) return `/${target}`;
-  if (/^(?:module\/(?:tokens|maps)|examples\/scifi-dungeon\/(?:tokens|map)\/build)\/[\w-]+\.(png|zip)$/.test(target)) {
+  if (/^(?:module\/(?:tokens|maps)|examples\/scifi-dungeon\/(?:tokens|map)\/build)\/[\w-]+(?:\.isomap)?\.webp$/.test(target)) {
     return `/samples/${path.basename(target)}`;
   }
   if (!image && /^(?:src|packages|tools|studio)\/[\w./-]+$/.test(target) && statSync(target, { throwIfNoEntry: false })?.isFile()) {

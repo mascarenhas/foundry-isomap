@@ -57,7 +57,7 @@ local function frame_bounds(dir: string): image.Rect
 end
 
 function main(args: {string}): integer
-  const opts? = art.options(args, "make_sample_token", "module/tokens/kenney-adventurer.png")
+  const opts? = art.options(args, "make_sample_token", "build/assets/kenney-adventurer.png")
   if opts == nil then return 0 end
   const dir = path.join(opts.kenney, "kenney_isometricDungeon", "Characters", "Male")
   const box = frame_bounds(dir)

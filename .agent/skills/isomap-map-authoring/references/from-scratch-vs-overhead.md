@@ -197,7 +197,7 @@ Keep every interactive door **axis-aligned (`wall-s` or `wall-e`)** with:
 ## 8. Optional GM Table Cheat Sheet Pattern
 
 For multi-band or feature-rich adventure maps, create a companion `<Adventure>_Isomap_Cheatsheet.md` beside the room key containing:
-1. **Scene & Controls Quick Reference:** Scene name, `.zip` path, grid/elevation scale, **Surface** bar (`Top`/`Base`/deck) workflow, **Map Features** & **Secret Door** controls, and movement mode differences (`walk`/`swim`/`jump`/`fly`).
+1. **Scene & Controls Quick Reference:** Scene name, `.isomap.webp` path, grid/elevation scale, **Surface** bar (`Top`/`Base`/deck) workflow, **Map Features** & **Secret Door** controls, and movement mode differences (`walk`/`swim`/`jump`/`fly`).
 2. **Toggleable `features` Table:** Exact UI label, feature ID, default state, `gmOnly` flag, visual/mechanical effect, and adventure-key triggers.
 3. **Interactive Doors & `"secret"` Doors Table:** Door ID, `(x, y)`, surface/elevation, initial state, unlock/counterplay notes.
 4. **Elevation Tiers & Vertical `links[]` Table:** Exact coordinates for every ladder/hoist/climb link and swim-under ambush workflow.

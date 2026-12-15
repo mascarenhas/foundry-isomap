@@ -280,7 +280,7 @@ For crisp, completely seamless unbroken curtains at every zoom and mip level, sy
 
 ## 10. Visual, Alpha & Alignment QC Checklist
 
-Run BOTH automated checks and visual contact-sheet inspection before packing the final `.zip`:
+Run BOTH automated checks and visual contact-sheet inspection before packing the final `.isomap.webp`:
 
 ### Automated Pre-Flight Checks (Every Raw Tile)
 

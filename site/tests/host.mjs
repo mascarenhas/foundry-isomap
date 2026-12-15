@@ -8,7 +8,7 @@ import { chromium } from "playwright-core";
 export const root = "build/site";
 const mime = {
   ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
-  ".png": "image/png", ".zip": "application/zip", ".svg": "image/svg+xml", ".md": "text/markdown", ".txt": "text/plain",
+  ".png": "image/png", ".webp": "image/webp", ".zip": "application/zip", ".svg": "image/svg+xml", ".md": "text/markdown", ".txt": "text/plain",
 };
 const TRACE_UNAVAILABLE_WARNING = "Titan browser trace: trace table is unavailable";
 
@@ -146,6 +146,9 @@ export async function checkHeaders({ origin, assets }) {
     ["/tuner/legacy", "/tokens/"],
     ["/pt-br/tuner", "/pt-br/tokens/"],
     ["/pt-br/tuner/", "/pt-br/tokens/"],
+    ...["arcane-library", "scifi-dungeon"].map(name => [`/samples/${name}.zip`, `/samples/${name}.isomap.webp`]),
+    ...["kenney-adventurer", "duster", "wraith", "doc", "preserved", "preserved_mercenary", "smoca", "sparky"]
+      .map(name => [`/samples/${name}.png`, `/samples/${name}.webp`]),
   ]) {
     const r = await fetch(`${origin}${legacy}`, { redirect: "manual" });
     assert.equal(r.status, 301, `Expected 301 redirect for ${legacy}`);

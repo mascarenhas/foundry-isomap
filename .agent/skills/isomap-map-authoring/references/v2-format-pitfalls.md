@@ -1,26 +1,26 @@
-# Foundry-Isomap `version: 2` Format Reference & Authoring Pitfalls (`v0.3.0`–`v0.5.0`)
+# Foundry-Isomap `version: 2` Format Reference & Authoring Pitfalls (`v0.3.0`–`v0.6.0`)
 
-Code-verified technical contract for authoring strict `version: 2` isometric map bundles for `foundry-isomap` (`v0.3.0` through `v0.5.0`, Foundry VTT V14). Unlike `version: 1`'s lenient defaults, `version: 2` fails fast on schema, bounds, type, or surface-stacking errors.
+Code-verified technical contract for authoring strict `version: 2` isometric map bundles for `foundry-isomap` (`v0.3.0` through `v0.6.0`, Foundry VTT V14). Unlike `version: 1`'s lenient defaults, `version: 2` fails fast on schema, bounds, type, or surface-stacking errors.
 
-The map schema version stays `2` across these releases. `switches[]` (`v0.3.4`), `lights[].optics` (`v0.4.0`), and the `studio` block with self-describing tileset PNGs (`v0.5.0`) are optional additions; [`switches-optics-tilesets-and-mcp.md`](switches-optics-tilesets-and-mcp.md) covers them in depth and this file lists the traps.
+The map schema version stays `2` across these releases. `switches[]` (`v0.3.4`), `lights[].optics` (`v0.4.0`), and the `studio` block with self-describing tilesets (`v0.5.0`), now carried in WebP (`v0.6.0`) are optional additions; [`switches-optics-tilesets-and-mcp.md`](switches-optics-tilesets-and-mcp.md) covers them in depth and this file lists the traps.
 
 ---
 
-## 1. Archive, PNG, Shared Tilesheets, and Atlas Limits
+## 1. WebP Bundles, Shared Tilesheets, and Atlas Limits
 
 | Asset | Supported / Rule | Hard Limit |
 |---|---|---|
-| `.zip` bundle | Stored (`0`) or Deflate (`8`); root `map.json` | **64 MiB** (`67,108,864` B) uncompressed per entry; no ZIP64 or encryption |
-| Sheet / tile PNGs | 8-bit/channel (color types `0, 2, 3, 4, 6`, optional `tRNS`), non-interlaced | **8,192 × 8,192** px max per side; **16,777,216** total pixels per PNG |
+| `.isomap.webp` bundle | RIFF/WEBP cover + `ISOM` manifest + named `ISOF` entries | **64 MiB** whole file; **16 MiB** manifest; **64 MiB** per entry; **256 MiB** total decoded entries; **4,096** entries |
+| Sheet / tile WebPs | Complete standalone WebP files stored verbatim in `ISOF` | **8,192 × 8,192** px max per side; **16,777,216** total pixels per image |
 | Map grid | `grid: { cols, rows }` integers | `1..200` per side; `projection.tileWidth >= 8`, `tileHeight >= 4` |
 | GPU map atlas (`pack_map`) | Unique `(image, normalized rect)` slots + 3 fallback sprites | `<= min(GPU max_texture_size, 8,192)` px per side (target `<= 4,096 × 4,096` for universal WebGL2 compatibility) |
 | OPFS map cache (`v0.3.0+`) | Premultiplied RGBA8 base slots (raw or transparent-zero RLE) | **16 MiB** per cached map entry (`24 MiB` map partition) |
 
-- **Sheet sizing tip:** A single `4096 × 4096` PNG hits the exact `16,777,216` px cap. Keep packed tilesheets comfortably under **`<= 4096 × 2048`** (`8.39M` px) and split into 2–3 logical sheets (e.g., `sheets/terrain.png`, `sheets/props.png`). Store already-compressed PNGs with `ZIP_STORED` (fast load, zero wasted deflate work) and `map.json` with `ZIP_DEFLATED`.
+- **Sheet sizing tip:** A single `4096 × 4096` image hits the exact `16,777,216` px cap. Keep packed tilesheets under **`<= 4096 × 2048`** (`8.39M` px) and split into logical sheets such as `sheets/terrain.webp` and `sheets/props.webp`. The compiler stages PNG/ZIP intermediates privately, runs `isomap-convert --verify`, and extracts final sheets verbatim.
 - **Deep mipmaps (v2):** `pack_map` builds up to **5 mip levels** (`1×` down to `0.0625×`) aligned to `q = 16 px` grid/gutters, automatically falling back to `q = 8` (4 levels) → `q = 4` (3 levels) only if needed to fit the GPU texture limit. Tight-crop every sprite sub-rect to opaque bounds so `q = 16` fits cleanly inside `4096 × 4096`.
-- **Slot deduplication:** Every unique PNG path is decoded **once** per bundle. Multiple `tiles.<name>` entries sharing the same `(image, normalized rect)` share **one physical GPU atlas slot** (omitting `rect` normalizes to `[0, 0, img_w, img_h]`).
-- **Text chunks are free (`v0.5.0`):** A sheet may carry a `tEXt` (or UTF-8 `iTXt`) chunk with keyword `isomap.tileset` holding its `foundry-isomap-tileset` v2 manifest. The runtime ignores it; the Map Editor reads it. Write it **uncompressed** and ASCII-escaped (`\uXXXX`), never `zTXt`, and do not run sheets through an optimizer that strips ancillary chunks. The token spritesheet keyword `isomap` is a different chunk.
-- **Straight alpha, zeroed:** Every pixel with `alpha == 0` must have RGB `(0, 0, 0)`. AI image models return grey RGB under transparent pixels; resampling or mip generation drags it into edges as a pale fringe. The compiler zeroes it on load and on pack, and `--validate-only` counts offenders per sheet.
+- **Slot deduplication:** Every unique image path is decoded **once** per bundle. Multiple `tiles.<name>` entries sharing the same `(image, normalized rect)` share **one physical GPU atlas slot** (omitting `rect` normalizes to `[0, 0, img_w, img_h]`).
+- **Embedded metadata (`v0.6.0`):** `ISOT` holds a UTF-8 `foundry-isomap-tileset` v2 manifest, at most **4 MiB** decoded, with no self-`image` fields. Token sheets use `ISOS` instead. Do not strip application chunks. Legacy PNG `tEXt`/`iTXt` tilesets and ZIP bundles remain readable, but new outputs are WebP.
+- **Straight alpha, zeroed:** Every pixel with `alpha == 0` must have RGB `(0, 0, 0)`. AI image models return grey RGB under transparent pixels; resampling or mip generation drags it into edges as a pale fringe. The compiler zeroes it on load and on PNG pack before conversion. Lossy WebP decoding may reconstruct invisible RGB under zero alpha; this does not indicate contaminated input.
 
 ---
 
@@ -49,8 +49,8 @@ All v2 runtime interactions (v2 door hover sampling, secret-door markers, deck o
 
 ### Tile definitions (`tiles.<name>`)
 ```json
-"wall_e": { "image": "sheets/terrain.png", "rect": [0, 0, 170, 264], "anchor": [37.0, 243.0] },
-"wall_s": { "image": "sheets/terrain.png", "rect": [0, 0, 170, 264], "anchor": [133.0, 243.0], "flipX": true }
+"wall_e": { "image": "sheets/terrain.webp", "rect": [0, 0, 170, 264], "anchor": [37.0, 243.0] },
+"wall_s": { "image": "sheets/terrain.webp", "rect": [0, 0, 170, 264], "anchor": [133.0, 243.0], "flipX": true }
 ```
 - **`anchor` on a tile definition is in the FINAL displayed rectangle (POST-`flipX`)!** The loader does **NOT** auto-mirror `tiles.<name>.anchor` when `tiles.<name>.flipX` is `true`.
 - If the unflipped `rect` has width `W` and anchor `[ax, ay]`, a mirrored alias (`"flipX": true`) sharing that `rect` **must** author `"anchor": [W - ax, ay]` (e.g., `170 - 37 = 133`).
@@ -226,12 +226,12 @@ Upright pieces are drawn in a stable sort by `(band, depth)`. Without `depth`, `
 
 ## 10. Strict `version: 2` Preflight Validation Checklist
 
-Validate all 11 rules in your map compiler before emitting the `.zip`:
+Validate all 11 rules in your map compiler before emitting the `.isomap.webp`:
 
 1. **Top-level:** `format == "foundry-isomap"`, `version == 2` (exact int), `1 <= cols, rows <= 200`, `tileWidth >= 8`, `tileHeight >= 4`, finite `maxStep >= 0`, all numbers finite with `|v| <= 1e6`.
 2. **Safe ASCII IDs:** Every `doors[].id`, `features` key, and `surface` name matches `^[A-Za-z0-9_-]{1,64}$`, excludes JS reserved names (`__proto__`, `prototype`, `constructor`, `toString`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__`) and Foundry V14 operators (`_del`, `_replace`, `ForcedDeletion`, `ForcedReplacement`), never uses `"base"` as a `passUnder` deck name, and has no duplicate `doors[].id`.
 3. **Strict JSON types:** Exact JSON booleans (not `0`/`1`) and exact integers for `cols`, `rows`, `x`, `y`, `rect[]`, `footprint[]`.
-4. **Tiles & PNGs:** Every `tiles.<name>.image` exists in the archive, is 8-bit non-interlaced PNG `<= 8192×8192` & `<= 16,777,216` px; every `rect` fits inside the PNG with `w >= 1, h >= 1`; every `tiles.<name>.anchor` is post-`flipX`.
+4. **Tiles & images:** Every `tiles.<name>.image` names an image entry in the bundle, `<= 8192×8192` & `<= 16,777,216` px; every `rect` fits inside the sheet with `w >= 1, h >= 1`; every `tiles.<name>.anchor` is post-`flipX`.
 5. **Cells & terrain:** `len(cells) == rows`, every row `len == cols`, every char strictly in `.#x~_`; `terrain` set only on deck supports (`band >= 2 && floor == true`) and strictly in `#x~_`.
 6. **Bands & stacking:** `<= 4` total bands; lower decks authored before higher decks; `floor: true` on decks only inside `passUnder: true` layers; exhaustively across all reachable feature truth combinations per cell, `<= 1` active support per deck band and strict `elev_lower + 1e-4 < elev_upper` across overlapping active bands.
 7. **Segments & footprints:** Every `wall-custom` upright has explicit `span`; every `walls[]`, `doors[]`, `span`, and `sortLine` segment has `len^2 > 1e-12`; `footprint: [w, h]` only on `prop`/`pillar` with `w >= 1, h >= 1, x+w <= cols, y+h <= rows`.
@@ -243,4 +243,4 @@ Validate all 11 rules in your map compiler before emitting the `.zip`:
     - **10c `links[]`:** Distinct in-bounds `(x, y, band)` endpoints with `|fx - tx| + |fy - ty| <= 1`.
     - **10d `switches[]`:** `<= 256`; safe unique `id`; integer in-grid cell; declared `surface`; unique `(surface, x, y)`; exactly one of `feature` (declared) or `secretDoor` (authored `"secret"`); possible support (`#`, `x`, `~`); no active upper deck over the cell; no door on the cell.
     - **Upright ties:** no `upright draw-order fault` warning: on every cell, back pieces are drawn before props and props before front pieces (see §6).
-11. **Authoring metadata & sheets:** `studio.palette` keys are defined tiles; `studio.tileDefaults` and every embedded `isomap.tileset` chunk use valid tileset v2 vocabulary with resolvable door pairs and toggles and each `rect` inside its PNG; non-additive ground layers have zero painter-order inversions; no sheet has non-zero RGB under `alpha == 0`.
+11. **Authoring metadata & sheets:** `studio.palette` keys are defined tiles; `studio.tileDefaults` and every embedded `ISOT` chunk use valid tileset v2 vocabulary with resolvable door pairs and toggles and each `rect` inside its sheet; non-additive ground layers have zero painter-order inversions; authored PNG sheets have zero RGB under `alpha == 0` before WebP conversion.

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Headless verification of map bundles, tileset PNGs and token spritesheets through the real
+"""Headless verification of map bundles, tileset WebPs and token spritesheets through the real
 `isomap-editor --mcp` server (same Titan codecs, validator and GPU renderer as Foundry VTT).
 
   map      map_open -> optional map_preview feature/door overrides -> map_validate (optional
            link-reachability origin) -> optional token_edit route probes (--walk) ->
            map_capture (whole map and/or cell regions)
-  tileset  map_tileset on one self-describing sheet PNG (tEXt `isomap.tileset`) -> palette census
+  tileset  map_tileset on one self-describing sheet WebP (`ISOT`) -> palette census
   sheet    sheet_open -> sheet_validate -> sheet_inspect -> sheet_capture (contact strip or pose)
 
 Exit status is 1 when the server reports an error, an issue of severity `error`, or (with
@@ -14,14 +14,14 @@ symlinks and dot-directories, and needs Linux 5.6+; this helper roots it at the 
 directory and moves captures to wherever you asked for them.
 
 Usage:
-  python3 verify_mcp.py map build/keep.zip --strict --capture build/qc/full.png \
+  python3 verify_mcp.py map build/keep.isomap.webp --strict --capture build/qc/full.png \
       --region 4,4,12,10:build/qc/gate.png --plane top --overlays switches,doors,lights
-  python3 verify_mcp.py map build/keep.zip --feature bridge=true --mode sight --capture qc/bridge.png
-  python3 verify_mcp.py map build/keep.zip --walk '2,8>20,9' --walk '!2,8>31,5' --walk '6,14>12,18@swim'
-  python3 verify_mcp.py map build/keep.zip --feature bridge_w_cut=true --walk '!12,18>15,18#2'
-  python3 verify_mcp.py tileset build/sheets/terrain.png
-  python3 verify_mcp.py sheet build/guard.png --tile-width 256 --capture build/guard_contact.png
-  python3 verify_mcp.py sheet build/beast.png --footprint 2 --animation run --facing sw --capture qc/beast_run.png
+  python3 verify_mcp.py map build/keep.isomap.webp --feature bridge=true --mode sight --capture qc/bridge.png
+  python3 verify_mcp.py map build/keep.isomap.webp --walk '2,8>20,9' --walk '!2,8>31,5' --walk '6,14>12,18@swim'
+  python3 verify_mcp.py map build/keep.isomap.webp --feature bridge_w_cut=true --walk '!12,18>15,18#2'
+  python3 verify_mcp.py tileset build/sheets/terrain.webp
+  python3 verify_mcp.py sheet build/guard.webp --tile-width 256 --capture build/guard_contact.png
+  python3 verify_mcp.py sheet build/beast.webp --footprint 2 --animation run --facing sw --capture qc/beast_run.png
 
 A `--walk` passes only on the exact expected outcome: a route record that ends on the requested
 cell (and surface, when named), or, for `!`, the engine's own `blocked` issue. Any other tool error
@@ -36,8 +36,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
+from pathlib import Path
 from typing import Any
+
+import isomap_webp
 
 DEFAULT_EDITOR = os.path.expanduser("~/.local/titan/bin/isomap-editor")
 
@@ -219,8 +223,29 @@ def run_walk(mcp: IsomapMcp, walk: dict[str, Any], index: int) -> dict[str, Any]
     return result
 
 
+def export_map(mcp: IsomapMcp) -> dict[str, Any]:
+    """Check unchanged exports and extract every tileset through the public MCP contract."""
+    with tempfile.TemporaryDirectory(prefix="mcp-export-", dir=mcp.root) as directory:
+        relative = os.path.basename(directory)
+        first, second = f"{relative}/first.isomap.webp", f"{relative}/second.isomap.webp"
+        result = mcp.call("map_export", out=first, overwrite=True)
+        mcp.call("map_export", out=second, overwrite=True)
+        first_path, second_path = Path(mcp.root, first), Path(mcp.root, second)
+        if first_path.read_bytes() != second_path.read_bytes():
+            raise McpError("Unchanged map exports are not byte-identical")
+        entries = isomap_webp.load(str(first_path))["entries"]
+        sheets = sorted(name for name, data in entries.items() if isomap_webp.is_image(data))
+        for index, sheet in enumerate(sheets):
+            arguments = {"sheet": sheet} if len(sheets) > 1 else {}
+            dest = f"{relative}/tileset-{index}.webp"
+            mcp.call("tileset_export", out=dest, overwrite=True, **arguments)
+            isomap_webp.meta(str(Path(mcp.root, dest)))
+        return {"byteIdentical": True, "tilesets": sheets, "bytes": result.get("bytes")}
+
+
 def run_map(mcp: IsomapMcp, name: str, args: argparse.Namespace) -> int:
     summary = mcp.call("map_open", path=name)
+    exports = export_map(mcp)
     issues = list(summary.pop("issues", []))
     features = parse_bool_map(args.feature, "feature")
     doors = dict(item.split("=", 1) for item in args.door)
@@ -252,7 +277,7 @@ def run_map(mcp: IsomapMcp, name: str, args: argparse.Namespace) -> int:
         if not sep or len(nums) != 4:
             sys.exit(f"--region expects x,y,w,h:out.png, got {spec!r}")
         captures.append(capture_to(mcp, "map_capture", dest, view=view, region=nums))
-    print(json.dumps({"summary": summary, "preview": {"features": features, "doors": doors}, "issues": issues, "walks": walks, "captures": captures}, indent=2))
+    print(json.dumps({"summary": summary, "exports": exports, "preview": {"features": features, "doors": doors}, "issues": issues, "walks": walks, "captures": captures}, indent=2))
     return 1 if any(not w["pass"] for w in walks) else issue_exit(issues, args.strict)
 
 
@@ -277,6 +302,10 @@ def run_sheet(mcp: IsomapMcp, name: str, args: argparse.Namespace) -> int:
     sizing = {"tileWidth": args.tile_width, "footprint": args.footprint}
     issues += [i for i in mcp.call("sheet_validate", **sizing).get("issues", []) if i not in issues]
     inspect = mcp.call("sheet_inspect", section="summary", **sizing)
+    with tempfile.TemporaryDirectory(prefix="mcp-export-", dir=mcp.root) as directory:
+        relative = os.path.basename(directory)
+        mcp.call("sheet_export", out=f"{relative}/sheet.webp", overwrite=True)
+        isomap_webp.meta(os.path.join(directory, "sheet.webp"))
     captures = []
     if args.capture:
         view: dict[str, Any] = {"width": args.width, "height": args.height, "background": args.background, **sizing}
@@ -299,7 +328,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("path", help="Input file (.zip map, tileset .png, or token sheet .png).")
+    common.add_argument("path", help="Input .isomap.webp map, .webp tileset/token sheet, or legacy .zip/.png.")
     common.add_argument("--strict", action="store_true", help="Treat warnings as failures.")
     common.add_argument("--width", type=int, default=1600)
     common.add_argument("--height", type=int, default=1000)
@@ -319,7 +348,7 @@ def main() -> None:
     pm.add_argument("--feature", action="append", default=[], metavar="ID=true|false", help="Preview a feature state (repeatable).")
     pm.add_argument("--door", action="append", default=[], metavar="ID=open|closed|locked|secret", help="Preview a door state (repeatable).")
 
-    sub.add_parser("tileset", parents=[common], help="Import one self-describing tileset PNG and report its palette.")
+    sub.add_parser("tileset", parents=[common], help="Import one self-describing tileset WebP and report its palette.")
 
     ps = sub.add_parser("sheet", parents=[common], help="Open, validate and capture a token spritesheet.")
     ps.add_argument("--tile-width", type=int, default=256, help="Target map tileWidth for sheetfit preflight (default 256).")

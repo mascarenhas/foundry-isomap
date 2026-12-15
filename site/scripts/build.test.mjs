@@ -24,6 +24,59 @@ function wasm(text) {
   return gzipSync(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1, 11, ...leb(segment.length), ...segment]));
 }
 
+function webpChunk(kind, data) {
+  const body = Buffer.from(data);
+  const chunk = Buffer.alloc(8 + body.length + (body.length & 1));
+  chunk.write(kind, 0, 4, "latin1");
+  chunk.writeUInt32LE(body.length, 4);
+  body.copy(chunk, 8);
+  return chunk;
+}
+
+function webp(chunks = [], beforeImage = []) {
+  const body = Buffer.concat([
+    Buffer.from("WEBP"), webpChunk("VP8X", Buffer.alloc(10)), ...beforeImage,
+    // Canonical transparent 1×1 lossless bitstream.
+    webpChunk("VP8L", Buffer.from("2f00000010071011118888fe0700", "hex")), ...chunks,
+  ]);
+  const header = Buffer.alloc(8);
+  header.write("RIFF");
+  header.writeUInt32LE(body.length, 4);
+  return Buffer.concat([header, body]);
+}
+
+function iso(kind, data, { name = "", codec = 0, size = Buffer.byteLength(data), trailing = Buffer.alloc(0) } = {}) {
+  const file = Buffer.from(name);
+  const header = Buffer.alloc(8);
+  header[0] = 1;
+  header[1] = codec;
+  header.writeUInt16LE(file.length, 2);
+  header.writeUInt32LE(size, 4);
+  const body = codec === 1 ? deflateSync(data) : Buffer.from(data);
+  return webpChunk(kind, Buffer.concat([header, file, body, trailing]));
+}
+
+function iccProfile(text, unicode = false) {
+  const value = unicode ? Buffer.from(text, "utf16le").swap16() : Buffer.from(`${text}\0`);
+  const record = Buffer.alloc(unicode ? 28 : 12);
+  record.write(unicode ? "mluc" : "desc");
+  if (unicode) {
+    record.writeUInt32BE(1, 8);
+    record.writeUInt32BE(12, 12);
+    record.write("enUS", 16);
+    record.writeUInt32BE(value.length, 20);
+    record.writeUInt32BE(record.length, 24);
+  } else record.writeUInt32BE(value.length, 8);
+  const header = Buffer.alloc(144);
+  header.writeUInt32BE(header.length + record.length + value.length);
+  header.write("acsp", 36);
+  header.writeUInt32BE(1, 128);
+  header.write(unicode ? "mluc" : "desc", 132);
+  header.writeUInt32BE(header.length, 136);
+  header.writeUInt32BE(record.length + value.length, 140);
+  return webpChunk("ICCP", Buffer.concat([header, record, value]));
+}
+
 test("only the named, standalone SDK literals pass in both compressed Wasm images, and cross-app/MCP symbols fail closed", () => {
   const prefix = "/tmp/luarocks_titan-browser-0.6.7-1-123456/titan/vendor/lpeglabel/lpl";
   const allowed = ["/tmp/lua_%012llx", ...["cap", "vm", "tree", "code"].map(s => `${prefix}${s}.c`)];
@@ -80,6 +133,90 @@ test("scan decompressed assets and nested PNG metadata, not just filenames", () 
   assert.throws(() => scanAsset("doc.zip", Buffer.from("invalid")), /header/);
 });
 
+test("WebP sheet metadata, nested tilesets, entry names and ancillary bodies cannot leak private text", () => {
+  for (const codec of [0, 1]) {
+    assert.throws(() => scanAsset("sheet.webp", webp([iso("ISOS", '{"source":"/home/person/art"}', { codec })])), /Private local path/);
+    const sheet = webp([iso("ISOT", '{"author":"artist@example.org"}', { codec })]);
+    assert.throws(() => scanAsset("map.webp", webp([iso("ISOM", "{}"), iso("ISOF", sheet, { name: "sheets/a.webp" })])), /Private email address/);
+    assert.throws(() => scanAsset("map.webp", webp([iso("ISOF", "license", { name: "/home/person/LICENSE.txt", codec })])), /Private local path/);
+    assert.throws(() => scanAsset("map.webp", webp([iso("ISOF", "/home/person/art", { name: "LICENSE.txt", codec })])), /Private local path/);
+  }
+  for (const kind of ["ISOM", "EXIF", "XMP ", "TEST"]) {
+    const chunk = kind === "ISOM" ? iso(kind, "/home/person/art") : webpChunk(kind, "/home/person/art");
+    assert.throws(() => scanAsset("map.webp", webp([chunk])), /Private local path/);
+  }
+});
+
+test("WebP ICC profile descriptions and multilingual UTF-16BE text are scanned at every level", () => {
+  for (const unicode of [false, true]) {
+    const sheet = webp([], [iccProfile("/home/person/profile.icc", unicode)]);
+    assert.throws(() => scanAsset("sheet.webp", sheet), /Private local path/);
+    assert.throws(() => scanAsset("map.webp", webp([iso("ISOF", sheet, { name: "sheets/a.webp" })])), /Private local path/);
+  }
+});
+
+test("WebP image entropy is not text-scanned", () => {
+  for (const kind of ["VP8 ", "VP8L"]) {
+    const image = webp();
+    const endOfVp8x = 30;
+    const chunks = [image.subarray(12, endOfVp8x)];
+    if (kind === "VP8 ") chunks.push(webpChunk("ALPH", "/home/person/alpha"));
+    chunks.push(webpChunk(kind, "/home/person/pixels artist@example.org"));
+    const body = Buffer.concat([Buffer.from("WEBP"), ...chunks]);
+    const header = Buffer.from(image.subarray(0, 8));
+    header.writeUInt32LE(body.length, 4);
+    scanAsset("entropy.webp", Buffer.concat([header, body]));
+  }
+});
+
+test("WebP framing rejects odd RIFF size, nonzero padding, truncation and trailing bytes", () => {
+  const clean = webp([webpChunk("TEST", "x")]);
+  const odd = Buffer.from(clean);
+  odd.writeUInt32LE(odd.readUInt32LE(4) - 1, 4);
+  const badPad = Buffer.from(clean);
+  badPad[badPad.length - 1] = 1;
+  const truncated = Buffer.from(clean.subarray(0, -2));
+  truncated.writeUInt32LE(truncated.length - 8, 4);
+  for (const broken of [odd, badPad, truncated, Buffer.concat([clean, Buffer.alloc(2)])]) {
+    assert.throws(() => scanAsset("bad.webp", broken), /WebP framing/);
+  }
+  assert.throws(() => scanAsset("bad.webp", Buffer.from("invalid")), /Invalid file header/);
+  assert.throws(() => scanAsset("bad.webp", png(1, 1, () => [0, 0, 0, 0])), /Invalid file header/);
+  // Magic, not extension, controls scanning.
+  assert.throws(() => scanAsset("asset.bin", badPad), /WebP framing/);
+});
+
+test("WebP envelopes reject unsupported formats/codecs, invalid names and mismatched stored sizes", () => {
+  const envelope = iso("ISOS", "{}");
+  for (const [offset, value] of [[8, 2], [9, 2], [10, 1], [12, 3]]) {
+    const broken = Buffer.from(envelope);
+    broken[offset] = value;
+    assert.throws(() => scanAsset("bad.webp", webp([broken])), /WebP (?:envelope|decoded size)/);
+  }
+  assert.throws(() => scanAsset("bad.webp", webp([iso("ISOF", "x", { name: "../x" })])), /entry name/);
+  assert.throws(() => scanAsset("bad.webp", webp([iso("ISOM", "{}", { size: 16 * 1024 ** 2 + 1 })])), /WebP envelope/);
+});
+
+test("WebP zlib inflation is bounded by the declared size and consumes exactly one full stream", () => {
+  assert.throws(() => scanAsset("bomb.webp", webp([iso("ISOS", "x".repeat(1024), { codec: 1, size: 8 })])), /larger than|size|length/i);
+  assert.throws(() => scanAsset("tail.webp", webp([iso("ISOS", "{}", { codec: 1, trailing: Buffer.from("tail") })])), /Trailing WebP zlib data/);
+  assert.throws(() => scanAsset("short.webp", webp([iso("ISOS", "{}", { codec: 1, size: 3 })])), /WebP decoded size/);
+  scanAsset("clean.webp", webp([iso("ISOS", "{}", { codec: 1 })]));
+});
+
+test("WebP nested image entries cannot contain maps or further file entries", () => {
+  for (const nested of [iso("ISOM", "{}"), iso("ISOF", "license", { name: "LICENSE.txt" })]) {
+    const sheet = webp([nested]);
+    assert.throws(() => scanAsset("map.webp", webp([iso("ISOF", sheet, { name: "sheets/a.webp" })])), /Nested ISO[MF]/);
+  }
+});
+
+test("committed map and token WebP samples pass the privacy scan", () => {
+  for (const name of ["module/maps/arcane-library.isomap.webp", "module/tokens/kenney-adventurer.webp"]) {
+    scanAsset(name, readFileSync(name));
+  }
+});
+
 test("verbatim third-party notice is pinned to both path and SHA-256", () => {
   const sdk = `${execFileSync("titanc", ["--print-root"], { encoding: "utf8" }).trim()}/lib/titan-browser/0.6`;
   const files = new Map();
@@ -91,6 +228,13 @@ test("verbatim third-party notice is pinned to both path and SHA-256", () => {
   assert.throws(() => scanAsset(name, Buffer.concat([license, Buffer.from("\n")])), /Unexpected Inter license/);
   assert.throws(() => scanAsset(name, Buffer.from("someone@example.org")), /Unexpected Inter license/);
   assert.throws(() => scanAsset("sample.zip", zip({ [name]: license })), /email address/);
+  for (const notice of ["COPYING", "PATENTS"]) {
+    const path = `licenses/libwebp-${notice}.txt`;
+    const content = files.get(path);
+    assert.deepEqual(content, readFileSync(`packages/titan-image/vendor/libwebp/${notice}`));
+    assert.throws(() => scanAsset(path, Buffer.concat([content, Buffer.from("\n")])), /Unexpected libwebp license/);
+    assert.throws(() => scanAsset(path, Buffer.from("someone@example.org")), /Unexpected libwebp license/);
+  }
 });
 
 test("_headers, _redirects and two-app browserLoader give exact cache directives and zero leftover markers", () => {
@@ -120,6 +264,13 @@ test("_headers, _redirects and two-app browserLoader give exact cache directives
   assert.match(redir, /^\/tuner\/\* \/tokens\/ 301$/m);
   assert.match(redir, /^\/pt-br\/tuner \/pt-br\/tokens\/ 301$/m);
   assert.match(redir, /^\/pt-br\/tuner\/\* \/pt-br\/tokens\/ 301$/m);
+  const rules = new Set(redir.trim().split("\n"));
+  for (const name of ["arcane-library", "scifi-dungeon"]) {
+    assert.ok(rules.has(`/samples/${name}.zip /samples/${name}.isomap.webp 301`));
+  }
+  for (const name of ["kenney-adventurer", "duster", "wraith", "doc", "preserved", "preserved_mercenary", "smoca", "sparky"]) {
+    assert.ok(rules.has(`/samples/${name}.png /samples/${name}.webp 301`));
+  }
 
   const loader = browserLoader(hashes, {
     map: { en: "Map $&", "pt-BR": "Mapa" },
@@ -158,6 +309,9 @@ test("GFM tables, escaped raw HTML, duplicate headings and real relative referen
   assert.match(body, /<h2 id="x-and-y">/);
   assert.ok(toc.includes('href="#x-and-y-1"') && body.includes('href="/docs/maps/#cells-v1"'));
   assert.match(body, /src="\/shots\/01-gm-full-map.png"/);
+  assert.equal(rewrite("../module/maps/arcane-library.isomap.webp", "doc/x.md"), "/samples/arcane-library.isomap.webp");
+  assert.equal(rewrite("../module/tokens/kenney-adventurer.webp", "doc/x.md"), "/samples/kenney-adventurer.webp");
+  assert.equal(rewrite("../examples/scifi-dungeon/tokens/build/duster.webp", "doc/x.md"), "/samples/duster.webp");
   assert.equal(rewrite("../README.md#installing", "doc/x.md"), "/install/#installing-in-foundry-vtt-v14");
   assert.match(rewrite("../src/isomap/model.titan", "doc/x.md"), /^https:\/\/github\.com\/mascarenhas\/foundry-isomap\/blob\/main\//);
   for (const href of ["file:///bad", "//bad", "javascript:bad", "missing.md"]) assert.throws(() => rewrite(href, "doc/x.md"));
@@ -195,8 +349,9 @@ test("template slot typing, HTML escape, reciprocal hreflang and full live rende
   const files = new Set([
     "apps/boot.mjs", "assets/favicon.svg", "assets/style.css", "assets/studio.css", "assets/site.js",
     "THIRD_PARTY_NOTICES.md", "licenses/titan-cui.txt", "licenses/titan-gpu.txt", "licenses/LICENSE-Inter.txt",
-    "samples/arcane-library.zip", "samples/kenney-adventurer.png", "samples/scifi-dungeon.zip",
-    ...["duster", "wraith", "doc", "preserved", "preserved_mercenary", "smoca", "sparky"].map(n => `samples/${n}.png`),
+    "licenses/libwebp-COPYING.txt", "licenses/libwebp-PATENTS.txt",
+    "samples/arcane-library.isomap.webp", "samples/kenney-adventurer.webp", "samples/scifi-dungeon.isomap.webp",
+    ...["duster", "wraith", "doc", "preserved", "preserved_mercenary", "smoca", "sparky"].map(n => `samples/${n}.webp`),
   ]);
   for (const doc of live.pages.values()) {
     for (const [, shot] of doc.matchAll(/\s(?:href|src)=["']\/(shots\/[\w.-]+\.png)["']/g)) files.add(shot);
