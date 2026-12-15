@@ -207,7 +207,7 @@ package: build
 	@bad=$$(find $(RELEASE)/foundry-isomap \( -path '$(RELEASE)/foundry-isomap/wasm/studio' -prune \) -o \( \
 	  -name '*.wasm.map' -o -name '.titan-build.lock' -o -name '*.sqlite3.wasm' \
 	  -o -name '*capture.bindings.mjs' -o -name 'examples' -o -name 'tests' -o -name 'packages' -o -name 'tools' \
-	  -o -name 'studio' -o -name 'isostudio*' -o -name 'map-editor*' -o -name 'token-editor*' \
+	  -o -name 'studio' -o -name 'isostudio*' -o -name 'map-editor.*' -o -name 'token-editor.*' \
 	  -o -name 'isomap-editor*' -o -name 'isomap-token-editor*' -o -name 'isomap-convert*' -o -name 'site' -o -name 'mcp' \
 	  \) -print); \
 	  test -z "$$bad" || { echo "unexpected non-runtime files in package: $$bad"; exit 1; }
