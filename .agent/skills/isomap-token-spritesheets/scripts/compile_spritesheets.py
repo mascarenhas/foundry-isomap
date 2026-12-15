@@ -754,6 +754,13 @@ def compile_character(
     body_band = (0.15, 0.90) if quad else (0.25, 0.85)
     char_ov = overrides.get(cid, {})
     strips_needed = ["idle", "run", "jump_status"] if is_pc else ["idle", "run"]
+    # A roster entry may pin its own layout (`pc_8dir`, `idle_frames`, `run_frames`); CLI flags win.
+    if pc_8dir is None and isinstance(spec.get("pc_8dir"), bool):
+        pc_8dir = spec["pc_8dir"]
+    if idle_frames_arg is None and spec.get("idle_frames") in (4, 8):
+        idle_frames_arg = spec["idle_frames"]
+    if run_frames_arg is None and spec.get("run_frames") in (6, 8):
+        run_frames_arg = spec["run_frames"]
 
     cardinals_present = all(os.path.exists(os.path.join(raw_dir, cid, f"{f}_{sk}.png")) for f in ("s", "w", "n") for sk in strips_needed)
     use_8dir = is_pc and (pc_8dir is True or (pc_8dir is None and cardinals_present))
