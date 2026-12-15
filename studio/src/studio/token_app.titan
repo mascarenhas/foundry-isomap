@@ -414,6 +414,8 @@ record AppState
   local confirm_kind: string
   local pending_batch: t.Batch?
   local save_ticket: string
+  -- Whether a local file batch has arrived; the host's preload never follows one.
+  local local_batch: boolean
   local save_revision: integer
   local pending_sample: string
   local path_mode: string
@@ -456,7 +458,7 @@ function AppState.new(ui: cui.Context, s: sv.SheetSession, port: t.Port, native:
     f_astart = 0, f_acount = 1, f_afps = 6.0, f_aloop = true,
     new_anim_buf = cui.TextBuffer("", 64, 128),
     json_buf = cui.TextBuffer("", 256, 262144),
-    confirm_kind = "", pending_batch = nil, pending_sample = "", save_ticket = "", save_revision = 0,
+    confirm_kind = "", pending_batch = nil, pending_sample = "", save_ticket = "", save_revision = 0, local_batch = false,
     path_mode = "", path_focus = false, path_buf = cui.TextBuffer("", 256, 4096),
     ready = false, rendered = false, last_dirty = false,
     last_selection = "", last_notice = "", last_failed = false
@@ -603,7 +605,8 @@ local function AppState:open_batch_now(batch: t.Batch, discard: boolean)
   const args: Obj = {}
   if discard then args["discardDirty"] = true end
   const r = self:perform(t.Op("sheet_open", args, batch.files), "")
-  if not r:ok() and #r.issues > 0 then
+  -- A failed local file keeps the current sheet; only the host's preload reports preload-failed.
+  if batch.preload and not r:ok() and #r.issues > 0 then
     const issue = r.issues[1]
     self.port.status("preload-failed", { ["code"] = issue.code, ["message"] = issue.message })
   end
@@ -622,6 +625,9 @@ end
 
 function AppState:receive_batch(batch: t.Batch)
   if self.save_ticket ~= "" then return end
+  -- The host's initial sheet never replaces one the user already opened or dropped.
+  if batch.preload and (self.local_batch or self.session.sheet ~= nil) then return end
+  if not batch.preload then self.local_batch = true end
   if self.session:dirty() then
     self.confirm_kind = "batch"
     self.pending_batch = batch

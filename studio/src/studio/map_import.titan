@@ -239,14 +239,16 @@ local function Panel:build_loose_defaults()
   self:sync_labels()
 end
 
-local function Panel:build_grid_slice(): t.Reply?
+--- Slice the single untagged image on the panel's frame grid into editable v2 metadata.
+function Panel:build_grid_slice(): t.Reply?
   if #self.images < 1 then return t.failure("missing_image", "files", "Choose an image first") end
   const f = self.images[1]
   const cat = tilesets.slice_grid(f, self.fw, self.fh, {
     ["tileWidth"] = self.tw, ["tileHeight"] = self.th,
     ["margin"] = { self.mx, self.my } as {integer}, ["gap"] = { self.gx, self.gy } as {integer}
   } as Obj)
-  self.metadata = tilesets.build_manifest(cat.tiles, cat.palette, cat.defaults, cat.projection, f.name)
+  -- A single-sheet catalog: every tile belongs to the sliced image, whatever compile named it.
+  self.metadata = tilesets.build_manifest(cat.tiles, cat.palette, cat.defaults, cat.projection, nil)
   self:sync_labels()
   return nil
 catch
@@ -297,6 +299,8 @@ local function Panel:accept(s: session.Session): t.Reply
       q["target"] = self.target == 1 and "new" or "append"
       q["grid"] = { ["cols"] = self.cols, ["rows"] = self.rows } as Obj
       q["metadata"], q["tileWidth"], q["tileHeight"] = self.metadata, self.tw, self.th
+      -- Metadata read from the tileset image itself describes that image under any file name.
+      if self.action == "tileset" and self.embedded and not self.companion then q["embedded"] = true end
       cmd = self.action == "tileset" and "map_tileset" or "map_bake"
     end
   end
@@ -389,7 +393,7 @@ function Panel:offer(s: session.Session, batch: t.Batch): t.Reply?
   elseif self.embedded and #self.images == 1 then
     -- iTXt-only tileset PNG: parse through tilesets.compile to extract v2 metadata cleanly.
     const cat = tilesets.compile({ self.images[1] })
-    self.metadata = tilesets.build_manifest(cat.tiles, cat.palette, cat.defaults, cat.projection, self.images[1].name)
+    self.metadata = tilesets.build_manifest(cat.tiles, cat.palette, cat.defaults, cat.projection, nil)
     self.tw = t.whole(cat.projection["tileWidth"], "tileWidth", 128)
     self.th = t.whole(cat.projection["tileHeight"], "tileHeight", 64)
     self:sync_labels()

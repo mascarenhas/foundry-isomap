@@ -751,6 +751,8 @@ function SheetSession:perform(op: t.Op): t.Reply
   return self:dispatch(op)
 catch
   if error is t.Issue then return t.Reply({}, {}, { error as t.Issue }) end
+  -- Decoder errors from a corrupt file are input problems, as in the map session.
+  if error is string then return t.failure("invalid_input", "", error as string) end
   raise
 end
 

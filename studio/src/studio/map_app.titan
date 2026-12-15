@@ -100,6 +100,8 @@ record AppState
   local last_failed: boolean
   local pending_save: boolean
   local save_ticket: string
+  -- Whether a local file batch has arrived; the host's preload never follows one.
+  local local_batch: boolean
   local save_revision: integer
   local save_kind: string
   local last_pick_x: integer
@@ -131,7 +133,7 @@ function AppState.new(ui: cui.Context, s: session.Session, port: t.Port, native:
     fitter = projection.Fitter(),
     ready = false, rendered = false, last_dirty = false,
     last_selection = "", last_notice = "", last_failed = false,
-    pending_save = false, save_ticket = "", save_revision = 0, save_kind = "",
+    pending_save = false, save_ticket = "", save_revision = 0, save_kind = "", local_batch = false,
     last_pick_x = -1, last_pick_y = -1, last_pick_deck = "", pick_cycle = 0,
     last_mode = "gm", last_title = "", last_doc = nil, last_forced = false, last_left = -1.0, last_right = -1.0, last_width = -1.0
   }
@@ -325,6 +327,9 @@ end
 function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
   if self.save_ticket ~= "" then return end
   const s = self.session
+  -- The host's initial document never replaces one the user already opened, dropped or created.
+  if batch.preload and (self.local_batch or s.map ~= nil) then return end
+  if not batch.preload then self.local_batch = true end
   self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.reading") })
   defer self.port.status("busy", { ["busy"] = false })
   self.surface:cancel()
@@ -333,7 +338,8 @@ function AppState:receive_batch(batch: t.Batch, ui: cui.Context?)
   self:track_doc()
   if reply ~= nil then
     self.w:feedback(reply, "")
-    if not reply:ok() and #reply.issues > 0 then
+    -- A failed local file keeps the current document; only the host's preload may end the editor.
+    if batch.preload and not reply:ok() and #reply.issues > 0 then
       const issue = reply.issues[1]
       self.port.status("preload-failed", { ["code"] = issue.code, ["message"] = issue.message })
     end
