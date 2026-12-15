@@ -806,7 +806,8 @@ local function adopt(src: Obj, issues: {t.Issue}): Obj
     for fi = 1, #free_wall_idx do
       const wi = free_wall_idx[fi]
       const w = t.object(cur_walls[wi], "walls")
-      if edits.surface(w) == c.surf and t.text(w["feature"], "feature", "") == c.feat
+      -- An unscoped wall is global ("*"): it blocks every deck and is never one placement's child.
+      if edits.deck_of("wall", nil, w) == c.surf and t.text(w["feature"], "feature", "") == c.feat
          and (w["invertFeature"] == true) == c.inv then
         const a, b = edits.list(w, "a"), edits.list(w, "b")
         if #a == 2 and #b == 2 and edits.segments_coincide(c.ax, c.ay, c.bx, c.by,
@@ -1367,8 +1368,12 @@ end
 local function landing_json(src: Obj, q: Obj): Obj
   const state: {string: boolean} = {}
   for id, on in iter.pairs(edits.field(q, "state")) do state[id] = t.flag(on, "state." .. id) end
-  const query = edits.TargetQuery(t.text(q["tile"], "tile"), t.text(q["surface"], "surface", "base"),
-    t.number(q["elevation"], "elevation", 0.0), t.flag(q["snap"], "snap", false), t.whole(q["layer"], "layer", -1),
+  -- Like the commit (`paint_semantic`), an omitted elevation is the deck's default.
+  const deck = t.text(q["surface"], "surface", "base")
+  local elev = edits.deck_elevation(src, deck)
+  if q["elevation"] ~= nil and q["elevation"] ~= t.NULL then elev = t.number(q["elevation"], "elevation") end
+  const query = edits.TargetQuery(t.text(q["tile"], "tile"), deck,
+    elev, t.flag(q["snap"], "snap", false), t.whole(q["layer"], "layer", -1),
     edits.opt_text(q["feature"], "feature"), t.flag(q["invertFeature"], "invertFeature", false),
     t.flag(q["flipX"], "flipX", false), t.flag(q["replace"], "replace", true))
   const l = edits.target_index(src, state, hidden_of(q)):landing(query, t.whole(q["x"], "x"), t.whole(q["y"], "y"))

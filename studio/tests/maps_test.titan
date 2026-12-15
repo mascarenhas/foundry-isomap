@@ -647,3 +647,25 @@ function test_open_materialises_png_chunk_defaults(_: test.Context)
   const out = doc:export()
   test.assert(maps.open(out):export() == out)
 end
+
+function test_global_walls_and_door_ownership_by_studio_id(_: test.Context)
+  const raw_zip = zw.Writer()
+  raw_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":4},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"w":{"image":"w.png","anchor":[2,2]}},
+    "cells":["####","####","####","####"],
+    "layers":[{"kind":"ground","name":"Floor","tiles":[]},
+              {"kind":"upright","name":"Walls","tiles":[{"x":1,"y":1,"tile":"w","kind":"wall-s"}]}],
+    "walls":[{"a":[0.5,0.5],"b":[1.5,0.5],"move":true,"sight":true}],
+    "doors":[{"id":"main","studioId":"d_main","x":2,"y":2,"a":[1.5,1.5],"b":[2.5,1.5],"kind":"wall-s","state":"closed","tiles":{"open":"w","closed":"w"}}],
+    "lights":[{"x":2,"y":2,"radius":3,"color":[1,1,1],"studioId":"l_main"}],
+    "studio":{"version":2,"nextId":5,"owned":{"d_main":{"door":"main","tile":"w","walls":[],"lights":["l_main"],"overrides":{}}},"toggles":{}}}]], 8)
+  raw_zip:add("w.png", png(), 0)
+  const doc = maps.open(raw_zip:finish())
+  -- An unscoped wall is global: never adopted into the Base wall placement on top of it.
+  test.assert(doc:inspect()["owned"] == 1, "only the door record; the global wall stays free")
+  apply(doc, '[{"op":"delete_selection","refs":[{"layer":1,"index":0}]}]')
+  test.assert(count(doc, "walls") == 1 and count(doc, "placements", 1) == 0)
+  -- The door's runtime id differs from its studioId: its owned light still goes with it.
+  apply(doc, '[{"op":"delete_selection","free":{"doors":[0]}}]')
+  test.assert(count(doc, "doors") == 0 and count(doc, "lights") == 0 and doc:inspect()["owned"] == 0)
+end

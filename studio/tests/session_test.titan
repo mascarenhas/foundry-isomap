@@ -417,3 +417,23 @@ function test_hidden_layers_and_decks_follow_edits(_: test.Context)
   test.assert(s.live.view.hidden_decks["attic"] == true and s.live.view.hidden_decks["loft"] == nil)
   test.assert(str.find(s.live.view.scene_key, "D:attic", 1, true) ~= nil)
 end
+
+function test_sight_cap_follows_viewer_up(_: test.Context)
+  const s = tiles_session('{"cols":8,"rows":4,"terrain":"#"}')
+  ok(s, "map_edit", [[{"ops":[
+    {"op":"add","collection":"surfaces","id":"catwalk","value":{"elevation":1}},
+    {"op":"paint","layer":2,"rect":[5,1,2,1],"tile":"floor"}]}]])
+  ok(s, "token_edit", '{"ops":[{"op":"add","id":"t","value":{"x":6,"y":1,"surface":"base"}}]}')
+  ok(s, "map_preview", '{"view":{"mode":"sight","viewer":"t","plane":"base"}}')
+  test.assert(s.live.view.plane == "base")
+  -- The viewer moves onto the deck above the cap: Sight raises the cap to keep it visible.
+  ok(s, "token_edit", '{"ops":[{"op":"update","id":"t","value":{"surface":"catwalk"}}]}')
+  test.assert(s.live.view.mode == "sight" and s.live.view.viewer == "t" and s.live.view.plane == "catwalk")
+  -- Never lowered.
+  ok(s, "token_edit", '{"ops":[{"op":"update","id":"t","value":{"surface":"base"}}]}')
+  test.assert(s.live.view.plane == "catwalk")
+  -- The GM view keeps its own cap.
+  ok(s, "map_preview", '{"view":{"mode":"gm","plane":"base"}}')
+  ok(s, "token_edit", '{"ops":[{"op":"update","id":"t","value":{"surface":"catwalk"}}]}')
+  test.assert(s.live.view.plane == "base")
+end

@@ -373,7 +373,14 @@ local function Session:token_edit(q: Obj): t.Reply
   for id, slot in iter.pairs(self.stage.textures) do stage.textures[id] = slot end
   sim.edit(old, stage, box, ops_of(q["ops"]))
   self.journal:push(snapshot(old.sandbox), snapshot(box))
-  self:activate(doc, box, old.view, stage, true, old.live_explored ~= nil)
+  -- Sight follows its viewer up: a viewer moved onto a deck above the plane cap raises the cap.
+  local v = old.view
+  const m = doc:projection()
+  const plane = sim.viewer_plane(m, box, v)
+  if plane ~= v.plane then
+    v = views.map_view(v, { ["plane"] = plane } as Obj, m, #edits.list(doc.source, "layers"))
+  end
+  self:activate(doc, box, v, stage, true, old.live_explored ~= nil)
   return t.success(sim.report(self.live, stage))
 end
 

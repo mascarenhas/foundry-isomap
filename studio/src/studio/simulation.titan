@@ -148,6 +148,18 @@ function viewer_ok(m: model.Map, box: mt.Sandbox, v: mt.View): boolean
   return m:can_stand_surface(gx, gy, band, w, h, mode_of(t.text(tok["action"], "action", "walk")))
 end
 
+--- The display plane Sight needs so its viewer stays visible: the viewer's deck when it stands
+-- above the current cap, else the current plane (never lowered; GM view untouched).
+function viewer_plane(m: model.Map, box: mt.Sandbox, v: mt.View): string
+  if v.mode ~= "sight" or v.viewer == "" or v.plane == "top" then return v.plane end
+  const k = index(box.tokens, v.viewer)
+  if k == 0 then return v.plane end
+  const deck = t.text(box.tokens[k]["surface"], "surface", "")
+  const band = m:band_of(deck)
+  if band > m:band_of(v.plane) then return deck end
+  return v.plane
+end
+
 local function optics(raw: Obj)
   views.bounded(t.number(raw["angle"], "angle", 360.0), 0.001, 360.0, "angle")
   views.bounded(t.number(raw["range"], "range", 0.0), 0.0, 10000.0, "range")

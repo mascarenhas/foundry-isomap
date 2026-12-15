@@ -864,3 +864,123 @@ function test_sight_one_click_spawn_pending_and_restore(_: test.Context)
   const tok = hr2.session.live.sandbox.tokens[1]
   test.assert(tok["x"] == 4 and tok["y"] == 4, "token on the painted floor")
 end
+
+-- ================================================================================================
+-- Review R1 (#90): UI paths
+-- ================================================================================================
+
+local function layer_tiles(hr: Harness, li: integer): integer
+  return #edits.list(t.object(edits.list(hr.session.map.source, "layers")[li + 1], "layers"), "tiles")
+end
+
+function test_hidden_masks_follow_the_selection(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+
+  -- Hiding a deck after selecting its cells drops the cells.
+  hr.app:handle_gesture(gesture("select_rect", 1, 1, 4, 4, 1), hr.ui)
+  test.assert(w.cells.count > 0, "cells selected")
+  test.assert(hr.session:perform(t.Op("map_preview", { ["view"] = { ["hiddenDecks"] = { "base" } as {string} } as Obj }, {})):ok())
+  w:sync_view(hr.session)
+  test.assert(w.cells.count == 0 and #w.selected == 0, "hidden deck drops its cells")
+  test.assert(hr.session:perform(t.Op("map_preview", { ["view"] = { ["hiddenDecks"] = {} as {string} } as Obj }, {})):ok())
+
+  -- A visible decal over a hidden floor: bulk terrain and clear never touch the hidden floor.
+  test.assert(hr.session:perform(t.Op("map_preview", { ["view"] = { ["hiddenLayers"] = { 0 } as {integer} } as Obj }, {})):ok())
+  w:sync_view(hr.session)
+  hr.app:handle_gesture(gesture("select_rect", 2, 2, 3, 2, 1), hr.ui)
+  const floors = layer_tiles(hr, 0)
+  inspector_mod.commit(hr.session, w, inspector_mod.selection_ops(hr.session, w, "terrain", "_"), "")
+  hr.app:handle_gesture(gesture("select_rect", 2, 2, 3, 2, 1), hr.ui)
+  hr.app:handle_action(hr.ui, "delete_selection")
+  step(hr, 2)
+  test.assert(layer_tiles(hr, 0) == floors, "hidden floor tiles survive terrain + delete")
+  test.assert(layer_tiles(hr, 1) == 0, "the visible decal was deleted")
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  test.assert(layer_tiles(hr, 1) == 1, "undo restores the decal")
+end
+
+function test_mixed_selection_delete_and_move_with_switches(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+  test.assert(w:commit(hr.session, {
+    { ["op"] = "feature_crud", ["action"] = "create", ["id"] = "gate", ["label"] = "Gate", ["active"] = false } as Obj,
+    { ["op"] = "add", ["collection"] = "switches", ["value"] = {
+      ["id"] = "lever", ["x"] = 3, ["y"] = 3, ["surface"] = "base", ["feature"] = "gate" } as Obj } as Obj,
+    { ["op"] = "paint_semantic", ["tile"] = "crate_N", ["at"] = { 2, 3 } as {integer}, ["surface"] = "base" } as Obj
+  }, ""):ok(), "fixture objects")
+  const switches = function (): integer return #edits.list(hr.session.map.source, "switches") end
+  const props = function (): integer return layer_tiles(hr, 3) end
+  test.assert(switches() == 1 and props() == 1)
+
+  -- Move: the switch and the crate move together (doors / switches travel in `free`).
+  hr.app:handle_gesture(gesture("select_rect", 2, 3, 3, 3, 1), hr.ui)
+  test.assert(#w.selected == 2, "switch + crate selected: " .. #w.selected)
+  hr.app:handle_gesture(gesture("move_selection", 2, 3, 3, 4, 1), hr.ui)
+  const sw = t.object(edits.list(hr.session.map.source, "switches")[1], "switches")
+  test.assert(sw["x"] == 4 and sw["y"] == 4, "switch moved with the selection")
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+
+  -- Delete: floor cells, the switch and the crate in one transaction; one undo restores all.
+  hr.app:handle_gesture(gesture("select_rect", 2, 2, 3, 3, 1), hr.ui)
+  const rev = hr.session:revision("map")
+  hr.app:handle_action(hr.ui, "delete_selection")
+  step(hr, 2)
+  test.assert(hr.session:revision("map") == rev + 1 and switches() == 0 and props() == 0, "everything deleted at once")
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  test.assert(switches() == 1 and props() == 1 and edits.owned_drift(hr.session.map.source) == 0, "one undo restores")
+end
+
+function test_pin_and_deck_follow_edits_and_history(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  const w = hr.app.w
+  w:set_pin(hr.session, 3)
+  test.assert(w:commit(hr.session, { { ["op"] = "add", ["collection"] = "layers", ["index"] = 0,
+    ["value"] = { ["kind"] = "ground", ["name"] = "new_floor", ["tiles"] = {} as {Obj} } as Obj } as Obj }, ""):ok())
+  test.assert(w.layer_pin == 4, "pin follows base_objects to index 4: " .. w.layer_pin)
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  test.assert(w.layer_pin == 3, "and back after undo: " .. w.layer_pin)
+
+  -- Undo of a deck add leaves no Active Deck behind.
+  test.assert(w:commit(hr.session, { { ["op"] = "add", ["collection"] = "surfaces", ["id"] = "loft", ["objects"] = true,
+    ["value"] = { ["name"] = "loft", ["elevation"] = 2.0 } as Obj } as Obj }, ""):ok())
+  w:set_deck(hr.session, "loft")
+  test.assert(w.surface == "loft" and w.paint_elev == 2.0, "loft active at its default")
+  press(hr, cui.KEY_Z, cui.MOD_CTRL)
+  test.assert(w.surface == "base" and w.paint_elev == 0.0 and w.layer_pin == -1, "undo returns to Base defaults")
+end
+
+function test_sight_panels_and_cap_follow_the_viewer(_: test.Context)
+  i18n.set_lang("en")
+  const hr = make_harness(768, 500)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_zip(hr, make_stacked_zip())
+  press(hr, cui.KEY_L)
+  test.assert(area_is(hr, 268.0, 82.0, 500.0, 392.0), "768 L: left panel")
+  hr.app:handle_action(hr.ui, "toggle_sight")
+  step(hr, 3)
+  test.assert(hr.session.live.view.mode == "sight", "Test Sight")
+  test.assert(area_is(hr, 0.0, 82.0, 488.0, 392.0), "entering Sight shows the sidebar at 768: " .. area_text(hr))
+
+  -- The cap never hides the viewer: move it onto the catwalk under a Base cap.
+  test.assert(hr.session:perform(t.Op("map_preview", { ["view"] = { ["plane"] = "base" } as Obj }, {})):ok())
+  test.assert(hr.session:perform(t.Op("token_edit", { ["ops"] = {
+    { ["op"] = "spawn", ["id"] = hr.session.live.view.viewer, ["near"] = { 5, 5 } as {integer}, ["surface"] = "catwalk" } as Obj
+  } }, {})):ok(), "viewer onto the catwalk")
+  step(hr, 3)
+  const plane = hr.session.live.view.plane
+  test.assert(plane == "catwalk" or plane == "top", "cap raised to the viewer's deck: " .. plane)
+end

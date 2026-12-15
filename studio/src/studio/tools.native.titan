@@ -109,6 +109,8 @@ local function edits(): Obj
     if op == "terrain" or op == "elevation" then
       fields["surface"], fields["value"] = id, op == "terrain" and terrain or number
       if op == "terrain" then fields["fill"], fields["skipUnsupported"] = flag, flag end
+      -- Hidden supports are skipped and reported as `skipped.target_hidden`.
+      fields["state"], fields["exceptLayers"], fields["exceptDecks"] = state, except_layers, except_decks
       required[1] = "value"
     else
       required[1] = "layer"
@@ -141,14 +143,14 @@ local function edits(): Obj
     ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
   }, {"tile", "at"})
   const elevate = variant("elevate", {
-    ["surface"] = id, ["at"] = point, ["rect"] = rect, ["cells"] = cells, ["delta"] = number, ["value"] = number,
-    ["scope"] = choice({"support", "ground", "cell"}),
+    ["surface"] = id, ["at"] = point, ["rect"] = rect, ["cells"] = cells,     ["delta"] = number, ["value"] = number,
+    ["scope"] = choice({"support", "ground", "cell"}), ["state"] = state,
     ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
   })
   elevate["allOf"] = { requires("oneOf", {"at", "rect", "cells"}), requires("oneOf", {"delta", "value"}) } as {Obj}
   ops[#ops + 1] = elevate
-  ops[#ops + 1] = variant("move_placement", { ["layer"] = index, ["index"] = index, ["to"] = index },
-                          {"layer", "index", "to"})
+  ops[#ops + 1] = variant("move_placement", { ["layer"] = index, ["index"] = index, ["to"] = index,
+                          ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks }, {"layer", "index", "to"})
   const clear = variant("clear_cells", {
     ["surface"] = id, ["at"] = point, ["rect"] = rect, ["cells"] = cells, ["scope"] = choice({"ground", "cell"}),
     ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
@@ -159,19 +161,26 @@ local function edits(): Obj
     ["id"] = id, ["active"] = flag, ["feature"] = nullable_text,
     ["inverted"] = flag, ["switch"] = flag, ["emitLights"] = flag
   }, {"id"})
-  -- Selections address placements by studioId or by {layer, index} refs (ids minted inside the op)
-  -- and free walls / lights / doors / switches / links by index into the incoming document.
-  ops[#ops + 1] = addressed(variant("move_selection", { ["ids"] = id_list, ["refs"] = refs, ["dx"] = delta, ["dy"] = delta },
-                                    {"dx", "dy"}), false)
-  ops[#ops + 1] = addressed(variant("clone_selection", { ["ids"] = id_list, ["refs"] = refs, ["dx"] = delta, ["dy"] = delta }), false)
-  ops[#ops + 1] = addressed(variant("flip_selection", { ["ids"] = id_list, ["refs"] = refs }), false)
+  -- Selections address placements, toggles and doors / switches by studioId (or a door / switch
+  -- by its runtime id), placements by {layer, index} refs (ids minted inside the op) and free
+  -- walls / lights / doors / switches / links by index into the incoming document. Targets hidden
+  -- by the mask are skipped and reported as `skipped.target_hidden`.
+  const all_free = free({"walls", "lights", "doors", "switches", "links"})
+  ops[#ops + 1] = addressed(variant("move_selection", { ["ids"] = id_list, ["refs"] = refs, ["free"] = all_free,
+    ["dx"] = delta, ["dy"] = delta, ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks },
+                                    {"dx", "dy"}), true)
+  ops[#ops + 1] = addressed(variant("clone_selection", { ["ids"] = id_list, ["refs"] = refs, ["free"] = all_free,
+    ["dx"] = delta, ["dy"] = delta, ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks }), true)
+  ops[#ops + 1] = addressed(variant("flip_selection", { ["ids"] = id_list, ["refs"] = refs,
+    ["free"] = free({"lights", "doors"}), ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks }), true)
   ops[#ops + 1] = addressed(variant("set_surface_elevation", {
     ["ids"] = id_list, ["refs"] = refs, ["free"] = free({"walls", "lights", "doors", "switches"}), ["surface"] = id,
     ["elevation"] = { ["oneOf"] = { number, null_type } as {Obj} }, ["delta"] = number,
-    ["exceptLayers"] = except_layers
+    ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
   }), true)
   ops[#ops + 1] = addressed(variant("delete_selection", {
-    ["ids"] = id_list, ["refs"] = refs, ["free"] = free({"walls", "lights", "doors", "switches", "links"})
+    ["ids"] = id_list, ["refs"] = refs, ["free"] = all_free,
+    ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
   }), true)
   ops[#ops + 1] = variant("override_owned", {
     ["id"] = id,

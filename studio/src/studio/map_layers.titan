@@ -200,11 +200,11 @@ local function features_body(ui: cui.Context, ps: PopoverState, s: session.Sessi
       const ch, _ = controls.checkbox(ui, chrome.clipped(fid, 18), active)
       ui:pop_id()
       if ch then
-        w:edit_feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "feature_crud", ["action"] = "toggle", ["id"] = fid } as Obj } }, {})), "")
+        w:commit(s, { { ["op"] = "feature_crud", ["action"] = "toggle", ["id"] = fid } as Obj }, "")
       end
       controls.text { ui = ui, text = i18n.plural("toggle.affects", refs), size = 11.0, color = chrome.FG_MUTED, nowrap = true, width = cui.FILL }
       if pcui.icon_button(ui, "feat.del." .. fid, "action.delete", i18n.t("app.action.delete"), false, false, 26.0, 26.0) then
-        w:edit_feedback(s:perform(t.Op("map_edit", { ["ops"] = { { ["op"] = "feature_crud", ["action"] = "delete", ["id"] = fid } as Obj } }, {})), "")
+        w:commit(s, { { ["op"] = "feature_crud", ["action"] = "delete", ["id"] = fid } as Obj }, "")
       end
       layout.end_row(ui)
     end
@@ -220,9 +220,7 @@ local function features_body(ui: cui.Context, ps: PopoverState, s: session.Sessi
   if chrome.button(ui, "feat.create", i18n.t("features.create"), false, ps.feat_name:is_empty(), true) then
     const fid = ps.feat_name:text()
     const op: Obj = { ["op"] = "feature_crud", ["action"] = "create", ["id"] = fid, ["label"] = fid, ["active"] = ps.feat_active }
-    const rep = s:perform(t.Op("map_edit", { ["ops"] = { op } }, {}))
-    w:edit_feedback(rep, "")
-    if rep:ok() then ps.feat_name:clear() end
+    if w:commit(s, { op }, ""):ok() then ps.feat_name:clear() end
   end
 end
 
@@ -283,9 +281,7 @@ local function draw_add_deck_dialog(ui: cui.Context, ps: PopoverState, s: sessio
     if chrome.button(ui, "deck.new.create", i18n.t("deck.add"), false, full or taken or name == "", true) then
       const op: Obj = { ["op"] = "add", ["collection"] = "surfaces", ["id"] = name, ["objects"] = true,
                         ["value"] = { ["name"] = name, ["elevation"] = ps.deck_elev } as Obj }
-      const rep = s:perform(t.Op("map_edit", { ["ops"] = { op } }, {}))
-      w:edit_feedback(rep, "")
-      if rep:ok() then
+      if w:commit(s, { op }, ""):ok() then
         w.popover = ""
         w:set_deck(s, name)
       end

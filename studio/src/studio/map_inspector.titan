@@ -38,6 +38,14 @@ local const ROW_H: float = 38.0
 -- Shared, pure helpers (also used by map_app and the tests)
 -- ================================================================================================
 
+--- Feature activity as shown on screen (document defaults overlaid by the sandbox): sent with gated
+-- edits so the commit resolves exactly what the preview showed.
+function feature_state(live: mt.Live): Obj
+  const state: Obj = {}
+  for k, v in iter.pairs(live.sandbox.features) do state[k] = v end
+  return state
+end
+
 --- Adds the view's hidden mask to a cell / selection op so hidden layers and decks are never edited.
 function with_hidden(op: Obj, hidden: mt.Hidden): Obj
   const layers: {integer} = {}
@@ -116,7 +124,7 @@ end
 
 --- The ops of one selection action, following the addressing rule (§4.4): at most one
 -- index-addressed op, always first; cell ops address by cell only.
--- action: "delete" | "flip" | "clone" | "terrain" (arg = code) | "elev_delta" (arg = delta)
+-- action: "delete" | "flip" | "clone" | "move" (arg = {dx, dy}) | "terrain" (arg = code) | "elev_delta" (arg = delta)
 --         | "elev_set" (arg = value) | "deck" (arg = deck name).
 function selection_ops(s: session.Session, w: chrome.Workspace, action: string, arg: value): {Obj}
   const ops: {Obj} = {}
@@ -141,21 +149,32 @@ function selection_ops(s: session.Session, w: chrome.Workspace, action: string, 
       ops[#ops + 1] = with_hidden({ ["op"] = "clear_cells", ["surface"] = w.cells.surface, ["cells"] = cells,
                                     ["scope"] = "ground" }, hidden)
     end
-  elseif action == "flip" or action == "clone" then
-    const op = addressed({ ["op"] = action == "flip" and "flip_selection" or "clone_selection" }, a, {})
-    if action == "clone" then op["dx"], op["dy"] = 1, 0 end
-    if has_targets(op) then ops[1] = op end
+  elseif action == "flip" then
+    const op = addressed({ ["op"] = "flip_selection" }, a, { "lights", "doors" })
+    if has_targets(op) then ops[1] = with_hidden(op, hidden) end
+  elseif action == "clone" or action == "move" then
+    -- Free walls / lights / doors / switches / links move and duplicate with their placements.
+    const op = addressed({ ["op"] = action == "clone" and "clone_selection" or "move_selection" }, a,
+                         { "walls", "lights", "doors", "switches", "links" })
+    if action == "clone" then
+      op["dx"], op["dy"] = 1, 0
+    else
+      const d = t.array(arg, "delta")
+      op["dx"], op["dy"] = t.whole(d[1], "dx"), t.whole(d[2], "dy")
+    end
+    if has_targets(op) then ops[1] = with_hidden(op, hidden) end
   elseif action == "terrain" then
     if #cells > 0 then
-      ops[1] = { ["op"] = "terrain", ["surface"] = w.cells.surface, ["cells"] = cells, ["value"] = arg,
-                 ["skipUnsupported"] = true }
+      ops[1] = with_hidden({ ["op"] = "terrain", ["surface"] = w.cells.surface, ["cells"] = cells, ["value"] = arg,
+                             ["skipUnsupported"] = true, ["state"] = feature_state(live) }, hidden)
     end
   elseif action == "elev_delta" or action == "elev_set" then
     const op = addressed({ ["op"] = "set_surface_elevation" }, a, { "lights", "doors" })
     if action == "elev_delta" then op["delta"] = arg else op["elevation"] = arg end
     if has_targets(op) then ops[#ops + 1] = with_hidden(op, hidden) end
     if #cells > 0 then
-      const cop: Obj = { ["op"] = "elevate", ["surface"] = w.cells.surface, ["cells"] = cells, ["scope"] = "ground" }
+      const cop: Obj = { ["op"] = "elevate", ["surface"] = w.cells.surface, ["cells"] = cells, ["scope"] = "ground",
+                         ["state"] = feature_state(live) }
       if action == "elev_delta" then cop["delta"] = arg else cop["value"] = arg end
       ops[#ops + 1] = with_hidden(cop, hidden)
     end
@@ -175,15 +194,9 @@ end
 --- The single commit path for interactive map edits: one map_edit transaction, localized
 -- feedback, selection revalidation from the report, and the partial-paint notice.
 function commit(s: session.Session, w: chrome.Workspace, ops: {Obj}, notice: string): t.Reply
-  const doc? = s.map
-  if doc == nil or #ops == 0 then return t.success({}) end
-  const before = doc.source
-  const rep = s:perform(t.Op("map_edit", { ["ops"] = ops }, {}))
-  w:edit_feedback(rep, notice)
+  const rep = w:commit(s, ops, notice)
   if not rep:ok() then return rep end
-  w.history = "map"
   const report = edits.list(rep.data, "report")
-  w:revalidate(s, before, report, ops)
   local landed, skipped, top, top_n = 0, 0, "", 0
   const by_code: {string: integer} = {}
   for i = 1, #report do
@@ -502,7 +515,9 @@ local function Inspector:tile_elevation(ui: cui.Context, s: session.Session, w: 
     if reset then op["elevation"] = t.NULL else op["elevation"] = next_elev end
     one(s, w, op)
   elseif e.kind == "door" then
-    one(s, w, { ["op"] = "update", ["collection"] = "doors", ["index"] = e.index, ["set"] = { ["elevation"] = next_elev } as Obj })
+    -- Ownership-aware: the door's attached light and blockers follow it.
+    one(s, w, { ["op"] = "set_surface_elevation", ["free"] = { ["doors"] = { e.index } as {integer} } as Obj,
+                ["elevation"] = next_elev })
   elseif e.kind == "light" then
     one(s, w, { ["op"] = "update", ["collection"] = "lights", ["index"] = e.index, ["set"] = { ["elevation"] = next_elev } as Obj })
   end
@@ -590,11 +605,12 @@ end
 local function stack_row(ui: cui.Context, src: Obj, e: maps.StackEntry, n: integer, selected: boolean): string
   const id = identity_of(src, e)
   const title = t.text(id["title"], "title", "")
+  -- Line 1: title with the elevation right-aligned (never truncated); line 2: kind, layer, source.
+  const ztxt = t.text(id["elevation"], "elevation", "")
   local sub = t.text(id["kind"], "kind", "")
   if e.layer_name ~= "" then sub = sub .. " · " .. e.layer_name end
-  sub = sub .. " · " .. t.text(id["elevation"], "elevation", "")
   const srcl = t.text(id["source"], "source", "")
-  if srcl ~= "" then sub = sub .. " (" .. srcl .. ")" end
+  if srcl ~= "" then sub = sub .. " · " .. srcl end
   if e.gated_off then sub = sub .. " · " .. i18n.t("stack.off") end
   local result = ""
   layout.begin_row { ui = ui, id = "stack.row." .. n, width = cui.FILL, gap = 4.0, align = cui.ALIGN_CENTER }
@@ -608,8 +624,12 @@ local function stack_row(ui: cui.Context, src: Obj, e: maps.StackEntry, n: integ
       end
       d:text(8.0, 4.0, "" .. n, chrome.FG_DIM, 11.0)
       if e.role == "support" then d:rect(9.0, 22.0, 5.0, 5.0, chrome.FG_OK, 2.5) end
-      d:text(24.0, 3.0, chrome.clipped(title, 26), selected and chrome.FG_CYAN or chrome.FG_PLAIN, 12.0)
-      d:text(24.0, 20.0, chrome.clipped(sub, 38), chrome.FG_MUTED, 10.5)
+      const zw = #ztxt * 6.2 + 6.0
+      d:text(w - zw, 4.0, ztxt, chrome.FG_MUTED, 11.0)
+      const title_chars = math.tointeger(math.floor(math.max(6.0, (w - 24.0 - zw) / 6.6))) or 6
+      d:text(24.0, 3.0, chrome.clipped(title, title_chars), selected and chrome.FG_CYAN or chrome.FG_PLAIN, 12.0)
+      const sub_chars = math.tointeger(math.floor(math.max(6.0, (w - 28.0) / 5.6))) or 6
+      d:text(24.0, 20.0, chrome.clipped(sub, sub_chars), chrome.FG_MUTED, 10.5)
       d:pop_clip()
     end
   }
@@ -646,7 +666,7 @@ local function draw_stack(ui: cui.Context, s: session.Session, w: chrome.Workspa
     layout.end_row(ui)
     if delta ~= 0.0 then
       one(s, w, with_hidden({ ["op"] = "elevate", ["surface"] = deck, ["at"] = { it.x, it.y } as {integer},
-                              ["delta"] = delta, ["scope"] = "cell" }, w:hidden(s)))
+                              ["delta"] = delta, ["scope"] = "cell", ["state"] = feature_state(s.live) }, w:hidden(s)))
     end
   end
   local n = 0
@@ -1010,7 +1030,8 @@ local function draw_cell_terrain(ui: cui.Context, s: session.Session, w: chrome.
   controls.text { ui = ui, text = i18n.t("inspector.terrain"), size = 12.0, color = chrome.FG_MUTED }
   const code = terrain_buttons(ui, terrain_code(m, item.x, item.y, item.surface), "flr.ter")
   if code ~= "" then
-    one(s, w, { ["op"] = "terrain", ["at"] = { item.x, item.y } as {integer}, ["surface"] = item.surface, ["value"] = code })
+    one(s, w, with_hidden({ ["op"] = "terrain", ["at"] = { item.x, item.y } as {integer}, ["surface"] = item.surface,
+                            ["value"] = code, ["state"] = feature_state(s.live) }, w:hidden(s)))
   end
 end
 

@@ -11,7 +11,6 @@ local t = import "studio.core"
 local edits = import "studio.edits"
 local i18n = import "studio.i18n"
 local chrome = import "studio.map_chrome"
-local inspector_mod = import "studio.map_inspector"
 local maps = import "studio.maps"
 local session = import "studio.session"
 local type Obj = t.Obj
@@ -36,9 +35,9 @@ function Summary.new(): Summary
            map_cols = 0, map_rows = 0, editing = false }
 end
 
---- One map_edit transaction through the editor's single commit path.
+--- One map_edit transaction through the editor's one commit path.
 local function commit(s: session.Session, w: chrome.Workspace, ops: {Obj}, notice: string): boolean
-  return inspector_mod.commit(s, w, ops, notice):ok()
+  return w:commit(s, ops, notice):ok()
 end
 
 --- New cells copy the blank-map workflow: walkable only when every existing base cell is.

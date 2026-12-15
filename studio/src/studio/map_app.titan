@@ -104,6 +104,7 @@ record AppState
   local last_mode: string
   local last_title: string
   local last_doc: value
+  local last_forced: boolean
   local last_left: float
   local last_right: float
   local last_width: float
@@ -126,7 +127,7 @@ function AppState.new(ui: cui.Context, s: session.Session, port: t.Port, native:
     ready = false, rendered = false, last_dirty = false,
     last_selection = "", last_notice = "", last_failed = false,
     pending_save = false, last_pick_x = -1, last_pick_y = -1, last_pick_deck = "", pick_cycle = 0,
-    last_mode = "gm", last_title = "", last_doc = nil, last_left = -1.0, last_right = -1.0, last_width = -1.0
+    last_mode = "gm", last_title = "", last_doc = nil, last_forced = false, last_left = -1.0, last_right = -1.0, last_width = -1.0
   }
 end
 
@@ -181,14 +182,6 @@ local function AppState:commit_ops(ops: {Obj}, notice: string, check_light_guard
     end
   end
   return inspector_mod.commit(s, w, ops, notice):ok()
-end
-
---- Feature activity as seen on screen (document defaults overlaid by the sandbox), sent with
--- every landing-backed paint so the commit resolves exactly what the preview showed.
-local function feature_state(live: mt.Live): Obj
-  const state: Obj = {}
-  for k, v in iter.pairs(live.sandbox.features) do state[k] = v end
-  return state
 end
 
 -- ------------------------------------------------------------------------------------------------
@@ -580,7 +573,8 @@ local function AppState:paint_special(g: canvas.Gesture)
   const surf = w.surface
   if sp == "water" or sp == "pit" then
     const code = sp == "water" and "~" or "_"
-    const op: Obj = { ["op"] = "terrain", ["surface"] = surf, ["value"] = code }
+    const op: Obj = { ["op"] = "terrain", ["surface"] = surf, ["value"] = code,
+                      ["state"] = inspector_mod.feature_state(s.live) }
     if g.kind == "rect" then
       const x0, y0 = math.imin(g.x, g.ex), math.imin(g.y, g.ey)
       op["rect"] = { x0, y0, math.imax(g.x, g.ex) - x0 + 1, math.imax(g.y, g.ey) - y0 + 1 } as {integer}
@@ -589,7 +583,7 @@ local function AppState:paint_special(g: canvas.Gesture)
     else
       op["points"] = g.points
     end
-    self:commit_ops({ op }, i18n.t("special." .. sp), false)
+    self:commit_ops({ inspector_mod.with_hidden(op, w:hidden(s)) }, i18n.t("special." .. sp), false)
     return
   end
   if sp == "invisible_wall" or sp == "sight_blocker" or sp == "low_barrier" then
@@ -627,7 +621,10 @@ local function AppState:paint_special(g: canvas.Gesture)
   end
   if sp == "switch" then
     const ok, reason = edits.can_host_switch(s.map.source, g.x, g.y, surf)
-    if not ok then w.notice = reason; w.failed = true; return end
+    if not ok then
+      w.notice, w.failed = i18n.issue(t.Issue("error", reason, "switches", reason)), true
+      return
+    end
     const feats = chrome.sorted_keys(edits.field(s.map.source, "features"))
     const val: Obj = { ["id"] = "sw_" .. g.x .. "_" .. g.y, ["x"] = g.x, ["y"] = g.y, ["surface"] = surf }
     if #feats > 0 then val["feature"] = feats[1]
@@ -651,23 +648,9 @@ local function AppState:paint_tile(g: canvas.Gesture)
   const src = s.map.source
   const def = edits.field(edits.field(edits.field(src, "studio"), "tileDefaults"), w.tile)
   const hidden = w:hidden(s)
-  if def["toggle"] ~= nil and def["toggle"] is Obj then
-    const op: Obj = {
-      ["op"] = "toggle_place", ["tile"] = w.tile, ["at"] = { g.x, g.y } as {integer}, ["surface"] = w.surface,
-      ["flipX"] = w.flip_x, ["elevation"] = w.paint_elev, ["snap"] = w.snap, ["state"] = feature_state(live)
-    }
-    if self:commit_ops({ inspector_mod.with_hidden(op, hidden) }, w.tile, false) then
-      -- Select the placed toggle so its feature can be linked right away.
-      const after = self:deck_entries(g.x, g.y, w.surface)
-      for i = 1, #after do
-        if after[i].kind == "toggle" then self:select_one(after[i]); break end
-      end
-    end
-    return
-  end
   const op: Obj = {
     ["op"] = "paint_semantic", ["tile"] = w.tile, ["surface"] = w.surface, ["flipX"] = w.flip_x,
-    ["elevation"] = w.paint_elev, ["snap"] = w.snap, ["state"] = feature_state(live)
+    ["elevation"] = w.paint_elev, ["snap"] = w.snap, ["state"] = inspector_mod.feature_state(live)
   }
   if w.layer_pin >= 0 then op["layer"] = w.layer_pin end
   if g.kind == "rect" then
@@ -679,7 +662,15 @@ local function AppState:paint_tile(g: canvas.Gesture)
   else
     op["points"] = g.points
   end
-  self:commit_ops({ inspector_mod.with_hidden(op, hidden) }, w.tile, g.kind == "rect" or g.kind == "fill")
+  -- ON/OFF toggles go through the same semantic path (same pin, region and landing as the preview).
+  const placed = self:commit_ops({ inspector_mod.with_hidden(op, hidden) }, w.tile, g.kind == "rect" or g.kind == "fill")
+  if placed and def["toggle"] ~= nil and g.kind == "paint" and #g.points == 1 then
+    -- Select the single placed toggle so its feature can be linked right away.
+    const after = self:deck_entries(g.x, g.y, w.surface)
+    for i = 1, #after do
+      if after[i].kind == "toggle" then self:select_one(after[i]); break end
+    end
+  end
 end
 
 local function AppState:sandbox_gesture(g: canvas.Gesture)
@@ -741,12 +732,8 @@ function AppState:handle_gesture(g: canvas.Gesture, ui: cui.Context?)
     self:rect_select(g)
   elseif g.kind == "move_selection" then
     const dx, dy = g.ex - g.x, g.ey - g.y
-    const a = w:addressing()
-    if #a.ids + #a.refs > 0 and (dx ~= 0 or dy ~= 0) then
-      const op: Obj = { ["op"] = "move_selection", ["dx"] = dx, ["dy"] = dy }
-      if #a.ids > 0 then op["ids"] = a.ids end
-      if #a.refs > 0 then op["refs"] = a.refs end
-      self:commit_ops({ op }, "", false)
+    if dx ~= 0 or dy ~= 0 then
+      self:commit_ops(inspector_mod.selection_ops(s, w, "move", { dx, dy } as {integer}), "", false)
     end
   elseif w.special ~= "" then
     self:paint_special(g)
@@ -862,7 +849,11 @@ function AppState:handle_action(ui: cui.Context, action: string)
     const before? = s.map
     if before ~= nil then src = before.source end
     w:edit_feedback(s:perform(t.Op("history", { ["target"] = w.history, ["op"] = action }, {})), "")
-    if w.history == "map" and s.map ~= nil then w:revalidate(s, src, {}) end
+    if w.history == "map" and s.map ~= nil then
+      w:revalidate(s, src, {})
+      -- Undo / redo may remove or rename the Active Deck: re-sync deck, paint defaults and view.
+      w:sync_view(s)
+    end
   elseif action == "zoom_in" then
     self.surface:magnify(s, 1.25)
   elseif action == "zoom_out" then
@@ -992,13 +983,17 @@ local function AppState:anchor_camera(g: chrome.Geometry, width: float, origin: 
 end
 
 local function AppState:left_panel(ui: cui.Context, s: session.Session, w: chrome.Workspace, touch: boolean): string
-  layout.begin_row { ui = ui, id = "map.left.tabs", width = cui.FILL, height = cui.px(TAB_H), align = cui.ALIGN_CENTER }
-  const ch, tab = controls.segmented {
-    ui = ui, id = "map.left.tab", items = { i18n.t("left.tab.tiles"), i18n.t("left.tab.decks") } as {string},
-    index = w.left_tab, full_width = true
-  }
+  -- Two pills sized to the panel, so "Decks e Camadas" never clips in pt-BR.
+  layout.begin_row { ui = ui, id = "map.left.tabs", width = cui.FILL, height = cui.px(TAB_H), align = cui.ALIGN_CENTER,
+                     gap = 5.0 }
+  const half = (chrome.LEFT_W - 25.0) * 0.5
+  if chrome.pill(ui, "map.left.tab.tiles", i18n.t("left.tab.tiles"), w.left_tab == 1, false, half, 30.0, "") then
+    w.left_tab = 1
+  end
+  if chrome.pill(ui, "map.left.tab.decks", i18n.t("left.tab.decks"), w.left_tab == 2, false, half, 30.0, "L") then
+    w.left_tab = 2
+  end
   layout.end_row(ui)
-  if ch and tab > 0 then w.left_tab = tab end
   if w.left_tab == 2 then return self.decks:draw(ui, s, w, self.port, touch) end
   const picked, exp_ts = self.palette:draw(ui, s, self.port, w)
   w.tile = self.palette.selected
@@ -1063,7 +1058,12 @@ function AppState:frame(ui: cui.Context, dt: float)
   -- F3: the sidebar follows the window width until the user toggles it; selection never moves it.
   if not w.inspector_touched then w.inspector_open = width >= WIDE end
   const sight = s.live ~= nil and s.live.view.mode == "sight"
-  const show_right = self.importer.active or sight or w.sight_pending or w.inspector_open
+  -- Import review, Test Sight and the pending Sight prompt live in the sidebar: entering one makes
+  -- the sidebar the panel that wins when both do not fit (L can still bring the left panel back).
+  const forced = self.importer.active or sight or w.sight_pending
+  if forced and not self.last_forced then w.prefer_left = false end
+  self.last_forced = forced
+  const show_right = forced or w.inspector_open
   const g = chrome.geometry(width, w.palette_open, show_right, w.prefer_left)
   self:anchor_camera(g, width, insets.left)
 

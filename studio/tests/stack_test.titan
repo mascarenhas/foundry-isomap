@@ -41,6 +41,8 @@ local function world(): maps.Document
       {"name":"stone_s","category":"wall","rect":[2,0,2,2],"wall":{"side":"s","twoSided":true,"move":true,"sight":true,"cutaway":true}},
       {"name":"door_closed","category":"door","rect":[2,0,2,2],"door":{"pair":"door_open","side":"s","defaultState":"closed","move":true,"sight":true,"cutaway":true}},
       {"name":"door_open","category":"door","role":"openLeaf","rect":[2,0,2,2]},
+      {"name":"door_lit","category":"door","rect":[2,0,2,2],"door":{"pair":"door_open","side":"s","defaultState":"closed","move":true,"sight":true,"cutaway":true},
+       "lights":[{"height":30,"radius":3.0,"color":[1,1,1]}]},
       {"name":"crate","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false}},
       {"name":"candle","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
        "lights":[{"offset":[0.1,0.0],"height":30,"radius":4.0,"color":[1,0.8,0.5]}]},
@@ -373,4 +375,148 @@ function test_resize_groups_and_clipping(_: test.Context)
   local n_owned = 0
   for _, _ in iter.pairs(t.object(t.object(doc.source["studio"], "studio")["owned"], "owned")) do n_owned = n_owned + 1 end
   test.assert(n_owned == 1)
+end
+
+local function skipped(rep: {Obj}, code: string): value
+  return t.object(rep[1]["skipped"], "skipped")[code]
+end
+
+function test_foreign_only_deck_delete(_: test.Context)
+  const doc = world()
+  -- loft: an empty defining layer (3) and loft_objects (4) storing one Base prop only.
+  apply(doc, '[{"op":"add","collection":"placements","layer":4,"value":{"x":5,"y":5,"tile":"crate","kind":"prop","surface":"base"}}]')
+  const u = edits.deck_usage(doc.source, "loft")
+  test.assert(u["objects"] == 0 and u["foreign"] == 0 and u["foreignStored"] == 1 and u["tiles"] == 0)
+  const b = edits.deck_usage(doc.source, "base")
+  test.assert(b["objects"] == 1 and b["foreign"] == 1 and b["foreignStored"] == 0)
+  test.assert(code_of(doc, '[{"op":"delete","collection":"surfaces","id":"loft"}]') == "deck_not_empty")
+  apply(doc, '[{"op":"delete","collection":"surfaces","id":"loft","cascade":true}]')
+  test.assert(doc:projection():band_of("loft") == -1)
+  const objs = tiles_of(doc, 1)
+  test.assert(#objs == 1 and t.object(objs[1], "crate")["x"] == 5 and t.object(objs[1], "crate")["surface"] == nil)
+  test.assert(edits.owned_drift(doc.source) == 0)
+  doc:undo()
+  test.assert(doc:projection():band_of("loft") == 2 and #tiles_of(doc, 4) == 1 and #tiles_of(doc, 1) == 0)
+end
+
+local function base_char(doc: maps.Document, x: integer, y: integer): string
+  const row = t.text(t.array(doc.source["cells"], "cells")[y + 1], "row")
+  return strings.sub(row, x + 1, x + 1)
+end
+
+function test_hidden_masks_hold_in_the_engine(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint","layer":3,"at":[2,2],"tile":"floor"},' ..
+    '{"op":"add","collection":"layers","value":{"kind":"ground","name":"loft_decals","surface":"loft","passUnder":true,' ..
+    '"floor":false,"elevation":1,"tiles":[{"x":2,"y":2,"tile":"rug"}]}},' ..
+    '{"op":"paint_semantic","tile":"floor","at":[1,1]},' ..
+    '{"op":"toggle_place","tile":"lever_off","at":[4,4],"layer":1}]')
+  -- Layers: 0 Ground, 1 Objects, 2 decals, 3 loft (hidden below), 4 loft_objects, 5 loft_decals.
+  const floor_before = t.encode(layer_of(doc, 3))
+  -- A visible decal over a hidden floor: terrain, elevate and clear never touch the floor.
+  local rep = apply(doc, '[{"op":"terrain","surface":"loft","at":[2,2],"value":"~","exceptLayers":[3]}]')
+  test.assert(skipped(rep, "target_hidden") == 1)
+  rep = apply(doc, '[{"op":"elevate","surface":"loft","at":[2,2],"delta":0.5,"scope":"ground","exceptLayers":[3]}]')
+  test.assert(skipped(rep, "target_hidden") == 1)
+  apply(doc, '[{"op":"clear_cells","surface":"loft","at":[2,2],"scope":"ground","exceptLayers":[3]}]')
+  test.assert(#tiles_of(doc, 5) == 0 and t.encode(layer_of(doc, 3)) == floor_before)
+  doc:undo()
+  test.assert(#tiles_of(doc, 5) == 1 and t.encode(layer_of(doc, 3)) == floor_before)
+  -- Base terrain: a hidden support floor or a hidden Base deck keeps its cell.
+  rep = apply(doc, '[{"op":"terrain","at":[1,1],"value":"~","exceptLayers":[0]}]')
+  test.assert(base_char(doc, 1, 1) == "#" and skipped(rep, "target_hidden") == 1)
+  apply(doc, '[{"op":"terrain","rect":[0,0,3,3],"value":"~","exceptDecks":["base"]}]')
+  test.assert(base_char(doc, 1, 1) == "#" and base_char(doc, 0, 0) == "#")
+  apply(doc, '[{"op":"terrain","at":[1,1],"value":"~"}]')
+  test.assert(base_char(doc, 1, 1) == "~")
+  -- A toggle addressed by id is skipped while its layer is hidden.
+  local tid = ""
+  for k, _ in iter.pairs(t.object(t.object(doc.source["studio"], "studio")["toggles"], "toggles")) do tid = k end
+  const n = #tiles_of(doc, 1)
+  rep = apply(doc, '[{"op":"delete_selection","ids":["' .. tid .. '"],"exceptLayers":[1]}]')
+  test.assert(n > 0 and #tiles_of(doc, 1) == n and skipped(rep, "target_hidden") == 1)
+  apply(doc, '[{"op":"delete_selection","ids":["' .. tid .. '"]}]')
+  test.assert(#tiles_of(doc, 1) == 0)
+end
+
+function test_door_and_switch_ids_stay_apart(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"add","collection":"doors","value":{"id":"gate","x":3,"y":3,"a":[2.5,2.5],"b":[3.5,2.5],' ..
+    '"kind":"wall-s","state":"secret","tiles":{"open":"door_open","closed":"door_closed"}}},' ..
+    '{"op":"add","collection":"switches","value":{"id":"gate","x":1,"y":1,"feature":"bridge"}},' ..
+    '{"op":"add","collection":"switches","value":{"id":"vent","x":2,"y":1,"secretDoor":"gate"}}]')
+  apply(doc, '[{"op":"delete_selection","free":{"switches":[0]}}]')
+  test.assert(#items(doc, "doors") == 1 and #items(doc, "switches") == 1)
+  doc:undo()
+  apply(doc, '[{"op":"delete_selection","free":{"doors":[0]}}]')
+  -- Only the dependent secret-door switch cascades; the same-named switch stays.
+  const sws = items(doc, "switches")
+  test.assert(#items(doc, "doors") == 0 and #sws == 1 and t.object(sws[1], "switch")["id"] == "gate")
+end
+
+local function num(v: value): float return t.number(v, "number") end
+
+function test_free_items_move_and_clone(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint_semantic","tile":"door_lit","at":[2,2]},' ..
+    '{"op":"paint_semantic","tile":"candle","at":[5,1]},' ..
+    '{"op":"add","collection":"switches","value":{"id":"sw","x":1,"y":1,"feature":"bridge"}},' ..
+    '{"op":"add","collection":"lights","value":{"x":6,"y":3,"radius":3,"color":[1,1,1]}},' ..
+    '{"op":"add","collection":"walls","value":{"a":[0.5,3.5],"b":[1.5,3.5],"surface":"base","move":true,"sight":true}},' ..
+    '{"op":"add","collection":"links","value":{"from":[0,4],"to":[1,4]}}]')
+  -- lights: [door light (owned), candle light (owned), free light].
+  const pid = t.text(t.object(tiles_of(doc, 1)[1], "candle")["studioId"], "studioId")
+  const sel = '"ids":["' .. pid .. '"],"free":{"doors":[0],"switches":[0],"lights":[2],"walls":[0],"links":[0]}'
+  apply(doc, '[{"op":"move_selection",' .. sel .. ',"dx":1,"dy":1}]')
+  const door = t.object(items(doc, "doors")[1], "door")
+  test.assert(num(door["x"]) == 3.0 and num(door["y"]) == 3.0)
+  test.assert(num(t.object(items(doc, "switches")[1], "sw")["x"]) == 2.0)
+  const ls = items(doc, "lights")
+  test.assert(num(t.object(ls[1], "l")["x"]) == 3.0 and num(t.object(ls[3], "l")["x"]) == 7.0)
+  test.assert(num(t.object(tiles_of(doc, 1)[1], "candle")["x"]) == 6.0)
+  test.assert(num(t.array(t.object(items(doc, "walls")[1], "wall")["a"], "a")[1]) == 1.5)
+  test.assert(num(t.array(t.object(items(doc, "links")[1], "link")["from"], "from")[1]) == 1.0)
+  test.assert(edits.owned_drift(doc.source) == 0)
+  doc:undo()
+  test.assert(num(t.object(items(doc, "doors")[1], "door")["x"]) == 2.0)
+  apply(doc, '[{"op":"clone_selection",' .. sel .. ',"dx":0,"dy":1}]')
+  const doors = items(doc, "doors")
+  test.assert(#doors == 2 and #items(doc, "switches") == 2 and #items(doc, "lights") == 6)
+  test.assert(#items(doc, "walls") == 2 and #items(doc, "links") == 2 and #tiles_of(doc, 1) == 2)
+  test.assert(t.object(doors[1], "d")["id"] ~= t.object(doors[2], "d")["id"])
+  test.assert(edits.owned_drift(doc.source) == 0)
+end
+
+function test_move_keeps_terrain_and_landing_default(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"update","collection":"layers","index":3,"set":{"terrain":"~"}},' ..
+    '{"op":"paint","layer":3,"at":[2,2],"tile":"floor"},' ..
+    '{"op":"add","collection":"layers","value":{"kind":"ground","name":"loft_dry","surface":"loft","passUnder":true,' ..
+    '"elevation":1,"tiles":[]}}]')
+  const at = obj('{"x":2,"y":2,"surface":"loft"}')
+  test.assert(doc:pick(at)["terrain"] == "~")
+  apply(doc, '[{"op":"move_placement","layer":3,"index":0,"to":5}]')
+  test.assert(#tiles_of(doc, 5) == 1 and doc:pick(at)["terrain"] == "~")
+  -- The landing preview, like the commit, defaults an omitted elevation to the deck's.
+  const l = doc:inspect(obj('{"section":"landing","tile":"floor","surface":"loft","x":4,"y":4}'))
+  test.assert(l["elevation"] == 1.0, t.encode(l))
+end
+
+function test_door_and_toggle_children_follow(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint_semantic","tile":"door_lit","at":[2,2]}]')
+  const light = function (): float
+    return t.number(t.object(items(doc, "lights")[1], "light")["elevation"], "elevation", 0.0)
+  end
+  apply(doc, '[{"op":"set_surface_elevation","free":{"doors":[0]},"elevation":0.5}]')
+  test.assert(light() == 0.5 and edits.owned_drift(doc.source) == 0)
+  const did = t.text(t.object(items(doc, "doors")[1], "door")["studioId"], "studioId")
+  apply(doc, '[{"op":"set_surface_elevation","ids":["' .. did .. '"],"delta":0.25}]')
+  test.assert(light() == 0.75 and edits.owned_drift(doc.source) == 0)
+  -- A linked toggle moves as one object.
+  apply(doc, '[{"op":"toggle_place","tile":"lever_off","at":[4,4],"layer":1},' ..
+    '{"op":"add","collection":"layers","value":{"kind":"upright","name":"props2","tiles":[]}}]')
+  const n = #tiles_of(doc, 1)
+  apply(doc, '[{"op":"move_placement","layer":1,"index":0,"to":5}]')
+  test.assert(n > 0 and #tiles_of(doc, 1) == 0 and #tiles_of(doc, 5) == n and edits.owned_drift(doc.source) == 0)
 end

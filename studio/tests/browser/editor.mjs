@@ -245,7 +245,7 @@ export async function scifiOverhaul(page) {
   await key(page, "2");
   await key(page, "l");
   const focus = await timedFacts(page, () => page.keyboard.press("a"), "focus", true);
-  const lower = { dim: 133, hide: 209, show: 58 };
+  const lower = { dim: 134, hide: 213, show: 55 };
   const probe = { focus };
   for (const name of ["dim", "hide", "show"]) {
     probe[name] = await timed(page, () => page.mouse.click(box.x + lower[name], box.y + 210));
