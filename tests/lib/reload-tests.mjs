@@ -31,32 +31,7 @@ async function settledLibrary(page, ids) {
   }
 }
 
-/**
- * Foundry core's chat input (`<prose-mirror id="chat-message">`) rebuilds its ProseMirror view and
- * menu asynchronously on every (re)connection; that editor alone accounts for 43 documents and
- * ~225 nodes (10 vs 53 documents). Whether it has finished, or was dropped by a disconnect while
- * activating, varies from one load to the next, so measure every page with it active.
- */
-async function settleChatEditor(page) {
-  const ready = () => {
-    const input = document.querySelector("prose-mirror#chat-message");
-    return !input || !!input.querySelector("menu.editor-menu");
-  };
-  try {
-    await page.waitForFunction(ready, null, { timeout: 3000 });
-  } catch {
-    // Reconnect in place: Foundry destroys and re-activates the editor on disconnect/connect.
-    console.log("     chat editor had no menu; reconnecting it before measuring");
-    await page.evaluate(() => {
-      const input = document.querySelector("prose-mirror#chat-message");
-      input.parentElement.insertBefore(input, input.nextSibling);
-    });
-    await page.waitForFunction(ready, null, { timeout: 5000 });
-  }
-}
-
 async function measure(page, cdp) {
-  await settleChatEditor(page);
   await cdp.send("HeapProfiler.collectGarbage");
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await cdp.send("HeapProfiler.collectGarbage");
