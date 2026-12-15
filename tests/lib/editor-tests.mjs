@@ -1142,6 +1142,48 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
       }
     });
 
+    await run("72p. a map commit in flight when a leave prompt takes Foundry offline: Stay rescues the work as maybe applied and writes nothing more", async () => {
+      const gmId = await page.evaluate(async () => (await User.create({ name: "Editor GM 2", role: CONST.USER_ROLES.GAMEMASTER })).id);
+      const second = await join(browser, "Editor GM 2");
+      const p = second.page;
+      try {
+        await waitStage(p, ids.iso);
+        const source = await page.evaluate(id => game.scenes.get(id).levels.contents[0]._source.background.src, ids.iso);
+        await openFromControls(p);
+        await eraseCells(p, [2, 2], [3, 3]);
+        const edited = await facts(p, MAP);
+        // The real batch is sent but never answered: it stays in flight.
+        await p.evaluate(() => {
+          const backend = CONFIG.DatabaseBackend;
+          const real = Object.getPrototypeOf(backend).modifyDocumentBatch;
+          globalThis.isomapWrites = 0;
+          backend.modifyDocumentBatch = function (ops) {
+            if (ops.every(op => op.dryRun)) return real.call(this, ops);
+            globalThis.isomapWrites++;
+            return new Promise(() => {});
+          };
+        });
+        const rescue = p.waitForEvent("download", { timeout: 30000 });
+        await p.evaluate(() => ui.notifications.clear());
+        await save(p, MAP);
+        await p.waitForFunction(() => globalThis.isomapWrites === 1, null, { timeout: 30000 });
+        // Reload, then Stay on the prompt (the dirty editor asks).
+        await p.keyboard.down("Shift");
+        await p.keyboard.up("Shift");
+        const dialog = p.waitForEvent("dialog", { timeout: 10000 }).then(d => d.dismiss());
+        await Promise.all([dialog, p.evaluate(() => location.reload())]);
+        await failedWith(p, MAP, "may or may not have been stored");
+        assert.match((await rescue).suggestedFilename(), /^[a-z0-9-]+-[0-9a-f]{8}\.isomap\.webp$/, "the in-flight save was rescued");
+        await waitEditor(p, MAP, `(f, d) => f.dirty === true && !d.pending && f.revision === ${edited.revision}`, "the work stays");
+        await p.waitForTimeout(2000);
+        assert.equal(await p.evaluate(() => globalThis.isomapWrites), 1, "no rollback or other write after the prompt");
+        assert.equal(await page.evaluate(id => game.scenes.get(id).levels.contents[0]._source.background.src, ids.iso), source);
+      } finally {
+        await second.context.close();
+        await page.evaluate(id => game.users.get(id)?.delete(), gmId);
+      }
+    });
+
     await run("72l. navigation: a clean editor goes at once, a dirty one prompts and survives Stay (still editing; saving offline downloads), Leave remounts warm", async () => {
       const gm2 = await page.evaluate(async () => (await User.create({ name: "Editor GM", role: CONST.USER_ROLES.GAMEMASTER })).id);
       const second = await join(browser, "Editor GM");
@@ -1198,12 +1240,36 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
         await p.reload();
         await reloaded();
         assert.equal(dialogs.length, count, "a clean Token Editor never prompts");
-        // Dirty Map Editor: the prompt appears; Stay keeps the work.
+        // Dirty Map Editor with a save waiting on its upload: the prompt appears; Stay keeps the work,
+        // settles the save at once with a rescue download (Foundry went offline), and nothing is
+        // written once the upload answers.
         await openFromControls(p);
         await eraseCells(p, [2, 2], [3, 3]);
         const edited = await facts(p, MAP);
-        await prompted(false);
-        await waitEditor(p, MAP, `f => f.dirty === true && f.revision === ${edited.revision}`, "Stay keeps edits");
+        await p.evaluate(() => {
+          const backend = CONFIG.DatabaseBackend;
+          const real = Object.getPrototypeOf(backend).modifyDocumentBatch;
+          globalThis.isomapWrites = 0;
+          backend.modifyDocumentBatch = function (ops) {
+            if (!ops.every(op => op.dryRun)) globalThis.isomapWrites++;
+            return real.call(this, ops);
+          };
+        });
+        const release = await holdUploads(p);
+        try {
+          const rescue = p.waitForEvent("download", { timeout: 30000 });
+          await p.evaluate(() => ui.notifications.clear());
+          await save(p, MAP);
+          await p.waitForSelector(`${root(MAP)}[data-pending]`);
+          await prompted(false);
+          await failedWith(p, MAP, "before the save was applied");
+          assert.match((await rescue).suggestedFilename(), /^[a-z0-9-]+-[0-9a-f]{8}\.isomap\.webp$/, "the pending save was rescued");
+        } finally {
+          await release();
+        }
+        await p.waitForTimeout(3000);
+        assert.equal(await p.evaluate(() => globalThis.isomapWrites), 0, "no document write after the prompt");
+        await waitEditor(p, MAP, `(f, d) => f.dirty === true && !d.pending && f.revision === ${edited.revision}`, "Stay keeps edits");
         // The retained editor still edits, and saves offline to a download.
         await eraseCells(p, [5, 5], [6, 6]);
         await offlineSave(MAP, /\.isomap\.webp$/);

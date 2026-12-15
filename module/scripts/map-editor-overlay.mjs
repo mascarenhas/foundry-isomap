@@ -4,7 +4,7 @@
 // batch: Tokens the new map no longer holds move inside it, Tokens on removed surface bands lose
 // that support, and a partial write is undone.
 import { MAPS, assetName, downloadName, uploadAsset } from "./asset-store.mjs";
-import { EditorHost, fetchPreload, serverConnected } from "./editor-host.mjs";
+import { EditorHost, OfflineSave, fetchPreload } from "./editor-host.mjs";
 import { SURFACE_FLAG } from "./map-actions.mjs";
 import { MODULE_ID, bundlePath, bundleSource } from "./scene.mjs";
 import { holdStage, markStageCommit, releaseStage, showScene } from "./stage.mjs";
@@ -195,7 +195,8 @@ class MapEditorOverlay {
     })();
   }
 
-  async #save({ name, mime, bytes, facts }) {
+  async #save(save) {
+    const { name, mime, bytes, facts } = save;
     if (facts?.kind === "tileset") {
       // A reusable tileset is a local download, as on the site: no document changes.
       const file = downloadName(name, mime);
@@ -205,15 +206,14 @@ class MapEditorOverlay {
     }
     try {
       if (facts?.kind !== "map") throw new Error("Unexpected export");
-      if (!serverConnected()) {
-        // Offline after a leave prompt: nothing can be stored, so the work goes to a local file.
-        const file = assetName("map", mime, name, facts.sha256);
-        this.host.download(file, mime, bytes);
-        throw new Error(game.i18n.format("ISOMAP.Editor.Offline", { name: file }));
-      }
-      return { action: "save:ok", text: await this.#commit(name, mime, bytes, facts) };
+      // Offline (a leave prompt closed Foundry's transport): the host rescues the work instead.
+      save.fence();
+      return { action: "save:ok", text: await this.#commit(save) };
     } catch (error) {
-      ui.notifications.error(game.i18n.format("ISOMAP.Editor.SaveFailed", { message: errorText(error) }));
+      // An offline save was already reported with its rescue file.
+      if (!(error instanceof OfflineSave)) {
+        ui.notifications.error(game.i18n.format("ISOMAP.Editor.SaveFailed", { message: errorText(error) }));
+      }
       throw error;
     }
   }
@@ -275,15 +275,18 @@ class MapEditorOverlay {
   /**
    * Uploads the map, then updates the Level and its Tokens: a dry-run pre-flight (any veto writes
    * nothing), a re-check immediately before one real batch, a verified readback, and a verified
-   * compensation of whatever a partial commit applied. Returns the stored path.
+   * compensation of whatever a partial commit applied. Returns the stored path. `save.fence()`
+   * follows every await, so nothing is written once Foundry went offline.
    */
-  async #commit(name, mime, bytes, facts) {
+  async #commit(save) {
+    const { name, mime, bytes, facts } = save;
     if (facts.version !== 2 || !Number.isInteger(facts.cols) || !Number.isInteger(facts.rows)
         || facts.cols < 1 || facts.rows < 1 || !Array.isArray(facts.bands)
         || !facts.bands.every(b => typeof b === "string")) throw new Error("Invalid map facts");
     this.#target();
     const file = new File([bytes], assetName("map", mime, name, facts.sha256), { type: mime });
     const path = await uploadAsset(MAPS, file);
+    save.fence();
     const src = bundleSource(path);
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
       // The same path holds the same bytes: the Level stays as it is.
@@ -294,6 +297,7 @@ class MapEditorOverlay {
       if (!intended.length) return path;
       const dry = this.#ops(scene, levelSrc, plan, { dryRun: true });
       await foundry.documents.modifyBatch(dry);
+      save.fence();
       if (dry.some((op, i) => op.updates.length !== intended[i].updates.length)) {
         throw new Error(localize("ISOMAP.Editor.Vetoed"));
       }
@@ -301,6 +305,9 @@ class MapEditorOverlay {
       const { level } = this.#target();
       if (!samePlan(plan, this.#plan(scene, facts))) continue;
       const expectRedraw = levelSrc !== null && scene.isView && level.isVisible;
+      save.fence();
+      // From here, only the server knows whether the batch applied if Foundry goes offline.
+      save.committing = true;
       markStageCommit(this.gate);
       let failure = null;
       try {
@@ -308,6 +315,7 @@ class MapEditorOverlay {
       } catch (error) {
         failure = error;
       }
+      save.fence();
       const change = levelSrc === null ? null
         : { from: this.source, to: levelSrc, now: scene.levels.get(this.levelId)?._source.background?.src ?? null };
       const after = this.#readback(scene, plan);
@@ -320,13 +328,13 @@ class MapEditorOverlay {
         return path;
       }
       if (failure) console.error(`${MODULE_ID} |`, failure);
-      return this.#rollback(scene, plan, after, change, failure);
+      return this.#rollback(save, scene, plan, after, change, failure);
     }
     throw new Error(localize("ISOMAP.Editor.TargetChanged"));
   }
 
   /** Undoes what a partial commit applied (never what changed since), verifies it, and throws. */
-  async #rollback(scene, plan, after, change, failure) {
+  async #rollback(save, scene, plan, after, change, failure) {
     const undo = compensation(plan, after, change);
     // Nothing of this save remains: the commit threw before writing, or hooks refused all of it.
     if (undo.level === undefined && !undo.tokens.length && !undo.conflicts.length) {
@@ -350,11 +358,13 @@ class MapEditorOverlay {
       });
       ops.push({ action: "update", documentName: "Token", parent: scene, render: false, animate: false, updates, movement });
     }
+    save.fence();
     try {
       if (ops.length) await foundry.documents.modifyBatch(ops);
     } catch (error) {
       console.error(`${MODULE_ID} |`, error);
     }
+    save.fence();
     const differ = [...undo.conflicts];
     if (undo.level !== undefined && (scene.levels.get(this.levelId)?._source.background?.src ?? null) !== undo.level) {
       differ.push("Level");

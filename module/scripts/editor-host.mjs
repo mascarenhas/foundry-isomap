@@ -2,6 +2,7 @@
 // WebAssembly image on demand from module/wasm/studio/ (nothing is fetched during play), supplies
 // the Studio host bindings (studio/src/studio/webio.d.ts), and disposes the VM and its WebGL
 // context. The owner decides what a save stores and what the editor's statuses do.
+import { assetName } from "./asset-store.mjs";
 
 const STUDIO = new URL("../wasm/studio/", import.meta.url);
 const WASM = new URL("../wasm/", import.meta.url);
@@ -84,8 +85,12 @@ function displayFacts(data) {
  * `data-pending`, and `data-selection` with the editor's public display facts. `scope` (default
  * `root`) is the element whose focus keeps Foundry's keybindings away from the editor.
  * `preload` resolves to the File it opens first (or null); `onStatus(topic, data)` hears every
- * status (and "exit" when the program stops by itself), and `onSave({ticket, name, mime, bytes,
- * facts})` resolves to `{action: "save:ok"|"save:cancel", text}` or rejects (`save:error`).
+ * status (and "exit" when the program stops by itself), and `onSave(save)` resolves to
+ * `{action: "save:ok"|"save:cancel", text}` or rejects (`save:error`). `save` carries `ticket`,
+ * `name`, `mime`, `bytes` and `facts`; its owner calls `save.fence()` after every await and before
+ * every document write, and sets `save.committing` just before a write whose outcome only the
+ * server knows. If Foundry goes offline meanwhile, the host settles the save once: it downloads
+ * the bytes, reports `save:error`, and `fence()` throws OfflineSave from then on.
  */
 export class EditorHost {
   #controller = new AbortController();
@@ -101,6 +106,7 @@ export class EditorHost {
   #preload;
   #onStatus;
   #onSave;
+  #save = null;
 
   /** Whether the editor has started and taken its preload. */
   ready = false;
@@ -290,22 +296,63 @@ export class EditorHost {
 
   #saveFile(ticket, name, mime, bytes, json) {
     if (this.signal.aborted) return;
-    // The borrowed bytes live only for this call.
-    const copy = bytes.slice();
-    const facts = JSON.parse(json);
+    const save = {
+      ticket, name, mime,
+      // The borrowed bytes live only for this call; the copy stays until the save settles.
+      bytes: bytes.slice(),
+      facts: JSON.parse(json),
+      committing: false,
+      settled: false,
+      offline: false,
+      watch: 0,
+      fence: () => {
+        if (!this.#online(save)) throw new OfflineSave();
+      },
+    };
+    this.#save = save;
     this.pending = ticket;
     this.root.dataset.pending = ticket;
+    // A document write waits forever once Foundry's transport is gone (a leave prompt closes
+    // it even on Stay), so the save is watched until it settles.
+    save.watch = setInterval(() => this.#online(save), 1000);
     // Never answer inside the binding.
     queueMicrotask(async () => {
       let action = "save:error", text = "";
       try {
-        const outcome = await this.#onSave({ ticket, name, mime, bytes: copy, facts });
+        const outcome = await this.#onSave(save);
         ({ action, text = "" } = outcome);
       } catch (error) {
         text = String(error?.message ?? error);
       }
+      if (save.settled) return;
+      this.#settled(save);
       await this.#deliver(ticket, action, text);
     });
+  }
+
+  /** Marks `save` settled and stops watching it. */
+  #settled(save) {
+    save.settled = true;
+    clearInterval(save.watch);
+    if (this.#save === save) this.#save = null;
+  }
+
+  /**
+   * Whether `save` may still reach Foundry. The first time it may not, the save settles offline:
+   * its bytes download as a rescue file and the editor gets `save:error`, keeping its document.
+   */
+  #online(save) {
+    if (save.offline) return false;
+    if (save.settled || serverConnected()) return true;
+    save.offline = true;
+    this.#settled(save);
+    if (this.signal.aborted) return false;
+    const file = rescueName(save);
+    this.download(file, save.mime, save.bytes);
+    const text = game.i18n.format(save.committing ? "ISOMAP.Editor.OfflineInFlight" : "ISOMAP.Editor.Offline", { name: file });
+    ui.notifications.error(text);
+    void this.#deliver(save.ticket, "save:error", text);
+    return false;
   }
 
   /**
@@ -381,6 +428,7 @@ export class EditorHost {
       console.error("foundry-isomap |", error);
     }
     this.#controller.abort();
+    if (this.#save) this.#settled(this.#save);
     this.ready = false;
     delete this.root.dataset.ready;
     try {
@@ -408,6 +456,23 @@ export class EditorHost {
 export function serverConnected() {
   const socket = game.socket;
   return Boolean(socket?.connected) && socket.io?.engine?.transport?.readyState === "open";
+}
+
+/** Thrown by `save.fence()` once the save settled offline; the host already reported it. */
+export class OfflineSave extends Error {
+  constructor() {
+    super("Foundry is offline");
+    this.name = "OfflineSave";
+  }
+}
+
+/** The rescue file name of an offline save: the name it would have been stored under. */
+function rescueName({ name, mime, facts }) {
+  try {
+    return assetName(facts?.kind === "map" ? "map" : "sheet", mime, name, facts?.sha256);
+  } catch {
+    return String(name || "isomap-save.webp").split(/[\\/]/).at(-1);
+  }
 }
 
 /** Fetches `path` (a stored source) for a preload, refusing more than 64 MiB. */

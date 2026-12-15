@@ -3,7 +3,7 @@
 // path in the parent's field (the user's submit stores it with every other unsaved field), or
 // stores it directly when the parent closed meanwhile, unless that close stored another sheet.
 import { TOKENS, assetName, uploadAsset } from "./asset-store.mjs";
-import { EditorHost, fetchPreload, serverConnected } from "./editor-host.mjs";
+import { EditorHost, OfflineSave, fetchPreload } from "./editor-host.mjs";
 import { MODULE_ID } from "./scene.mjs";
 
 const FLAG = `flags.${MODULE_ID}.spritesheet`;
@@ -137,25 +137,28 @@ export class TokenEditorApp extends ApplicationV2 {
     }
   }
 
-  /** Stores a saved spritesheet; the path goes to the editor as `save:ok`. */
-  async #save({ name, mime, bytes, facts }) {
+  /**
+   * Stores a saved spritesheet; the path goes to the editor as `save:ok`. `save.fence()` follows
+   * every await, so nothing is written once Foundry went offline (the host rescues the work).
+   */
+  async #save(save) {
+    const { name, mime, bytes, facts } = save;
     if (facts?.kind !== "sheet") throw new Error("Unexpected export");
     try {
+      save.fence();
       // The field and the stored flag as they were when the save began: a later change by the user wins.
       const expected = flagInput(foundry.applications.instances.get(this.#parentId))?.value ?? null;
       const committed = this.#stored();
-      const stored = assetName("sheet", mime, name, facts.sha256);
-      if (!serverConnected()) {
-        // Offline after a leave prompt: nothing can be stored, so the work goes to a local file.
-        this.#host.download(stored, mime, bytes);
-        throw new Error(game.i18n.format("ISOMAP.Editor.Offline", { name: stored }));
-      }
-      const file = new File([bytes], stored, { type: mime });
+      const file = new File([bytes], assetName("sheet", mime, name, facts.sha256), { type: mime });
       const path = await uploadAsset(TOKENS, file);
-      await this.#apply(path, expected, committed);
+      save.fence();
+      await this.#apply(save, path, expected, committed);
       return { action: "save:ok", text: path };
     } catch (error) {
-      ui.notifications.error(game.i18n.format("ISOMAP.Editor.SaveFailed", { message: String(error?.message ?? error) }));
+      // An offline save was already reported with its rescue file.
+      if (!(error instanceof OfflineSave)) {
+        ui.notifications.error(game.i18n.format("ISOMAP.Editor.SaveFailed", { message: String(error?.message ?? error) }));
+      }
       throw error;
     }
   }
@@ -178,8 +181,9 @@ export class TokenEditorApp extends ApplicationV2 {
    * `expected` is the field and `committed` the stored flag when the save began; a value the user
    * chose or submitted meanwhile is never replaced. Throws when nothing was applied.
    */
-  async #apply(path, expected, committed) {
+  async #apply(save, path, expected, committed) {
     const parent = await settledParent(this.#parentId);
+    save.fence();
     if (parent) {
       const input = parent.state === RENDER_STATES.RENDERED ? flagInput(parent) : null;
       if (!input) throw new Error(game.i18n.localize("ISOMAP.Editor.ParentBusy"));
@@ -198,7 +202,10 @@ export class TokenEditorApp extends ApplicationV2 {
     if (!document) throw new Error(game.i18n.format("ISOMAP.Editor.SheetNotStored", { path }));
     if (stored !== committed && stored !== expected) throw new Error(game.i18n.format("ISOMAP.Editor.StaleInput", { path }));
     const change = this.#target.prototype ? { [`prototypeToken.${FLAG}`]: path } : { [FLAG]: path };
+    // From here, only the server knows whether the flag was stored if Foundry goes offline.
+    save.committing = true;
     const updated = await document.update(change, { render: false });
+    save.fence();
     if (!updated) throw new Error(game.i18n.localize("ISOMAP.Editor.SheetVetoed"));
     if (this.#stored() !== path) throw new Error(game.i18n.format("ISOMAP.Editor.SheetNotStored", { path }));
     ui.notifications.info(game.i18n.format("ISOMAP.Editor.Uploaded", { path }));
