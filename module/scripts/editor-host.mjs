@@ -209,10 +209,12 @@ export class EditorHost {
     this.#picker.click();
   }
 
-  /** Sends files to the editor as one batch, always outside a binding. */
-  async #transfer(action, select) {
+  /**
+   * Sends files to the editor as one batch, always outside a binding. Local files go as `host-N`;
+   * the opening preload goes as `preload`, which the editor drops once a local file reached it.
+   */
+  async #transfer(action, select, batch = `host-${++this.#sequence}`) {
     if (!this.ready || this.busy || this.#sending || this.pending || this.signal.aborted) return;
-    const batch = `host-${++this.#sequence}`;
     this.#sending = true;
     this.showError("");
     let partial = false;
@@ -280,7 +282,7 @@ export class EditorHost {
     try {
       const file = await preload;
       if (!file || this.signal.aborted) return;
-      await this.#transfer(this.kind === "map" ? "map" : "sheet", () => [file]);
+      await this.#transfer(this.kind === "map" ? "map" : "sheet", () => [file], "preload");
     } catch (error) {
       if (!this.signal.aborted) this.#onStatus("preload-failed", { code: "fetch", message: String(error?.message ?? error) });
     }
@@ -396,6 +398,16 @@ export class EditorHost {
     this.alert.remove();
     this.#picker?.remove();
   }
+}
+
+/**
+ * Whether Foundry can store documents now. Every `beforeunload` closes Foundry's socket transport
+ * silently (engine.io `closeOnBeforeunload`), so after Stay on a leave prompt the page stays up
+ * while each document write would wait forever.
+ */
+export function serverConnected() {
+  const socket = game.socket;
+  return Boolean(socket?.connected) && socket.io?.engine?.transport?.readyState === "open";
 }
 
 /** Fetches `path` (a stored source) for a preload, refusing more than 64 MiB. */
