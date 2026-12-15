@@ -10,7 +10,7 @@ Todos os pacotes de mapa e spritesheets de token desta página estão dedicados 
 
 | Pacote de mapa | Esquema | Grade e projeção | Destaques | Ações |
 |---|---|---|---|---|
-| **Masmorra Sci-Fi** | `version: 2` | `76 × 54` (`256 × 128` 2× HiDPI, 2 folhas compartilhadas) | Lago subterrâneo alagado (`-1.5`) sob passarelas `catwalk` (`0.0`, 1,5 célula acima do lago), cisterna rebaixada (`-2.5`), 8 ligações verticais de escada/guincho, 29 luzes, 13 interruptores do Mestre no mapa, 10 features alternáveis (pontes, barreiras de laser, balsa de cabo, blecaute), 12 portas dupla-face incluindo 3 dutos secretos | [Abrir no Editor de Mapas](/pt-br/editor/?sample=scifi) · [Baixar `scifi-dungeon.zip`](/samples/scifi-dungeon.zip) |
+| **Masmorra Sci-Fi** | `version: 2` | `76 × 54` (`256 × 128` 2× HiDPI, `sheets/terrain.png` e `sheets/props.png` autodescritivos embutidos) | Lago subterrâneo alagado (`-1.5`) sob passarelas `catwalk` (`0.0`, 1,5 célula acima do lago), cisterna rebaixada (`-2.5`), 8 ligações verticais de escada/guincho, 29 luzes, 13 interruptores do Mestre no mapa, 10 features alternáveis (pontes, barreiras de laser, balsa de cabo, blecaute), 12 portas dupla-face incluindo 3 dutos secretos e padrões `isomap.tileset` v2 curados para todos os 110 tiles | [Abrir no Editor de Mapas](/pt-br/editor/?sample=scifi) · [Baixar `scifi-dungeon.zip`](/samples/scifi-dungeon.zip) |
 | **Biblioteca Arcana** | `version: 2` | `24 × 24` (`128 × 64` padrão, `sheets/kenney.png` embutido) | Biblioteca de pedra com várias salas, tileset autodescritivo `isomap.tileset` v2 embutido, estantes, pilares, portas pareadas e luzes quentes de velas criadas com os pacotes CC0 do Kenney | [Abrir no Editor de Mapas](/pt-br/editor/?sample=library) · [Baixar `arcane-library.zip`](/samples/arcane-library.zip) |
 
 ![Mapa completo 76 por 54 da Masmorra Sci-Fi com salas, passarelas, lasers verdes e marcadores dourados de portas secretas](/shots/55-scifi-overview.png)
@@ -32,7 +32,7 @@ Todos os PNGs de token embutem metadados `isomap` em chunk PNG `tEXt` sem compre
 | **Smoca** | Androide de manutenção retrô (`npc_simple`, 4 dir.) | `16 × 4` (`3072 × 896`) | `192 × 224`, `[96, 184]` | `267` | `idle`, `run` | [Abrir no Editor de Tokens](/pt-br/tokens/?sample=smoca) · [Baixar PNG](/samples/smoca.png) |
 | **Sparky** | Quadrúpede gigante de 3 olhos (`2 × 2`, 4 dir.) | `14 × 4` (`3136 × 672`) | `224 × 168`, `[112, 128]` | `256` | `idle`, `run` (escala `×2` em Token `2 × 2`) | [Abrir no Editor de Tokens](/pt-br/tokens/?sample=sparky) · [Baixar PNG](/samples/sparky.png) |
 
-> **Dica:** você também pode arrastar qualquer `.png` de token diretamente sobre o canvas do [Editor de Mapas](/pt-br/editor/?sample=scifi) no modo **Testar Visão** para experimentar pegadas `1 × 1` ou `2 × 2`, recorte de paredes, sombras e linhas de visão ao vivo.
+> **Dica:** clique em **Testar Visão** no [Editor de Mapas](/pt-br/editor/?sample=scifi) para posicionar automaticamente um token observador na hora, ou arraste qualquer `.png` de token sobre o canvas para experimentar pegadas `1 × 1` ou `2 × 2`, recorte de paredes, sombras e linhas de visão ao vivo.
 
 ---
 

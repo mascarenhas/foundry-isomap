@@ -359,7 +359,7 @@ This block is optional; a map exported without it still uses the same tiles, geo
 }
 ```
 
-- `version` identifies the Studio settings schema, **not** the map version. The current value is `1`.
+- `version` identifies the Studio settings schema, **not** the map version. The current value is `2` (`1` remains accepted on read; see [§9](#9-authoring-metadata-studio-v2-and-ground-painters-order)).
 - `elevationStep` is a positive snap increment in cells for the height brush. It does not affect
   `maxStep` or the conversion `liftPx = elevation × tileHeight`.
 - `gridDistance` is a positive distance per cell; `gridUnits` is the label. Both describe the
@@ -943,13 +943,22 @@ runtime arrays so every exported `.zip` runs identically in Foundry VTT V14 (`0.
 | `owned` | object | Map of parent `studioId` → derived child bindings (`walls`, `lights`, `overrides`, `detached`) linking a painted wall, door, or lit prop to its generated `walls[]` and `lights[]` entries. Moving, cloning, flipping, re-elevating, feature-gating, or deleting the parent updates or removes its owned children in one atomic transaction. |
 | `toggles` | object | Map of toggle `studioId` → paired ON/OFF entity record (`tile`, `feature?`, `inverted`, `offPlacement?`, `onPlacement?`, `offWalls`, `onWalls`, `offLights`, `onLights`, `switchId?`, `overrides`, `emitLights?`). Exports as standard `feature` / `invertFeature` placements, per-state `walls[]`, per-state `lights[]`, and optional `switches[]` entries, and recombines into one editable entity on reopen. |
 
-- **Open-time reconciliation and free-wall adoption:** When opening a v2 `.zip` (including
-  hand-authored or generator-built maps such as `scifi-dungeon.zip` with its 422 wall segments),
-  the Map Editor runs a deterministic, non-dirty baseline reconciliation pass. Stale `studioId`
-  references are pruned, and any single wall-art placement whose ground edge matches exactly one
-  free segment in `walls[]` within `1e-4` cells on the same `(surface, elevation)` is adopted into
-  `studio.owned` in memory—so replacing or deleting that wall tile updates its collision segment
-  without leaving duplicate or orphaned walls, while free or beveled segments remain untouched.
+- **Open-time reconciliation, free-wall adoption, and `tileDefaults` precedence:** When opening a v2
+  `.zip` (including hand-authored or generator-built maps such as `scifi-dungeon.zip` with its 422
+  wall segments), the Map Editor runs a deterministic, non-dirty baseline reconciliation pass:
+  1. Stale `studioId` references are pruned and any single wall-art placement whose ground edge
+     matches exactly one free segment in `walls[]` within `1e-4` cells on the same
+     `(surface, elevation)` is adopted into `studio.owned` in memory—so replacing or deleting that
+     wall tile updates its collision segment without leaving duplicate or orphaned walls, while free
+     or beveled segments remain untouched.
+  2. Every tile in `tiles` is given an explicit `studio.tileDefaults` entry in strict precedence
+     order: **(a)** an existing `map.json` `studio.tileDefaults` entry is kept verbatim; **(b)** the
+     embedded `isomap.tileset` `tEXt` chunk of the tile's own PNG asset inside the bundle supplies
+     explicit defaults and fills missing `studio.palette` hints; **(c)** any remaining tiles fall
+     back to heuristic inference marked `inferred: true`. Use
+     [`tools/attach_tile_defaults.titan`](../tools/attach_tile_defaults.titan) (`make scifi-studio`
+     for the Sci-Fi Dungeon sample) to write curated `studio.tileDefaults` / `studio.palette` into
+     `map.json` and losslessly embed matching `isomap.tileset` v2 chunks into a bundle's sheet PNGs.
 - **Authoring-only ground painter's order:** On non-additive ground layers (`kind: "ground"` and
   `blend != "additive"`), painting a new tile inserts only that tile at its canonical isometric
   `(x + y, y, x)` draw-order position without shuffling pre-existing placements. Diagnostics emit a

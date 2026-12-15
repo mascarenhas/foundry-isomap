@@ -10,7 +10,7 @@ Every map bundle and token spritesheet on this page is dedicated to the public d
 
 | Map bundle | Schema | Grid & projection | Highlights | Actions |
 |---|---|---|---|---|
-| **Sci-Fi Dungeon** | `version: 2` | `76 × 54` (`256 × 128` 2× HiDPI, 2 shared sheets) | Flooded subterranean lake (`-1.5`) beneath `catwalk` decks (`0.0`, 1.5 cells above the lake), sunken cistern (`-2.5`), 8 vertical ladder/hoist links, 29 lights, 13 in-world GM switches, 10 toggleable features (bridges, laser gates, cable ferry, blackout), 12 two-sided doors including 3 secret vents | [Open in Map Editor](/editor/?sample=scifi) · [Download `scifi-dungeon.zip`](/samples/scifi-dungeon.zip) |
+| **Sci-Fi Dungeon** | `version: 2` | `76 × 54` (`256 × 128` 2× HiDPI, embedded self-describing `sheets/terrain.png` & `sheets/props.png`) | Flooded subterranean lake (`-1.5`) beneath `catwalk` decks (`0.0`, 1.5 cells above the lake), sunken cistern (`-2.5`), 8 vertical ladder/hoist links, 29 lights, 13 in-world GM switches, 10 toggleable features (bridges, laser gates, cable ferry, blackout), 12 two-sided doors including 3 secret vents, plus curated `isomap.tileset` v2 defaults for all 110 tiles | [Open in Map Editor](/editor/?sample=scifi) · [Download `scifi-dungeon.zip`](/samples/scifi-dungeon.zip) |
 | **Arcane Library** | `version: 2` | `24 × 24` (`128 × 64` standard, embedded `sheets/kenney.png`) | Multi-room stone library with an embedded self-describing `isomap.tileset` v2 sheet, bookshelves, pillars, paired doors, and warm candle lights built from Kenney's CC0 isometric packs | [Open in Map Editor](/editor/?sample=library) · [Download `arcane-library.zip`](/samples/arcane-library.zip) |
 
 ![Full 76 by 54 Sci-Fi Dungeon map with rooms, catwalks, green pod-bay lasers, and gold secret-door markers](/shots/55-scifi-overview.png)
@@ -32,7 +32,7 @@ All token PNGs embed uncompressed PNG `tEXt` `isomap` metadata. The seven Sci-Fi
 | **Smoca** | Retro maintenance android (`npc_simple`, 4-dir) | `16 × 4` (`3072 × 896`) | `192 × 224`, `[96, 184]` | `267` | `idle`, `run` | [Open in Token Editor](/tokens/?sample=smoca) · [Download PNG](/samples/smoca.png) |
 | **Sparky** | Giant 3-eyed quadruped (`2 × 2`, 4-dir) | `14 × 4` (`3136 × 672`) | `224 × 168`, `[112, 128]` | `256` | `idle`, `run` (scales `×2` on a `2 × 2` Token) | [Open in Token Editor](/tokens/?sample=sparky) · [Download PNG](/samples/sparky.png) |
 
-> **Tip:** You can also drop any downloaded token `.png` directly onto the [Map Editor](/editor/?sample=scifi) canvas in **Test Sight** mode to test `1 × 1` or `2 × 2` footprints, cutaway, shadows, and live sightlines.
+> **Tip:** Click **Test Sight** in the [Map Editor](/editor/?sample=scifi) to auto-spawn a preview viewer immediately, or drop any downloaded token `.png` onto the canvas to test `1 × 1` or `2 × 2` footprints, cutaway, shadows, and live sightlines.
 
 ---
 

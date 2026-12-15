@@ -54,7 +54,7 @@ isomap-token-editor [--lang en|pt-BR] batedor.png             # Abre um PNG brut
 
 | Origem | Como abrir | Observações |
 |---|---|---|
-| Pacote `.zip` v2 | **Arquivo → Abrir Mapa (.zip)** ou arraste para o canvas. Teste a [Masmorra Sci-Fi](/pt-br/editor/?sample=scifi) ou a [Biblioteca Arcana](/pt-br/editor/?sample=library). | Executa reconciliação determinística sem sujar o documento, adotando paredes livres coincidentes (`<= 1e-4` célula) em `studio.owned`. |
+| Pacote `.zip` v2 | **Arquivo → Abrir Mapa (.zip)** ou arraste para o canvas. Teste a [Masmorra Sci-Fi](/pt-br/editor/?sample=scifi) ou a [Biblioteca Arcana](/pt-br/editor/?sample=library). | Executa reconciliação determinística sem sujar o documento: limpa `studioId`s obsoletos, adota paredes livres coincidentes (`<= 1e-4` célula) em `studio.owned` e preenche `studio.tileDefaults` na precedência `map.json` `studio.tileDefaults` > chunk PNG `tEXt` `isomap.tileset` embutido > inferência heurística. As duas amostras (`scifi-dungeon.zip` via `make scifi-studio` e `arcane-library.zip`) já trazem folhas `isomap.tileset` v2 autodescritivas. |
 | PNG de tileset autodescritivo (`isomap.tileset` v2) | Arraste o PNG ou clique em **Importar Tileset / Tiles Soltos…** | Preenche a paleta semântica (`Todos`, `Pisos`, `Paredes`, `Portas`, `Objetos`) sem diálogos extras, gravando padrões em `studio.tileDefaults` (tiles luminosos aparecem em `Objetos` com distintivos de luz). Manifestos v1 são convertidos automaticamente na leitura. |
 | PNGs soltos (+ JSON opcional) | Arraste ou selecione vários PNGs (ou uma pasta no desktop) | Empacota em folhas v2 compartilhadas com folga transparente de 2 px. Exporte uma folha única em **Exportar Tileset PNG Reutilizável** para embutir `isomap.tileset` v2 sem perda. |
 | PNG compartilhado sem `tEXt` | Arraste no fluxo de importação | Abre o corte assistido por grade (`frame`, `margin`, `gap`, pulando células vazias) para classificar e salvar como tileset v2. |
@@ -62,38 +62,54 @@ isomap-token-editor [--lang en|pt-BR] batedor.png             # Abre um PNG brut
 
 Lotes aceitam até `256` arquivos, `64 MiB` por arquivo e `128 MiB` no total.
 
-### Navegação não-modal e 4 ferramentas universais
+### Navegação não-modal, barra de destino e 4 ferramentas universais
 
-Uma barra superior única de `48 pt` reúne apenas quatro ferramentas (câmera e apagar não são modos):
+O Editor de Mapas usa uma barra superior única de `48 pt`, uma **barra de destino** de `34 pt` logo acima do canvas, um painel esquerdo de `268 pt` com abas (**Tiles** | **Decks e Camadas**) e uma barra lateral direita sempre acessível de `280 pt` (aberta por padrão em telas largas e alternável pela barra de status). Câmera e apagar nunca são modos separados:
 
-1. **`Selecionar` (`V` / `S`):** clique seleciona a entidade sob o cursor (cliques repetidos alternam itens empilhados); arraste faz seleção em caixa (*marquee*); `Shift+Clique` alterna itens; arrastar move o elemento junto com suas paredes, luzes e pares ON/OFF; **`Delete` / `Backspace`** remove seleção e filhos derivados em um único passo desfazível.
-2. **`Pintar` (`B`):** pinta com prévia fantasma, gerando automaticamente paredes, janelas, cortinas, portas, luzes acopladas ou objetos Liga/Desliga e substituindo paredes coincidentes na mesma aresta sem duplicatas.
-3. **`Preencher` (`G`):** preenche regiões contíguas de células equivalentes (com diálogo de confirmação se o traço adicionar mais de `8` luzes).
-4. **`Retângulo` (`R`):** arrasta um retângulo isométrico (com a mesma proteção de `> 8` luzes).
+1. **`Selecionar` (`V` / `S` / `I`):** clique seleciona a entidade, piso ou objeto livre sob o cursor (cliques repetidos alternam itens empilhados na célula); arraste na grade para fazer uma **seleção em retângulo isométrico** no Deck Ativo (capturando tanto objetos quanto células de piso); `Shift+Clique` / `Shift+Arraste` adiciona ou alterna itens (seleções de piso ficam em um único deck); arrastar objetos selecionados move tudo junto com paredes, luzes e pares ON/OFF vinculados; **`Delete` / `Backspace`** remove seleção, tiles de piso e filhos derivados em um único passo desfazível.
+2. **`Pintar` (`B`):** pinta no Deck Ativo com prévia ao vivo do ponto de pouso, gerando automaticamente paredes, janelas, cortinas, portas, luzes acopladas ou objetos Liga/Desliga e substituindo paredes coincidentes na mesma aresta sem duplicatas.
+3. **`Preencher` (`G`):** preenche regiões contíguas de células equivalentes no Deck Ativo (com diálogo de confirmação se o traço adicionar mais de `8` luzes).
+4. **`Retângulo` (`R`):** arrasta um retângulo isométrico no Deck Ativo (com a mesma proteção de `> 8` luzes).
 
-- **Câmera em qualquer ferramenta:** arraste com **botão direito (`>= 5 px`)** ou **botão do meio** (`Space + arraste`) move a câmera; **clique direito (`< 5 px`)** cancela o pincel ou abre o menu contextual em `Selecionar`; roda do mouse aplica zoom no cursor; **`F`** enquadra o mapa; **`Alt+Clique`** funciona como conta-gotas na edição (e aciona portas/interruptores em **Testar Visão**); **`[` / `]`** alternam orientações da paleta e **`X`** espelha itens selecionados horizontalmente (`flipX`).
+- **Barra de destino (modo de edição):** acima do canvas, controla exatamente onde novos tiles entram:
+  - Seletor de **Deck** (`1` / `2` alternam decks) escolhe o Deck Ativo (**Base** ou qualquer deck suspenso).
+  - **Visualização** alterna entre **Todos os níveis** e **Focar deck** (`A`). Em **Focar deck**, você só seleciona e pinta no deck focado.
+  - **Decks inferiores** (exibido ao focar um deck suspenso) escolhe **Mostrar** (padrão), **Esmaecer** ou **Ocultar** em um clique.
+  - **Camada** mostra **`Auto · <camada>`** (a camada resolvida para o tile ativo e a célula sob o cursor) ou permite fixar uma camada compatível do Deck Ativo.
+  - **Elev.** define a elevação de pintura em células vazias (`Shift+1` / `Shift+2` ajustam em passos de `studio.elevationStep`, padrão `0.25`; **`0`** volta ao padrão do deck).
+  - **Aderir ao piso** (ativo por padrão) faz novos tiles sobre um piso existente herdarem a elevação desse piso em vez da elevação de pintura.
+- **Câmera e atalhos em qualquer ferramenta:** arraste com **botão direito (`>= 5 px`)** ou **botão do meio** (`Space + arraste`) move a câmera; **clique direito (`< 5 px`)** cancela o pincel ou abre o menu contextual em `Selecionar`; roda do mouse ou **`+` (`=`) / `-`** aplicam zoom; **`F`** enquadra o mapa; **`C`** alterna o **Recorte de Paredes**; **`Alt+Clique`** aciona portas e interruptores (em **Testar Visão** e na edição) ou funciona como conta-gotas na edição (capturando tile, Deck Ativo e elevação de pintura); **`[` / `]`** alternam orientações da paleta e **`X`** espelha itens selecionados horizontalmente (`flipX`).
 
-### Paleta semântica, sobreposições acessíveis e inspetor contextual
+### Paleta semântica, Decks e Camadas, sobreposições e barra lateral direita
 
-- **Paleta em 6 categorias (`2×3`):** **Todos**, **Pisos**, **Paredes**, **Portas**, **Objetos** e **Especiais** (*Parede Invisível*, *Bloqueio de Visão*, *Mureta Baixa*, *Zona de Água*, *Abismo / Vazio*, *Escada / Ligação de Deck*, *Interruptor do Mestre*, *Fonte de Luz Livre*). Tiles emissores de luz (incluindo tilesets com `category: "light"`) ficam agrupados em **Objetos** com distintivos de luz, enquanto a **Fonte de Luz Livre** fica em **Especiais**.
-- **Sobreposições acessíveis a daltonismo:** 6 padrões de traço + ícones vetoriais distinguem Parede Sólida, Janela/Grade, Mureta Baixa, Cortina/Folhagem, Parede Invisível e Bloqueio de Visão, além de anéis sólidos vs. tracejados para luzes acopladas vs. livres. O botão **Sobreposições** no canto do canvas alterna camadas visuais e abre a legenda de 6 linhas.
-- **Inspetor contextual:** mostra somente as propriedades da seleção ativa — terreno em linguagem humana (*Caminhável*, *Bloqueado*, *Água*, *Abismo / Vazio*, *Vazio*), elevação/superfície, `move`/`sight`/`cutaway`, seção *Luz Acoplada* (*Emitir luz*, raio/cor/cintilação/`optics`, *Restaurar padrão do tileset*, *Desacoplar luz*), estado inicial de portas ou controles de objetos Liga/Desliga (*Feature Vinculada*, *Padrão da Feature: Desligado | Ligado* com contador `Afeta N objetos`, *Inverter este objeto* e *Também atuar como Interruptor do Mestre* validado). Sem seleção, exibe o resumo do mapa e diagnósticos (incluindo o aviso `painter_order` com o reparo desfazível **Normalizar ordem de desenho da camada**).
-- **Camadas e Features:** gerencie camadas, decks `passUnder` e CRUD completo de `features` (criar, renomear, alternar padrão e excluir).
+- **Painel esquerdo — aba `Tiles` (paleta `2×3`):** **Todos**, **Pisos**, **Paredes**, **Portas**, **Objetos** e **Especiais** (*Parede Invisível*, *Bloqueio de Visão*, *Mureta Baixa*, *Zona de Água*, *Abismo / Vazio*, *Escada / Ligação de Deck*, *Interruptor do Mestre*, *Fonte de Luz Livre*). Tiles emissores de luz (incluindo tilesets com `category: "light"`) ficam agrupados em **Objetos** com distintivos de luz, enquanto a **Fonte de Luz Livre** fica em **Especiais**. Um indicador de pouso ao vivo (`{tipo} → {camada} · z {z}`) confirma onde o tile ativo será inserido.
+- **Painel esquerdo — aba `Decks e Camadas` (`L`):** substitui o antigo diálogo modal por uma lista virtualizada agrupada por deck (**Base** mais até **3** decks suspensos via **`+ Deck`**; `"Topo"` foi removido dos decks e substituído pela alternância **Todos os níveis** / **Focar deck**). Cada cabeçalho de deck seleciona o Deck Ativo, mostra elevação padrão e contagens, alterna a visibilidade do deck e abre controles em linha para renomear, ajustar elevação padrão, **Subir deck** / **Descer deck** ou **Excluir deck** (com confirmação desfazível). Cada camada mostra o nome completo sem corte, botão de visibilidade, selo **`destino`** ativo, tipo (**Piso**, **Decalque**, **Efeitos**, **Objetos**), elevação (`z`, `tiles variam` ou `tiles definem z`), condição de feature e contagem de objetos em outros decks, além de edição em linha (renomear, elevação, condição de feature, **Subir** / **Descer**, **Fixar como destino** / **Usar destino automático** e **Excluir camada**). Adicione **`+ Piso`**, **`+ Decalque`** ou **`+ Objetos`** direto em qualquer deck, abra **Features…** para CRUD completo ou execute **Normalizar ordem de desenho da camada**.
+- **Sobreposições e grade Plano / Seguir o piso:** clique em **Sobreposições** na barra superior para alternar **Grade**, **Paredes e Barreiras**, **Portas**, **Luzes**, **Ligações e Interruptores** e **Tinta de Terreno**, além da legenda de 6 linhas acessível a daltonismo (Parede Sólida, Janela/Grade, Mureta Baixa, Cortina/Folhagem, Parede Invisível e Bloqueio de Visão) e anéis sólidos vs. tracejados para luzes acopladas vs. livres. Na linha **Grade**, alterne entre **Plano** (plano horizontal na elevação de pintura) e **Seguir o piso** (contornos por célula acompanhando a altura de cada piso).
+- **Barra lateral direita — `Resumo do Mapa` (sem seleção):** sempre visível em telas largas (ou pelo botão `<` / `>` na barra de status). Permite editar o **Título** do mapa, alterar o **Tamanho** (`Colunas × Linhas`, `1..200`) com **Aplicar** (reduzir o mapa mostra contagem exata de tiles, paredes, portas, luzes, outros objetos e células caminháveis afetados antes de **Reduzir e remover**, desfazível com `Ctrl+Z`), consultar contagens e **Problemas** (incluindo o reparo desfazível **Normalizar ordem de desenho da camada** para `painter_order`) e disparar **Ações rápidas** (**Testar Visão**, **Decks e Camadas**, **Enquadrar mapa (F)**, **Exportar ZIP**).
+- **Barra lateral direita — Inspetor individual e pilha `Nesta célula`:** exibe o cartão de identidade do item (camada, deck, célula, origem da elevação — *própria*, *da camada* ou *segue o piso* — com **Voltar à camada** e **Mover para camada**), controles do tipo selecionado (terreno *Caminhável* / *Bloqueado* / *Água* / *Abismo / Vazio* / *Vazio*, `move`/`sight`/`cutaway`, **Luz Acoplada** com *Emitir luz*, raio/cor/cintilação/`optics`, *Restaurar padrão do tileset*, *Desacoplar luz*, estado inicial de porta + *Testar Porta*, ou controles Liga/Desliga) e a pilha **`Nesta célula`**. **`Nesta célula`** mostra a **Altura caminhável** com botões `−`/`+` para subir ou descer tudo na célula junto, lista de cima para baixo cada tile e objeto empilhado em `(x, y)` (incluindo pisos sobrepostos, decalques de escada, pisos encobertos, paredes e objetos) com seleção ou exclusão direta, e botões **`Ir`** para saltar para outros decks na mesma célula.
+- **Barra lateral direita — Edição em lote (seleção múltipla):** selecionar vários itens ou arrastar um retângulo isométrico abre controles em lote: filtros removíveis por categoria (`células`, `paredes`, `objetos de cena`, `portas`, `luzes`, `outros itens`), **Terreno** em lote para as células selecionadas, **Elevação** em lote por passos (`−2×passo`, `−passo`, `+passo`, `+2×passo`) ou valor exato em **Definir** para células e objetos, **Mover objetos para o deck** (*Pisos permanecem no deck atual*), **Espelhar X** / **Duplicar** para objetos e **Excluir N itens selecionados**.
+- **Modo `Testar Visão` em um clique:** clique em **Testar Visão** na barra superior (ou no Resumo do Mapa) para posicionar automaticamente um token observador na célula caminhável mais próxima e entrar direto na prévia ao vivo de visão e iluminação — sem precisar importar um token antes. (Se o mapa ainda não tiver piso caminhável, um aviso orienta a pintar um primeiro.) A barra de destino muda para **Superfície visível** (impedindo ocultar o deck do observador), e a barra lateral oferece **Adicionar Token PNG…**, **Token observador**, **Deck do token**, **Luz Global**, **Escuridão**, **Recorte de Paredes**, **Aplicar como Estado Inicial** e **Reiniciar Sandbox**. Sair de **Testar Visão** restaura a visualização de edição anterior (**Todos os níveis** / **Focar deck** e **Decks inferiores**).
 
 ### Atalhos do Editor de Mapas
 
 | Ação | Atalho |
 |---|---|
-| Selecionar, Pintar, Preencher, Retângulo | `V` (ou `S`), `B`, `G`, `R` |
+| Selecionar, Pintar, Preencher, Retângulo | `V` (ou `S`, `I`), `B`, `G`, `R` |
+| Alternar aba Decks e Camadas | `L` |
+| Deck Ativo anterior / próximo | `1` / `2` |
+| Alternar Todos os níveis / Focar deck | `A` |
+| Baixar / Subir elevação de pintura (`studio.elevationStep`) | `Shift+1` / `Shift+2` |
+| Voltar elevação de pintura ao padrão do deck | `0` |
 | Alternar orientação do tile / Espelhar X | `[` / `]`, `X` |
-| Conta-gotas (edição) / Testar porta ou interruptor (Testar Visão) | `Alt` + clique |
-| Excluir seleção e filhos derivados | `Delete` ou `Backspace` |
+| Alternar Recorte de Paredes | `C` |
+| Acionar porta ou interruptor / Conta-gotas (edição) | `Alt` + clique |
+| Excluir itens selecionados, tiles de piso e filhos derivados | `Delete` ou `Backspace` |
 | Duplicar seleção | `Ctrl+D` |
 | Desfazer, Refazer | `Ctrl+Z`, `Ctrl+Shift+Z` ou `Ctrl+Y` |
-| Enquadrar mapa, Zoom, Pan | `F`, roda do mouse, arraste direito/meio ou `Space` + arraste |
+| Enquadrar mapa, Zoom, Pan | `F`, `+` (`=`) / `-` ou roda do mouse, arraste direito/meio ou `Space` + arraste |
 | Novo, Abrir, Exportar ZIP | `Ctrl+N`, `Ctrl+O`, `Ctrl+S` |
 | Somente desktop: Abrir por caminho, Salvar em caminho, Sair | `Ctrl+Shift+O`, `Ctrl+Shift+S`, `Ctrl+Q` |
-| Cancelar traço ou limpar seleção | `Escape` |
+| Cancelar diálogo / traço, sair de Testar Visão, voltar a Selecionar ou limpar seleção | `Escape` |
 
 ---
 
