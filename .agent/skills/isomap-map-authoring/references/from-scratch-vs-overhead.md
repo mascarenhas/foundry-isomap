@@ -28,6 +28,7 @@ expanding individual chambers or adding hidden passages via Mode B).
    - Add a **1-cell solid void (`.`) border** around the entire map (`x = 0`, `x = cols-1`, `y = 0`, `y = rows-1`) so outer perimeter walls, overhangs, and camera bounds never clip.
 2. **Audit Source Discrepancies Before Placing a Single Cell:**
    - Cross-check the player map, GM map, and text key side-by-side. List every discrepancy explicitly in `layout-spec.md` (e.g., missing secret passages concealed on the player map, decorative bridges that shouldn't exist, wrong lift/stair orientation, or missing keyed props).
+   - **If the source is a Dungeondraft / Universal VTT export (`.dd2vtt`, `.uvtt`, `.df2vtt`), extract instead of measuring** (see "Extracting a `.dd2vtt` export" below).
 3. **Orient for Maximum Isometric Readability:**
    - In `foundry-isomap`, ground `(x, y)` projects to `screen_x = (x - y) * half_w`, `screen_y = (x + y) * half_h`:
      - **`-y` (Map North, `S` edge)** = **upper-right back wall** (always faces the camera unobstructed).
@@ -35,6 +36,41 @@ expanding individual chambers or adding hidden passages via Mode B).
      - **`+y` (Map South, `N` edge)** = **lower-left front wall** (cutaway-fades when tokens walk behind it).
      - **`+x` (Map East, `W` edge)** = **lower-right front wall** (cutaway-fades when tokens walk behind it).
    - Standard `(x = East, y = South)` works naturally whenever showcase fixtures (altars, thrones, display cases, monitor banks, shop counters, boss arenas) line the northern/western back walls. If rotating `90°` puts far more showcase details on back walls (`-x`, `-y`), decide that **before** authoring coordinates.
+
+### Extracting a `.dd2vtt` export (`scripts/extract_dd2vtt.py`)
+
+A Universal VTT file is JSON with the overhead image (base64) plus the geometry the map maker already drew: `resolution` (`map_size` in grid squares, `pixels_per_grid`), `line_of_sight` polylines, `portals` (doors), `lights`, and `environment`. Reuse it rather than re-deriving walls from pixels.
+
+```bash
+python3 .agent/skills/isomap-map-authoring/scripts/extract_dd2vtt.py maps/keep.dd2vtt \
+  --out-dir <map-dir>/design/dd2vtt --overlay            # add --image to also dump the embedded PNG
+```
+
+| Output | Use |
+|---|---|
+| `<stem>.overlay.png` | The overhead image under the **isomap** cell grid with cell indices on all four sides, walls in red (magenta when off a cell edge), portals in green, lights in yellow with their radius. Read this first: it is how you assign keyed areas to cells. |
+| `<stem>.ascii.txt` | Edge map (`\|` `-` walls, `%` portals, `*` lights) and a one-character-per-cell region map; enclosed rooms get letters, open ground connected to the border is `.`. |
+| `<stem>.cells.json` | Grid sizes, the wall-phase vote, every wall, portal, and light in cell space with its source coordinates, enclosed regions with bounding boxes, and a `v2` block (`walls` merged collinearly, `doors` with `kind` / `x` / `y` / `a` / `b`, `lights` in linear RGB with `optics.intensity`). |
+
+**Coordinate contract.** Universal VTT measures from the image's top-left corner, so square `(i, j)` spans `[i, i+1]`. An isomap cell is centred on integers and spans `±0.5`:
+
+```text
+iso = dd + margin − 0.5 + shift        cell = floor(dd + shift) + margin
+```
+
+`--margin` (default `1`) is the void ring. `--shift` moves the lattice by a fraction of a cell per axis.
+
+**Why the shift matters.** Dungeondraft snaps to half-grid, so a building's walls often run through the middle of squares. In isomap, wall art and doors live on **cell edges**. `--shift auto` (default) votes per axis, weighting each axis-aligned wall by length, and picks `0` or `0.5` so most walls land on edges. The JSON records the vote (`alignment.wallPhaseVotes`), the on-edge fraction, and every wall and portal still off an edge. A shifted axis adds one column or row.
+
+Deciding what to do with off-edge geometry:
+
+- **All buildings share one phase** → use the voted shift; everything aligns. Done.
+- **Mixed phases** (common: some huts on the grid, some on the half-grid) → keep the voted shift and **snap each off-phase building by half a cell** toward the side that keeps its interior cell count and its door on a walkable cell. Record every snap in `layout-spec.md`. Half a cell is 2.5 ft at 5 ft per cell; nobody at the table can see it, and the alternative is wall art that floats beside its collision.
+- **Quarter-grid or diagonal segments** (terrain edges, cliffs, a line down the middle of a two-panel image) → these are usually not buildings. Decide what each one means from the key: a cliff becomes an elevation change plus a `move: true, sight: false` barrier; a panel divider becomes void between two areas; a diagonal becomes `wall-custom` spans or `x` cells.
+- **Portals** arrive with a v2 `kind` (`wall-e` for a vertical opening, `wall-s` for a horizontal one, `wall-custom` otherwise), a host `cell`, and `alongOffset` (how far the opening's centre is from the cell centre). Centre each door on its host cell edge (`alongOffset` → `0`) and rebuild the jambs with the `POST = 0.22` rule in §6. A portal wider than one cell becomes a double door or an open archway.
+- **Lights** convert sRGB hex to linear RGB and `range` to `radius`. Universal VTT maps are usually exported with baked lighting, so treat the list as *where the designer wanted light*, then re-budget to 30 or fewer and move each one at least `0.5` cells clear of sight walls (`>= 0.75` ideal where practical; compiler hard error `< 0.30`).
+
+The extractor gives geometry, not meaning. Elevation, water, pits, which regions are roofed, and what is a secret door all still come from the room key (**the key overrides the image**).
 
 ---
 
@@ -152,7 +188,9 @@ Keep every interactive door **axis-aligned (`wall-s` or `wall-e`)** with:
   - *Deployable bridges & ferries:* gate `passUnder` deck tiles (`floor: true, terrain: "#"`) + optional winch/plank prop with `"feature": "<id>"` so dry pathfinding immediately routes across when activated.
   - *Scene-wide lighting shifts* (emergency blackout, ritual eclipse, alarm): gate standard lights with `"invertFeature": true` and backup/alarm lights with `"feature": "<id>"`.
 - **Continuous wall-to-wall additive beams / barriers:** Place consecutive overlay cells along the sprite's beam axis (constant `x` for NE↔SW beams, constant `y` for NW↔SE beams), layer **both** orientations on intersection cells for bright additive crossings, and stop beams cleanly against solid central obstacles (pillars, boulders) while keeping doorway thresholds and switches unobstructed.
-- **Lighting discipline:** Keep total authored lights **`<= 30`** for maximum **16 soft-shadow samples/light** at default `Medium` quality (`480`-poly budget; up to `40` lights at `High` `640`-poly), maintain **`>= 0.35` cells** (ideally `>= 0.5`) clearance from every `sight: true` wall, set `flicker: false` on steady fixtures (eliminating unintended wobble and idle frame wakeups), and set `halo: false` on ambient fills, laser washes, and screen glows.
+- **Lighting discipline:** Keep total authored lights **`<= 30`** for maximum **16 soft-shadow samples/light** at default `Medium` quality (`480`-poly budget; up to `40` lights at `High` `640`-poly), maintain **`>= 0.5` cells** (`>= 0.75` ideal where practical; compiler hard error `< 0.30`) clearance from every `sight: true` wall, set `flicker: false` on steady fixtures (eliminating unintended wobble and idle frame wakeups), and set `halo: false` on ambient fills, laser washes, and screen glows.
+- **Shape light instead of adding lights (`optics`, `v0.4.0+`):** one hearth with `"optics": { "bright": 2 }` reads better than three overlapping fills; a `60–120°` cone (`angle` + `direction`, `0` toward `+y`) makes a window shaft, a lantern slit, or a searchlight from a single light. See [`switches-optics-tilesets-and-mcp.md`](switches-optics-tilesets-and-mcp.md) §2.
+- **In-world GM switches (`switches[]`, `v0.3.4+`):** give every table-facing toggle a physical control on the map: a winch for the bridge, a lever for the portcullis feature, a loose stone that reveals a `"secret"` door. Place the switch on the walkable cell where the prop stands, never under an upper deck and never on a door's cell, and keep it off any support its own feature removes. The **Map Features** dialog still works as the fallback for scene-wide states (alarm, eclipse) that have no single control.
 
 ---
 

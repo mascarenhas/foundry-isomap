@@ -2,7 +2,7 @@
 
 Practical art-direction, animation choreography, Preston Blair gait engineering, and QC manual for producing production-grade isometric token spritesheets for `foundry-isomap` in any tabletop genre.
 
-For binary PNG/JSON format rules, `tile_size` resampling math, and GPU atlas limits, see [Spritesheet Contract & Sizing](./spritesheet-contract-and-sizing.md).
+For binary PNG/JSON format rules, `tile_size` resampling math, and GPU atlas limits, see [Spritesheet Contract & Sizing](./spritesheet-contract-and-sizing.md). For the `generate_image --model google/gemini-nano-banana-3` request contract, job manifests, and transparency wording, see [Nano Banana 3 Generation](./nano-banana-3-generation.md).
 
 ---
 
@@ -66,7 +66,7 @@ The #1 failure mode when generating multi-frame action grids is **mid-cycle faci
 **Root cause:** Passing a multi-angle turnaround sheet or a front-facing portrait into a `NW`, `N`, or `W` action prompt gives the image model conflicting visual angles, which it leaks into the second row.
 
 **Permanent workflow fix:**
-1. Generate and visually QC Stage 1 turnarounds (`SW/NW` and, for 8-facing PCs, `S/W/N`). If a single turnaround panel faces the wrong mirror direction (e.g., `SE` instead of `SW`), simply slice and horizontally mirror that panel rather than burning a full regeneration.
+1. Generate and visually QC Stage 1 references. With Nano Banana 3, ask for **one facing per call** from the canon portrait (the model holds a character best one view at a time) and save each result directly as that facing's hero pose. With multi-panel turnarounds (`SW/NW` and, for 8-facing PCs, `S/W/N`), slice the panels; if one faces the wrong mirror direction (e.g., `SE` instead of `SW`), slice and horizontally mirror that panel rather than burning a full regeneration.
 2. **Isolate single-facing hero poses** (`raw/_hero_poses/<slug>_<dir>_pose.png`) — one clean standing PNG per base facing — and freeze baseline approved idles in a separate backup directory before running upgrades or re-rolls so a prompt **never overwrites its own reference image**.
 3. Enforce **Pure Single-Facing Reference Triples (`<= 3` refs per prompt):**
    - **Front/3/4-Front (`sw`, `s`):** `[guide_grid_*.png, <slug>_<dir>_pose.png, canon_portrait.png]`
@@ -176,3 +176,4 @@ Inspect **every raw strip on a dark checkerboard with red cell dividers** (`read
 | **Bipedal Gait Alternation (`check_gait.py`)** | `SW`/`NW`: `leg_IoU` avg **`< 0.50`** (target `0.17–0.42`), `shin_IoU` avg **`< 0.40`**. `S`/`N`/`W`: `leg_IoU` avg **`< 0.58`**, `shin_IoU` avg **`< 0.48`**, AND `rgb_diff >= 0.70` + `2×` hip/boot visual confirmation of true near/far L↔R swap (`F1↔F5..F4↔F8`). | Reject immediately if any half-cycle pair duplicates the same lead leg (`IoU >= 0.70` or visual hop) and re-roll with tightened leg trace. |
 | **Idle Expressiveness & Anchor** | Clean, centered, upright `F1` rest pose on `anchor` (`v0.3.1` picking stability); standing feet steady (`dy1 <= 6px`); clear silhouette/VFX motion (`dw >= 25px` or peak `sil_diff >= 15%`); smooth loop closure (`F8→F1 <= 16%`). | Recenter `F1` if tilted/off-anchor; amplify `F3–F5` beat choreography and re-roll if frames look static (`dw < 10px`). |
 | **Compiled Sheet & Scale** | Per-facing (`sw`, `nw`, `s`, `w`, `n`) idle heights match within `~2%`; `tEXt` `isomap` parses cleanly; `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at target map `tileWidth` (`tile_size >= 246` for `22×8` PCs at `256px`); proportional scale lineup looks right across all tokens. | Adjust `roster.json` target heights or `tile_size` and recompile. |
+| **Engine Check (`verify_mcp.py sheet`)** | `sheet_validate` returns no issues, `clamped` is `false`, and the `sheet_capture` contact strip shows feet on the footprint centre in every facing (`--footprint 2` for `2×2` creatures). | Fix `anchor` or `tile_size` in `roster.json` and recompile, or nudge them in the Token Editor and export. |

@@ -1,6 +1,8 @@
-# Foundry-Isomap `version: 2` Format Reference & Authoring Pitfalls (`v0.3.1`)
+# Foundry-Isomap `version: 2` Format Reference & Authoring Pitfalls (`v0.3.0`–`v0.5.0`)
 
-Code-verified technical contract for authoring strict `version: 2` isometric map bundles for `foundry-isomap` (`v0.3.0` / `v0.3.1`, Foundry VTT V14). Unlike `version: 1`'s lenient defaults, `version: 2` fails fast on schema, bounds, type, or surface-stacking errors.
+Code-verified technical contract for authoring strict `version: 2` isometric map bundles for `foundry-isomap` (`v0.3.0` through `v0.5.0`, Foundry VTT V14). Unlike `version: 1`'s lenient defaults, `version: 2` fails fast on schema, bounds, type, or surface-stacking errors.
+
+The map schema version stays `2` across these releases. `switches[]` (`v0.3.4`), `lights[].optics` (`v0.4.0`), and the `studio` block with self-describing tileset PNGs (`v0.5.0`) are optional additions; [`switches-optics-tilesets-and-mcp.md`](switches-optics-tilesets-and-mcp.md) covers them in depth and this file lists the traps.
 
 ---
 
@@ -17,6 +19,8 @@ Code-verified technical contract for authoring strict `version: 2` isometric map
 - **Sheet sizing tip:** A single `4096 × 4096` PNG hits the exact `16,777,216` px cap. Keep packed tilesheets comfortably under **`<= 4096 × 2048`** (`8.39M` px) and split into 2–3 logical sheets (e.g., `sheets/terrain.png`, `sheets/props.png`). Store already-compressed PNGs with `ZIP_STORED` (fast load, zero wasted deflate work) and `map.json` with `ZIP_DEFLATED`.
 - **Deep mipmaps (v2):** `pack_map` builds up to **5 mip levels** (`1×` down to `0.0625×`) aligned to `q = 16 px` grid/gutters, automatically falling back to `q = 8` (4 levels) → `q = 4` (3 levels) only if needed to fit the GPU texture limit. Tight-crop every sprite sub-rect to opaque bounds so `q = 16` fits cleanly inside `4096 × 4096`.
 - **Slot deduplication:** Every unique PNG path is decoded **once** per bundle. Multiple `tiles.<name>` entries sharing the same `(image, normalized rect)` share **one physical GPU atlas slot** (omitting `rect` normalizes to `[0, 0, img_w, img_h]`).
+- **Text chunks are free (`v0.5.0`):** A sheet may carry a `tEXt` (or UTF-8 `iTXt`) chunk with keyword `isomap.tileset` holding its `foundry-isomap-tileset` v2 manifest. The runtime ignores it; the Map Editor reads it. Write it **uncompressed** and ASCII-escaped (`\uXXXX`), never `zTXt`, and do not run sheets through an optimizer that strips ancillary chunks. The token spritesheet keyword `isomap` is a different chunk.
+- **Straight alpha, zeroed:** Every pixel with `alpha == 0` must have RGB `(0, 0, 0)`. AI image models return grey RGB under transparent pixels; resampling or mip generation drags it into edges as a pale fringe. The compiler zeroes it on load and on pack, and `--validate-only` counts offenders per sheet.
 
 ---
 
@@ -139,6 +143,18 @@ Bevel shorthand kinds use **standard grid cardinal edge midpoints**—`N=(x, y-0
 
 ---
 
+### Upright draw order: pieces on one cell tie
+
+Upright pieces are drawn in a stable sort by `(band, depth)`. Without `depth`, `span` or a multi-cell `footprint`, **every** piece on cell `(x, y)` has depth `x + y`: the wall on a back edge (`wall-s`, `wall-e`, `corner-s`), the prop standing on the cell, and the wall on a front edge (`wall-n`, `wall-w`, `corner-n`). They tie, and file order decides. Doors are appended after all layers, so a door is drawn last among its ties.
+
+| Symptom in a capture | Cause | Fix |
+|---|---|---|
+| Furniture floats halfway up the outside of a building, or pokes through its front wall | The prop is listed after the front wall of its own cell | The compiler orders each upright layer back pieces, then props, then front pieces. Keep a room's walls and its furniture in **one** upright layer |
+| Same, but walls and props are in different layers | Layer order breaks the tie the wrong way | Put the front walls in the later layer, or give them `"depth": x + y + 0.5` |
+| A prop or smoke plume on a doorway cell is cut off by the door behind it | A back-edge door is drawn after everything else on its cell | Give the door `"depth": x + y - 0.5`, or keep the threshold cell clear |
+
+`--validate-only` replays the sort and reports each case as an `upright draw-order fault` warning (`stats.uprightDrawOrderFaults`). A prop with its own `depth`, `sortLine`, `offset` or multi-cell `footprint` is taken as placed on purpose and is not judged. A hidden prop is correct: the wall in front of it fades when a selected token walks behind it (`cutaway: true`).
+
 ## 7. Materials, Per-Light Controls, and `v0.3.1` Lighting Notes
 
 ### Materials (ground & upright layers/placements, door leaves)
@@ -152,13 +168,19 @@ Bevel shorthand kinds use **standard grid cardinal edge midpoints**—`N=(x, y-0
 - **`halo`** (bool, default `true`): Set **`false`** on fill lights and strip-light rows.
 - **`haloRadius`** (float `> 0`, default `1.0`): Scales halo billboard size only (auto-scaled by `half_w / 64.0` — never double for `2×`!).
 - **`shape`:** Omitted or `"point"` only (`"segment"` is **rejected** — build laser/neon strips with steady `halo: false` point lights plus `"blend": "additive"` overlays).
-- **Wall clearance (`LIGHT_SIZE = 0.28` cells):** Map lights are disc-sampled with radius `0.28` cells. Keep every map light at least **`>= 0.5` cells** (ideally `>= 0.75` cells) away from sight-blocking walls and closed doors so penumbra disc samples never poke across a wall and leak light into an adjacent closed room!
+- **Wall clearance (`LIGHT_SIZE = 0.28` cells):** Map lights are disc-sampled with radius `0.28` cells. Keep every map light at least **`>= 0.5` cells** (`>= 0.75` ideal where practical; compiler hard error `< 0.30`) away from sight-blocking walls and closed doors so penumbra disc samples never poke across a wall and leak light into an adjacent closed room!
 - **Quality-scaled v2 soft-shadow budgets (`lighting.titan`):** `clamp(budget // max(1, authoredLights), 4, 16)`:
   - **Low (`budget = 256`):** 16 samples up to `16` lights (`8` at `32`).
   - **Medium — default (`budget = 480`):** full **16 samples up to `30` lights** (`12` at `40`).
   - **High (`budget = 640`):** full **16 samples up to `40` lights** (`12` at `53`).
   - **Target `<= 30` map lights** for max 16-sample penumbra softness even at default Medium quality (`<= 40` at High).
 - **`v0.3.1` Dynamic Token Lights & GM Global Light:** `v0.3.1` renders `TokenDocument#light` (radius, soft shadows, directional cones, linear tint, darkness thresholds, fog exploration) and adds a client-local GM **Global Light** top-bar toggle (full illumination without mutating Scene darkness or Fog). Because tokens can now carry real dynamic torches/flashlights, resist over-lighting dark areas with excessive static map lights.
+- **`v0.4.0` map-light `optics`:** `"optics": { "bright": 0..radius, "intensity": 0..16, "angle": (0, 360], "direction": degrees }`, all optional.
+  - **`direction` is in grid coordinates, not screen angles:** `0` toward `+y` (screen down-left), `90` toward `−x` (up-left), `180` toward `−y` (up-right), `270` toward `+x` (down-right).
+  - **There is no `rotation` or `attenuation` key.** Unknown keys are silently ignored by the engine, so a misspelt cone renders as a 360° light. The compiler warns on them.
+  - `bright > radius`, `intensity > 16`, and `angle <= 0` are parse errors. `intensity: 0` is legal and turns the light off, halo included.
+  - `optics` is never scaled for `2×`; only `height` is. A `0.3.4` client ignores `optics` entirely.
+  - The Map Editor warns (`light_budget`) above `64` active lights; the soft-shadow budget still wants `<= 30`.
 
 ---
 
@@ -174,12 +196,37 @@ Bevel shorthand kinds use **standard grid cardinal edge midpoints**—`N=(x, y-0
   - **Key trap:** Initial state key is **`"active"`** (bool, default `true`), **NOT `"default"`**! Optional `"gmOnly"` (default `true`; all mutations still require GM) and plain-text `"label"`.
   - Any layer, placement, wall, door, light, link, or `cellOverrides` entry accepts `"feature"` and optional `"invertFeature": true` (requires `"feature"` on the same object). Layer gate and placement gate combine by logical **AND**.
 - **`cellOverrides`:** Applied in declaration order (last active wins per `(surface, x, y)`). `"base"` allows `.#x~_`; decks allow `#x~_` only and **only modify cells where an active deck support already exists**.
+- **In-world GM `switches[]` (`v0.3.4+`):**
+  ```json
+  "switches": [
+    { "id": "winch", "x": 10, "y": 6, "feature": "bridge_north" },
+    { "id": "ventPanel", "x": 8, "y": 5, "surface": "catwalk", "secretDoor": "vent" }
+  ]
+  ```
+  - **`feature` on a switch is its target, not a gate.** A switch has no `invertFeature` and is never hidden by a feature.
+  - **Exactly one target:** `feature` or `secretDoor`. `secretDoor` must name a door whose authored `state` is `"secret"`; a door that is merely `"locked"` is rejected.
+  - **One switch per `(surface, x, y)`**, at most `256`, safe unique `id`. The id namespace is separate from doors, but reuse confuses the GM dialog; keep them distinct.
+  - **Support must be possible:** `#`, `x`, or `~` on that surface (on a deck: a `floor: true` deck tile). Void and pits fail at load.
+  - **Covered or colliding switches load but cannot be used:** a switch under an active upper deck needs the GM to select the lower plane, and a switch on a door's cell steals that door's `Alt` + left-click. The compiler rejects both.
+  - A switch adds no art. Without a prop on the cell the GM has to hold `Alt` to find it.
 
 ---
 
-## 9. Strict `version: 2` Preflight Validation Checklist
+## 9. Authoring Metadata (`studio`), Self-Describing Sheets & Painter's Order (`v0.5.0`)
 
-Validate all 10 rules in your map compiler before emitting the `.zip`:
+- **`studio` is ignored by Foundry and read by the Map Editor.** `studio.version` is the settings schema (`2`), not the map version. A bundle without `studio` plays identically.
+- **`studio.palette` keys must be defined tiles.** The editor's validator raises an error for a palette entry that names an unknown tile. `studio.tileDefaults` values must be objects in tileset v2 vocabulary (`category`, `floor`, `terrain`, `wall`, `door`, `prop`, `lights`, `toggle`, `label`, `tags`, `role`).
+- **Runtime `tiles.<name>` stays lean:** only `image`, `rect`, `anchor`, `flipX`. Semantics never go there.
+- **Door pairs and toggles resolve inside one tileset.** A closed leaf whose `pair` is on another sheet fails tileset import.
+- **Tileset light `height` is in sheet pixels** at the tileset's own `tileWidth`; author at `1×` in `tile-manifest.json` and let the compiler scale it, exactly like plan lights.
+- **Painter's order is file order.** Ground flats sort stably by `(band, floor before decal, lift)` and keep file order on ties. Keep every non-additive ground layer in `(x + y, y, x)` order (the compiler does) or the editor reports `painter_order`. Hand-editing a compiled `map.json` and appending tiles at the end of a layer reintroduces it.
+- **Opening a bundle in the Map Editor adopts wall art onto its collision** when one wall placement's ground edge matches exactly one free `walls[]` segment within `1e-4` cells on the same surface and elevation. Merged collinear walls that span several cells are left free, which is fine.
+
+---
+
+## 10. Strict `version: 2` Preflight Validation Checklist
+
+Validate all 11 rules in your map compiler before emitting the `.zip`:
 
 1. **Top-level:** `format == "foundry-isomap"`, `version == 2` (exact int), `1 <= cols, rows <= 200`, `tileWidth >= 8`, `tileHeight >= 4`, finite `maxStep >= 0`, all numbers finite with `|v| <= 1e6`.
 2. **Safe ASCII IDs:** Every `doors[].id`, `features` key, and `surface` name matches `^[A-Za-z0-9_-]{1,64}$`, excludes JS reserved names (`__proto__`, `prototype`, `constructor`, `toString`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__`) and Foundry V14 operators (`_del`, `_replace`, `ForcedDeletion`, `ForcedReplacement`), never uses `"base"` as a `passUnder` deck name, and has no duplicate `doors[].id`.
@@ -189,5 +236,11 @@ Validate all 10 rules in your map compiler before emitting the `.zip`:
 6. **Bands & stacking:** `<= 4` total bands; lower decks authored before higher decks; `floor: true` on decks only inside `passUnder: true` layers; exhaustively across all reachable feature truth combinations per cell, `<= 1` active support per deck band and strict `elev_lower + 1e-4 < elev_upper` across overlapping active bands.
 7. **Segments & footprints:** Every `wall-custom` upright has explicit `span`; every `walls[]`, `doors[]`, `span`, and `sortLine` segment has `len^2 > 1e-12`; `footprint: [w, h]` only on `prop`/`pillar` with `w >= 1, h >= 1, x+w <= cols, y+h <= rows`.
 8. **Materials:** Never both `unlit` and `emissive` on the same JSON object; `blend` in `{"normal", "additive"}`; `alpha`, `emissive`, `tint[i]` in `[0, 1]`.
-9. **Lights:** `radius > 0`, `haloRadius > 0`, `color[i] >= 0`, `shape` omitted or `"point"`, sight-wall clearance `>= 0.5` cells (and `height` scaled `×2` on `256×128` maps while `haloRadius` stays `×1`).
-10. **Features & links:** No `invertFeature` without `feature`; all `feature` and `surface` references declared; every `links[]` connects distinct in-bounds `(x, y, band)` endpoints with `|fx - tx| + |fy - ty| <= 1`.
+9. **Lights:** `radius > 0`, `haloRadius > 0`, `color[i] >= 0`, `shape` omitted or `"point"`, sight-wall clearance authored `>= 0.5` cells (`>= 0.75` ideal where practical; compiler hard error `< 0.30`, and `height` scaled `×2` on `256×128` maps while `haloRadius` stays `×1`); `optics` limited to `bright` (`0..radius`), `intensity` (`0..16`), `angle` (`(0, 360]`), `direction` (finite degrees).
+10. **Features, overrides, links & switches:**
+    - **10a Features:** No `invertFeature` without `feature`; all `feature` and `surface` references declared.
+    - **10b `cellOverrides`:** In-bounds cell, declared surface, terrain legal for that surface.
+    - **10c `links[]`:** Distinct in-bounds `(x, y, band)` endpoints with `|fx - tx| + |fy - ty| <= 1`.
+    - **10d `switches[]`:** `<= 256`; safe unique `id`; integer in-grid cell; declared `surface`; unique `(surface, x, y)`; exactly one of `feature` (declared) or `secretDoor` (authored `"secret"`); possible support (`#`, `x`, `~`); no active upper deck over the cell; no door on the cell.
+    - **Upright ties:** no `upright draw-order fault` warning: on every cell, back pieces are drawn before props and props before front pieces (see §6).
+11. **Authoring metadata & sheets:** `studio.palette` keys are defined tiles; `studio.tileDefaults` and every embedded `isomap.tileset` chunk use valid tileset v2 vocabulary with resolvable door pairs and toggles and each `rect` inside its PNG; non-additive ground layers have zero painter-order inversions; no sheet has non-zero RGB under `alpha == 0`.
