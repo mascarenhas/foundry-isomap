@@ -86,12 +86,12 @@ end
 
 local function is_blank(data: string): boolean
   const c = webp.parse(data)
-  const blank = webp_writer.blank()
-  const b = webp.parse(blank)
   const bit? = c:find("VP8L")
-  const expected = b:find("VP8L") as webp.Chunk
-  return c.width == 1 and c.height == 1 and bit ~= nil
-    and webp.payload(data, bit) == webp.payload(blank, expected)
+  -- Only a 1x1 lossless cover can be the canonical blank; skip encoding one for real covers.
+  if c.width ~= 1 or c.height ~= 1 or bit == nil then return false end
+  const blank = webp_writer.blank()
+  const expected = webp.parse(blank):find("VP8L") as webp.Chunk
+  return webp.payload(data, bit) == webp.payload(blank, expected)
 end
 
 -- Replace only canonical-blank image chunks; retain the source's ancillary chunk order.
