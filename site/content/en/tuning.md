@@ -8,7 +8,7 @@ This guide walks through turning a raw or misaligned character spritesheet (`.we
 
 ## 1. Open a raw or tagged spritesheet
 
-Open the [Token Editor](/tokens/) (or click **Edit spritesheet** in Foundry's Token Configuration) and click **Open**—or drop a `.webp` or `.png` file directly onto the window on desktop. To practice on working examples first, launch [Kenney Adventurer](/tokens/?sample=kenney) or [Duster (8-dir)](/tokens/?sample=duster).
+Open the [Token Editor](/tokens/) (or click **Edit spritesheet** in Foundry's Token Configuration) and click **Open Sheet**—or drop a `.webp` or `.png` file directly onto the window on desktop. To practice on working examples first, launch [Kenney Adventurer](/tokens/?sample=kenney) or [Duster (8-dir)](/tokens/?sample=duster).
 
 - **Tagged sheets** (carrying an `ISOS` WebP chunk or legacy `tEXt`/`iTXt` `isomap` PNG chunk) load straight onto the stage with their authored `frame`, `frameGrid`, `anchor`, `tile_size`, `facings`, and `animations` intact. Unknown keys and custom status animations are preserved.
 - **Raw sheets** (no `ISOS` / `isomap` metadata) run a non-destructive alpha scan and present a **3-step onboarding card**:
@@ -60,7 +60,7 @@ On desktop (`>= 860 pt`), expand **Advanced** at the bottom of the right rail (o
 
 ## 6. Save to WebP and test on a map
 
-1. Click **Save / Export WebP** to write a `.webp` file carrying the updated `ISOS` chunk. On existing `.webp` sheets, only `ISOS` is spliced—pixel bitstreams, lossless alpha, `EXIF`, `XMP `, and unknown chunks are copied byte for byte. Inside Foundry's embedded Token Editor, saving uploads `<slug>-<sha8>.webp` to your world's **Editor asset folder** and updates the spritesheet field automatically.
+1. Click **Export WebP** to write a `.webp` file carrying the updated `ISOS` chunk. On existing `.webp` sheets, only `ISOS` is spliced—pixel bitstreams, lossless alpha, `EXIF`, `XMP `, and unknown chunks are copied byte for byte. Inside Foundry's embedded Token Editor, saving uploads `<slug>-<sha8>.webp` to your world's **Editor asset folder** and updates the spritesheet field automatically.
 2. Keep the saved `.webp` intact—image re-compressors that strip unknown RIFF chunks will remove your `ISOS` alignment metadata.
 3. To see the token walk, cast shadows, and trigger wall cutaway on a real dungeon, drop the exported `.webp` straight onto the [Map Editor](/editor/?sample=scifi) canvas in **Test Sight** mode.
 
