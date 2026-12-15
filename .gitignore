@@ -3,20 +3,9 @@ build/
 # Only the playable CC0 fixtures belong in the checkout, not authoring intermediates.
 !/examples/scifi-dungeon/map/build/
 /examples/scifi-dungeon/map/build/*
-!/examples/scifi-dungeon/map/build/scifi-dungeon.zip
 !/examples/scifi-dungeon/map/build/scifi-dungeon.isomap.webp
-!/examples/scifi-dungeon/map/build/sheets/
-/examples/scifi-dungeon/map/build/sheets/*
-!/examples/scifi-dungeon/map/build/sheets/*.webp
 !/examples/scifi-dungeon/tokens/build/
 /examples/scifi-dungeon/tokens/build/*
-!/examples/scifi-dungeon/tokens/build/duster.png
-!/examples/scifi-dungeon/tokens/build/wraith.png
-!/examples/scifi-dungeon/tokens/build/doc.png
-!/examples/scifi-dungeon/tokens/build/preserved.png
-!/examples/scifi-dungeon/tokens/build/preserved_mercenary.png
-!/examples/scifi-dungeon/tokens/build/smoca.png
-!/examples/scifi-dungeon/tokens/build/sparky.png
 !/examples/scifi-dungeon/tokens/build/*.webp
 .titan/
 .titan-links/
