@@ -143,3 +143,4 @@ For complex multi-band or feature-heavy adventure maps, write a concise companio
 - **Switches (Rule 10d):** At most `256`; safe unique `id`; unique `(surface, x, y)`; support `#`, `x`, or `~`; not covered by an upper deck; not on a door's cell; exactly one of `feature` or `secretDoor` (a door authored `"secret"`).
 - **Self-describing sheets:** Every `sheets/*.png` carries one uncompressed `tEXt` `isomap.tileset` v2 chunk matching `studio.tileDefaults`; door pairs share a sheet; labels carry `en` and `pt-BR`.
 - **Painter's order & alpha:** Non-additive ground layers are in `(x + y, y, x)` order; no packed sheet has non-zero RGB under `alpha == 0`.
+- **Upright ties:** Walls and props on one cell share depth `x + y` and are drawn in file order. Keep a room's walls and furniture in one upright layer (the compiler orders it back walls, props, front walls) and clear every `upright draw-order fault` warning, or furniture floats over the building's outside wall.

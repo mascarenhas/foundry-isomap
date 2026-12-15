@@ -143,6 +143,18 @@ Bevel shorthand kinds use **standard grid cardinal edge midpoints**—`N=(x, y-0
 
 ---
 
+### Upright draw order: pieces on one cell tie
+
+Upright pieces are drawn in a stable sort by `(band, depth)`. Without `depth`, `span` or a multi-cell `footprint`, **every** piece on cell `(x, y)` has depth `x + y`: the wall on a back edge (`wall-s`, `wall-e`, `corner-s`), the prop standing on the cell, and the wall on a front edge (`wall-n`, `wall-w`, `corner-n`). They tie, and file order decides. Doors are appended after all layers, so a door is drawn last among its ties.
+
+| Symptom in a capture | Cause | Fix |
+|---|---|---|
+| Furniture floats halfway up the outside of a building, or pokes through its front wall | The prop is listed after the front wall of its own cell | The compiler orders each upright layer back pieces, then props, then front pieces. Keep a room's walls and its furniture in **one** upright layer |
+| Same, but walls and props are in different layers | Layer order breaks the tie the wrong way | Put the front walls in the later layer, or give them `"depth": x + y + 0.5` |
+| A prop or smoke plume on a doorway cell is cut off by the door behind it | A back-edge door is drawn after everything else on its cell | Give the door `"depth": x + y - 0.5`, or keep the threshold cell clear |
+
+`--validate-only` replays the sort and reports each case as an `upright draw-order fault` warning (`stats.uprightDrawOrderFaults`). A prop with its own `depth`, `sortLine`, `offset` or multi-cell `footprint` is taken as placed on purpose and is not judged. A hidden prop is correct: the wall in front of it fades when a selected token walks behind it (`cutaway: true`).
+
 ## 7. Materials, Per-Light Controls, and `v0.3.1` Lighting Notes
 
 ### Materials (ground & upright layers/placements, door leaves)
@@ -230,4 +242,5 @@ Validate all 11 rules in your map compiler before emitting the `.zip`:
     - **10b `cellOverrides`:** In-bounds cell, declared surface, terrain legal for that surface.
     - **10c `links[]`:** Distinct in-bounds `(x, y, band)` endpoints with `|fx - tx| + |fy - ty| <= 1`.
     - **10d `switches[]`:** `<= 256`; safe unique `id`; integer in-grid cell; declared `surface`; unique `(surface, x, y)`; exactly one of `feature` (declared) or `secretDoor` (authored `"secret"`); possible support (`#`, `x`, `~`); no active upper deck over the cell; no door on the cell.
+    - **Upright ties:** no `upright draw-order fault` warning: on every cell, back pieces are drawn before props and props before front pieces (see §6).
 11. **Authoring metadata & sheets:** `studio.palette` keys are defined tiles; `studio.tileDefaults` and every embedded `isomap.tileset` chunk use valid tileset v2 vocabulary with resolvable door pairs and toggles and each `rect` inside its PNG; non-additive ground layers have zero painter-order inversions; no sheet has non-zero RGB under `alpha == 0`.

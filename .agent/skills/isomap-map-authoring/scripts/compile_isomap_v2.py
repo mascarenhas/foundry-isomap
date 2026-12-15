@@ -1094,6 +1094,99 @@ def sort_ground_painter_order(layers: list[dict[str, Any]]) -> int:
     return changed
 
 
+# The runtime sorts upright pieces stably by `(band, depth)`, and every orthogonal piece on cell
+# `(x, y)` defaults to depth `x + y`. A wall on a cell's two back edges, a prop standing on the
+# cell and a wall on its two front edges therefore tie, and file order decides which is drawn on
+# top. Doors are appended after every layer, so they are drawn last among their ties.
+UPRIGHT_BACK_KINDS = frozenset({"wall-s", "wall-e", "corner-s", "column-top"})
+UPRIGHT_FRONT_KINDS = frozenset({"wall-n", "wall-w", "corner-n"})
+UPRIGHT_STANDING_KINDS = frozenset({"prop", "pillar"})
+
+
+def upright_tie_rank(kind: Any) -> int:
+    """Back-edge pieces first, front-edge pieces last, everything else in between."""
+    return 0 if kind in UPRIGHT_BACK_KINDS else 2 if kind in UPRIGHT_FRONT_KINDS else 1
+
+
+def sort_upright_ties(layers: list[dict[str, Any]]) -> int:
+    """Stably order each upright layer back pieces, then props, then front pieces, so that equal
+    depths resolve the way the cell is built. Relative order inside each group is kept, and the
+    runtime's own depth sort is unaffected. Returns the number of layers changed."""
+    changed = 0
+    for layer in layers:
+        tiles = layer.get("tiles")
+        if layer.get("kind") != "upright" or not isinstance(tiles, list):
+            continue
+        ordered = sorted(tiles, key=lambda t: upright_tie_rank(t.get("kind")) if isinstance(t, dict) else 1)
+        if any(a is not b for a, b in zip(ordered, tiles)):
+            layer["tiles"] = ordered
+            changed += 1
+    return changed
+
+
+def _upright_default_depth(t: dict[str, Any]) -> float | None:
+    """The runtime's static depth for one placement or door (`model.titan` parse order)."""
+    if not (is_strict_int(t.get("x")) and is_strict_int(t.get("y"))):
+        return None
+    if is_strict_num(t.get("depth")):
+        return float(t["depth"])
+    off = t.get("offset")
+    dx, dy = (float(off[0]), float(off[1])) if isinstance(off, list) and len(off) == 2 and all(is_strict_num(v) for v in off) else (0.0, 0.0)
+    span = t.get("span")
+    if isinstance(span, list) and len(span) == 2 and all(isinstance(p, list) and len(p) == 2 and all(is_strict_num(v) for v in p) for p in span):
+        return (span[0][0] + span[1][0] + span[0][1] + span[1][1]) * 0.5
+    fp = t.get("footprint")
+    fw, fh = (fp[0], fp[1]) if isinstance(fp, list) and len(fp) == 2 and all(is_strict_int(v) for v in fp) else (1, 1)
+    return (t["x"] + (fw - 1) * 0.5) + (t["y"] + (fh - 1) * 0.5) + dx + dy
+
+
+def upright_draw_order_faults(layers: list[Any], doors: list[Any]) -> list[str]:
+    """Replay the runtime's stable `(band, depth)` piece sort and report every single-cell prop
+    that is drawn over a wall on a front edge of its own cell, or under one on a back edge.
+
+    Only plain placements are judged: a prop with its own `depth`, `sortLine`, `offset` or a
+    multi-cell `footprint` has been placed on purpose and is skipped."""
+    pieces: list[tuple[str, float, int, str, int, int, str, bool]] = []
+    seq = 0
+    for li, layer in enumerate(layers):
+        if not isinstance(layer, dict) or layer.get("kind") != "upright" or not isinstance(layer.get("tiles"), list):
+            continue
+        lsurf = layer.get("surface", "base")
+        for ti, t in enumerate(layer["tiles"]):
+            if not isinstance(t, dict):
+                continue
+            depth = _upright_default_depth(t)
+            if depth is None:
+                continue
+            fp = t.get("footprint")
+            plain = not any(k in t for k in ("depth", "sortLine", "offset", "span")) and (not isinstance(fp, list) or fp == [1, 1])
+            pieces.append((str(t.get("surface", lsurf)), depth, seq, str(t.get("kind")), t["x"], t["y"], f"layers[{li}].tiles[{ti}] {t.get('tile')}", plain))
+            seq += 1
+    for di, d in enumerate(doors):
+        if not isinstance(d, dict):
+            continue
+        depth = _upright_default_depth(d)
+        if depth is None:
+            continue
+        pieces.append((str(d.get("surface", "base")), depth, seq, str(d.get("kind")), d["x"], d["y"], f"doors[{di}] {d.get('id')}", "depth" not in d))
+        seq += 1
+    by_cell: dict[tuple[str, int, int], list[tuple[int, str, str, bool]]] = collections.defaultdict(list)
+    # Bands are drawn one after another, so only pieces of one band compete; within a band the
+    # sort key is (depth, file order).
+    for rank, (surf, _depth, _seq, kind, x, y, label, plain) in enumerate(sorted(pieces, key=lambda p: (p[0], p[1], p[2]))):
+        by_cell[(surf, x, y)].append((rank, kind, label, plain))
+    faults: list[str] = []
+    for (surf, x, y), cell in sorted(by_cell.items()):
+        props = [c for c in cell if c[1] in UPRIGHT_STANDING_KINDS and c[3]]
+        for prank, _pk, plabel, _pp in props:
+            for rank, kind, label, _plain in cell:
+                if kind in UPRIGHT_FRONT_KINDS and prank > rank:
+                    faults.append(f"({x},{y},{surf}): {plabel} is drawn over {label} ({kind}), which stands in front of it")
+                elif kind in UPRIGHT_BACK_KINDS and prank < rank:
+                    faults.append(f"({x},{y},{surf}): {plabel} is drawn under {label} ({kind}), which stands behind it")
+    return faults
+
+
 def painter_order_inversions(tiles: list[Any], cols: int) -> int:
     """Port of the Map Editor partial-order check: a tile is inverted when an earlier tile in the
     same layer sits in front of it (px >= x and py >= y, different cell). `(x + y, y, x)`,
@@ -2882,6 +2975,15 @@ def validate_v2_bundle(
             route_stats["swimUnderTargetsTotal"] = len(targets)
             route_stats["swimUnderConnectedWaterCells"] = len(base_water_dist)
 
+    draw_order_faults = upright_draw_order_faults(layers, doc.get("doors") if isinstance(doc.get("doors"), list) else [])
+    if draw_order_faults:
+        shown = "; ".join(draw_order_faults[:6]) + (f"; and {len(draw_order_faults) - 6} more" if len(draw_order_faults) > 6 else "")
+        warnings.append(
+            f"{len(draw_order_faults)} upright draw-order fault(s): {shown}. Pieces on one cell tie on depth and are "
+            "drawn in file order: list back walls, then props, then front walls in one layer (the compiler does this), "
+            "or set `depth` (`x + y - 0.5` on a back piece or a back-edge door, `x + y + 0.5` on a front piece)"
+        )
+
     return {
         "ok": len(errors) == 0,
         "errors": errors,
@@ -2906,6 +3008,7 @@ def validate_v2_bundle(
             "links": len(links),
             "switches": len(switches),
             "groundLayersOutOfPainterOrder": layers_out_of_order,
+            "uprightDrawOrderFaults": len(draw_order_faults),
             "studioTileDefaults": studio_defaults,
             "tilesetChunks": tileset_chunks,
             "lights": len(lights),
@@ -3203,6 +3306,7 @@ def compile_map_doc(
 ) -> dict[str, Any]:
     layers_out = json.loads(json.dumps(gp.get("layers", [])))
     sort_ground_painter_order(layers_out)
+    sort_upright_ties(layers_out)
     if floor_trims:
         for layer in layers_out:
             if layer.get("kind") != "ground" or layer.get("floor", True) is False:
