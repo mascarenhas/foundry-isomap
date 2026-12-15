@@ -155,6 +155,121 @@ function test_fit_pick_overhang_and_camera_drag(_: test.Context)
   test.assert(not present and tx == 0.25 and ty == 0.125, "blank grid still accepts the first tile")
 end
 
+-- 128 x 64 tiles, camera centred on the iso origin at zoom 1 (screen = iso + 400, 300).
+local function flat_camera(plane: integer): projection.Camera
+  return projection.Camera(0.0, 0.0, 1.0, 800.0, 600.0, plane)
+end
+
+function test_pick_work_modes_and_round_trips(_: test.Context)
+  const m = room("", 2)
+  const cam = flat_camera(0)
+  const step = projection.lift_of(m, 1.0)
+  test.assert(step == 64.0, "elevation 1 = one tile height")
+  -- A blank map has walkable Base supports at z 0 everywhere but no floor tile to snap to:
+  -- `snap` misses and lands on the plane at the Paint Elevation, never on the z 0 support.
+  const sx, sy = cam:project(m, 3.0, 4.0, step)
+  const none = function (x: integer, y: integer): (boolean, float) return x < 0 and y < 0, 0.0 end
+  const gx, gy, band, lift, hit = projection.pick_work(cam, m, sx, sy, "snap", 1, step, { 1.0 }, none)
+  const cx, cy = model.cell_of(gx, gy)
+  test.assert(cx == 3 and cy == 4 and band == 1 and lift == step and not hit, "snap miss = plane cell at +1")
+  const tx, ty, _, tlift, thit = projection.pick_work(cam, m, sx, sy, "top", 1, step, nil, nil)
+  const tcx, tcy = model.cell_of(tx, ty)
+  test.assert(thit and tlift == 0.0 and (tcx ~= 3 or tcy ~= 4), "runtime pick lands on the z 0 support instead")
+  -- `deck` resolves existing supports of the band, including bare Base cells at z 0.
+  const dx, dy = cam:project(m, 5.0, 2.0, 0.0)
+  const ex, ey, eband, elift, ehit = projection.pick_work(cam, m, dx, dy, "deck", 1, step, nil, nil)
+  const dcx, dcy = model.cell_of(ex, ey)
+  test.assert(ehit and eband == 1 and elift == 0.0 and dcx == 5 and dcy == 2, "deck hits the bare Base cell")
+  -- Round trips: project a cell at a lift, pick it back on that plane and through snap floors.
+  const elevations: {float} = { -2.5, -1.5, 0.0, 0.5, 1.0 }
+  for i = 1, #elevations do
+    const e = elevations[i]
+    const l = projection.lift_of(m, e)
+    const px, py = cam:project(m, 6.0, 1.0, l)
+    const ax, ay, _, al, ahit = projection.pick_work(cam, m, px, py, "plane", 1, l, nil, nil)
+    const acx, acy = model.cell_of(ax, ay)
+    test.assert(acx == 6 and acy == 1 and al == l and not ahit, "plane round trip at " .. e)
+    const floor = function (x: integer, y: integer): (boolean, float) return x == 6 and y == 1, e end
+    const bx, by, bb, bl, bhit = projection.pick_work(cam, m, px, py, "snap", 1, 0.0, { 1.5, e }, floor)
+    const bcx, bcy = model.cell_of(bx, by)
+    test.assert(bhit and bb == 1 and bl == l and bcx == 6 and bcy == 1, "snap round trip at " .. e)
+  end
+end
+
+-- Base + one walk-under deck `loft` (elevation 1 over two cells), one solid wall on each band and
+-- one global wall (no surface). Tile art is a 128 x 64 diamond so fitting has a real sprite.
+local function decks(cells: string): mt.Live
+  const m = model.parse([[{
+    "format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":4},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"art":{"image":"a.png","anchor":[64,32]}},
+    "cells":]] .. cells .. [[,
+    "layers":[{"kind":"ground","passUnder":true,"surface":"loft","elevation":1,
+               "tiles":[{"x":1,"y":1,"tile":"art"},{"x":2,"y":1,"tile":"art"}]}],
+    "walls":[{"a":[0.5,2.5],"b":[1.5,2.5],"surface":"base"},
+             {"a":[0.5,1.5],"b":[1.5,1.5],"surface":"loft"},
+             {"a":[2.5,3.5],"b":[3.5,3.5]}]
+  }]])
+  const im = image.from_rgba(128, 64, strings.rep("\255\200\100\255", 128 * 64))
+  const layout = atlas.pack({ im }, { 0.0, 0.0 }, 1024)
+  return mt.Live(m, layout, 1, 1, mt.Sandbox(), mt.View())
+end
+
+local function guide_indices(live: mt.Live): integer
+  const b = batch.new()
+  defer b:close()
+  guides.map(b, projection.camera(live), live)
+  return b:index_count()
+end
+
+function test_flat_grid_and_follow_floor_grid(_: test.Context)
+  const live = decks('["####","####","####","####"]')
+  const m, v = live.live_model, live.view
+  v.overlays = { ["grid"] = true }
+  const strokes = (m.cols + m.rows + 2) * 6
+  test.assert(guide_indices(live) == strokes, "flat grid = cols + rows + 2 strokes")
+  v.grid_elevation = 0.5
+  test.assert(guide_indices(live) == strokes, "independent of the plane elevation")
+  -- The plane at gridElevation 0.5 sits half a tile height (x zoom) above the z 0 plane.
+  const cam = projection.camera(live)
+  const _, y0 = cam:project(m, 2.0, 2.0, 0.0)
+  const _, y1 = cam:project(m, 2.0, 2.0, projection.lift_of(m, v.grid_elevation))
+  test.assert(math.abs(math.abs(y0 - y1) - 0.5 * 64.0 * cam.zoom) < 1e-6, "plane shift = 0.5 x tileHeight x zoom")
+  v.plane = "loft"
+  test.assert(guide_indices(live) == strokes, "independent of supports and focus")
+  -- Follow floor outlines supported cells only; void cells add nothing.
+  const sparse = decks('["....",".#..","....","...."]')
+  sparse.view.overlays = { ["grid_surface"] = true }
+  sparse.view.plane = "base"
+  test.assert(guide_indices(sparse) == 4 * 6, "a lone cell gets its four edges, its void neighbours none")
+  const empty = decks('["....","....","....","...."]')
+  empty.view.overlays = { ["grid_surface"] = true }
+  empty.view.plane = "base"
+  test.assert(guide_indices(empty) == 0, "no outline for void cells")
+end
+
+function test_lower_deck_guides_follow_focus_and_hidden_decks(_: test.Context)
+  const live = decks('["####","####","####","####"]')
+  const m, v = live.live_model, live.view
+  v.overlays = { ["walls"] = true }
+  const all = guide_indices(live)
+  const one = all // 3
+  test.assert(all > 0 and one * 3 == all, "three solid walls of equal weight")
+  v.plane, v.lower = "loft", "show"
+  test.assert(guide_indices(live) == all and guides.band_fade(v, m, 1) == 1.0)
+  v.lower = "dim"
+  test.assert(guide_indices(live) == all and guides.band_fade(v, m, 1) == guides.DIM, "dimmed, still drawn")
+  test.assert(guides.band_fade(v, m, 2) == 1.0 and guides.band_fade(v, m, 0) == 1.0, "focused deck and global walls stay")
+  v.lower = "hide"
+  test.assert(guide_indices(live) == all - one, "lower deck guides skipped; deck and global wall drawn")
+  v.plane, v.lower = "base", "hide"
+  test.assert(guide_indices(live) == all - one, "Focus Base: deck cut by the plane, lower setting irrelevant")
+  test.assert(guides.band_fade(v, m, 1) == 1.0)
+  v.plane, v.lower = "top", "show"
+  v.hidden_decks = { ["loft"] = true }
+  test.assert(guide_indices(live) == all - one, "a hidden deck's guides are never drawn")
+  test.assert(guides.band_fade(v, m, 2) == 0.0 and guides.band_fade(v, m, 1) == 1.0)
+end
+
 function test_plane_and_six_edge_colorblind_guides(_: test.Context)
   const live = stack()
   const m, v = live.live_model, live.view

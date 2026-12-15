@@ -34,11 +34,12 @@ record Stage
   const textures: {string: integer}
   const motions: {string: Motion}
   const paths: {Obj}
+  const spawned: {Obj}
   const limit: integer
 end
 
 function Stage.new(limit: integer): Stage
-  return { textures = {}, motions = {}, paths = {}, limit = limit }
+  return { textures = {}, motions = {}, paths = {}, spawned = {}, limit = limit }
 end
 
 function copy(box: mt.Sandbox): mt.Sandbox
@@ -56,6 +57,7 @@ local function index(tokens: Tokens, id: string): integer
   return 0
 end
 
+-- LEGACY-JOIN: id-only check, superseded by `viewer_ok`; no caller is left in the engine.
 function viewer(box: mt.Sandbox, v: mt.View): boolean
   return v.viewer ~= "" and index(box.tokens, v.viewer) > 0
 end
@@ -100,22 +102,45 @@ local function support(m: model.Map, tok: Obj): model.Surface?
   return m:surface_at(ax, ay, b)
 end
 
---- Nearest cell to (nx, ny) where a `w` x `h` token can stand in `mode`: the preferred `band`
--- first (dry floor, then water), then any band; `band == 0` means no preference.
--- WAVE0-SCAFFOLD: only the requested cell on the preferred band is tested; the engine slice
--- implements the nearest-cell search. Not called yet.
+--- Nearest top-left cell to (nx, ny) where a `w` x `h` token can stand in `mode`, on the model
+-- as it is now (call it after `apply_state`). Preference order: the preferred `band` on dry
+-- ground, the preferred band on water, any band on dry ground, any band on water; `band == 0`
+-- means no preference. Within one class the squared distance to the clamped `(nx, ny)` decides,
+-- then smaller y, then smaller x, then the top-most band. Dry vs water is the anchor cell's terrain.
 function spawn_cell(m: model.Map, nx: integer, ny: integer, band: integer, w: integer, h: integer,
                     mode: integer): SpawnCell?
-  const x, y = math.imax(0, math.imin(m.cols - 1, nx)), math.imax(0, math.imin(m.rows - 1, ny))
-  if band < 1 or m:surface_at(x, y, band) == nil then return nil end
-  const gx, gy = x + (w - 1) * 0.5, y + (h - 1) * 0.5
-  if not m:can_stand_surface(gx, gy, band, w * 1.0, h * 1.0, mode) then return nil end
-  return SpawnCell(x, y, band)
+  if w < 1 or h < 1 or w > m.cols or h > m.rows then return nil end
+  const cx, cy = math.imax(0, math.imin(m.cols - w, nx)), math.imax(0, math.imin(m.rows - h, ny))
+  const fw, fh = w * 1.0, h * 1.0
+  local found = false
+  local best_rank, best_d, best_x, best_y, best_b = 0, 0, 0, 0, 0
+  -- Bands top-most first: a full tie keeps the band found first.
+  for b = m.band_count, 1, -1 do
+    for y = 0, m.rows - h do
+      for x = 0, m.cols - w do
+        const gx, gy = x + (w - 1) * 0.5, y + (h - 1) * 0.5
+        const ax, ay = model.anchor_of(fw, fh, gx, gy)
+        const s? = m:surface_at(ax, ay, b)
+        if s ~= nil then
+          local rank = s.terrain == model.CELL_WATER and 2 or 1
+          if b ~= band then rank = rank + 2 end
+          const dx, dy = x - cx, y - cy
+          const d = dx * dx + dy * dy
+          const better = not found or rank < best_rank or (rank == best_rank and (d < best_d
+            or (d == best_d and (y < best_y or (y == best_y and x < best_x)))))
+          if better and m:can_stand_surface(gx, gy, b, fw, fh, mode) then
+            found, best_rank, best_d, best_x, best_y, best_b = true, rank, d, x, y, b
+          end
+        end
+      end
+    end
+  end
+  if not found then return nil end
+  return SpawnCell(best_x, best_y, best_b)
 end
 
 --- A sight viewer must exist and, unless forced, be able to stand where it is with its own
 -- footprint and movement action. Call it on a model whose sandbox state is already applied.
--- Not wired yet: `viewer` above still decides until the engine slice switches the call sites.
 function viewer_ok(m: model.Map, box: mt.Sandbox, v: mt.View): boolean
   if v.viewer == "" then return false end
   const k = index(box.tokens, v.viewer)
@@ -176,6 +201,36 @@ local function blocked()
   raise t.Issue("error", "blocked", "ops", "No traversable route for this footprint and movement action")
 end
 
+local function merge_value(tok: Obj, op: Obj, id: string)
+  const value_obj = t.object(t.decode(t.encode(t.object(op["value"], "value"))), "value")
+  for key, v in iter.pairs(value_obj) do tok[key] = v end
+  tok["id"] = id
+end
+
+--- Place `tok` on the nearest cell it can stand on (§4.9). An existing token is relocated.
+local function spawn(stage: Stage, live: mt.Live, tok: Obj, op: Obj, id: string)
+  const m = live.live_model
+  local nx, ny = m.cols // 2, m.rows // 2
+  if op["near"] ~= nil then
+    const pair = t.array(op["near"], "near")
+    if #pair ~= 2 then t.invalid("near", "Expected [x,y]") end
+    nx, ny = t.whole(pair[1], "near.x"), t.whole(pair[2], "near.y")
+  end
+  const surface = t.text(op["surface"], "surface", "top")
+  local band = 0
+  if surface ~= "top" then
+    band = m:band_of(surface)
+    if band < 1 then t.invalid("surface", "Unknown target surface") end
+  end
+  const w, h = t.whole(tok["width"], "width", 1), t.whole(tok["height"], "height", 1)
+  const mode = mode_of(t.text(tok["action"], "action", "walk"))
+  const cell? = spawn_cell(m, nx, ny, band, w, h, mode)
+  if cell == nil then raise t.Issue("error", "no_spawn", "tokens", "No walkable cell to place a test token") end
+  tok["x"], tok["y"], tok["surface"] = cell.x, cell.y, m:band_name(cell.band)
+  stage.motions[id] = nil
+  stage.spawned[#stage.spawned + 1] = { ["id"] = id, ["x"] = cell.x, ["y"] = cell.y, ["surface"] = m:band_name(cell.band) }
+end
+
 local function move(stage: Stage, live: mt.Live, tok: Obj, op: Obj, action: string, id: string)
   const m = live.live_model
   const gx, gy, w, h = center(tok)
@@ -234,7 +289,7 @@ function edit(live: mt.Live, stage: Stage, box: mt.Sandbox, ops: {Obj})
     const op = ops[i]
     const kind, id = t.text(op["op"], "op"), t.text(op["id"], "id")
     const k = index(box.tokens, id)
-    if (k == 0) ~= (kind == "add") then t.invalid("id", "Token already exists or is missing: " .. id) end
+    if kind ~= "spawn" and (k == 0) ~= (kind == "add") then t.invalid("id", "Token already exists or is missing: " .. id) end
     if kind == "remove" then
       for j = k, #box.tokens - 1 do box.tokens[j] = box.tokens[j + 1] end
       box.tokens[#box.tokens] = nil
@@ -243,9 +298,11 @@ function edit(live: mt.Live, stage: Stage, box: mt.Sandbox, ops: {Obj})
       local tok: Obj = {}
       if k > 0 then tok = edits.copy(box.tokens[k]) end
       if kind == "add" or kind == "update" then
-        const value_obj = t.object(t.decode(t.encode(t.object(op["value"], "value"))), "value")
-        for key, v in iter.pairs(value_obj) do tok[key] = v end
+        merge_value(tok, op, id)
+      elseif kind == "spawn" then
+        if op["value"] ~= nil then merge_value(tok, op, id) end
         tok["id"] = id
+        spawn(stage, live, tok, op, id)
       elseif kind == "turn" then
         const r = t.number(tok["rotation"], "rotation")
         if (op["steps"] == nil) == (op["rotation"] == nil) then t.invalid("turn", "Supply either rotation or steps") end
@@ -260,7 +317,7 @@ function edit(live: mt.Live, stage: Stage, box: mt.Sandbox, ops: {Obj})
       elseif kind == "move" or kind == "step" or kind == "traverse" then
         move(stage, live, tok, op, kind, id)
       else t.invalid("op", "Unknown sandbox action: " .. kind) end
-      check_token(live.live_model, box, tok, t.flag(op["force"], "force", false))
+      check_token(live.live_model, box, tok, kind ~= "spawn" and t.flag(op["force"], "force", false))
       if k > 0 then box.tokens[k] = tok
       elseif #box.tokens >= 256 then t.invalid("tokens", "Maximum 256 test tokens")
       else box.tokens[#box.tokens + 1] = tok end
@@ -491,6 +548,7 @@ function report(live: mt.Live, stage: Stage): Obj
     ["generation"] = live.generation, ["mode"] = v.mode, ["viewer"] = v.viewer, ["time"] = v.time,
     ["plane"] = v.plane, ["camera"] = { camera.x, camera.y, camera.zoom } as {float},
     ["revision"] = live.sandbox.revision, ["width"] = v.width, ["height"] = v.height }
+  if #stage.spawned > 0 then data["spawned"] = stage.spawned end
   if #l.viewers > 0 then
     const eye = l.viewers[1]
     data["sight"] = { ["range"] = eye.range, ["cone"] = eye.cone, ["dir"] = {eye.dir_x,eye.dir_y} as {float} } as Obj

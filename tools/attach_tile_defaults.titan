@@ -1,0 +1,146 @@
+--- Standalone CLI that makes a v2 map bundle self-describing: it writes curated tileset-v2
+-- semantics into `studio.palette` / `studio.tileDefaults` of map.json AND embeds the matching
+-- `isomap.tileset` tEXt chunk into every tilesheet PNG the map uses (pixels and IDAT untouched).
+-- Usage: attach_tile_defaults <input.zip> <defaults.json> <output.zip>
+-- The output is deterministic, so running it on its own output reproduces the same bytes.
+local fs = import "fs"
+local os = import "os"
+local iter = import "iteration"
+local strings = import "string"
+local t = import "studio.core"
+local checks = import "studio.diagnostics"
+local maps = import "studio.maps"
+local tilesets = import "studio.tilesets"
+local model = import "isomap.model"
+local zip = import "archive.zip"
+local writer = import "archive.zip_writer"
+local type Obj = t.Obj
+
+local const MANIFEST = "map.json"
+
+local function usage()
+  os.stderr:write("usage: attach_tile_defaults <input.zip> <defaults.json> <output.zip>\n")
+end
+
+local function sorted(items: {string})
+  for i = 2, #items do
+    const v = items[i]
+    local j = i
+    while j > 1 and items[j - 1] > v do
+      items[j] = items[j - 1]
+      j = j - 1
+    end
+    items[j] = v
+  end
+end
+
+local function report(issues: {t.Issue}): boolean
+  local failed = false
+  for i = 1, #issues do
+    const iss = issues[i]
+    if iss.severity == "error" then
+      failed = true
+      os.stderr:write(iss.severity .. " [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n")
+    end
+  end
+  return failed
+end
+
+--- The enriched bundle bytes, or nil after printing why it cannot be built.
+local function attach(bundle: string, curated: string): string?
+  const draft = maps.draft(bundle)
+  const source, assets = draft.source, draft.assets
+  if source["version"] ~= 2 then t.invalid("version", "Only v2 maps can carry tile defaults") end
+  const spec = t.object(t.decode(curated), "defaults")
+  if spec["format"] ~= "foundry-isomap-tileset" or spec["version"] ~= 2 then
+    t.invalid("defaults", "Expected a foundry-isomap-tileset version 2 document")
+  end
+  const tiles = t.object(source["tiles"], "tiles")
+  const items = t.array(spec["tiles"], "defaults.tiles")
+  const palette, defaults = tilesets.validate_defaults(items, tiles)
+  const images: {string} = {}
+  const seen: {string: boolean} = {}
+  local missing = 0
+  for name, raw in iter.pairs(tiles) do
+    if defaults[name] == nil then
+      os.stderr:write("error: no curated default for tile " .. name .. "\n")
+      missing = missing + 1
+    end
+    const image = t.text(t.object(raw, "tiles." .. name)["image"], "tiles." .. name .. ".image")
+    if not seen[image] then seen[image], images[#images + 1] = true, image end
+  end
+  if missing > 0 then return nil end
+  sorted(images)
+
+  const studio = source["studio"] ~= nil and t.object(source["studio"], "studio") or {} as Obj
+  studio["version"] = 2
+  if studio["elevationStep"] == nil then studio["elevationStep"] = 0.25 end
+  studio["palette"], studio["tileDefaults"] = palette, defaults
+  source["studio"] = studio
+  for i = 1, #images do
+    if assets[images[i]] == nil then t.invalid("tiles", "Tile image missing from the bundle: " .. images[i]) end
+    assets[images[i]] = tilesets.export_from_map(source, assets, images[i]).bytes
+  end
+
+  const json = t.encode(source)
+  const m = model.parse(json)
+  const issues: {t.Issue} = {}
+  checks.source(source, assets, m, issues)
+  checks.inspect(source, m, issues, {})
+  if report(issues) then return nil end
+
+  const names: {string} = {}
+  for name, _ in iter.pairs(assets) do names[#names + 1] = name end
+  sorted(names)
+  const out = writer.Writer()
+  out:add(MANIFEST, json, 8)
+  for i = 1, #names do
+    const stored = strings.lower(strings.sub(names[i], -4)) == ".png"
+    out:add(names[i], assets[names[i]], stored and 0 or 8)
+  end
+  const archive = out:finish()
+  const reopened = zip.open(archive)
+  if reopened:read(MANIFEST) ~= json then t.invalid(MANIFEST, "Archive verification failed") end
+  for i = 1, #names do
+    if reopened:read(names[i]) ~= assets[names[i]] then t.invalid(names[i], "Archive verification failed") end
+  end
+  os.stdout:write("attached " .. #items .. " tile defaults; embedded isomap.tileset in "
+                  .. #images .. " sheets\n")
+  return archive
+end
+
+--- `attach` for two files; validation issues are printed and give nil.
+local function attempt(input_path: string, defaults_path: string): string?
+  return attach(fs.read_file(input_path), fs.read_file(defaults_path))
+catch
+  if error is t.Issue then
+    const iss: t.Issue = error
+    os.stderr:write("error [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n")
+    return nil
+  end
+  raise
+end
+
+function main(args: {string}): integer
+  if #args == 1 and (args[1] == "-h" or args[1] == "--help") then
+    usage()
+    return 0
+  end
+  if #args ~= 3 then
+    usage()
+    return 2
+  end
+  const output_path = args[3]
+  const archive? = attempt(args[1], args[2])
+  if archive == nil then return 1 end
+  const tmp = output_path .. ".tmp"
+  do
+    fs.write_file(tmp, archive)
+    fs.rename(tmp, output_path)
+  catch
+    if fs.stat(tmp) ~= nil then fs.unlink(tmp) end
+    raise
+  end
+  os.stdout:write("wrote " .. output_path .. " (" .. #archive .. " bytes)\n")
+  return 0
+end

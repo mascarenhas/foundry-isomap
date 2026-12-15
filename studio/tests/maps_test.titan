@@ -5,6 +5,7 @@ local edits = import "studio.edits"
 local t = import "studio.core"
 local checks = import "studio.diagnostics"
 local tilesets = import "studio.tilesets"
+local mt = import "studio.types"
 local model = import "isomap.model"
 local zw = import "archive.zip_writer"
 local image = import "image"
@@ -421,4 +422,228 @@ function test_paint_semantic_untyped_v2_inference(_: test.Context)
   test.assert(count(mixed, "placements", 0) == 3 and count(mixed, "placements", 1) == 3, "palette ground hint routes to ground")
   apply(mixed, '[{"op":"paint_semantic","tile":"unplaced","at":[3,0]}]')
   test.assert(count(mixed, "placements", 0) == 4 and count(mixed, "placements", 1) == 3, "unplaced untyped tile defaults to ground")
+end
+
+-- ================================================================================================
+-- Map Editor UX overhaul: cell stack, rectangle selection, inspect sections, open-time defaults.
+-- ================================================================================================
+
+local function raw_doc(json: string): maps.Document
+  const z = zw.Writer()
+  z:add("map.json", json, 8)
+  z:add("a.png", png(), 0)
+  return maps.open(z:finish())
+end
+
+local function no_hidden(): mt.Hidden return mt.Hidden({}, {}) end
+
+-- (1,1) mirrors scifi (49,13): stairs decal at 0.25 over a 0.25 floor layer. (2,2) mirrors scifi
+-- (12,44): stairs decal at -1 over a -1 floor with a wall placement. A catwalk deck at x = 2..3
+-- holds a gated additive arc, and a crate stored in the Base props layer but standing on catwalk.
+local const STACK_MAP = [[{"format":"foundry-isomap","version":2,"grid":{"cols":6,"rows":4},
+  "projection":{"tileWidth":128,"tileHeight":64},
+  "tiles":{"fl":{"image":"a.png","anchor":[2,1]},"stairs":{"image":"a.png","anchor":[2,1]},
+           "grate":{"image":"a.png","anchor":[2,1]},"arc":{"image":"a.png","anchor":[2,1]},
+           "crate":{"image":"a.png","anchor":[2,2]},"wall":{"image":"a.png","anchor":[2,2]}},
+  "features":{"power":{"active":false}},
+  "cells":["######","######","######","######"],
+  "layers":[
+    {"kind":"ground","name":"base_ground_m1p0","elevation":-1.0,"tiles":[{"x":2,"y":2,"tile":"fl"}]},
+    {"kind":"ground","name":"base_ground_0p25","elevation":0.25,"tiles":[{"x":1,"y":1,"tile":"fl"}]},
+    {"kind":"ground","name":"base_decals","floor":false,"tiles":[
+      {"x":1,"y":1,"tile":"stairs","elevation":0.25},{"x":2,"y":2,"tile":"stairs","elevation":-1.0}]},
+    {"kind":"ground","name":"catwalk_deck","passUnder":true,"surface":"catwalk","elevation":1.0,
+     "tiles":[{"x":2,"y":1,"tile":"grate"},{"x":3,"y":1,"tile":"grate"}]},
+    {"kind":"ground","name":"arcs","passUnder":true,"surface":"catwalk","floor":false,"blend":"additive",
+     "feature":"power","tiles":[{"x":2,"y":1,"tile":"arc"}]},
+    {"kind":"upright","name":"base_props","tiles":[
+      {"x":2,"y":2,"tile":"wall","kind":"wall-s","elevation":-1.0},
+      {"x":2,"y":1,"tile":"crate","kind":"prop","surface":"catwalk"},
+      {"x":4,"y":2,"tile":"crate","kind":"prop"}]}],
+  "walls":[{"a":[0.5,0.5],"b":[5.5,0.5],"surface":"base","move":true,"sight":true},
+           {"a":[0.5,3.5],"b":[5.5,3.5],"move":true,"sight":true}],
+  "links":[{"from":[4,1,"base"],"to":[4,2,"base"]}]}]]
+
+local function join(list: const? {string}, sep: string): string
+  local out = ""
+  for i = 1, #list do out = i == 1 and list[i] or (out .. sep .. list[i]) end
+  return out
+end
+
+local function kinds(entries: {maps.StackEntry}): string
+  const out: {string} = {}
+  for i = 1, #entries do
+    const e = entries[i]
+    out[i] = e.kind .. ":" .. (e.role ~= "" and e.role or e.surface) .. (e.tile ~= "" and ("=" .. e.tile) or "")
+  end
+  return join(out, " ")
+end
+
+function test_stack_at_orders_roles_and_flags(_: test.Context)
+  const doc = raw_doc(STACK_MAP)
+  const m = doc:projection()
+  -- Scifi (49,13): decal over its floor; both read their elevation from the tile / layer.
+  const stairs = maps.stack_at(doc.source, m, 1, 1, no_hidden())
+  -- The Base wall on the cell's north edge is listed; the global wall (surface "*") only where it runs.
+  test.assert(kinds(stairs) == "cell:catwalk wall:base ground:decal=stairs ground:support=fl", kinds(stairs))
+  test.assert(stairs[2].index == 0 and stairs[2].movable)
+  test.assert(stairs[3].elevation == 0.25 and stairs[3].elev_src == "tile" and stairs[3].layer == 2)
+  test.assert(stairs[4].elevation == 0.25 and stairs[4].elev_src == "layer" and stairs[4].layer_name == "base_ground_0p25")
+  const edge = maps.stack_at(doc.source, m, 0, 3, no_hidden())
+  test.assert(kinds(edge) == "cell:catwalk cell:base wall:*" and edge[3].index == 1, kinds(edge))
+  -- Scifi (12,44): wall placement, decal, floor at -1; Base wall listed once on the base deck.
+  const low = maps.stack_at(doc.source, m, 2, 2, no_hidden())
+  test.assert(kinds(low) == "cell:catwalk placement:wall=wall ground:decal=stairs ground:support=fl", kinds(low))
+  test.assert(low[2].elevation == -1.0 and low[2].movable and not low[3].movable)
+  -- Catwalk cell: the foreign-stored crate, the gated-off additive arc, the grate, then Base.
+  const deck = maps.stack_at(doc.source, m, 2, 1, no_hidden())
+  test.assert(kinds(deck) == "placement:prop=crate ground:effects=arc ground:support=grate wall:base cell:base", kinds(deck))
+  test.assert(deck[1].surface == "catwalk" and deck[1].layer == 5 and deck[1].layer_name == "base_props")
+  test.assert(deck[2].gated_off and deck[2].feature == "power" and not deck[3].gated_off)
+  test.assert(deck[3].elevation == 1.0 and deck[5].elev_src == "cell")
+  -- A hidden layer or deck flags its entries (a deck also its foreign-stored objects), never drops them.
+  const hl = maps.stack_at(doc.source, m, 1, 1, mt.Hidden({ [2] = true }, {}))
+  test.assert(hl[3].hidden and not hl[2].hidden and not hl[4].hidden)
+  const hd = maps.stack_at(doc.source, m, 2, 1, mt.Hidden({}, { ["catwalk"] = true }))
+  test.assert(hd[1].hidden and hd[2].hidden and hd[3].hidden and not hd[4].hidden and not hd[5].hidden)
+  -- A bare cell is one `cell` entry per deck; outside the grid nothing.
+  test.assert(kinds(maps.stack_at(doc.source, m, 0, 2, no_hidden())) == "cell:catwalk cell:base")
+  test.assert(#maps.stack_at(doc.source, m, 6, 0, no_hidden()) == 0)
+  -- map_pick carries the requested deck's stack and the other decks' object counts.
+  const pick = doc:pick(obj('{"x":2,"y":1,"surface":"base","hiddenLayers":[5]}'))
+  const st = t.array(pick["stack"], "stack")
+  test.assert(#st == 2 and t.object(st[1], "s")["kind"] == "wall" and t.object(st[2], "s")["kind"] == "cell")
+  const decks = t.array(pick["decks"], "decks")
+  test.assert(#decks == 1 and t.object(decks[1], "d")["surface"] == "catwalk" and t.object(decks[1], "d")["count"] == 3)
+  const top = t.array(doc:pick(obj('{"x":2,"y":1,"surface":"catwalk","hiddenDecks":["catwalk"]}'))["stack"], "stack")
+  test.assert(t.object(top[1], "s")["tile"] == "crate" and t.object(top[1], "s")["hidden"] == true)
+end
+
+function test_stack_collapses_toggle_halves(_: test.Context)
+  const doc = semantic_doc()
+  apply(doc, '[{"op":"toggle_place","tile":"lever_off","at":[2,2]},' ..
+    '{"op":"feature_crud","action":"create","label":"Bridge Power","active":false}]')
+  const tid = t.text(t.object(t.array(doc:inspect(obj('{"section":"toggles"}'))["items"], "t")[1], "t0")["id"], "id")
+  apply(doc, '[{"op":"toggle_update","id":"' .. tid .. '","feature":"bridge_power","switch":true}]')
+  const stack = maps.stack_at(doc.source, doc:projection(), 2, 2, no_hidden())
+  -- Two placements, their walls, light and switch are one toggle entry; owned children never list.
+  test.assert(stack[1].kind == "toggle" and stack[1].id == tid, kinds(stack))
+  for i = 2, #stack do test.assert(stack[i].kind ~= "toggle" and stack[i].kind ~= "placement"
+    and stack[i].kind ~= "wall" and stack[i].kind ~= "light" and stack[i].kind ~= "switch", kinds(stack)) end
+end
+
+function test_select_rect_one_deck_once(_: test.Context)
+  const doc = raw_doc(STACK_MAP)
+  const m = doc:projection()
+  -- Reversed corners normalise; the 5-cell Base wall and the 2-cell link come back once; the
+  -- global wall and the catwalk crate do not; cells are y * cols + x ascending.
+  const all = maps.select_rect(doc.source, m, 5, 3, 0, 0, "base", no_hidden())
+  const by: {string: integer} = {}
+  for i = 1, #all.items do by[all.items[i].kind] = (by[all.items[i].kind] or 0) + 1 end
+  test.assert(by["wall"] == 1 and by["link"] == 1 and by["placement"] == 2 and by["door"] == nil, kinds(all.items))
+  test.assert(#all.cells == 24 and all.cells[1] == 0 and all.cells[24] == 23)
+  const deck = maps.select_rect(doc.source, m, 0, 0, 5, 3, "catwalk", no_hidden())
+  test.assert(#deck.items == 1 and deck.items[1].tile == "crate" and #deck.cells == 2 and deck.cells[1] == 8)
+  -- Hidden layers drop their objects and cells; a hidden deck selects nothing.
+  const hidden = maps.select_rect(doc.source, m, 0, 0, 5, 3, "catwalk", mt.Hidden({ [5] = true, [3] = true, [4] = true }, {}))
+  test.assert(#hidden.items == 0 and #hidden.cells == 0)
+  test.assert(#maps.select_rect(doc.source, m, 0, 0, 5, 3, "catwalk", mt.Hidden({}, { ["catwalk"] = true })).items == 0)
+  test.assert(#maps.select_rect(doc.source, m, 0, 0, 5, 3, "attic", no_hidden()).items == 0)
+end
+
+local function names(list: const? {string}): string return join(list, ",") end
+
+function test_band_order_matches_parser(_: test.Context)
+  -- (a) Default deck name, and a non-floor layer that defines its deck by one floor tile.
+  const a = raw_doc([[{"format":"foundry-isomap","version":2,"grid":{"cols":2,"rows":2},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"fl":{"image":"a.png","anchor":[2,1]}},
+    "cells":["##","##"],
+    "layers":[{"kind":"ground","name":"g","tiles":[]},
+      {"kind":"ground","name":"d","passUnder":true,"elevation":1,"tiles":[{"x":0,"y":0,"tile":"fl"}]},
+      {"kind":"ground","name":"m","passUnder":true,"surface":"mezz","floor":false,"elevation":2,
+       "tiles":[{"x":1,"y":1,"tile":"fl","floor":true}]}]}]])
+  test.assert(names(edits.band_order(a.source)) == names(a:projection().band_names))
+  test.assert(names(edits.band_order(a.source)) == "base,deck,mezz")
+  -- (b) A decal-only layer does not define its deck; a later floor layer does, after another deck.
+  const b = raw_doc([[{"format":"foundry-isomap","version":2,"grid":{"cols":2,"rows":2},
+    "projection":{"tileWidth":128,"tileHeight":64},"tiles":{"fl":{"image":"a.png","anchor":[2,1]}},
+    "cells":["##","##"],
+    "layers":[{"kind":"ground","name":"g","tiles":[]},
+      {"kind":"ground","name":"loft_decals","passUnder":true,"surface":"loft","floor":false,"tiles":[]},
+      {"kind":"ground","name":"attic","passUnder":true,"surface":"attic","elevation":1,"tiles":[]},
+      {"kind":"ground","name":"loft","passUnder":true,"surface":"loft","floor":false,"elevation":2,
+       "tiles":[{"x":0,"y":0,"tile":"fl","floor":true}]}]}]])
+  test.assert(names(edits.band_order(b.source)) == names(b:projection().band_names))
+  test.assert(names(edits.band_order(b.source)) == "base,attic,loft")
+  test.assert(edits.defining_layer(b.source, "loft") == 3 and edits.defining_layer(b.source, "base") == -1)
+end
+
+function test_inspect_engine_sections(_: test.Context)
+  const doc = raw_doc(STACK_MAP)
+  const surfaces = t.array(doc:inspect(obj('{"section":"surfaces"}'))["items"], "items")
+  const cat = t.object(surfaces[2], "catwalk")
+  test.assert(cat["id"] == "catwalk" and cat["elevation"] == 1.0 and cat["definingLayer"] == 3)
+  test.assert(t.object(surfaces[1], "base")["definingLayer"] == -1)
+  const layers = doc:inspect(obj('{"section":"layers","summary":true}'))
+  test.assert(layers["total"] == 6)
+  const summary = doc:inspect()
+  test.assert(summary["placements"] == 10 and #t.array(summary["decks"], "decks") == 2)
+  test.assert(doc:inspect(obj('{"section":"resizeImpact","cols":3,"rows":2}'))["tiles"] ~= nil)
+  -- The landing section is the resolver paint_semantic commits through.
+  const sem = semantic_doc()
+  const land = sem:inspect(obj('{"section":"landing","tile":"floor","surface":"base","x":3,"y":4}'))
+  test.assert(land["code"] == "" and land["tileClass"] == "floor", t.encode(land))
+  apply(sem, '[{"op":"paint_semantic","tile":"floor","at":[3,4]}]')
+  const put = t.array(sem:inspect(obj('{"section":"placements","layer":' .. t.whole(land["layer"], "layer") .. '}'))["items"], "p")
+  test.assert(#put == 1 and t.object(put[1], "p")["x"] == 3)
+  const wall = sem:inspect(obj('{"section":"landing","tile":"stone_s","surface":"base","x":3,"y":4}'))
+  test.assert(wall["tileClass"] == "wall")
+end
+
+-- A sheet whose PNG carries an `isomap.tileset` v2 chunk for `rail_n` (a walk-through railing).
+local function chunk_png(): string
+  return pw.replace_text(png(), "isomap.tileset", [[{"format":"foundry-isomap-tileset","version":2,
+    "tiles":[{"name":"rail_n","rect":[0,0,4,2],"category":"wall",
+              "wall":{"side":"n","move":"walk","sight":false,"cutaway":false}},
+             {"name":"slab","rect":[0,0,4,2],"category":"floor","terrain":"~"}]}]])
+end
+
+local function bundle(studio: string, sheet: string): string
+  const z = zw.Writer()
+  z:add("map.json", [=[{"format":"foundry-isomap","version":2,"grid":{"cols":2,"rows":2},
+    "projection":{"tileWidth":128,"tileHeight":64},
+    "tiles":{"rail_n":{"image":"s.png","anchor":[2,2]},"slab":{"image":"s.png","anchor":[2,1]},
+             "box":{"image":"b.png","anchor":[2,2]}},
+    "cells":["##","##"],"layers":[{"kind":"ground","name":"g","tiles":[]},{"kind":"upright","name":"o","tiles":[]}]]=] .. studio .. "}", 8)
+  z:add("s.png", sheet, 0)
+  z:add("b.png", png(), 0)
+  return z:finish()
+end
+
+local function default_of(doc: maps.Document, name: string): Obj
+  return t.object(t.object(t.object(doc.source["studio"], "studio")["tileDefaults"], "d")[name], name)
+end
+
+function test_open_materialises_png_chunk_defaults(_: test.Context)
+  -- No `studio`: the PNG's own chunk is explicit (no `inferred`), the plain PNG falls back to inference.
+  const doc = maps.open(bundle("", chunk_png()))
+  test.assert(not doc.dirty and doc:inspect(obj('{"section":"history"}'))["undo"] == 0)
+  const rail = default_of(doc, "rail_n")
+  test.assert(rail["inferred"] == nil and t.object(rail["wall"], "wall")["move"] == "walk")
+  test.assert(default_of(doc, "slab")["terrain"] == "~" and default_of(doc, "slab")["inferred"] == nil)
+  test.assert(default_of(doc, "box")["inferred"] == true)
+  test.assert(t.object(t.object(doc.source["studio"], "studio")["palette"], "p")["rail_n"] ~= nil)
+  -- Painting the railing makes a real walk-through, see-through wall.
+  apply(doc, '[{"op":"paint_semantic","tile":"rail_n","at":[1,1]}]')
+  const walls = t.array(doc:inspect(obj('{"section":"walls"}'))["items"], "walls")
+  test.assert(#walls == 1 and t.object(walls[1], "w")["move"] == "walk" and t.object(walls[1], "w")["sight"] == false)
+  -- Without a chunk everything is inferred; an explicit entry always wins over the chunk.
+  test.assert(default_of(maps.open(bundle("", png())), "rail_n")["inferred"] == true)
+  const mine = maps.open(bundle([[,"studio":{"version":2,"tileDefaults":{"rail_n":
+    {"category":"wall","wall":{"side":"n","move":true,"sight":true}}}}]], chunk_png()))
+  test.assert(t.object(default_of(mine, "rail_n")["wall"], "wall")["move"] == true)
+  test.assert(default_of(mine, "slab")["inferred"] == nil)
+  -- Re-opening the export is a fixed point.
+  const out = doc:export()
+  test.assert(maps.open(out):export() == out)
 end

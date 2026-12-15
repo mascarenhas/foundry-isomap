@@ -672,6 +672,40 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
   return catalog
 end
 
+--- Validate curated tileset-v2 items (semantic fields only; `image` / `rect` are not needed) for
+-- the runtime `tiles` of a map. Returns (studio.palette, studio.tileDefaults) keyed by tile name,
+-- built exactly as a tileset import builds them. Unknown or duplicate names are rejected.
+function validate_defaults(items: {value}, tiles: Obj): (Obj, Obj)
+  const palette: Obj = {}
+  const defaults: Obj = {}
+  for i = 1, #items do
+    const path = "tiles[" .. (i - 1) .. "]"
+    const item = types.object(items[i], path)
+    const name = types.text(item["name"], path .. ".name")
+    if tiles[name] == nil then types.invalid(path .. ".name", "Unknown tile: " .. name) end
+    if defaults[name] ~= nil then types.invalid(path .. ".name", "Duplicate tile: " .. name) end
+    const hint, def = parse_v2_item(item, i - 1, path)
+    palette[name], defaults[name] = hint, def
+  end
+  check_cross_refs(mt.Catalog(tiles, {}, palette, {}, defaults))
+  return palette, defaults
+end
+
+--- The tileset a PNG describes about itself through its own `isomap.tileset` chunk, with every
+-- tile's `image` and the single asset keyed to `path`. Nil when the PNG has no chunk or the chunk
+-- does not compile: a map bundle's sheets are optional metadata sources, never a reason to fail.
+function embedded_catalog(path: string, bytes: string): mt.Catalog?
+  const compiled = compile({ types.File(path, bytes) }, { ["bake"] = false })
+  for _, raw in iter.pairs(compiled.tiles) do types.object(raw, "tiles")["image"] = path end
+  const catalog = mt.Catalog(compiled.tiles, { [path] = bytes }, compiled.palette, compiled.projection,
+                             compiled.defaults)
+  for i = 1, #compiled.issues do catalog.issues[i] = compiled.issues[i] end
+  return catalog
+catch
+  if error is types.Issue or error is string then return nil end
+  raise
+end
+
 --- Stripped-tEXt assisted grid slicing fallback: slices one PNG on a regular grid,
 -- skipping empty transparent cells by default and returning a ready-to-edit v2 catalog.
 function slice_grid(file: types.File, frame_w: integer, frame_h: integer, options: Obj?): mt.Catalog

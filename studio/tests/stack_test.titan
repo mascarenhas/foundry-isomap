@@ -1,0 +1,376 @@
+--- Engine tests for the Map Editor overhaul: the landing resolver, cell ops, selection addressing,
+-- ownership sync, deck management and resize (plan §4.1-§4.4, §4.10).
+local test = import "test"
+local maps = import "studio.maps"
+local edits = import "studio.edits"
+local t = import "studio.core"
+local mt = import "studio.types"
+local image = import "image"
+local pw = import "image.png_writer"
+local strings = import "string"
+local iter = import "iteration"
+local type Obj = t.Obj
+
+local function obj(json: string): Obj return t.object(t.decode(json), "fixture") end
+
+local function apply(doc: maps.Document, json: string): {Obj}
+  const ops: {Obj} = t.decode(json)
+  return doc:apply(ops)
+end
+
+--- The issue code an edit is rejected with ("" when it commits).
+local function code_of(doc: maps.Document, json: string): string
+  apply(doc, json)
+  return ""
+catch
+  if error is t.Issue then return (error as t.Issue).code end
+  raise
+end
+
+local function png(): string
+  return pw.encode(image.from_rgba(4, 2, strings.rep("\255\128\0\255", 8)))
+end
+
+--- 8 x 6 map. Layers: 0 Ground (base floor), 1 Objects, 2 decals (base, floor:false),
+-- 3 loft (deck, elevation 1), 4 loft_objects.
+local function world(): maps.Document
+  const meta = [[{"format":"foundry-isomap-tileset","version":2,"image":"set.png","tileWidth":128,"tileHeight":64,
+    "tiles":[
+      {"name":"floor","category":"floor","rect":[0,0,2,2],"terrain":"#","floor":true},
+      {"name":"rug","category":"floor","rect":[0,0,2,2],"floor":false},
+      {"name":"stone_s","category":"wall","rect":[2,0,2,2],"wall":{"side":"s","twoSided":true,"move":true,"sight":true,"cutaway":true}},
+      {"name":"door_closed","category":"door","rect":[2,0,2,2],"door":{"pair":"door_open","side":"s","defaultState":"closed","move":true,"sight":true,"cutaway":true}},
+      {"name":"door_open","category":"door","role":"openLeaf","rect":[2,0,2,2]},
+      {"name":"crate","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false}},
+      {"name":"candle","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "lights":[{"offset":[0.1,0.0],"height":30,"radius":4.0,"color":[1,0.8,0.5]}]},
+      {"name":"lever_off","category":"prop","rect":[0,0,2,2],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false},
+       "toggle":{"off":"lever_off","on":"lever_on","defaultState":"off",
+                 "offState":{"move":false,"sight":false,"lights":[]},
+                 "onState":{"move":"walk","sight":false,"geometry":"footprint","lights":[{"radius":3.0,"color":[0.2,0.9,0.6]}]}}},
+      {"name":"lever_on","category":"prop","role":"toggleOn","rect":[2,0,2,2]}
+    ]}]]
+  const doc = maps.from_tileset({ t.File("set.json", meta), t.File("set.png", png()) }, obj('{"grid":{"cols":8,"rows":6}}'))
+  apply(doc, '[{"op":"add","collection":"layers","value":{"kind":"ground","name":"decals","floor":false,"tiles":[]}},' ..
+    '{"op":"add","collection":"surfaces","id":"loft","value":{"elevation":1},"objects":true},' ..
+    '{"op":"add","collection":"features","id":"bridge","value":{"active":true}}]')
+  return doc
+end
+
+local function layer_of(doc: maps.Document, li: integer): Obj
+  return t.object(t.array(doc.source["layers"], "layers")[li + 1], "layer")
+end
+
+local function tiles_of(doc: maps.Document, li: integer): {value}
+  return t.array(layer_of(doc, li)["tiles"], "tiles")
+end
+
+--- The last tile named `name` at (x, y) in layer `li`.
+local function tile_at(doc: maps.Document, li: integer, name: string, x: integer, y: integer): Obj?
+  const tiles = tiles_of(doc, li)
+  for i = #tiles, 1, -1 do
+    const p = t.object(tiles[i], "tile")
+    if p["tile"] == name and p["x"] == x and p["y"] == y then return p end
+  end
+  return nil
+end
+
+local function elev(p: Obj?): float
+  if p == nil then return -99.0 end
+  return t.number(p["elevation"], "elevation", 0.0)
+end
+
+local function items(doc: maps.Document, coll: string): {value}
+  if doc.source[coll] == nil then return {} end
+  return t.array(doc.source[coll], coll)
+end
+
+local function hidden(layers: {integer}, decks: {string}): mt.Hidden
+  const hl: {integer: boolean} = {}
+  for i = 1, #layers do hl[layers[i]] = true end
+  const hd: {string: boolean} = {}
+  for i = 1, #decks do hd[decks[i]] = true end
+  return mt.Hidden(hl, hd)
+end
+
+local function q(tile: string, surf: string, e: float, snap: boolean, layer: integer): edits.TargetQuery
+  return edits.TargetQuery(tile, surf, e, snap, layer, "", false, false, true)
+end
+
+local function land(doc: maps.Document, query: edits.TargetQuery, x: integer, y: integer, h: mt.Hidden?): edits.Landing
+  local mask = hidden({}, {})
+  if h ~= nil then mask = h end
+  return edits.target_index(doc.source, {}, mask):landing(query, x, y)
+end
+
+function test_landing_equals_paint(_: test.Context)
+  const doc = world()
+  -- Bare `#` Base cell at paint elevation +1: lands in Ground with its own elevation.
+  const a = land(doc, q("floor", "base", 1.0, true, -1), 1, 1)
+  test.assert(a.code == "" and a.tile_class == "floor" and a.layer == 0 and a.elevation == 1.0 and a.source == "paint")
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[1,1],"elevation":1,"snap":true}]')
+  test.assert(elev(tile_at(doc, 0, "floor", 1, 1)) == 1.0)
+  -- Snap: a decal over that floor lands at the floor, in the decal layer.
+  const b = land(doc, q("rug", "base", 0.0, true, -1), 1, 1)
+  test.assert(b.code == "" and b.tile_class == "decal" and b.layer == 2 and b.elevation == 1.0 and b.source == "floor")
+  apply(doc, '[{"op":"paint_semantic","tile":"rug","at":[1,1],"snap":true}]')
+  test.assert(elev(tile_at(doc, 2, "rug", 1, 1)) == 1.0)
+  -- Repainting replaces the same-gate floor (count unchanged); replace:false stacks on Base.
+  const n0 = #tiles_of(doc, 0)
+  test.assert(land(doc, q("floor", "base", 1.0, false, -1), 1, 1).replaces == 1)
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[1,1],"elevation":1}]')
+  test.assert(#tiles_of(doc, 0) == n0)
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[1,1],"elevation":0.5,"replace":false}]')
+  test.assert(#tiles_of(doc, 0) == n0 + 1)
+  -- A wall replaces its owned predecessor on the same edge only; flip_x addresses another edge.
+  apply(doc, '[{"op":"paint_semantic","tile":"stone_s","at":[3,3]}]')
+  test.assert(land(doc, q("stone_s", "base", 0.0, true, -1), 3, 3).replaces == 1)
+  const flipped = edits.TargetQuery("stone_s", "base", 0.0, true, -1, "", false, true, true)
+  test.assert(land(doc, flipped, 3, 3).replaces == 0)
+  apply(doc, '[{"op":"paint_semantic","tile":"stone_s","at":[3,3]}]')
+  test.assert(#items(doc, "walls") == 1)
+  -- Hidden layers: Auto never paints into them; a hidden owner on the edge is never replaced.
+  test.assert(land(doc, q("floor", "base", 0.0, false, -1), 2, 2, hidden({ 0 }, {})).code == "target_hidden")
+  test.assert(land(doc, q("stone_s", "base", 0.0, false, -1), 3, 3, hidden({ 1 }, {})).code == "target_hidden")
+  test.assert(code_of(doc, '[{"op":"paint_semantic","tile":"floor","at":[2,2],"exceptLayers":[0]}]') == "target_hidden")
+  -- Pinned layer of the wrong kind; deck without an Objects layer; doors never use a layer.
+  test.assert(land(doc, q("floor", "base", 0.0, false, 1), 2, 2).code == "target_mismatch")
+  apply(doc, '[{"op":"add","collection":"surfaces","id":"attic","value":{"elevation":3}}]')
+  test.assert(land(doc, q("crate", "attic", 3.0, false, -1), 2, 2).code == "no_target_layer")
+  test.assert(code_of(doc, '[{"op":"paint_semantic","tile":"crate","surface":"attic","at":[2,2]}]') == "no_target_layer")
+  const d = land(doc, q("door_closed", "base", 0.0, false, -1), 5, 5)
+  test.assert(d.code == "" and d.tile_class == "door" and d.layer == -1)
+  -- Deck ordering: a loft floor below the Base floor is refused before any mutation.
+  test.assert(land(doc, q("floor", "loft", -1.0, false, -1), 1, 1).code == "surface_order")
+  test.assert(code_of(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[1,1],"elevation":-1}]') == "surface_order")
+  -- Gated alternates on a deck: a pinned gated layer is fine on an empty cell, but an ungated floor
+  -- cannot be painted over a gated one (and vice versa).
+  apply(doc, '[{"op":"add","collection":"layers","value":{"kind":"ground","name":"bridge","surface":"loft","passUnder":true,"feature":"bridge","tiles":[]}}]')
+  const bridge = #t.array(doc.source["layers"], "layers") - 1
+  test.assert(land(doc, q("floor", "loft", 1.0, false, bridge), 4, 3).code == "")
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[4,3],"layer":' .. bridge .. '}]')
+  test.assert(land(doc, q("floor", "loft", 1.0, false, -1), 4, 3).code == "gated_floor")
+  -- Rect preview: every cell of a mixed rectangle goes through the same resolver.
+  const r = edits.target_index(doc.source, {}, hidden({}, {})):rect(q("floor", "loft", 1.0, false, -1), 3, 3, 5, 3)
+  test.assert(r.cells == 2 and r.skipped == 1)
+  test.assert(edits.owned_drift(doc.source) == 0)
+end
+
+function test_paint_partial_rect_skips_and_reports(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[2,2],"layer":3},' ..
+    '{"op":"add","collection":"layers","value":{"kind":"ground","name":"bridge","surface":"loft","passUnder":true,"feature":"bridge","tiles":[]}}]')
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[3,2],"layer":5}]')
+  -- Ungated floor over (1..4, 2): (3,2) holds a gated alternate and is skipped; the rest land.
+  const rep = apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","rect":[1,2,4,1]}]')
+  test.assert(rep[1]["landed"] == 3 and t.object(rep[1]["skipped"], "skipped")["gated_floor"] == 1)
+  test.assert(tile_at(doc, 3, "floor", 3, 2) == nil and tile_at(doc, 5, "floor", 3, 2) ~= nil)
+  -- Nothing lands -> the first reason, nothing changes.
+  const revision = doc.revision
+  test.assert(code_of(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[3,2]}]') == "gated_floor")
+  test.assert(doc.revision == revision)
+end
+
+function test_elevate_scopes_and_order(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[5,2]},{"op":"paint_semantic","tile":"rug","at":[5,2]},' ..
+    '{"op":"paint_semantic","tile":"candle","at":[5,2]},' ..
+    '{"op":"add","collection":"lights","value":{"x":5.4,"y":1.8,"radius":2,"color":[1,1,1]}}]')
+  apply(doc, '[{"op":"elevate","surface":"base","at":[5,2],"delta":0.5,"scope":"support"}]')
+  test.assert(elev(tile_at(doc, 0, "floor", 5, 2)) == 0.5 and elev(tile_at(doc, 2, "rug", 5, 2)) == 0.0)
+  apply(doc, '[{"op":"elevate","surface":"base","at":[5,2],"delta":0.5,"scope":"cell"}]')
+  test.assert(elev(tile_at(doc, 0, "floor", 5, 2)) == 1.0 and elev(tile_at(doc, 2, "rug", 5, 2)) == 0.5)
+  test.assert(elev(tile_at(doc, 1, "candle", 5, 2)) == 0.5)
+  const ls = items(doc, "lights")
+  test.assert(#ls == 2)
+  for i = 1, #ls do
+    test.assert(t.number(t.object(ls[i], "light")["elevation"], "elevation") == 0.5, "owned and fractional free light move once")
+  end
+  test.assert(edits.owned_drift(doc.source) == 0)
+  -- value: the floor goes to the value, the rest keeps its offset; equal-to-layer drops the field.
+  apply(doc, '[{"op":"elevate","surface":"base","cells":[[5,2]],"value":0,"scope":"cell"}]')
+  const floor? = tile_at(doc, 0, "floor", 5, 2)
+  test.assert(floor ~= nil and floor["elevation"] == nil and elev(tile_at(doc, 2, "rug", 5, 2)) == -0.5)
+  test.assert(elev(tile_at(doc, 1, "candle", 5, 2)) == -0.5)
+  -- Bare cells are skipped; a Base lift through a loft floor is refused.
+  const rep = apply(doc, '[{"op":"elevate","surface":"loft","at":[0,0],"delta":1,"scope":"ground"}]')
+  test.assert(t.object(rep[1]["skipped"], "skipped")["bare"] == 1)
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[5,2]}]')
+  test.assert(code_of(doc, '[{"op":"elevate","surface":"base","at":[5,2],"delta":2,"scope":"support"}]') == "surface_order")
+  -- Hidden support: the cell is skipped and counted.
+  const hid = apply(doc, '[{"op":"elevate","surface":"base","at":[5,2],"delta":0.25,"exceptLayers":[0]}]')
+  test.assert(t.object(hid[1]["skipped"], "skipped")["target_hidden"] == 1)
+  -- The legacy `elevation` op addresses the effective support even with two Base floors.
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[6,4],"elevation":0.25,"replace":false},' ..
+    '{"op":"paint_semantic","tile":"floor","at":[6,4],"elevation":0.5,"replace":false}]')
+  apply(doc, '[{"op":"elevation","surface":"base","at":[6,4],"value":0.75}]')
+  const fl = tiles_of(doc, 0)
+  local seen75 = 0
+  for i = 1, #fl do
+    const p = t.object(fl[i], "tile")
+    if p["x"] == 6 and p["y"] == 4 and elev(p) == 0.75 then seen75 = seen75 + 1 end
+  end
+  test.assert(seen75 == 1)
+end
+
+function test_move_placement_keeps_effective_values(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"add","collection":"layers","index":1,"value":{"kind":"ground","name":"upper","elevation":0.5,"tiles":[]}}]')
+  -- Layers now: 0 Ground, 1 upper (0.5), 2 Objects, 3 decals, 4 loft, 5 loft_objects.
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[2,1],"layer":0},{"op":"paint_semantic","tile":"floor","at":[1,1],"layer":1}]')
+  apply(doc, '[{"op":"move_placement","layer":0,"index":0,"to":1}]')
+  const moved? = tile_at(doc, 1, "floor", 2, 1)
+  test.assert(moved ~= nil and moved["elevation"] == 0.0 and tile_at(doc, 0, "floor", 2, 1) == nil)
+  -- painter order: (1,1) before (2,1) in the sortable ground layer.
+  test.assert(t.object(tiles_of(doc, 1)[1], "tile")["x"] == 1)
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","at":[2,1],"layer":0,"replace":false}]')
+  test.assert(code_of(doc, '[{"op":"move_placement","layer":0,"index":0,"to":1}]') == "cell_occupied")
+  test.assert(code_of(doc, '[{"op":"move_placement","layer":0,"index":0,"to":1,"exceptLayers":[1]}]') == "target_hidden")
+  test.assert(code_of(doc, '[{"op":"move_placement","layer":0,"index":0,"to":2}]') == "target_mismatch")
+end
+
+function test_mixed_delete_index_safety(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint_semantic","tile":"candle","at":[1,4]}]')
+  apply(doc, '[{"op":"add","collection":"lights","value":{"x":2,"y":2,"radius":3,"color":[1,1,1]}},' ..
+    '{"op":"add","collection":"lights","value":{"x":6,"y":2,"radius":3,"color":[1,1,1]}}]')
+  const pid = t.text(t.object(tiles_of(doc, 1)[1], "candle")["studioId"], "studioId")
+  -- Out of range and owned-child indices are refused and change nothing.
+  test.assert(code_of(doc, '[{"op":"delete_selection","free":{"lights":[9]}}]') == "missing_id")
+  test.assert(code_of(doc, '[{"op":"delete_selection","free":{"lights":[0]}}]') == "owned_item")
+  -- lights = [owned by P, free A (x 2), free B (x 6)]: P + A leaves exactly B.
+  apply(doc, '[{"op":"delete_selection","ids":["' .. pid .. '"],"free":{"lights":[1,1]}}]')
+  const ls = items(doc, "lights")
+  test.assert(#ls == 1 and t.object(ls[1], "light")["x"] == 6)
+  test.assert(#tiles_of(doc, 1) == 0)
+  -- Free walls and links by index, duplicates harmless; hidden decks are skipped and counted.
+  apply(doc, '[{"op":"add","collection":"walls","value":{"a":[0.5,0.5],"b":[1.5,0.5],"surface":"base","move":true,"sight":true}},' ..
+    '{"op":"add","collection":"walls","value":{"a":[0.5,1.5],"b":[1.5,1.5],"surface":"loft","move":true,"sight":true}}]')
+  const rep = apply(doc, '[{"op":"delete_selection","free":{"walls":[0,1,0]},"exceptDecks":["loft"]}]')
+  test.assert(#items(doc, "walls") == 1 and t.object(rep[1]["skipped"], "skipped")["target_hidden"] == 1)
+end
+
+function test_refs_mint_ids_lazily(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint","layer":1,"at":[3,1],"tile":"crate"},{"op":"paint","layer":1,"at":[4,1],"tile":"crate"}]')
+  test.assert(t.object(tiles_of(doc, 1)[1], "crate")["studioId"] == nil)
+  const rep = apply(doc, '[{"op":"move_selection","refs":[{"layer":1,"index":1},{"layer":1,"index":0}],"dx":0,"dy":2}]')
+  const refs = t.array(rep[1]["refs"], "refs")
+  test.assert(#refs == 2 and refs[1] ~= refs[2])
+  const second = t.object(tiles_of(doc, 1)[2], "crate")
+  test.assert(second["studioId"] == refs[1] and second["y"] == 3)
+  apply(doc, '[{"op":"flip_selection","refs":[{"layer":1,"index":0}]},{"op":"clone_selection","ids":["' ..
+    t.text(refs[2], "id") .. '"],"dx":1,"dy":0}]')
+  test.assert(#tiles_of(doc, 1) == 3)
+  test.assert(code_of(doc, '[{"op":"move_selection","refs":[{"layer":1,"index":7}],"dx":1,"dy":0}]') == "missing_id")
+  test.assert(code_of(doc, '[{"op":"move_selection","refs":[{"layer":1,"index":0}],"dx":9,"dy":0}]') == "outside_map")
+end
+
+function test_ownership_follows_effective_values(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"update","collection":"layers","index":1,"set":{"elevation":1}}]')
+  apply(doc, '[{"op":"paint_semantic","tile":"candle","at":[2,2],"elevation":1}]')
+  const p = t.object(tiles_of(doc, 1)[1], "candle")
+  test.assert(p["elevation"] == nil, "elevation elided when equal to the layer")
+  const pid = t.text(p["studioId"], "studioId")
+  const light = function (): float
+    return t.number(t.object(items(doc, "lights")[1], "light")["elevation"], "elevation", 0.0)
+  end
+  test.assert(light() == 1.0)
+  apply(doc, '[{"op":"override_owned","id":"' .. pid .. '","light":{"slot":0,"radius":6}}]')
+  test.assert(light() == 1.0)
+  apply(doc, '[{"op":"reset_owned","id":"' .. pid .. '"}]')
+  test.assert(light() == 1.0)
+  apply(doc, '[{"op":"update","collection":"layers","index":1,"set":{"elevation":2}}]')
+  test.assert(light() == 2.0 and edits.owned_drift(doc.source) == 0)
+  apply(doc, '[{"op":"set_surface_elevation","ids":["' .. pid .. '"],"elevation":3}]')
+  test.assert(light() == 3.0)
+  apply(doc, '[{"op":"set_surface_elevation","ids":["' .. pid .. '"],"elevation":null}]')
+  test.assert(t.object(tiles_of(doc, 1)[1], "candle")["elevation"] == nil and light() == 2.0)
+  -- Gating the layer gates the owned light; rehoming keeps the effective gate and elevation.
+  apply(doc, '[{"op":"update","collection":"layers","index":1,"set":{"feature":"bridge"}}]')
+  test.assert(t.object(items(doc, "lights")[1], "light")["feature"] == "bridge")
+  const rep = apply(doc, '[{"op":"set_surface_elevation","ids":["' .. pid .. '"],"surface":"loft"}]')
+  test.assert(rep[1]["rehomed"] == 1 and #tiles_of(doc, 1) == 0)
+  const r = t.object(tiles_of(doc, 4)[1], "candle")
+  test.assert(r["surface"] == nil and r["feature"] == "bridge" and r["elevation"] == 2.0)
+  const l = t.object(items(doc, "lights")[1], "light")
+  test.assert(l["surface"] == "loft" and l["feature"] == "bridge" and edits.owned_drift(doc.source) == 0)
+  -- A linked toggle cannot live in a gated layer.
+  apply(doc, '[{"op":"toggle_place","tile":"lever_off","at":[4,4],"surface":"loft","feature":"bridge","layer":4}]')
+  test.assert(code_of(doc, '[{"op":"update","collection":"layers","index":4,"set":{"feature":"bridge"}}]') == "gate_conflict")
+end
+
+function test_deck_delete_and_cascade(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"add","collection":"surfaces","id":"attic","value":{"elevation":3}}]')
+  apply(doc, '[{"op":"delete","collection":"surfaces","id":"attic"}]')
+  test.assert(doc:projection():band_of("attic") == -1)
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[2,2]},' ..
+    '{"op":"paint_semantic","tile":"crate","surface":"loft","at":[2,2]},' ..
+    '{"op":"add","collection":"placements","layer":1,"value":{"x":2,"y":3,"tile":"crate","kind":"prop","surface":"loft"}},' ..
+    '{"op":"add","collection":"placements","layer":4,"value":{"x":5,"y":5,"tile":"crate","kind":"prop","surface":"base"}},' ..
+    '{"op":"paint_semantic","tile":"door_closed","surface":"loft","at":[2,2]},' ..
+    '{"op":"add","collection":"links","value":{"from":[2,3,"base"],"to":[2,2,"loft"]}},' ..
+    '{"op":"add","collection":"cellOverrides","value":{"x":2,"y":2,"surface":"loft","terrain":"x"}}]')
+  const door_id = t.text(t.object(items(doc, "doors")[1], "door")["id"], "id")
+  apply(doc, '[{"op":"update","collection":"doors","index":0,"set":{"state":"secret"}},' ..
+    '{"op":"add","collection":"switches","value":{"id":"vent","x":1,"y":1,"secretDoor":"' .. door_id .. '"}}]')
+  test.assert(code_of(doc, '[{"op":"delete","collection":"surfaces","id":"loft"}]') == "deck_not_empty")
+  -- Defining layer of a referenced deck cannot go; reordering decks through a layer swap neither.
+  test.assert(code_of(doc, '[{"op":"delete","collection":"layers","index":3}]') == "deck_not_empty")
+  apply(doc, '[{"op":"delete","collection":"surfaces","id":"loft","cascade":true}]')
+  test.assert(doc:projection():band_of("loft") == -1)
+  test.assert(#items(doc, "doors") == 0 and #items(doc, "switches") == 0 and #items(doc, "links") == 0)
+  test.assert(#items(doc, "cellOverrides") == 0)
+  -- The Base crate that lived in loft_objects was rehomed to Objects; the loft crate in Objects is gone.
+  const objs = tiles_of(doc, 1)
+  test.assert(#objs == 1 and t.object(objs[1], "crate")["x"] == 5)
+  test.assert(edits.owned_drift(doc.source) == 0)
+  doc:undo()
+  test.assert(doc:projection():band_of("loft") == 2)
+end
+
+function test_cascade_without_target_and_layer_rules(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"paint_semantic","tile":"floor","surface":"loft","at":[2,2]},' ..
+    '{"op":"add","collection":"placements","layer":4,"value":{"x":5,"y":5,"tile":"crate","kind":"prop","surface":"base"}},' ..
+    '{"op":"delete","collection":"layers","index":1}]')
+  const revision = doc.revision
+  test.assert(code_of(doc, '[{"op":"delete","collection":"surfaces","id":"loft","cascade":true}]') == "no_target_layer")
+  test.assert(doc.revision == revision)
+  -- Two decks: swapping their defining layers would reorder decks.
+  apply(doc, '[{"op":"add","collection":"surfaces","id":"attic","value":{"elevation":3}}]')
+  const n = #t.array(doc.source["layers"], "layers")
+  test.assert(code_of(doc, '[{"op":"reorder","collection":"layers","index":2,"swap":' .. (n - 1) .. '}]') == "deck_order")
+  test.assert(code_of(doc, '[{"op":"add","collection":"surfaces","id":"roof","value":{"elevation":5}},' ..
+    '{"op":"add","collection":"surfaces","id":"sky","value":{"elevation":7}}]') == "deck_limit")
+  -- layer_info / deck_usage
+  const info = edits.layer_info(doc.source, 2)
+  test.assert(info["kind"] == "floor" and info["deck"] == "loft" and info["defining"] == true)
+  const objects = edits.layer_info(doc.source, 3)
+  test.assert(objects["kind"] == "objects" and t.object(objects["foreign"], "foreign")["base"] == 1)
+  const usage = edits.deck_usage(doc.source, "loft")
+  test.assert(usage["tiles"] == 1 and usage["objects"] == 0 and usage["layers"] == 2)
+end
+
+function test_resize_groups_and_clipping(_: test.Context)
+  const doc = world()
+  apply(doc, '[{"op":"resize","cols":10,"rows":7,"fill":"#"}]')
+  test.assert(t.array(doc.source["cells"], "cells")[7] == "##########")
+  doc:undo()
+  apply(doc, '[{"op":"paint_semantic","tile":"candle","at":[7,1]},{"op":"paint_semantic","tile":"candle","at":[5,1]},' ..
+    '{"op":"add","collection":"walls","value":{"a":[2.5,4.5],"b":[7.5,4.5],"surface":"base","move":true,"sight":true}},' ..
+    '{"op":"add","collection":"walls","value":{"a":[5.5,0.5],"b":[6.5,0.5],"surface":"base","move":true,"sight":true}}]')
+  test.assert(code_of(doc, '[{"op":"resize","cols":6,"rows":6}]') == "resize_crop")
+  const impact = edits.resize_impact(doc.source, 6, 6)
+  test.assert(impact["tiles"] == 1 and impact["lights"] == 1 and impact["walls"] == 1 and impact["wallsClipped"] == 1)
+  test.assert(t.whole(impact["cells"], "cells") == 12)
+  apply(doc, '[{"op":"resize","cols":6,"rows":6,"crop":true}]')
+  const ws = items(doc, "walls")
+  test.assert(#ws == 1 and t.array(t.object(ws[1], "wall")["b"], "b")[1] == 5.5)
+  test.assert(#items(doc, "lights") == 1 and #tiles_of(doc, 1) == 1 and edits.owned_drift(doc.source) == 0)
+  local n_owned = 0
+  for _, _ in iter.pairs(t.object(t.object(doc.source["studio"], "studio")["owned"], "owned")) do n_owned = n_owned + 1 end
+  test.assert(n_owned == 1)
+end

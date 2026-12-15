@@ -32,6 +32,29 @@ local const INDIGO = gpu.rgba(0.42, 0.61, 1.0, 0.98)    -- Curtain / foliage (#6
 local const PURPLE = gpu.rgba(0.73, 0.51, 1.0, 0.98)    -- Invisible wall & secret doors (#b983ff)
 local const MAGENTA = gpu.rgba(0.94, 0.44, 0.61, 0.98)  -- Sight-only blocker (#f0719b)
 local const SKY = gpu.rgba(0.3, 0.82, 1.0, 0.95)        -- Links & linked toggles
+local const GRID_MAJOR = gpu.rgba(0.74, 0.9, 1.0, 0.46)
+
+--- Guide strength of lower decks under a focused deck with `Lower decks: Dim`.
+const DIM: float = 0.35
+
+-- Same hue at `k` times the alpha (k == 1 returns the constant itself: no allocation).
+local function fade(c: gpu.Color, k: float): gpu.Color
+  if k >= 1.0 then return c end
+  return gpu.rgba(c.r, c.g, c.b, c.a * k)
+end
+
+--- How strongly the guides of `band` are drawn under view `v`: 1 normal, `DIM` for lower decks
+-- under a focused deck with `lower == "dim"`, 0 when hidden (hidden deck, or `lower == "hide"`).
+-- Band 0 (global walls) always draws.
+function band_fade(v: mt.View, m: maplib.Map, band: integer): float
+  if band < 1 then return 1.0 end
+  if v.hidden_decks[m:band_name(band)] == true then return 0.0 end
+  if v.lower ~= "show" and v.plane ~= "top" then
+    const focus = m:band_of(v.plane)
+    if focus > 1 and band < focus then return v.lower == "hide" and 0.0 or DIM end
+  end
+  return 1.0
+end
 
 record TogglePin
   const x: integer
@@ -105,51 +128,52 @@ local function line(b: batch.Batch, x: float, y: float, u: float, v: float, weig
             nil, nil, nil, nil, c.r, c.g, c.b, c.a)
 end
 
-local function stroke(b: batch.Batch, x: float, y: float, u: float, v: float, c: gpu.Color, weight: float?)
-  const w = weight or 2.2
-  line(b, x, y, u, v, w + 2.0, INK)
-  line(b, x, y, u, v, w, c)
+local function stroke(b: batch.Batch, x: float, y: float, u: float, v: float, c: gpu.Color, weight: float, k: float)
+  line(b, x, y, u, v, weight + 2.0, fade(INK, k))
+  line(b, x, y, u, v, weight, fade(c, k))
 end
 
 --- 1. Solid wall: thick continuous 4 px cyan bar with ink frame.
-local function edge_solid(b: batch.Batch, x: float, y: float, u: float, v: float)
-  line(b, x, y, u, v, 6.0, INK)
-  line(b, x, y, u, v, 4.0, CYAN)
+local function edge_solid(b: batch.Batch, x: float, y: float, u: float, v: float, k: float)
+  line(b, x, y, u, v, 6.0, fade(INK, k))
+  line(b, x, y, u, v, 4.0, fade(CYAN, k))
 end
 
 --- 2. Window / grate: parallel double rails with perpendicular crossbars (amber).
-local function edge_window(b: batch.Batch, x: float, y: float, u: float, v: float)
+local function edge_window(b: batch.Batch, x: float, y: float, u: float, v: float, k: float)
   const dx, dy = u - x, v - y
   const len = math.sqrt(dx * dx + dy * dy)
   if len < 0.001 then return end
+  const ink, amber = fade(INK, k), fade(AMBER, k)
   const nx, ny = -dy / len, dx / len
   const off = 2.6
-  line(b, x + nx * off, y + ny * off, u + nx * off, v + ny * off, 3.2, INK)
-  line(b, x - nx * off, y - ny * off, u - nx * off, v - ny * off, 3.2, INK)
-  line(b, x + nx * off, y + ny * off, u + nx * off, v + ny * off, 1.6, AMBER)
-  line(b, x - nx * off, y - ny * off, u - nx * off, v - ny * off, 1.6, AMBER)
+  line(b, x + nx * off, y + ny * off, u + nx * off, v + ny * off, 3.2, ink)
+  line(b, x - nx * off, y - ny * off, u - nx * off, v - ny * off, 3.2, ink)
+  line(b, x + nx * off, y + ny * off, u + nx * off, v + ny * off, 1.6, amber)
+  line(b, x - nx * off, y - ny * off, u - nx * off, v - ny * off, 1.6, amber)
   const step = 10.0
   local dist = step * 0.5
   while dist < len - 2.0 do
     const t = dist / len
     const mx, my = x + dx * t, y + dy * t
-    line(b, mx - nx * off, my - ny * off, mx + nx * off, my + ny * off, 1.6, AMBER)
+    line(b, mx - nx * off, my - ny * off, mx + nx * off, my + ny * off, 1.6, amber)
     dist = dist + step
   end
 end
 
 --- 3. Low barrier: dotted baseline + periodic small vector triangles (green).
-local function edge_low(b: batch.Batch, x: float, y: float, u: float, v: float)
+local function edge_low(b: batch.Batch, x: float, y: float, u: float, v: float, k: float)
   const dx, dy = u - x, v - y
   const len = math.sqrt(dx * dx + dy * dy)
   if len < 0.001 then return end
+  const ink, green = fade(INK, k), fade(GREEN, k)
   const tx, ty = dx / len, dy / len
   const nx, ny = -ty, tx
   local dist = 0.0
   while dist < len do
     const d1 = math.min(len, dist + 3.0)
-    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, 3.2, INK)
-    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, 1.8, GREEN)
+    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, 3.2, ink)
+    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, 1.8, green)
     dist = dist + 7.0
   end
   local tri = 7.0
@@ -158,16 +182,17 @@ local function edge_low(b: batch.Batch, x: float, y: float, u: float, v: float)
     const ax, ay = mx - tx * 3.0, my - ty * 3.0
     const bx, by = mx + tx * 3.0, my + ty * 3.0
     const cx, cy = mx + nx * 5.0, my + ny * 5.0
-    b:corners(ax, ay, bx, by, cx, cy, cx, cy, nil, nil, nil, nil, GREEN.r, GREEN.g, GREEN.b, GREEN.a)
+    b:corners(ax, ay, bx, by, cx, cy, cx, cy, nil, nil, nil, nil, green.r, green.g, green.b, green.a)
     tri = tri + 14.0
   end
 end
 
 --- 4. Curtain / foliage: continuous sinusoidal wave polyline (indigo).
-local function edge_curtain(b: batch.Batch, x: float, y: float, u: float, v: float)
+local function edge_curtain(b: batch.Batch, x: float, y: float, u: float, v: float, k: float)
   const dx, dy = u - x, v - y
   const len = math.sqrt(dx * dx + dy * dy)
   if len < 0.001 then return end
+  const ink, indigo = fade(INK, k), fade(INDIGO, k)
   const tx, ty = dx / len, dy / len
   const nx, ny = -ty, tx
   const steps = math.imax(4, math.tointeger(math.floor(len / 3.0)) or 4)
@@ -176,64 +201,68 @@ local function edge_curtain(b: batch.Batch, x: float, y: float, u: float, v: flo
     const s = len * i / steps
     const wave = math.sin(s * 0.52) * 3.0
     const qx, qy = x + tx * s + nx * wave, y + ty * s + ny * wave
-    line(b, px, py, qx, qy, 3.6, INK)
-    line(b, px, py, qx, qy, 2.0, INDIGO)
+    line(b, px, py, qx, qy, 3.6, ink)
+    line(b, px, py, qx, qy, 2.0, indigo)
     px, py = qx, qy
   end
 end
 
 --- 5. Invisible wall (no art): diagonal-hatched (///) ribbon (purple).
-local function edge_invisible(b: batch.Batch, x: float, y: float, u: float, v: float)
+local function edge_invisible(b: batch.Batch, x: float, y: float, u: float, v: float, k: float)
   const dx, dy = u - x, v - y
   const len = math.sqrt(dx * dx + dy * dy)
   if len < 0.001 then return end
+  const purple = fade(PURPLE, k)
   const tx, ty = dx / len, dy / len
   const nx, ny = -ty, tx
   const off = 3.2
-  line(b, x + nx * off, y + ny * off, u + nx * off, v + ny * off, 1.4, PURPLE)
-  line(b, x - nx * off, y - ny * off, u - nx * off, v - ny * off, 1.4, PURPLE)
+  line(b, x + nx * off, y + ny * off, u + nx * off, v + ny * off, 1.4, purple)
+  line(b, x - nx * off, y - ny * off, u - nx * off, v - ny * off, 1.4, purple)
   local dist = 2.0
   while dist < len - 2.0 do
     const d2 = math.min(len, dist + 4.5)
     line(b, x + tx * dist - nx * off, y + ty * dist - ny * off,
-            x + tx * d2 + nx * off, y + ty * d2 + ny * off, 1.8, PURPLE)
+            x + tx * d2 + nx * off, y + ty * d2 + ny * off, 1.8, purple)
     dist = dist + 7.0
   end
 end
 
 --- 6. Sight-only blocker (no art): double dash-dot band (magenta).
-local function edge_sight_only(b: batch.Batch, x: float, y: float, u: float, v: float)
+local function edge_sight_only(b: batch.Batch, x: float, y: float, u: float, v: float, k: float)
   const dx, dy = u - x, v - y
   const len = math.sqrt(dx * dx + dy * dy)
   if len < 0.001 then return end
+  const magenta = fade(MAGENTA, k)
   const tx, ty = dx / len, dy / len
   const nx, ny = -ty, tx
   const off = 2.0
   local dist = 0.0
   while dist < len do
     const d1 = math.min(len, dist + 6.0)
-    line(b, x + tx * dist + nx * off, y + ty * dist + ny * off, x + tx * d1 + nx * off, y + ty * d1 + ny * off, 1.8, MAGENTA)
-    line(b, x + tx * dist - nx * off, y + ty * dist - ny * off, x + tx * d1 - nx * off, y + ty * d1 - ny * off, 1.8, MAGENTA)
+    line(b, x + tx * dist + nx * off, y + ty * dist + ny * off, x + tx * d1 + nx * off, y + ty * d1 + ny * off, 1.8, magenta)
+    line(b, x + tx * dist - nx * off, y + ty * dist - ny * off, x + tx * d1 - nx * off, y + ty * d1 - ny * off, 1.8, magenta)
     const dot0 = dist + 9.0
     if dot0 < len then
       const dot1 = math.min(len, dot0 + 2.0)
-      line(b, x + tx * dot0, y + ty * dot0, x + tx * dot1, y + ty * dot1, 2.2, MAGENTA)
+      line(b, x + tx * dot0, y + ty * dot0, x + tx * dot1, y + ty * dot1, 2.2, magenta)
     end
     dist = dist + 14.0
   end
 end
 
 --- Dashed segment helper for open/secret doors and free lights.
-local function dashed(b: batch.Batch, x: float, y: float, u: float, v: float, dash: float, gap: float, weight: float, c: gpu.Color)
+local function dashed(b: batch.Batch, x: float, y: float, u: float, v: float, dash: float, gap: float, weight: float,
+                      c: gpu.Color, k: float)
   const dx, dy = u - x, v - y
   const len = math.sqrt(dx * dx + dy * dy)
   if len < 0.001 then return end
+  const ink, col = fade(INK, k), fade(c, k)
   const tx, ty = dx / len, dy / len
   local dist = 0.0
   while dist < len do
     const d1 = math.min(len, dist + dash)
-    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, weight + 1.6, INK)
-    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, weight, c)
+    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, weight + 1.6, ink)
+    line(b, x + tx * dist, y + ty * dist, x + tx * d1, y + ty * d1, weight, col)
     dist = dist + dash + gap
   end
 end
@@ -249,9 +278,9 @@ local function outline(b: batch.Batch, x: float, y: float, w: float, h: float, c
   line(b, x - w, y, x, y - h, 1.4, c)
 end
 
-local function marker(b: batch.Batch, x: float, y: float, c: gpu.Color)
-  diamond(b, x, y, 8.0, 8.0, INK)
-  diamond(b, x, y, 5.5, 5.5, c)
+local function marker(b: batch.Batch, x: float, y: float, c: gpu.Color, k: float)
+  diamond(b, x, y, 8.0, 8.0, fade(INK, k))
+  diamond(b, x, y, 5.5, 5.5, fade(c, k))
 end
 
 local function terrain_color(kind: integer): gpu.Color
@@ -262,8 +291,36 @@ local function terrain_color(kind: integer): gpu.Color
   return VOID
 end
 
--- Limit the cell walk to the screen's inverse box, including both lift extremes.
-local function ground(b: batch.Batch, cam: projection.Camera, m: maplib.Map, grid: boolean, tint: boolean)
+--- Flat reference grid at `lift` (iso px): `cols + 1` lines along y and `rows + 1` lines along x on
+-- the cell borders, one continuous stroke each, every 5th line stronger. Independent of supports.
+function flat_grid(b: batch.Batch, cam: projection.Camera, m: maplib.Map, lift: float)
+  const x0, x1 = -0.5, m.cols - 0.5
+  const y0, y1 = -0.5, m.rows - 0.5
+  for i = 0, m.cols do
+    const gx = i - 0.5
+    const ax, ay = cam:project(m, gx, y0, lift)
+    const bx, by = cam:project(m, gx, y1, lift)
+    line(b, ax, ay, bx, by, i % 5 == 0 and 1.4 or 1.0, i % 5 == 0 and GRID_MAJOR or GRID)
+  end
+  for j = 0, m.rows do
+    const gy = j - 0.5
+    const ax, ay = cam:project(m, x0, gy, lift)
+    const bx, by = cam:project(m, x1, gy, lift)
+    line(b, ax, ay, bx, by, j % 5 == 0 and 1.4 or 1.0, j % 5 == 0 and GRID_MAJOR or GRID)
+  end
+end
+
+-- Whether the "follow floor" grid outlines cell (x, y): it has a support on a drawn band.
+local function outlined(m: maplib.Map, v: mt.View, x: integer, y: integer, cap: integer): boolean
+  if x >= m.cols or y >= m.rows then return false end
+  const s? = projection.surface(m, x, y, cap)
+  return s ~= nil and band_fade(v, m, s.band) > 0.0
+end
+
+-- Limit the cell walk to the screen's inverse box, including both lift extremes. Terrain tint and
+-- the "follow floor" grid are per cell, lifted to the cell's support; supports on a hidden band are
+-- skipped, dimmed bands are drawn fainter, and void cells get no grid outline.
+local function ground(b: batch.Batch, cam: projection.Camera, m: maplib.Map, v: mt.View, grid: boolean, tint: boolean)
   const hw, hh = m.half_w * cam.zoom, m.half_h * cam.zoom
   const levels = m.lift_levels
   local lo, hi = 0.0, 0.0
@@ -283,17 +340,21 @@ local function ground(b: batch.Batch, cam: projection.Camera, m: maplib.Map, gri
       const px, py = cam:project(m, x * 1.0, y * 1.0, 0.0)
       if px >= -hw and px <= cam.width + hw then
         const support? = projection.surface(m, x, y, cam.plane)
+        const k = support ~= nil and band_fade(v, m, support.band) or 1.0
         const cy = py - (support ~= nil and support.lift or 0.0) * cam.zoom
-        if cy >= -hh and cy <= cam.height + hh then
+        if k > 0.0 and cy >= -hh and cy <= cam.height + hh then
           if tint then
             const kind = support ~= nil and support.terrain or maplib.CELL_VOID
-            diamond(b, px, cy, hw, hh, terrain_color(kind))
+            diamond(b, px, cy, hw, hh, fade(terrain_color(kind), k))
           end
-          if grid and hh > 1.0 then
-            line(b, px - hw, cy, px, cy - hh, 1.0, GRID)
-            line(b, px, cy - hh, px + hw, cy, 1.0, GRID)
-            if x == m.cols - 1 or lo ~= hi then line(b, px + hw, cy, px, cy + hh, 1.0, GRID) end
-            if y == m.rows - 1 or lo ~= hi then line(b, px, cy + hh, px - hw, cy, 1.0, GRID) end
+          if grid and support ~= nil and hh > 1.0 then
+            -- The two lower edges are shared with the (x + 1) and (y + 1) neighbours, which draw
+            -- them as their upper edges unless they are void, hidden or at another height.
+            const c = fade(GRID, k)
+            line(b, px - hw, cy, px, cy - hh, 1.0, c)
+            line(b, px, cy - hh, px + hw, cy, 1.0, c)
+            if lo ~= hi or not outlined(m, v, x + 1, y, cam.plane) then line(b, px + hw, cy, px, cy + hh, 1.0, c) end
+            if lo ~= hi or not outlined(m, v, x, y + 1, cam.plane) then line(b, px, cy + hh, px - hw, cy, 1.0, c) end
           end
         end
       end
@@ -355,7 +416,8 @@ local function sight(b: batch.Batch, cam: projection.Camera, live: mt.Live)
 end
 
 -- Attached light = solid amber ring; Free light = dashed amber ring (Proposal Ch06 §4, L9).
-local function reach(b: batch.Batch, cam: projection.Camera, m: maplib.Map, l: maplib.Light, attached: boolean)
+local function reach(b: batch.Batch, cam: projection.Camera, m: maplib.Map, l: maplib.Light, attached: boolean, k: float)
+  const amber = fade(AMBER, k)
   const x, y = cam:project(m, l.x, l.y, l.lift)
   const cone = l.cone > -1.0
   const half = cone and math.acos(l.cone) or math.pi
@@ -365,49 +427,55 @@ local function reach(b: batch.Batch, cam: projection.Camera, m: maplib.Map, l: m
     const a = start + (2.0 * half) * i / 48.0
     const u, v = cam:project(m, l.x + math.cos(a) * l.radius, l.y + math.sin(a) * l.radius, l.lift)
     if i > 0 or cone then
-      if attached or (i % 2 == 1) then line(b, prev_x, prev_y, u, v, attached and 1.6 or 1.2, AMBER) end
+      if attached or (i % 2 == 1) then line(b, prev_x, prev_y, u, v, attached and 1.6 or 1.2, amber) end
     end
     prev_x, prev_y = u, v
   end
-  if cone then line(b, prev_x, prev_y, x, y, 1.4, AMBER) end
+  if cone then line(b, prev_x, prev_y, x, y, 1.4, amber) end
   if attached then
-    marker(b, x, y, AMBER)
+    marker(b, x, y, AMBER, k)
   else
-    outline(b, x, y, 7.0, 7.0, INK)
-    outline(b, x, y, 5.5, 5.5, AMBER)
+    outline(b, x, y, 7.0, 7.0, fade(INK, k))
+    outline(b, x, y, 5.5, 5.5, amber)
   end
 end
 
 --- Tool overlays are explicit opt-ins. They do not modify map activity or visibility.
 -- Pass optional `meta` (from `guides.meta_of`) to differentiate invisible free walls vs art walls,
 -- attached vs free lights, and linked vs unlinked ON/OFF toggles.
+-- Overlay "grid" is the flat reference plane at `view.grid_elevation`; "grid_surface" outlines
+-- every supported cell at its own lift. Guides of lower decks follow `view.lower` under a focused
+-- deck (`band_fade`), and a hidden deck's guides are never drawn.
 function map(b: batch.Batch, cam: projection.Camera, live: mt.Live, sc: renderer.Renderer?, meta: Meta?)
-  const m, enabled = live.live_model, live.view.overlays
+  const m, v = live.live_model, live.view
+  const enabled = v.overlays
   const cap = cam.plane == 0 and m.band_count or cam.plane
-  if enabled["terrain"] or enabled["grid"] then
-    ground(b, cam, m, enabled["grid"] == true, enabled["terrain"] == true)
+  if enabled["terrain"] or enabled["grid_surface"] then
+    ground(b, cam, m, v, enabled["grid_surface"] == true, enabled["terrain"] == true)
   end
+  if enabled["grid"] then flat_grid(b, cam, m, projection.lift_of(m, v.grid_elevation)) end
   if enabled["sight"] then sight(b, cam, live) end
   if enabled["walls"] then
     for i = 1, m:wall_count() do
       const ax, ay, bx, by, band, active, blocks, move = m:wall_at(i)
-      if active and band <= cap then
+      const k = band_fade(v, m, band)
+      if active and band <= cap and k > 0.0 then
         const cx, cy = maplib.cell_of((ax + bx) * 0.5, (ay + by) * 0.5)
         const s? = projection.surface(m, cx, cy, band == 0 and cap or band)
         const lift = s ~= nil and s.lift or 0.0
         const x, y = cam:project(m, ax, ay, lift)
-        const u, v = cam:project(m, bx, by, lift)
+        const u, w = cam:project(m, bx, by, lift)
         const is_free = meta ~= nil and not meta.owned_walls[i]
         if move == terrain.WALL_MOVE_WALK then
-          edge_low(b, x, y, u, v)
+          edge_low(b, x, y, u, w, k)
         elseif move == terrain.WALL_MOVE_ALL and blocks then
-          if is_free then edge_invisible(b, x, y, u, v) else edge_solid(b, x, y, u, v) end
+          if is_free then edge_invisible(b, x, y, u, w, k) else edge_solid(b, x, y, u, w, k) end
         elseif move == terrain.WALL_MOVE_ALL and not blocks then
-          edge_window(b, x, y, u, v)
+          edge_window(b, x, y, u, w, k)
         elseif blocks then
-          if is_free then edge_sight_only(b, x, y, u, v) else edge_curtain(b, x, y, u, v) end
+          if is_free then edge_sight_only(b, x, y, u, w, k) else edge_curtain(b, x, y, u, w, k) end
         else
-          stroke(b, x, y, u, v, SKY, 1.6)
+          stroke(b, x, y, u, w, SKY, 1.6, k)
         end
       end
     end
@@ -415,19 +483,20 @@ function map(b: batch.Batch, cam: projection.Camera, live: mt.Live, sc: renderer
   if enabled["doors"] then
     for i = 1, #m.doors do
       const d = m.doors[i]
-      if d.active and d.band <= cap then
+      const k = band_fade(v, m, d.band)
+      if d.active and d.band <= cap and k > 0.0 then
         const x, y = cam:project(m, d.ax, d.ay, d.lift)
-        const u, v = cam:project(m, d.bx, d.by, d.lift)
-        const mx, my = (x + u) * 0.5, (y + v) * 0.5
+        const u, w = cam:project(m, d.bx, d.by, d.lift)
+        const mx, my = (x + u) * 0.5, (y + w) * 0.5
         if d.state == maplib.OPEN then
-          dashed(b, x, y, u, v, 6.0, 5.0, 2.2, GREEN)
-          outline(b, mx, my, 6.5, 6.5, GREEN)
+          dashed(b, x, y, u, w, 6.0, 5.0, 2.2, GREEN, k)
+          outline(b, mx, my, 6.5, 6.5, fade(GREEN, k))
         elseif d.state == maplib.SECRET then
-          dashed(b, x, y, u, v, 3.0, 4.0, 2.2, PURPLE)
-          marker(b, mx, my, PURPLE)
+          dashed(b, x, y, u, w, 3.0, 4.0, 2.2, PURPLE, k)
+          marker(b, mx, my, PURPLE, k)
         else
-          stroke(b, x, y, u, v, AMBER, 3.0)
-          marker(b, mx, my, AMBER)
+          stroke(b, x, y, u, w, AMBER, 3.0, k)
+          marker(b, mx, my, AMBER, k)
         end
       end
     end
@@ -435,23 +504,25 @@ function map(b: batch.Batch, cam: projection.Camera, live: mt.Live, sc: renderer
   if enabled["lights"] then
     for i = 1, #m.lights do
       const l = m.lights[i]
-      if l.active and l.band <= cap then
+      const k = band_fade(v, m, l.band)
+      if l.active and l.band <= cap and k > 0.0 then
         const attached = meta == nil or meta.owned_lights[i] == true
-        reach(b, cam, m, l, attached)
+        reach(b, cam, m, l, attached, k)
       end
     end
   end
   if enabled["links"] then
     for i = 1, #m.links do
-      const k = m.links[i]
-      if k.active and k.fband <= cap and k.tband <= cap then
-        const a?, z? = m:surface_at(k.fx, k.fy, k.fband), m:surface_at(k.tx, k.ty, k.tband)
+      const lk = m.links[i]
+      const k = math.min(band_fade(v, m, lk.fband), band_fade(v, m, lk.tband))
+      if lk.active and lk.fband <= cap and lk.tband <= cap and k > 0.0 then
+        const a?, z? = m:surface_at(lk.fx, lk.fy, lk.fband), m:surface_at(lk.tx, lk.ty, lk.tband)
         if a ~= nil and z ~= nil then
-          const x, y = cam:project(m, k.fx * 1.0, k.fy * 1.0, a.lift)
-          const u, v = cam:project(m, k.tx * 1.0, k.ty * 1.0, z.lift)
-          stroke(b, x, y, u, v, SKY, 2.2)
-          marker(b, x, y, SKY)
-          marker(b, u, v, SKY)
+          const x, y = cam:project(m, lk.fx * 1.0, lk.fy * 1.0, a.lift)
+          const u, w = cam:project(m, lk.tx * 1.0, lk.ty * 1.0, z.lift)
+          stroke(b, x, y, u, w, SKY, 2.2, k)
+          marker(b, x, y, SKY, k)
+          marker(b, u, w, SKY, k)
         end
       end
     end
@@ -460,12 +531,13 @@ function map(b: batch.Batch, cam: projection.Camera, live: mt.Live, sc: renderer
     for i = 1, #m.switches do
       const sw = m.switches[i]
       const s?, d?, f? = m:surface_at(sw.x, sw.y, sw.band), sw.secret_door, sw.feature
-      if sw.band <= cap and s ~= nil and s.terrain ~= maplib.CELL_PIT and (d == nil or d.active) then
+      const k = band_fade(v, m, sw.band)
+      if sw.band <= cap and k > 0.0 and s ~= nil and s.terrain ~= maplib.CELL_PIT and (d == nil or d.active) then
         const px, py = m:iso(sw.x * 1.0, sw.y * 1.0)
         if sc == nil or not sc:deck_covers(px, py - s.lift, sw.band, cam.plane) then
           const x, y = cam:project(m, sw.x * 1.0, sw.y * 1.0, s.lift)
           const on = (f ~= nil and f.active) or (d ~= nil and d.state ~= maplib.SECRET)
-          marker(b, x, y, on and GREEN or AMBER)
+          marker(b, x, y, on and GREEN or AMBER, k)
         end
       end
     end
@@ -473,23 +545,25 @@ function map(b: batch.Batch, cam: projection.Camera, live: mt.Live, sc: renderer
   if (enabled["toggles"] or enabled["switches"]) and meta ~= nil then
     for i = 1, #meta.toggles do
       const tg = meta.toggles[i]
-      if tg.band <= cap then
+      const k = band_fade(v, m, tg.band)
+      if tg.band <= cap and k > 0.0 then
         const s? = m:surface_at(tg.x, tg.y, tg.band)
         const lift = s ~= nil and s.lift or 0.0
         const x, y = cam:project(m, tg.x * 1.0, tg.y * 1.0, lift)
         const col = not tg.linked and AMBER or (tg.active and GREEN or SKY)
-        outline(b, x, y, 10.0, 10.0, col)
-        marker(b, x, y, col)
+        outline(b, x, y, 10.0, 10.0, fade(col, k))
+        marker(b, x, y, col, k)
       end
     end
   end
   if enabled["selection"] then
     for i = 1, #live.figures do
       const f = live.figures[i]
-      if f.selected and f.band <= cap and f.alpha > 0.0 then
+      const k = band_fade(v, m, f.band)
+      if f.selected and f.band <= cap and f.alpha > 0.0 and k > 0.0 then
         const x, y = cam:project(m, f.x, f.y, f.lift)
         const size = math.max(1.0, f.ring) * cam.zoom
-        outline(b, x, y, m.half_w * size, m.half_h * size, AMBER)
+        outline(b, x, y, m.half_w * size, m.half_h * size, fade(AMBER, k))
       end
     end
   end

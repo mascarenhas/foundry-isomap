@@ -8,6 +8,8 @@ local i18n = import "studio.i18n"
 local img = import "image"
 local png = import "image.png_writer"
 local zw = import "archive.zip_writer"
+local model = import "isomap.model"
+local math = import "math"
 local str = import "string"
 local type Obj = t.Obj
 
@@ -33,6 +35,37 @@ local function fresh(): session.Session
   ok(s, "map_new", '{"cols":10,"rows":9}')
   return s
 end
+
+local const DECK_SET = [[{"format":"foundry-isomap-tileset","version":2,"image":"set.png","tileWidth":128,"tileHeight":64,
+  "tiles":[
+    {"name":"floor","category":"floor","rect":[0,0,4,4],"terrain":"#","floor":true},
+    {"name":"candle","category":"prop","rect":[0,0,4,4],"prop":{"piece":"prop","footprint":[1,1],"cutaway":false}},
+    {"name":"door_closed","category":"door","rect":[0,0,4,4],
+     "door":{"pair":"door_open","side":"s","defaultState":"closed","move":true,"sight":true,"cutaway":true}},
+    {"name":"door_open","category":"door","role":"openLeaf","rect":[0,0,4,4]}
+  ]}]]
+
+--- A map built from a v2 tileset: layer 0 "Ground", layer 1 "Objects"; `spec` sets size and terrain.
+local function tiles_session(spec: string): session.Session
+  const s = session.Session()
+  s:seal(false)
+  const sheet_png = png.encode(img.Image(4, 4, str.rep("\255\200\100\255", 16)))
+  ok(s, "map_tileset", spec, { t.File("set.json", DECK_SET), t.File("set.png", sheet_png) })
+  return s
+end
+
+local function tok(s: session.Session, id: string): Obj
+  const all = s.live.sandbox.tokens
+  for i = 1, #all do if all[i]["id"] == id then return all[i] end end
+  raise "no token " .. id
+end
+
+local function code_of(reply: t.Reply): string
+  if reply:ok() then return "" end
+  return reply.issues[1].code
+end
+
+local function near(a: float, b: float): boolean return math.abs(a - b) < 1.0e-9 end
 
 function test_transaction_guards(_: test.Context)
   const s = fresh()
@@ -166,4 +199,221 @@ function test_semantic_session_and_register_library(_: test.Context)
   -- sheet_* commands are cleanly rejected as unknown_command on map-only session.Session (S3).
   const bad_sheet = run(s, "sheet_open", "{}", { token() })
   test.assert(not bad_sheet:ok() and bad_sheet.issues[1].code == "unknown_command")
+end
+
+function test_spawn_order_relocation_and_viewer(_: test.Context)
+  const s = tiles_session('{"cols":8,"rows":6,"terrain":"."}')
+  const built = ok(s, "map_edit", [[{"ops":[
+    {"op":"add","collection":"surfaces","id":"catwalk","value":{"elevation":1}},
+    {"op":"paint","layer":2,"at":[6,1],"tile":"floor"},
+    {"op":"terrain","surface":"catwalk","at":[6,1],"value":"~"}]}]])
+  test.assert(#t.array(built.data["report"], "report") == 3, "map_edit replies one report per op")
+  -- Base has nothing to stand on: the preferred band falls back to the deck's water.
+  const fall = ok(s, "token_edit", '{"ops":[{"op":"spawn","id":"c","near":[1,1],"surface":"base"}]}')
+  const placed = t.object(t.array(fall.data["spawned"], "spawned")[1], "spawned")
+  test.assert(placed["id"] == "c" and placed["x"] == 6 and placed["y"] == 1 and placed["surface"] == "catwalk")
+  test.assert(tok(s, "c")["surface"] == "catwalk" and tok(s, "c")["x"] == 6)
+  ok(s, "map_edit", '{"ops":[{"op":"terrain","rect":[1,1,2,1],"value":"#"}]}')
+  -- (5,5) is void: nearest standable cell, dry ground first when no deck is preferred.
+  ok(s, "token_edit", '{"ops":[{"op":"spawn","id":"a","near":[5,5],"surface":"top"}]}')
+  test.assert(tok(s, "a")["x"] == 2 and tok(s, "a")["y"] == 1 and tok(s, "a")["surface"] == "base")
+  -- The preferred deck's water beats another deck's dry floor.
+  ok(s, "token_edit", '{"ops":[{"op":"spawn","id":"b","near":[1,1],"surface":"catwalk"}]}')
+  test.assert(tok(s, "b")["x"] == 6 and tok(s, "b")["surface"] == "catwalk")
+  -- `add` keeps its duplicate check; `spawn` relocates the same id.
+  test.assert(code_of(run(s, "token_edit", '{"ops":[{"op":"add","id":"a","value":{"x":1,"y":1}}]}')) == "invalid_argument")
+  ok(s, "map_edit", '{"ops":[{"op":"terrain","at":[2,1],"value":"."}]}')
+  test.assert(#s.live.sandbox.tokens == 3, "a token that lost its floor stays in the sandbox")
+  test.assert(code_of(run(s, "map_preview", '{"view":{"mode":"sight","viewer":"a"}}')) == "no_viewer")
+  ok(s, "token_edit", '{"ops":[{"op":"spawn","id":"a","near":[5,5]}]}')
+  test.assert(#s.live.sandbox.tokens == 3 and tok(s, "a")["x"] == 1 and tok(s, "a")["y"] == 1)
+  ok(s, "map_preview", '{"view":{"mode":"sight","viewer":"a"}}')
+  test.assert(s.live.view.mode == "sight" and s.live.view.viewer == "a")
+  -- A pit under the viewer: the binding falls back to the GM view, and sight is refused.
+  ok(s, "map_edit", '{"ops":[{"op":"terrain","at":[1,1],"value":"_"}]}')
+  test.assert(s.live.view.mode == "gm" and s.live.view.viewer == "")
+  test.assert(code_of(run(s, "map_preview", '{"view":{"mode":"sight","viewer":"a"}}')) == "no_viewer")
+end
+
+function test_spawn_on_empty_map(_: test.Context)
+  const s = tiles_session('{"cols":4,"rows":4,"terrain":"."}')
+  const reply = run(s, "token_edit", '{"ops":[{"op":"spawn","id":"preview","near":[2,2],"surface":"top"}]}')
+  test.assert(code_of(reply) == "no_spawn" and #s.live.sandbox.tokens == 0)
+  test.assert(code_of(run(s, "token_edit", '{"ops":[{"op":"spawn","id":"preview","surface":"nowhere"}]}')) == "invalid_argument")
+end
+
+function test_viewer_on_switched_off_bridge(_: test.Context)
+  const s = tiles_session('{"cols":6,"rows":4,"terrain":"#"}')
+  ok(s, "map_edit", [[{"ops":[
+    {"op":"add","collection":"features","id":"bridge","value":{"active":true}},
+    {"op":"add","collection":"surfaces","id":"catwalk","value":{"elevation":1}},
+    {"op":"paint","layer":2,"at":[3,1],"tile":"floor","placement":{"feature":"bridge"}}]}]])
+  ok(s, "token_edit", '{"ops":[{"op":"add","id":"t","value":{"x":3,"y":1,"surface":"catwalk"}}]}')
+  ok(s, "map_preview", '{"view":{"mode":"sight","viewer":"t"}}')
+  test.assert(s.live.view.mode == "sight")
+  -- The sandbox override is applied before the viewer is judged.
+  ok(s, "map_preview", '{"features":{"bridge":false}}')
+  test.assert(s.live.view.mode == "gm" and s.live.view.viewer == "")
+  test.assert(code_of(run(s, "map_preview", '{"view":{"mode":"sight","viewer":"t"}}')) == "no_viewer")
+end
+
+function test_token_deck_change_and_routed_move(_: test.Context)
+  const s = tiles_session('{"cols":8,"rows":4,"terrain":"#"}')
+  ok(s, "map_edit", [[{"ops":[
+    {"op":"add","collection":"surfaces","id":"catwalk","value":{"elevation":1}},
+    {"op":"paint","layer":2,"rect":[5,1,2,1],"tile":"floor"}]}]])
+  ok(s, "token_edit", '{"ops":[{"op":"add","id":"t","value":{"x":6,"y":1,"surface":"catwalk"}},{"op":"add","id":"u","value":{"x":4,"y":1}}]}')
+  -- Same cell, another deck: an update validated like any placement.
+  ok(s, "token_edit", '{"ops":[{"op":"update","id":"t","value":{"surface":"base"}}]}')
+  test.assert(tok(s, "t")["surface"] == "base" and tok(s, "t")["x"] == 6 and tok(s, "t")["y"] == 1)
+  ok(s, "token_edit", '{"ops":[{"op":"update","id":"t","value":{"surface":"catwalk"}}]}')
+  test.assert(tok(s, "t")["surface"] == "catwalk")
+  -- A move is a walk: the deck one unit up is unreachable without a link.
+  test.assert(code_of(run(s, "token_edit", '{"ops":[{"op":"move","id":"u","x":5,"y":1,"surface":"catwalk"}]}')) == "blocked")
+  ok(s, "map_edit", '{"ops":[{"op":"add","collection":"links","value":{"from":[4,1,"base"],"to":[5,1,"catwalk"]}}]}')
+  ok(s, "token_edit", '{"ops":[{"op":"move","id":"u","x":5,"y":1,"surface":"catwalk"}]}')
+  test.assert(tok(s, "u")["surface"] == "catwalk" and tok(s, "u")["x"] == 5)
+end
+
+function test_resize_drops_tokens_outside(_: test.Context)
+  const s = tiles_session('{"cols":8,"rows":4,"terrain":"#"}')
+  ok(s, "token_edit", '{"ops":[{"op":"add","id":"far","value":{"x":6,"y":1}},{"op":"add","id":"home","value":{"x":1,"y":1}}]}')
+  ok(s, "map_preview", '{"view":{"mode":"sight","viewer":"far"}}')
+  ok(s, "map_edit", '{"ops":[{"op":"resize","cols":4,"rows":4,"crop":true}]}')
+  test.assert(#s.live.sandbox.tokens == 1 and s.live.sandbox.tokens[1]["id"] == "home")
+  test.assert(s.live.view.mode == "gm" and s.live.view.viewer == "")
+  s:advance(0.1)
+  test.assert(s.live.figures[1].x == 1.0)
+end
+
+--- Base floor + a 0.45 decal layer + a base prop + a base door, a catwalk deck with a door and a
+-- base-stored prop on the catwalk, and a loft deck. Layers: 0 Ground, 1 Objects, 2 caustic,
+-- 3 catwalk, 4 loft.
+local function layered(): session.Session
+  const s = tiles_session('{"cols":6,"rows":6,"terrain":"#"}')
+  ok(s, "map_edit", [[{"ops":[
+    {"op":"paint","layer":0,"rect":[0,0,6,6],"tile":"floor"},
+    {"op":"add","collection":"layers","value":{"kind":"ground","name":"caustic","alpha":0.45,"floor":false,"tiles":[]}},
+    {"op":"paint","layer":2,"at":[1,1],"tile":"floor","placement":{"floor":false}},
+    {"op":"paint","layer":1,"at":[3,3],"tile":"candle"},
+    {"op":"add","collection":"doors","value":{"id":"main","x":2,"y":1,"a":[1.5,1.5],"b":[2.5,1.5],"kind":"wall-s",
+      "state":"closed","tiles":{"open":"door_open","closed":"door_closed"}}},
+    {"op":"add","collection":"surfaces","id":"catwalk","value":{"elevation":1}},
+    {"op":"paint","layer":3,"rect":[4,0,2,2],"tile":"floor"},
+    {"op":"paint","layer":1,"at":[5,0],"tile":"candle","placement":{"surface":"catwalk"}},
+    {"op":"add","collection":"doors","value":{"id":"hatch","x":4,"y":1,"a":[3.5,1.5],"b":[4.5,1.5],"kind":"wall-s",
+      "state":"closed","surface":"catwalk","elevation":1,"tiles":{"open":"door_open","closed":"door_closed"}}},
+    {"op":"add","collection":"surfaces","id":"loft","value":{"elevation":2}},
+    {"op":"paint","layer":4,"at":[0,5],"tile":"floor"}]}]])
+  return s
+end
+
+--- Every art item's material alpha in `m` equals `proj`'s times `factor(band)`; supports are identical.
+local function faded(m: model.Map, proj: model.Map, factor: function (integer): float)
+  test.assert(#m.flats == #proj.flats and #m.pieces == #proj.pieces and #m.doors == #proj.doors)
+  for i = 1, #m.flats do
+    const a, b = m.flats[i], proj.flats[i]
+    test.assert(a.band == b.band and near(a.material.alpha, b.material.alpha * factor(b.band)),
+                "flat " .. i .. " band " .. b.band .. " alpha " .. a.material.alpha)
+  end
+  for i = 1, #m.pieces do
+    const a, b = m.pieces[i], proj.pieces[i]
+    test.assert(a.band == b.band and near(a.material.alpha, b.material.alpha * factor(b.band)), "piece " .. i)
+  end
+  for i = 1, #m.doors do
+    const a, b = m.doors[i], proj.doors[i]
+    test.assert(a.id == b.id and near(a.piece.material.alpha, b.piece.material.alpha * factor(b.band)), "door " .. b.id)
+  end
+  for band = 1, proj.band_count do
+    for y = 0, proj.rows - 1 do
+      for x = 0, proj.cols - 1 do
+        const sa?, sb? = m:surface_at(x, y, band), proj:surface_at(x, y, band)
+        test.assert((sa == nil) == (sb == nil), "support presence at " .. x .. "," .. y)
+        if sa ~= nil and sb ~= nil then test.assert(sa.lift == sb.lift and sa.terrain == sb.terrain) end
+        test.assert(m:can_stand_surface(x * 1.0, y * 1.0, band, 1.0, 1.0, model.MOVE_NORMAL)
+                    == proj:can_stand_surface(x * 1.0, y * 1.0, band, 1.0, 1.0, model.MOVE_NORMAL))
+      end
+    end
+  end
+end
+
+function test_derived_dims_hides_and_hides_decks(_: test.Context)
+  const s = layered()
+  const proj = s.map:projection()
+  test.assert(proj:band_of("catwalk") == 2 and proj:band_of("loft") == 3)
+  local caustic = false
+  for i = 1, #proj.flats do
+    if proj.flats[i].band == 1 and near(proj.flats[i].material.alpha, 0.45) then caustic = true end
+  end
+  test.assert(caustic and #proj.doors == 2, "fixture has a 0.45 decal and two doors")
+  ok(s, "map_preview", '{"view":{"plane":"catwalk","lower":"dim"}}')
+  test.assert(s.live.live_model ~= proj)
+  faded(s.live.live_model, proj, function (band: integer): float return band < 2 and 0.35 or 1.0 end)
+  local decal = false
+  for i = 1, #s.live.live_model.flats do
+    if near(s.live.live_model.flats[i].material.alpha, 0.45 * 0.35) then decal = true end
+  end
+  test.assert(decal, "a 0.45 decal dims to 0.1575, not 0.35")
+  ok(s, "map_preview", '{"view":{"lower":"hide"}}')
+  faded(s.live.live_model, proj, function (band: integer): float return band < 2 and 0.0 or 1.0 end)
+  -- Hidden deck: its flats, the base-stored prop standing on it and its door.
+  ok(s, "map_preview", '{"view":{"plane":"top","lower":"show","hiddenDecks":["catwalk"]}}')
+  test.assert(str.find(s.live.view.scene_key, "D:catwalk", 1, true) ~= nil)
+  faded(s.live.live_model, proj, function (band: integer): float return band == 2 and 0.0 or 1.0 end)
+  ok(s, "map_preview", '{"view":{"hiddenDecks":[]}}')
+  test.assert(s.live.live_model == proj and s.live.view.scene_key == "")
+end
+
+function test_scene_key_controls_model_identity(_: test.Context)
+  const s = layered()
+  const proj = s.map:projection()
+  ok(s, "map_preview", '{"view":{"plane":"catwalk","lower":"show"}}')
+  test.assert(s.live.live_model == proj, "a plane change with lower decks shown keeps the projection")
+  ok(s, "map_preview", '{"view":{"lower":"dim"}}')
+  const dim = s.live.live_model
+  test.assert(dim ~= proj)
+  ok(s, "map_preview", '{"view":{"zoom":2}}')
+  test.assert(s.live.live_model == dim, "a camera change keeps the derived model")
+  ok(s, "map_preview", '{"view":{"plane":"loft"}}')
+  const loft = s.live.live_model
+  test.assert(loft ~= dim and loft ~= proj, "a plane change while dimmed re-derives")
+  ok(s, "map_preview", '{"view":{"lower":"hide"}}')
+  test.assert(s.live.live_model ~= loft)
+  ok(s, "map_preview", '{"view":{"lower":"show"}}')
+  test.assert(s.live.live_model == proj)
+  ok(s, "map_preview", '{"view":{"lower":"dim","plane":"base"}}')
+  test.assert(s.live.live_model == proj, "nothing lies below Base")
+  ok(s, "map_preview", '{"view":{"plane":"catwalk"}}')
+  const before = s.live.live_model
+  local inner: model.Map? = nil
+  s:with_map_capture(obj('{"view":{"lower":"hide"}}'), function(live: mt.Live): string
+    inner = live.live_model
+    return ""
+  end)
+  test.assert(inner ~= nil and inner ~= before and s.live.live_model == before)
+  s:with_map_capture(obj('{"view":{"zoom":3}}'), function(live: mt.Live): string
+    inner = live.live_model
+    return ""
+  end)
+  test.assert(inner == before, "a capture with the same key reuses the interactive model")
+  ok(s, "map_preview", '{"view":{"plane":"top"}}')
+  test.assert(s.live.live_model == proj)
+end
+
+function test_hidden_layers_and_decks_follow_edits(_: test.Context)
+  const s = layered()
+  ok(s, "map_preview", '{"view":{"hiddenLayers":[2],"hiddenDecks":["loft"]}}')
+  ok(s, "map_edit", '{"ops":[{"op":"add","collection":"layers","index":0,"value":{"kind":"ground","name":"spare","floor":false,"tiles":[]}}]}')
+  test.assert(s.live.view.hidden_layers[3] == true and s.live.view.hidden_layers[2] ~= true)
+  ok(s, "map_edit", '{"ops":[{"op":"reorder","collection":"layers","index":3,"to":0}]}')
+  test.assert(s.live.view.hidden_layers[0] == true and s.live.view.hidden_layers[3] ~= true)
+  ok(s, "history", '{"target":"map","op":"undo"}')
+  test.assert(s.live.view.hidden_layers[3] == true and s.live.view.hidden_layers[0] ~= true)
+  ok(s, "map_edit", '{"ops":[{"op":"delete","collection":"layers","index":0}]}')
+  test.assert(s.live.view.hidden_layers[2] == true and s.live.view.hidden_layers[3] ~= true)
+  const layer = t.object(t.array(s.map.source["layers"], "layers")[3], "layer")
+  test.assert(layer["name"] == "caustic")
+  ok(s, "map_edit", '{"ops":[{"op":"rename","collection":"surfaces","id":"loft","to":"attic"}]}')
+  test.assert(s.live.view.hidden_decks["attic"] == true and s.live.view.hidden_decks["loft"] == nil)
+  test.assert(str.find(s.live.view.scene_key, "D:attic", 1, true) ~= nil)
 end

@@ -1,11 +1,36 @@
 --- Decks & Layers tab of the Map Editor's left panel: view mode (All levels / Focus deck,
 -- lower decks Show / Dim / Hide), deck groups counted by effective deck, untruncated layer rows
 -- with inline editors, and the add / rename / reorder / delete flows.
+-- Rows are fixed 46 pt entries of one virtual list (deck header, layer, add row and one entry per
+-- line of an open editor), so maps with many layers cost only the visible rows.
 -- Strictly zero cui.icons imports (all glyphs go through studio.platform_cui).
 local cui = import "cui"
+local controls = import "cui.controls"
+local draw = import "cui.draw"
+local inputs = import "cui.inputs"
+local layout = import "cui.layout"
+local overlay = import "cui.overlay"
+local iter = import "iteration"
+local math = import "math"
+local str = import "string"
 local t = import "studio.core"
+local edits = import "studio.edits"
+local i18n = import "studio.i18n"
 local chrome = import "studio.map_chrome"
+local pcui = import "studio.platform_cui"
 local session = import "studio.session"
+local type Obj = t.Obj
+
+local const ROW_H: float = 46.0
+local const MAX_DECKS: integer = 4
+
+-- One entry of the virtual list. `kind`: deck | layer | add | lname | lelev | lfeat | lmove |
+-- ldel | dname | delev | dmove | ddel.
+local record Row
+  const kind: string
+  const deck: string
+  const layer: integer
+end
 
 --- Panel-local UI state (which deck groups are expanded, which row editor is open).
 record Panel
@@ -13,15 +38,566 @@ record Panel
   local open_layer: integer
   local open_deck: string
   local const name_buf: cui.TextBuffer
+  -- Cached per document: layer facts, band order, deck usage, and the flattened rows.
+  local src: value
+  local infos: {Obj}
+  local decks: {string}
+  local usage: {string: Obj}
+  local rows: {Row}
+  local rows_dirty: boolean
+  local name_for: string
 end
 
 function Panel.new(): Panel
-  return { collapsed = {}, open_layer = -1, open_deck = "", name_buf = cui.TextBuffer("", 64, 64) }
+  return {
+    collapsed = {}, open_layer = -1, open_deck = "", name_buf = cui.TextBuffer("", 64, 64),
+    src = nil, infos = {}, decks = {}, usage = {}, rows = {}, rows_dirty = true, name_for = ""
+  }
 end
 
---- Draws the tab and returns an action string for AppState:handle_action ("" = none).
--- WAVE0-SCAFFOLD: draws nothing; the workspace slice implements the tab.
+local function num(o: Obj, key: string): integer
+  return t.whole(o[key], key, 0)
+end
+
+-- `abc…xyz` for names wider than `limit` characters (the full name is the row's tooltip).
+local function middle(name: string, limit: integer): string
+  if #name <= limit or limit < 7 then return name end
+  const head = (limit - 1) // 2
+  return str.sub(name, 1, head) .. "…" .. str.sub(name, #name - (limit - 2 - head), #name)
+end
+
+local function layer_kind(info: Obj): string
+  const kind = edits.opt_text(info["kind"], "kind")
+  return kind ~= "" and i18n.t("layer.kind." .. kind) or ""
+end
+
+-- Line 2 of a layer row: kind · elevation · gate · foreign badges.
+local function layer_detail(info: Obj): string
+  local text = layer_kind(info)
+  const tiles, over = num(info, "tiles"), num(info, "tilesOverride")
+  local z = ""
+  if info["elevation"] == nil and tiles > 0 and over == tiles then
+    z = i18n.t("layer.elev.tiles")
+  else
+    z = "z " .. chrome.z_text(t.number(info["elevation"], "elevation", 0.0))
+    if over > 0 then z = z .. " (" .. i18n.t("layer.elev.varies") .. ")" end
+  end
+  text = text ~= "" and (text .. " · " .. z) or z
+  const gate = edits.opt_text(info["feature"], "feature")
+  if gate ~= "" then
+    text = text .. " · " .. i18n.fmt("layer.gate", { ["name"] = (info["invertFeature"] == true and "!" or "") .. gate })
+  end
+  if info["foreign"] ~= nil then
+    const fmap = t.object(info["foreign"], "foreign")
+    const decks = chrome.sorted_keys(fmap)
+    for i = 1, #decks do
+      text = text .. " · " .. i18n.fmt("layer.foreign", { ["n"] = num(fmap, decks[i]),
+                                                          ["deck"] = chrome.deck_label(decks[i]) })
+    end
+  end
+  return text
+end
+
+-- A full-width two-line text area (fixed height): returns clicked. `badge` is drawn right-aligned
+-- on line 1 (counts), `chip` before it in cyan (the paint target).
+local function two_lines(ui: cui.Context, id: string, line1: string, line2: string, badge: string, chip: string,
+                         strong: boolean, tooltip: string): boolean
+  local hovered = false
+  const res = draw.canvas {
+    ui = ui, id = id, width = cui.FILL, height = cui.px(ROW_H - 8.0), focusable = true, component_input = false,
+    paint = function (dl: draw.DrawList, cw: float, _: float)
+      if hovered then dl:rect(0.0, 0.0, cw, ROW_H - 8.0, chrome.BG_BTN_HOVER, 4.0) end
+      const fs1, fs2 = 12.5, 10.5
+      local right = cw - 4.0
+      if badge ~= "" then
+        right = right - #badge * fs2 * 0.6
+        dl:text(right, 4.0, badge, chrome.FG_MUTED, fs2)
+        right = right - 6.0
+      end
+      if chip ~= "" then
+        const cwid = #chip * fs2 * 0.6 + 10.0
+        right = right - cwid
+        dl:rect_border(right, 3.0, cwid, 15.0, chrome.BG_BTN_ACTIVE, chrome.BORDER_ACTIVE, 1.0, 4.0)
+        dl:text(right + 5.0, 4.0, chip, chrome.FG_CYAN, fs2)
+        right = right - 6.0
+      end
+      const fit1 = math.imax(4, math.floor((right - 4.0) / (fs1 * 0.56)))
+      dl:text(4.0, 3.0, middle(line1, fit1), strong and chrome.FG_CYAN or chrome.FG_PLAIN, fs1)
+      const fit2 = math.imax(4, math.floor((cw - 8.0) / (fs2 * 0.56)))
+      dl:text(4.0, 21.0, middle(line2, fit2), chrome.FG_MUTED, fs2)
+    end
+  }
+  hovered = res.hovered
+  if tooltip ~= "" then overlay.tooltip(ui, tooltip) end
+  return res.clicked
+end
+
+-- Commits `ops` as one undoable transaction, then re-resolves the selection.
+local function commit(s: session.Session, w: chrome.Workspace, ops: {Obj}, notice: string): boolean
+  const doc? = s.map
+  if doc == nil then return false end
+  const before = doc.source
+  const args: Obj = { ["ops"] = ops }
+  const rep = s:perform(t.Op("map_edit", args, {}))
+  w:edit_feedback(rep, notice)
+  if not rep:ok() then return false end
+  w.history = "map"
+  const raw = edits.list(rep.data, "report")
+  const report: {Obj} = {}
+  for i = 1, #raw do report[i] = t.object(raw[i], "report") end
+  w:revalidate(s, before, report, ops)
+  return true
+end
+
+-- One map_preview for the eyes, then hidden objects leave the selection.
+local function preview(s: session.Session, w: chrome.Workspace, view: Obj)
+  w:edit_feedback(s:perform(t.Op("map_preview", { ["view"] = view }, {})), "")
+  w:revalidate(s, nil, {})
+end
+
+local function toggle_layer_eye(s: session.Session, w: chrome.Workspace, idx: integer, n: integer)
+  const hidden: {integer} = {}
+  const cur = s.live.view.hidden_layers
+  for i = 0, n - 1 do
+    if (cur[i] == true) ~= (i == idx) then hidden[#hidden + 1] = i end
+  end
+  preview(s, w, { ["hiddenLayers"] = hidden })
+end
+
+local function toggle_deck_eye(s: session.Session, w: chrome.Workspace, deck: string, decks: {string})
+  const hidden: {string} = {}
+  const cur = s.live.view.hidden_decks
+  for i = 1, #decks do
+    if (cur[decks[i]] == true) ~= (decks[i] == deck) then hidden[#hidden + 1] = decks[i] end
+  end
+  preview(s, w, { ["hiddenDecks"] = hidden })
+end
+
+-- A unique layer name: `base`, `<base>_2`, `<base>_3`…
+local function unique_name(infos: {Obj}, base: string): string
+  local name, n = base, 1
+  while true do
+    local taken = false
+    for i = 1, #infos do
+      if infos[i]["name"] == name then taken = true; break end
+    end
+    if not taken then return name end
+    n = n + 1
+    name = base .. "_" .. n
+  end
+  return name
+end
+
+--- Re-reads the layer facts, band order and deck usage when the document changed.
+local function Panel:refresh(src: Obj)
+  if self.src == src then return end
+  self.src, self.rows_dirty = src, true
+  const n = #edits.list(src, "layers")
+  const infos: {Obj} = {}
+  for i = 0, n - 1 do infos[i + 1] = edits.layer_info(src, i) end
+  self.infos = infos
+  self.decks = edits.band_order(src)
+  const usage: {string: Obj} = {}
+  for i = 1, #self.decks do usage[self.decks[i]] = edits.deck_usage(src, self.decks[i]) end
+  self.usage = usage
+  if self.open_layer >= n then self.open_layer = -1 end
+  if self.open_deck ~= "" and usage[self.open_deck] == nil then self.open_deck = "" end
+end
+
+-- Layers listed under `deck` (its own `surface`), top-drawn first. Layers naming a surface that
+-- is not a band are listed under Base so nothing is ever unreachable.
+local function Panel:layers_of(deck: string): {integer}
+  const out: {integer} = {}
+  for i = #self.infos, 1, -1 do
+    local d = edits.opt_text(self.infos[i]["deck"], "deck", "base")
+    if self.usage[d] == nil then d = "base" end
+    if d == deck then out[#out + 1] = i - 1 end
+  end
+  return out
+end
+
+local function Panel:rebuild_rows()
+  if not self.rows_dirty then return end
+  self.rows_dirty = false
+  const rows: {Row} = {}
+  for di = #self.decks, 1, -1 do
+    const deck = self.decks[di]
+    rows[#rows + 1] = Row("deck", deck, -1)
+    if self.open_deck == deck then
+      if deck ~= "base" then rows[#rows + 1] = Row("dname", deck, -1) end
+      if deck ~= "base" then rows[#rows + 1] = Row("delev", deck, -1) end
+      if deck ~= "base" then rows[#rows + 1] = Row("dmove", deck, -1) end
+      if deck ~= "base" then rows[#rows + 1] = Row("ddel", deck, -1) end
+    end
+    if self.collapsed[deck] ~= true then
+      const layers = self:layers_of(deck)
+      for k = 1, #layers do
+        const li = layers[k]
+        rows[#rows + 1] = Row("layer", deck, li)
+        if self.open_layer == li then
+          rows[#rows + 1] = Row("lname", deck, li)
+          rows[#rows + 1] = Row("lelev", deck, li)
+          rows[#rows + 1] = Row("lfeat", deck, li)
+          rows[#rows + 1] = Row("lmove", deck, li)
+          rows[#rows + 1] = Row("ldel", deck, li)
+        end
+      end
+      rows[#rows + 1] = Row("add", deck, -1)
+    end
+  end
+  self.rows = rows
+end
+
+local function Panel:open_editor(layer: integer, deck: string, name: string)
+  self.open_layer, self.open_deck, self.rows_dirty = layer, deck, true
+  self.name_buf:set(name)
+  self.name_for = name
+end
+
+local function begin_line(ui: cui.Context, id: string, indent: float)
+  layout.begin_row {
+    ui = ui, id = id, width = cui.FILL, height = cui.px(ROW_H), align = cui.ALIGN_CENTER, gap = 6.0,
+    pad_left = indent, pad_right = 4.0
+  }
+end
+
+--- Deck header: collapse, make active, z, eye, deck editor.
+local function Panel:deck_row(ui: cui.Context, s: session.Session, w: chrome.Workspace, deck: string)
+  const usage = self.usage[deck]
+  const src = s.map.source
+  layout.begin_row {
+    ui = ui, id = "decks.deck." .. deck, width = cui.FILL, height = cui.px(ROW_H - 4.0), align = cui.ALIGN_CENTER,
+    gap = 4.0, bg = chrome.BG_CARD, radius = 5.0, pad_x = 4.0
+  }
+  const open = self.collapsed[deck] ~= true
+  if pcui.icon_button(ui, "decks.fold." .. deck, open and "nav.chevron_down" or "nav.chevron_right", "", false, false,
+                      22.0, 22.0) then
+    self.collapsed[deck] = open
+    self.rows_dirty = true
+  end
+  const active = w.surface == deck
+  const line1 = (active and "(o) " or "( ) ") .. chrome.deck_label(deck) .. "   z " ..
+                chrome.z_text(chrome.deck_default(src, deck))
+  const line2 = i18n.t(deck == "base" and "deck.kind.base" or "deck.kind.deck") .. " · " ..
+                i18n.fmt("deck.summary", { ["layers"] = num(usage, "layers"), ["tiles"] = num(usage, "tiles") })
+  if two_lines(ui, "decks.pick." .. deck, line1, line2, "", "", active, i18n.t("deck.explain")) then
+    w:set_deck(s, deck)
+  end
+  const hidden = s.live.view.hidden_decks[deck] == true
+  if pcui.icon_button(ui, "decks.eye." .. deck, hidden and "wall.sight" or "nav.sight",
+                      i18n.t(hidden and "deck.show" or "deck.hide"), not hidden, false, 26.0, 26.0) then
+    toggle_deck_eye(s, w, deck, self.decks)
+  end
+  if pcui.icon_button(ui, "decks.more." .. deck, "action.more", i18n.t("app.action.more"), self.open_deck == deck,
+                      false, 26.0, 26.0) then
+    if self.open_deck == deck then self:open_editor(self.open_layer, "", "")
+    else self:open_editor(-1, deck, deck) end
+  end
+  layout.end_row(ui)
+end
+
+--- Layer row: eye, full name, target chip, tile count; line 2 kind · z · gate · foreign.
+local function Panel:layer_row(ui: cui.Context, s: session.Session, w: chrome.Workspace, li: integer, target: integer)
+  const info = self.infos[li + 1]
+  const name = edits.opt_text(info["name"], "name")
+  begin_line(ui, "decks.layer." .. li, 14.0)
+  const hidden = s.live.view.hidden_layers[li] == true
+  if pcui.icon_button(ui, "decks.leye." .. li, hidden and "wall.sight" or "nav.sight",
+                      i18n.t(hidden and "layer.show" or "layer.hide"), not hidden, false, 26.0, 26.0) then
+    toggle_layer_eye(s, w, li, #self.infos)
+  end
+  if two_lines(ui, "decks.lrow." .. li, name, layer_detail(info), str.format("%d", num(info, "tiles")),
+               li == target and i18n.t("layer.target") or "", self.open_layer == li, name) then
+    if self.open_layer == li then self:open_editor(-1, self.open_deck, "")
+    else self:open_editor(li, "", name) end
+  end
+  layout.end_row(ui)
+end
+
+-- Neighbour layer of the same deck in file order (`dir` = +1 later / drawn above, -1 earlier).
+local function Panel:neighbour(li: integer, dir: integer): integer
+  const deck = self.infos[li + 1]["deck"]
+  local j = li + dir
+  while j >= 0 and j < #self.infos do
+    if self.infos[j + 1]["deck"] == deck then return j end
+    j = j + dir
+  end
+  return -1
+end
+
+local function feature_items(src: Obj): ({string}, {string})
+  const keys = chrome.sorted_keys(edits.field(src, "features"))
+  const items: {string} = { i18n.t("inspector.feature_none") }
+  for i = 1, #keys do items[i + 1] = keys[i] end
+  return items, keys
+end
+
+--- One line of the inline layer editor.
+local function Panel:layer_editor(ui: cui.Context, s: session.Session, w: chrome.Workspace, row: Row)
+  const li = row.layer
+  const info = self.infos[li + 1]
+  const src = s.map.source
+  const name = edits.opt_text(info["name"], "name")
+  begin_line(ui, "decks." .. row.kind .. "." .. li, 44.0)
+  if row.kind == "lname" then
+    if self.name_for ~= name and ui:focused_id() ~= ui:make_id("decks.name." .. li) then
+      self.name_buf:set(name)
+      self.name_for = name
+    end
+    inputs.input { ui = ui, id = "decks.name." .. li, buffer = self.name_buf, placeholder = i18n.t("layer.name"),
+                   width = cui.FILL }
+    const next_name = self.name_buf:text()
+    if chrome.button(ui, "decks.rename." .. li, i18n.t("app.action.apply"), false,
+                     next_name == "" or next_name == name) then
+      commit(s, w, { { ["op"] = "rename", ["collection"] = "layers", ["index"] = li, ["to"] = next_name } as Obj }, "")
+    end
+  elseif row.kind == "lelev" then
+    const cur = t.number(info["elevation"], "elevation", 0.0)
+    const ch, v = chrome.number_field(ui, "decks.lelev." .. li, i18n.t("layer.elevation"), cur, -8.0, 8.0,
+                                      chrome.elevation_step(src), 2)
+    if ch and v ~= cur then
+      commit(s, w, { { ["op"] = "update", ["collection"] = "layers", ["index"] = li,
+                       ["set"] = { ["elevation"] = v } as Obj } as Obj }, "")
+    end
+    const tiles, over = num(info, "tiles"), num(info, "tilesOverride")
+    if tiles > 0 and over == tiles then
+      overlay.tooltip(ui, i18n.fmt("layer.elev.noop", { ["n"] = over }))
+    end
+  elseif row.kind == "lfeat" then
+    const items, keys = feature_items(src)
+    const gate = edits.opt_text(info["feature"], "feature")
+    local idx = 1
+    for i = 1, #keys do
+      if keys[i] == gate then idx = i + 1 end
+    end
+    const ch, pick = inputs.select { ui = ui, id = "decks.lfeat." .. li, items = items, index = idx,
+                                     label = i18n.t("inspector.feature_gate"), width = cui.FILL }
+    if ch and pick >= 1 and pick ~= idx then
+      const op: Obj = { ["op"] = "update", ["collection"] = "layers", ["index"] = li }
+      if pick == 1 then op["unset"] = { "feature", "invertFeature" } as {string}
+      else op["set"] = { ["feature"] = keys[pick - 1] } as Obj end
+      commit(s, w, { op }, "")
+    end
+  elseif row.kind == "lmove" then
+    const above, below = self:neighbour(li, 1), self:neighbour(li, -1)
+    if chrome.button(ui, "decks.lup." .. li, i18n.t("layer.move_up"), false, above < 0) and above >= 0 then
+      if commit(s, w, { { ["op"] = "reorder", ["collection"] = "layers", ["index"] = li, ["swap"] = above } as Obj }, "") then
+        self.open_layer, self.rows_dirty = above, true
+      end
+    end
+    if chrome.button(ui, "decks.ldown." .. li, i18n.t("layer.move_down"), false, below < 0) and below >= 0 then
+      if commit(s, w, { { ["op"] = "reorder", ["collection"] = "layers", ["index"] = li, ["swap"] = below } as Obj }, "") then
+        self.open_layer, self.rows_dirty = below, true
+      end
+    end
+    const pinned = w.layer_pin == li
+    if chrome.button(ui, "decks.lpin." .. li, i18n.t(pinned and "layer.unpin" or "layer.pin"), pinned) then
+      if pinned then w.layer_pin = -1
+      else
+        w:set_deck(s, edits.opt_text(info["deck"], "deck", "base"))
+        w.layer_pin = li
+      end
+    end
+  elseif row.kind == "ldel" then
+    const orphans = num(info, "orphans")
+    if orphans > 0 then
+      controls.text { ui = ui, text = i18n.fmt("layer.delete.blocked", { ["n"] = orphans }), size = 11.0,
+                      color = chrome.FG_AMBER, width = cui.FILL }
+    elseif chrome.button(ui, "decks.ldel." .. li, i18n.t("layer.delete"), false, false, false, true) then
+      const ops: {Obj} = { { ["op"] = "delete", ["collection"] = "layers", ["index"] = li } as Obj }
+      local foreign_n, foreign_deck = 0, ""
+      if info["foreign"] ~= nil then
+        const fmap = t.object(info["foreign"], "foreign")
+        for d, n in iter.pairs(fmap) do
+          foreign_n = foreign_n + t.whole(n, "foreign", 0)
+          foreign_deck = d
+        end
+      end
+      const tiles = num(info, "tiles")
+      if tiles == 0 then
+        if commit(s, w, ops, "") then self:open_editor(-1, "", "") end
+      else
+        local body = i18n.fmt("layer.delete.body", { ["tiles"] = tiles })
+        if foreign_n > 0 then
+          body = body .. " " .. i18n.fmt("layer.delete.foreign", { ["n"] = foreign_n,
+                                                                    ["deck"] = chrome.deck_label(foreign_deck) })
+        end
+        w.confirm = chrome.ConfirmRequest(i18n.fmt("layer.delete.title", { ["name"] = name }), body,
+                                          i18n.t("layer.delete"), true, ops, "", s.map, s:revision("map"))
+        self:open_editor(-1, "", "")
+      end
+    end
+  end
+  layout.end_row(ui)
+end
+
+--- One line of the deck editor (walk-under decks only; Base has no editor lines).
+local function Panel:deck_editor(ui: cui.Context, s: session.Session, w: chrome.Workspace, row: Row)
+  const deck = row.deck
+  const src = s.map.source
+  begin_line(ui, "decks." .. row.kind .. "." .. deck, 30.0)
+  if row.kind == "dname" then
+    inputs.input { ui = ui, id = "decks.dname." .. deck, buffer = self.name_buf, placeholder = i18n.t("deck.name"),
+                   width = cui.FILL }
+    const next_name = self.name_buf:text()
+    if chrome.button(ui, "decks.drename." .. deck, i18n.t("app.action.apply"), false,
+                     next_name == "" or next_name == deck or self.usage[next_name] ~= nil) then
+      const was_active = w.surface == deck
+      if commit(s, w, { { ["op"] = "rename", ["collection"] = "surfaces", ["id"] = deck, ["to"] = next_name } as Obj }, "") then
+        if was_active then w.surface = next_name end
+        self:open_editor(-1, next_name, next_name)
+        w:sync_view(s)
+      end
+    end
+  elseif row.kind == "delev" then
+    local defining, lname = -1, ""
+    for i = 1, #self.infos do
+      if self.infos[i]["defining"] == true and self.infos[i]["deck"] == deck then
+        defining, lname = i - 1, edits.opt_text(self.infos[i]["name"], "name")
+        break
+      end
+    end
+    const cur = chrome.deck_default(src, deck)
+    const ch, v = chrome.number_field(ui, "decks.delev." .. deck, i18n.t("deck.elevation"), cur, -8.0, 8.0,
+                                      chrome.elevation_step(src), 2)
+    if lname ~= "" then overlay.tooltip(ui, i18n.fmt("deck.elevation.hint", { ["layer"] = lname })) end
+    if ch and v ~= cur and defining >= 0 then
+      if commit(s, w, { { ["op"] = "update", ["collection"] = "layers", ["index"] = defining,
+                          ["set"] = { ["elevation"] = v } as Obj } as Obj }, "") and w.surface == deck then
+        w.paint_elev = v
+        w:sync_view(s)
+      end
+    end
+  elseif row.kind == "dmove" then
+    local pos = 0
+    for i = 1, #self.decks do
+      if self.decks[i] == deck then pos = i - 1 end
+    end
+    const can_up, can_down = pos + 1 < #self.decks, pos > 1
+    if chrome.button(ui, "decks.dup." .. deck, i18n.t("deck.move_up"), false, not can_up) and can_up then
+      commit(s, w, { { ["op"] = "reorder", ["collection"] = "surfaces", ["id"] = deck, ["to"] = pos + 1 } as Obj }, "")
+    end
+    if chrome.button(ui, "decks.ddown." .. deck, i18n.t("deck.move_down"), false, not can_down) and can_down then
+      commit(s, w, { { ["op"] = "reorder", ["collection"] = "surfaces", ["id"] = deck, ["to"] = pos - 1 } as Obj }, "")
+    end
+  elseif row.kind == "ddel" then
+    if chrome.button(ui, "decks.ddel." .. deck, i18n.t("deck.delete"), false, false, false, true) then
+      const usage = self.usage[deck]
+      const tiles, objects = num(usage, "tiles"), num(usage, "objects")
+      const others = num(usage, "doors") + num(usage, "walls") + num(usage, "lights") + num(usage, "links")
+                     + num(usage, "switches") + num(usage, "cellOverrides") + num(usage, "foreign")
+      if tiles + objects + others == 0 then
+        if commit(s, w, { { ["op"] = "delete", ["collection"] = "surfaces", ["id"] = deck } as Obj }, "") then
+          self:open_editor(-1, "", "")
+        end
+      else
+        w.confirm = chrome.ConfirmRequest(i18n.fmt("deck.delete.title", { ["name"] = deck }),
+          i18n.fmt("deck.delete.body", { ["layers"] = num(usage, "layers"), ["tiles"] = tiles,
+                                         ["objects"] = objects + num(usage, "foreign") }),
+          i18n.t("deck.delete"), true,
+          { { ["op"] = "delete", ["collection"] = "surfaces", ["id"] = deck, ["cascade"] = true } as Obj },
+          "", s.map, s:revision("map"))
+        self:open_editor(-1, "", "")
+      end
+    end
+  end
+  layout.end_row(ui)
+end
+
+--- `+ Floor` / `+ Decal` / `+ Objects` for one deck: the layer kind is derived from the button,
+-- the elevation starts at the deck default, names are unique.
+local function Panel:add_row(ui: cui.Context, s: session.Session, w: chrome.Workspace, deck: string)
+  begin_line(ui, "decks.add." .. deck, 14.0)
+  const elev = chrome.deck_default(s.map.source, deck)
+  local value: Obj? = nil
+  if chrome.button(ui, "decks.addf." .. deck, i18n.t("layer.add_floor")) then
+    value = { ["kind"] = "ground", ["name"] = unique_name(self.infos, deck .. "_floor") }
+    if deck ~= "base" then value["surface"], value["passUnder"], value["floor"] = deck, true, true end
+  end
+  if chrome.button(ui, "decks.addd." .. deck, i18n.t("layer.add_decal")) then
+    value = { ["kind"] = "ground", ["name"] = unique_name(self.infos, deck .. "_decals"), ["floor"] = false }
+    if deck ~= "base" then value["surface"], value["passUnder"] = deck, true end
+  end
+  if chrome.button(ui, "decks.addo." .. deck, i18n.t("layer.add_objects")) then
+    value = { ["kind"] = "upright", ["name"] = unique_name(self.infos, deck .. "_objects"), ["surface"] = deck }
+  end
+  if value ~= nil then
+    if elev ~= 0.0 then value["elevation"] = elev end
+    value["tiles"] = {} as {Obj}
+    if commit(s, w, { { ["op"] = "add", ["collection"] = "layers", ["value"] = value } as Obj }, "") then
+      w:set_deck(s, deck)
+    end
+  end
+  layout.end_row(ui)
+end
+
+--- Draws the tab and returns an action string for AppState:handle_action ("" = none):
+-- `view_toggle_focus`. Direct values (lower decks, eyes, pins, Active Deck) are applied here;
+-- edits commit through `map_edit` + `Workspace:revalidate`; dangerous deletes set `w.confirm`.
 function Panel:draw(ui: cui.Context, s: session.Session, w: chrome.Workspace, port: t.Port, touch: boolean): string
-  if s.map == nil then self.open_layer, self.open_deck = -1, "" end
-  return ""
+  const doc? = s.map
+  const live? = s.live
+  if doc == nil or live == nil then
+    self.open_layer, self.open_deck, self.src = -1, "", nil
+    chrome.muted(ui, i18n.t("map.empty.body"))
+    return ""
+  end
+  self:refresh(doc.source)
+  local action = ""
+
+  -- VIEW
+  layout.begin_column { ui = ui, id = "decks.view", width = cui.FILL, gap = 6.0, pad = 8.0 }
+  chrome.section(ui, i18n.t("view.title"))
+  const vch, vidx = controls.segmented { ui = ui, id = "decks.view.mode",
+                                         items = { i18n.t("view.all"), i18n.t("view.focus") } as {string},
+                                         index = w.focus and 2 or 1, full_width = true }
+  if vch and (vidx == 2) ~= w.focus then action = "view_toggle_focus" end
+  if w.focus and w.surface ~= "base" then
+    controls.text { ui = ui, text = i18n.t("view.lower"), size = 11.0, color = chrome.FG_MUTED, nowrap = true }
+    const modes: {string} = { "show", "dim", "hide" }
+    const lch, lidx = controls.segmented { ui = ui, id = "decks.view.lower",
+      items = { i18n.t("view.lower.show"), i18n.t("view.lower.dim"), i18n.t("view.lower.hide") } as {string},
+      index = chrome.index_of(modes, w.lower), full_width = true }
+    if lch and lidx >= 1 and lidx <= 3 and modes[lidx] ~= w.lower then
+      w.lower = modes[lidx]
+      w:sync_view(s)
+    end
+  end
+  controls.text { ui = ui, text = i18n.t("view.focus.hint"), size = 10.5, color = chrome.FG_MUTED, width = cui.FILL }
+  layout.end_column(ui)
+  layout.separator(ui)
+
+  -- DECKS header
+  layout.begin_row { ui = ui, id = "decks.head", width = cui.FILL, align = cui.ALIGN_CENTER, gap = 6.0, pad_x = 8.0 }
+  controls.text { ui = ui, text = i18n.t("left.tab.decks"), size = 11.5, font = cui.FONT_MONO,
+                  color = chrome.FG_AMBER, nowrap = true, width = cui.FILL }
+  const full = live.live_model.band_count >= MAX_DECKS
+  if chrome.button(ui, "decks.add_deck", i18n.t("deck.add"), false, full) then w.popover = "add_deck" end
+  if full then overlay.tooltip(ui, i18n.t("deck.limit")) end
+  layout.end_row(ui)
+
+  -- Deck groups and layers (virtualised).
+  self:rebuild_rows()
+  local target = w.layer_pin
+  if target < 0 then target = w.hover_layer >= 0 and w.hover_layer or w:target(s):idle(w:query()).layer end
+  layout.virtual_list {
+    ui = ui, id = "decks.rows", count = #self.rows, row_height = ROW_H, height = cui.FILL,
+    body = function (i: integer)
+      const row = self.rows[i]
+      if row.kind == "deck" then self:deck_row(ui, s, w, row.deck)
+      elseif row.kind == "layer" then self:layer_row(ui, s, w, row.layer, target)
+      elseif row.kind == "add" then self:add_row(ui, s, w, row.deck)
+      elseif row.deck ~= "" and str.sub(row.kind, 1, 1) == "d" then self:deck_editor(ui, s, w, row)
+      else self:layer_editor(ui, s, w, row) end
+    end
+  }
+
+  -- Footer
+  layout.begin_row { ui = ui, id = "decks.foot", width = cui.FILL, align = cui.ALIGN_CENTER, gap = 6.0, pad = 8.0, wrap = true }
+  if chrome.button(ui, "decks.features", i18n.t("layers.features")) then w.popover = "features" end
+  if chrome.button(ui, "decks.normalize", i18n.t("layers.normalize_order")) then
+    commit(s, w, { { ["op"] = "normalize_layer_order" } as Obj }, "")
+  end
+  layout.end_row(ui)
+  return action
 end
