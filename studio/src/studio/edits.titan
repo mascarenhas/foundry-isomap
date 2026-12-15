@@ -2032,6 +2032,7 @@ local function clone_selection(doc: Obj, op: Obj, report: Obj)
   const visited: {string: boolean} = {}
   const cloned_owned: {string} = {}
   const cloned_toggles: {string} = {}
+  const toggle_switch_tokens: {string: boolean} = {}
 
   const map_id = function (old_id: string, prefix: string): string
     const existing? = id_map[old_id]
@@ -2061,7 +2062,10 @@ local function clone_selection(doc: Obj, op: Obj, report: Obj)
         for j = 1, #arr do map_id(t.text(arr[j], lk), "l") end
       end
       const swid = t.text(rec["switchId"], "switchId", "")
-      if swid ~= "" then map_id(swid, "sw") end
+      if swid ~= "" then
+        map_id(swid, "sw")
+        toggle_switch_tokens[swid] = true
+      end
     elseif tid == nil and owned_map[raw_id] ~= nil and not visited[raw_id] then
       visited[raw_id] = true
       cloned_owned[#cloned_owned + 1] = raw_id
@@ -2109,6 +2113,7 @@ local function clone_selection(doc: Obj, op: Obj, report: Obj)
 
   -- Clone walls, doors, lights, switches (by id) and free walls / lights / links (by identity).
   const valid_cloned_switches: {string: boolean} = {}
+  const placed_sw_cells: {string: boolean} = {}
   for _, coll in iter.ipairs(FREE_COLLECTIONS) do
     if doc[coll] ~= nil then
       const src = list(doc, coll)
@@ -2130,10 +2135,18 @@ local function clone_selection(doc: Obj, op: Obj, report: Obj)
           if mapped == "" then dup["studioId"] = nil else dup["studioId"] = mapped end
           if coll == "doors" or coll == "switches" then dup["id"] = mapped end
           if coll == "switches" then
-            const ok, _ = can_host_switch(doc, t.whole(dup["x"], "x"), t.whole(dup["y"], "y"), surface(dup), nil)
+            const tok = item_token(coll, item)
+            const sx, sy, ssurf = t.whole(dup["x"], "x"), t.whole(dup["y"], "y"), surface(dup)
+            const skey = ssurf .. ":" .. sx .. "," .. sy
+            local ok, code = can_host_switch(doc, sx, sy, ssurf, nil)
+            if ok and placed_sw_cells[skey] then ok, code = false, "switch_duplicate" end
             if ok then
               added[#added + 1] = dup
               valid_cloned_switches[mapped] = true
+              placed_sw_cells[skey] = true
+            elseif not toggle_switch_tokens[tok] then
+              raise t.Issue("error", code, "switches",
+                            "Cannot place cloned switch at (" .. sx .. ", " .. sy .. ") on " .. ssurf)
             end
           else
             added[#added + 1] = dup
@@ -2187,7 +2200,9 @@ local function clone_selection(doc: Obj, op: Obj, report: Obj)
     const raw_id = ids[i]
     if toggles[raw_id] == nil and place_to_toggle[raw_id] == nil then
       const fresh? = id_map[raw_id]
-      if fresh ~= nil then created[#created + 1] = fresh end
+      if fresh ~= nil and (not toggle_switch_tokens[raw_id] or valid_cloned_switches[fresh]) then
+        created[#created + 1] = fresh
+      end
     end
   end
   report["created"] = created

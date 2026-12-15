@@ -479,6 +479,14 @@ function test_free_items_move_and_clone(_: test.Context)
   test.assert(edits.owned_drift(doc.source) == 0)
   doc:undo()
   test.assert(num(t.object(items(doc, "doors")[1], "door")["x"]) == 2.0)
+  -- Cloning an explicitly selected free switch onto an occupied cell rejects atomically (no phantom id or partial copy).
+  const rev_before = doc.revision
+  test.assert(code_of(doc, '[{"op":"clone_selection","free":{"switches":[0]}}]') == "switch_duplicate")
+  test.assert(doc.revision == rev_before and #items(doc, "switches") == 1)
+  test.assert(code_of(doc, '[{"op":"clone_selection",' .. sel .. ',"dx":0,"dy":0}]') == "switch_duplicate")
+  test.assert(doc.revision == rev_before and #items(doc, "doors") == 1 and #items(doc, "switches") == 1
+              and #items(doc, "lights") == 3 and #items(doc, "walls") == 1 and #items(doc, "links") == 1
+              and #tiles_of(doc, 1) == 1)
   apply(doc, '[{"op":"clone_selection",' .. sel .. ',"dx":0,"dy":1}]')
   const doors = items(doc, "doors")
   test.assert(#doors == 2 and #items(doc, "switches") == 2 and #items(doc, "lights") == 6)
@@ -513,10 +521,18 @@ function test_door_and_toggle_children_follow(_: test.Context)
   const did = t.text(t.object(items(doc, "doors")[1], "door")["studioId"], "studioId")
   apply(doc, '[{"op":"set_surface_elevation","ids":["' .. did .. '"],"delta":0.25}]')
   test.assert(light() == 0.75 and edits.owned_drift(doc.source) == 0)
-  -- A linked toggle moves as one object.
-  apply(doc, '[{"op":"toggle_place","tile":"lever_off","at":[4,4],"layer":1},' ..
+  -- A linked toggle moves as one object (both off/on halves travel together with IDs preserved).
+  apply(doc, '[{"op":"toggle_place","tile":"lever_off","at":[4,4],"layer":1,"feature":"bridge"},' ..
     '{"op":"add","collection":"layers","value":{"kind":"upright","name":"props2","tiles":[]}}]')
-  const n = #tiles_of(doc, 1)
+  const before = tiles_of(doc, 1)
+  test.assert(#before == 2)
+  const id0 = t.text(t.object(before[1], "t")["studioId"], "studioId")
+  const id1 = t.text(t.object(before[2], "t")["studioId"], "studioId")
+  test.assert(id0 ~= "" and id1 ~= "" and id0 ~= id1)
   apply(doc, '[{"op":"move_placement","layer":1,"index":0,"to":5}]')
-  test.assert(n > 0 and #tiles_of(doc, 1) == 0 and #tiles_of(doc, 5) == n and edits.owned_drift(doc.source) == 0)
+  const after = tiles_of(doc, 5)
+  test.assert(#tiles_of(doc, 1) == 0 and #after == 2 and edits.owned_drift(doc.source) == 0)
+  const aid0 = t.text(t.object(after[1], "t")["studioId"], "studioId")
+  const aid1 = t.text(t.object(after[2], "t")["studioId"], "studioId")
+  test.assert((aid0 == id0 and aid1 == id1) or (aid0 == id1 and aid1 == id0))
 end
