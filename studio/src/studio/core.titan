@@ -1,11 +1,12 @@
 --- Shared portable core types for Map Editor, Token Editor and native MCP.
 -- Strictly free of map-model, visibility, zip and Foundry imports so the
--- Token Editor links only PNG/sheet/atlas/CUI/GPU code.
+-- Token Editor links only image/sheet/atlas/CUI/GPU code.
 local app = import "cui.app"
 local gpu = import "gpu"
 local json = import "json"
 local atlas = import "isomap.atlas"
 local sheets = import "isomap.sheet"
+local imagefile_writer = import "isomap.imagefile_writer"
 
 type Obj = {string: value}
 local record Null end
@@ -109,6 +110,21 @@ function whole(v: value, path: string, fallback: integer?): integer
   if v == nil and fallback ~= nil then return fallback end
   if v ~= nil and v is integer then return v as integer end
   raise Issue("error", "invalid_argument", path, "Expected a whole number")
+end
+
+--- One-time WebP encoding settings `{quality 1..100, lossless}` from command arguments; the
+-- defaults are q90 lossy with lossless alpha, exactly what isomap-convert writes. Pixels are
+-- encoded only when they enter Studio, so explicit settings are refused when `encodes` is false:
+-- the caller must never believe a WebP input was re-encoded.
+function encode_options(args: Obj?, encodes: boolean): imagefile_writer.Options
+  const q: Obj = args or {}
+  if q["quality"] == nil and q["lossless"] == nil then return imagefile_writer.Options(90, false) end
+  if not encodes then
+    invalid("quality", "quality/lossless apply only when PNG pixels are converted; this input is already WebP")
+  end
+  const quality = whole(q["quality"], "quality", 90)
+  if quality < 1 or quality > 100 then invalid("quality", "Expected a quality from 1 to 100") end
+  return imagefile_writer.Options(quality, flag(q["lossless"], "lossless", false))
 end
 
 function facing(name: string): integer

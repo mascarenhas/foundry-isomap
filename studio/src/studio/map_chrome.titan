@@ -315,7 +315,7 @@ end
 function Workspace:modal(): boolean
   const p = self.popover
   return self.confirm ~= nil or self.v1_notice or self.confirm_kind ~= "" or self.pending_fill_ops ~= nil
-         or p == "new_map" or p == "add_deck" or p == "features" or p == "file"
+         or p == "new_map" or p == "add_deck" or p == "features" or p == "file" or p == "export_sheets"
 end
 
 --- Resets the per-map view state on open, new map and sample load: Base, All levels, lower decks
@@ -1173,9 +1173,9 @@ function Workspace:top_bar(ui: cui.Context, s: session.Session, vw: float, nativ
     action = "open_docs"
   end
 
-  -- Primary Export ZIP button (width = 140 pt so "Exportar ZIP" / "* Exportar ZIP" never clip,
+  -- Primary Export WebP button (width = 140 pt so "Exportar WebP" / "* Exportar WebP" never clip,
   -- and browser E2E click at width - 55, y = 24 lands dead center inside its hitbox).
-  const export_base = i18n.t("map.export_zip")
+  const export_base = i18n.t("map.export")
   const export_label = s:dirty() and ("* " .. export_base) or export_base
   ui:push_id("map.bar.export")
   if controls.button {

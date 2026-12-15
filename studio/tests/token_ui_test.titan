@@ -6,6 +6,7 @@ local cui_app = import "cui.app"
 local gpu = import "gpu"
 local image = import "image"
 local png_writer = import "image.png_writer"
+local imagefile_writer = import "isomap.imagefile_writer"
 local math = import "math"
 local str = import "string"
 local t = import "studio.core"
@@ -15,8 +16,9 @@ local sv = import "studio.sheet_view"
 local token_app = import "studio.token_app"
 local type Obj = t.Obj
 
---- Build a deterministic tagged or untagged 3x4 token spritesheet PNG with a clear character body.
-local function make_sheet_png(tagged: boolean, tile_size: float?): string
+--- Build a deterministic tagged or untagged 3x4 token spritesheet with a clear character body:
+-- a tagged sheet is a WebP with ISOS (opens clean), an untagged one a raw legacy PNG.
+local function make_sheet(tagged: boolean, tile_size: float?): string
   const fw, fh, cols, rows = 32, 48, 3, 4
   const w, h = fw * cols, fh * rows
   const empty_row = str.rep("\000\000\000\000", w)
@@ -38,6 +40,7 @@ local function make_sheet_png(tagged: boolean, tile_size: float?): string
         ["stun"] = { ["start"] = 1, ["count"] = 1, ["fps"] = 4.0, ["loop"] = true } as Obj
       } as Obj
     } as Obj)
+    return imagefile_writer.from_png(png_writer.encode(im))
   end
   return png_writer.encode(im)
 end
@@ -76,7 +79,7 @@ local function make_harness(w: integer, h: integer): Harness
       return result
     end,
     save = function (file: t.File, mime: string, facts: Obj): t.SaveResult
-      test.assert(mime == "image/png", "Token Editor exports PNG")
+      test.assert(mime == "image/webp", "Token Editor exports WebP")
       if #out_ref > 0 then
         out_ref[1].saves = out_ref[1].saves + 1
         out_ref[1].last_saved_name = file.name
@@ -156,7 +159,7 @@ function test_safe_swipe_and_explicit_foot_handle(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.webp", make_sheet(true)) }))
   step(hr, 4)
   test.assert(hr.session.sheet ~= nil and not hr.session.sheet.raw, "tagged PNG opened cleanly")
   test.assert(hr.app.has_handle, "explicit foot handle active on tagged sheet")
@@ -203,34 +206,34 @@ function test_host_save_cancel_and_retry(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  hr.app:receive_batch(t.Batch("sheet", {t.File("hero.png", make_sheet_png(true))}))
+  hr.app:receive_batch(t.Batch("sheet", {t.File("hero.webp", make_sheet(true))}))
   step(hr, 4)
   const area = hr.app.stage_area
   const hx, hy = area.x + hr.app.handle_x, area.y + hr.app.handle_y
   drag(hr, hx, hy, hx + 28.0, hy - 20.0, false)
   test.assert(hr.session:dirty())
   hr.asynchronous = true
-  hr.app:export_png(hr.ui)
+  hr.app:export_sheet(hr.ui)
   const revision = hr.session:revision()
   const first = hr.ticket
   test.assert(hr.facts["kind"] == "sheet" and hr.facts["revision"] == revision)
   hr.app:handle_action(hr.ui, "undo")
   hr.app:handle_action(hr.ui, "open")
-  hr.app:export_png(hr.ui)
-  hr.outcome = t.SaveOutcome("unknown", t.SaveResult.saved("wrong.png"))
+  hr.app:export_sheet(hr.ui)
+  hr.outcome = t.SaveOutcome("unknown", t.SaveResult.saved("wrong.webp"))
   step(hr, 1)
   test.assert(hr.saves == 1 and hr.chooses == 0 and hr.session:revision() == revision and hr.session:dirty())
   hr.outcome = t.SaveOutcome(first, t.SaveResult.cancelled())
   step(hr, 1)
   test.assert(hr.session:dirty())
-  hr.app:export_png(hr.ui)
+  hr.app:export_sheet(hr.ui)
   test.assert(hr.ticket ~= first and hr.saves == 2)
   hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.failed("Upload failed"))
   step(hr, 1)
   test.assert(hr.session:dirty() and hr.app.failed)
-  hr.app:export_png(hr.ui)
+  hr.app:export_sheet(hr.ui)
   hr.events = ""
-  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("stored.png"))
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("stored.webp"))
   step(hr, 1)
   test.assert(not hr.session:dirty() and hr.events == "dirty;saved;", "only the matching success commits")
 end
@@ -241,14 +244,14 @@ function test_responsive_viewports_and_export_hit_targets(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.webp", make_sheet(true)) }))
   step(hr, 4)
 
   -- Desktop 1440x900
   test.assert(not hr.app.compact, "1440x900 is desktop")
   test.assert(hr.app.stage_area.w >= 700.0 and hr.app.stage_area.h >= 600.0, "desktop stage generous")
   click_at(hr, 1440.0 - 55.0, 24.0)
-  test.assert(hr.saves == 1 and hr.last_saved_name == "hero.png", "desktop top-right Export clickable")
+  test.assert(hr.saves == 1 and hr.last_saved_name == "hero.webp", "desktop top-right Export clickable")
 
   -- Compact portrait 390x844 (phone)
   hr.ui:set_viewport(390, 844)
@@ -290,7 +293,7 @@ function test_live_i18n_icon_chips_stage_pill_and_raw_onboarding(_: test.Context
   defer hr.app:close(hr.ui)
 
   -- 1. Raw PNG onboarding blocks export until confirmed.
-  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-mob.png", make_sheet_png(false)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-mob.png", make_sheet(false)) }))
   step(hr, 4)
   test.assert(hr.session.sheet ~= nil and hr.session.sheet.raw, "untagged PNG enters raw onboarding")
   click_at(hr, 1440.0 - 55.0, 24.0)
@@ -347,8 +350,8 @@ function test_unmodified_open_stays_clean_for_fractional_scale(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  -- Non-0.05-multiple initial scale (36 / 57 = 0.6315789..., matching kenney-adventurer.png's fractional scale).
-  hr.app:receive_batch(t.Batch("sheet", { t.File("kenney-like.png", make_sheet_png(true, 57.0)) }))
+  -- Non-0.05-multiple initial scale (36 / 57 = 0.6315789..., matching the kenney-adventurer sample's fractional scale).
+  hr.app:receive_batch(t.Batch("sheet", { t.File("kenney-like.webp", make_sheet(true, 57.0)) }))
   const rev0 = hr.session:revision()
   step(hr, 5)
   test.assert(hr.session.sheet ~= nil and not hr.session.sheet.raw, "fractional-scale PNG opened")
@@ -372,7 +375,7 @@ function test_touch_pinch_cooldown_and_foot_handle(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true, 57.0)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.webp", make_sheet(true, 57.0)) }))
   step(hr, 4)
   test.assert(hr.app.compact and hr.app.has_handle, "compact 390x844 primed with foot handle")
   const rev0 = hr.session:revision()
@@ -445,7 +448,7 @@ function test_raw_onboarding_no_sticky_banner_and_clear_issues(_: test.Context)
 
   -- Opening a raw untagged PNG in compact pt-BR must NOT emit an untranslated English
   -- floating issues banner (the localized onboarding wizard is already visible).
-  hr.app:receive_batch(t.Batch("sheet", { t.File("raw.png", make_sheet_png(false)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw.png", make_sheet(false)) }))
   step(hr, 4)
   test.assert(hr.session.sheet ~= nil and hr.session.sheet.raw, "raw sheet opened")
   test.assert(hr.app.notice == "" and hr.last_issues == "",
@@ -473,7 +476,7 @@ function test_footprint_autofit_fullscreen_and_clip_editor(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.png", make_sheet_png(true, 57.0)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("hero.webp", make_sheet(true, 57.0)) }))
   step(hr, 4)
   const stage_h0 = hr.app.stage_area.h
   const z0 = hr.session.view.zoom
@@ -537,11 +540,11 @@ function test_footprint_autofit_fullscreen_and_clip_editor(_: test.Context)
               "Confirm previews the newly edited animation on the live stage")
 
   -- 4. Raw PNG -> Clip Editor -> Confirm exits raw mode with custom animations in one step.
-  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-clip.png", make_sheet_png(false)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-clip.png", make_sheet(false)) }))
   -- Receive batch opens confirm dialog because previous doc is dirty; discard dirty via open_batch directly.
   hr.session:perform(t.Op("session", { ["reset"] = "sheet", ["discardDirty"] = true }, {}))
   hr.app:handle_action(hr.ui, "cancel")
-  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-clip.png", make_sheet_png(false)) }))
+  hr.app:receive_batch(t.Batch("sheet", { t.File("raw-clip.png", make_sheet(false)) }))
   step(hr, 4)
   test.assert(hr.session.sheet ~= nil and hr.session.sheet.raw, "raw sheet opened")
   hr.app:open_clip_editor(hr.ui)

@@ -3,11 +3,15 @@ local test = import "test"
 local upgrade = import "studio.upgrade"
 local maps = import "studio.maps"
 local t = import "studio.core"
-local zip = import "archive.zip"
 local zw = import "archive.zip_writer"
+local bundle = import "isomap.bundle"
+local bundle_writer = import "isomap.bundle_writer"
+local imagefile = import "isomap.imagefile"
+local tilesets = import "studio.tilesets"
 local image = import "image"
 local pw = import "image.png_writer"
 local strings = import "string"
+local iter = import "iteration"
 
 local function sample_png(): string
   return pw.encode(image.from_rgba(4, 2, strings.rep("\255\128\0\255", 8)))
@@ -29,17 +33,27 @@ local function make_v1_bundle(door_id: string): string
   return out:finish()
 end
 
+-- The container conversion isomap-convert performs: v1 stays v1.
+local function v1_webp(door_id: string): string
+  return bundle_writer.from_zip(make_v1_bundle(door_id), nil, tilesets.normalize_embedded).data
+end
+
 function test_v1_rejected_in_maps_open(_: test.Context)
-  const v1 = make_v1_bundle("library")
-  local code = ""
-  do
-    maps.open(v1)
-    test.assert(false, "maps.open must reject v1 bundles")
-  catch
-    test.assert(error is t.Issue)
-    code = (error as t.Issue).code
+  for _, v1 in iter.ipairs({ make_v1_bundle("library"), v1_webp("library") }) do
+    local code = ""
+    do
+      maps.open(v1)
+      test.assert(false, "maps.open must reject v1 bundles")
+    catch
+      test.assert(error is t.Issue)
+      code = (error as t.Issue).code
+    end
+    test.assert(code == "v1_unsupported", "expected v1_unsupported, got " .. code)
   end
-  test.assert(code == "v1_unsupported", "expected v1_unsupported, got " .. code)
+  -- The raw draft still reads v1 for the upgrade tool.
+  test.assert(maps.draft(v1_webp("library")).source["version"] == 1)
+  test.assert(upgrade.valid_output("out.isomap.webp") and not upgrade.valid_output("out.zip")
+    and not upgrade.valid_output("out.webp") and not upgrade.valid_output(".isomap.webp"))
 end
 
 function test_upgrade_renames_sanitizes_and_normalizes(_: test.Context)
@@ -51,12 +65,21 @@ function test_upgrade_renames_sanitizes_and_normalizes(_: test.Context)
   -- With rename, converts cleanly to v2, sanitizes '~' and '_' -> '.', normalizes ground order, preserves LICENSE.txt.
   const good?, issues = upgrade.convert(v1, { ["door.one"] = "door_one" })
   test.assert(good ~= nil)
-  local saw_norm = false
-  for i = 1, #issues do if issues[i].code == "normalized_order" then saw_norm = true end end
+  local saw_norm, saw_rename = false, false
+  for i = 1, #issues do
+    if issues[i].code == "normalized_order" then saw_norm = true end
+    if issues[i].code == "renamed_door" and issues[i].message == "Renamed door door.one -> door_one" then saw_rename = true end
+  end
   test.assert(saw_norm, "expected ground-layer normalization info issue")
+  test.assert(saw_rename, "every renamed door is reported")
 
-  const z = zip.open(good)
-  test.assert(z:read("LICENSE.txt") == "CC0\n")
+  -- The output is a v2 .isomap.webp: PNG entries became WebP once, other entries are untouched.
+  const z = bundle.open(good)
+  test.assert(z.format == "webp" and z:read("LICENSE.txt") == "CC0\n")
+  test.assert(imagefile.sniff(z:read("tiles/a.webp")) == "webp" and not z:has("tiles/a.png"))
+  -- A v1 .isomap.webp upgrades to exactly the same bytes as its legacy ZIP.
+  const from_webp?, _ = upgrade.convert(v1_webp("door.one"), { ["door.one"] = "door_one" })
+  test.assert(from_webp == good, "v1 .zip and v1 .isomap.webp upgrade identically")
   const doc = maps.open(good)
   test.assert(not doc.dirty and doc:projection().version == 2)
   test.assert(doc:projection().doors[1].id == "door_one")

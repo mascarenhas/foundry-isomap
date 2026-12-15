@@ -1,5 +1,5 @@
 --- MCP catalog and path-to-bytes adapter. Composes the map-only studio.session
--- and sheet-only studio.sheet_view.SheetSession behind all 23 MCP tools.
+-- and sheet-only studio.sheet_view.SheetSession behind all 24 MCP tools.
 -- The same schemas advertised by tools/list guard the wire before any file or workspace operation.
 local t = import "studio.core"
 local mt = import "studio.types"
@@ -18,7 +18,7 @@ local type Obj = t.Obj
 
 const MCP_COMMANDS: const {string} = {
   "map_open", "map_new", "map_tileset", "map_bake", "map_inspect", "map_edit", "map_pick",
-  "map_validate", "map_export", "token_import", "token_edit", "map_preview", "map_capture",
+  "map_validate", "map_export", "tileset_export", "token_import", "token_edit", "map_preview", "map_capture",
   "sheet_open", "sheet_detect", "sheet_inspect", "sheet_edit", "sheet_validate", "sheet_preview",
   "sheet_capture", "sheet_export", "history", "session"
 }
@@ -306,18 +306,24 @@ local function catalog(): {Obj}
   const page = range(1,1000,true)
   const map, sheet = view_schema(true), view_schema(false)
   const seconds = range(0,86400)
-  tool("map_open", "Open a v2 ZIP under root (legacy v1 bundles convert via --upgrade-v1). Optional repair applies one atomic transaction.",
-       obj({ ["path"] = id, ["discardDirty"] = flag, ["repair"] = edit_list }, {"path"}))
+  -- One-time encoding of PNG pixels entering Studio; refused for inputs that are already WebP.
+  const quality, lossless = range(1,100,true), flag
+  tool("map_open", "Open a v2 .isomap.webp under root, or a legacy v2 .zip (converted to WebP once, opening dirty; "
+       .. "quality/lossless apply only to that conversion). Legacy v1 bundles convert via --upgrade-v1. "
+       .. "Optional repair applies one atomic transaction.",
+       obj({ ["path"] = id, ["discardDirty"] = flag, ["repair"] = edit_list, ["quality"] = quality,
+             ["lossless"] = lossless }, {"path"}))
   tool("map_new", "Create a blank v2 map with Ground and Objects layers.",
        obj({ ["cols"] = dim, ["rows"] = dim, ["name"] = text, ["terrain"] = terrain, ["tileWidth"] = side,
              ["tileHeight"] = side, ["discardDirty"] = flag }, {"cols","rows"}))
   const tiles = function (source: string, input: Obj): Obj
     return obj({ [source] = input, ["metadata"] = id, ["grid"] = grid, ["name"] = text, ["terrain"] = terrain,
       ["tileWidth"] = side, ["tileHeight"] = side, ["target"] = choice({"new","append"}),
-      ["prefix"] = id, ["discardDirty"] = flag }, {source})
+      ["prefix"] = id, ["discardDirty"] = flag, ["quality"] = quality, ["lossless"] = lossless }, {source})
   end
-  tool("map_tileset", "Import a self-describing v2/v1 tileset PNG or companion JSON into a new or existing map.", tiles("png", id))
-  tool("map_bake", "Pack individual PNGs and optional metadata into shared v2 tilesheets.", tiles("files", files))
+  tool("map_tileset", "Import a self-describing v2/v1 tileset (WebP stored verbatim, or legacy PNG encoded to WebP once) "
+       .. "or an image plus companion JSON into a new or existing map.", tiles("png", id))
+  tool("map_bake", "Pack individual WebP/PNG tiles and optional metadata into shared v2 WebP tilesheets.", tiles("files", files))
   const sections = choice({"summary","source","cells","tiles","palette","tileDefaults","owned","toggles",
                             "layers","placements","surfaces","walls","doors","lights","features",
                             "switches","cellOverrides","links","tokens","preview","assets","history",
@@ -338,8 +344,13 @@ local function catalog(): {Obj}
              ["hiddenLayers"] = hidden_layers, ["hiddenDecks"] = hidden_decks }, {"x","y"}))
   tool("map_validate", "Validate v2 map diagnostics and optionally flood from a named walkable cell.",
        obj({ ["from"] = obj({ ["x"] = index, ["y"] = index, ["surface"] = id }, {"x","y"}) }))
-  tool("map_export", "Validate then atomically save a v2 map bundle under root.",
+  tool("map_export", "Validate then atomically save the v2 .isomap.webp under root. Unchanged assets are "
+       .. "copied byte for byte; a manifest-only change rewrites just the ISOM chunk (spliced:true).",
        obj({ ["out"] = id, ["overwrite"] = flag }, {"out"}))
+  tool("tileset_export", "Save one map sheet as a self-describing tileset .webp: the nested WebP verbatim, with ISOT "
+       .. "spliced when tile defaults differ. sheet (an entry path) is required when the map has several. "
+       .. "Does not mark the map saved.",
+       obj({ ["out"] = id, ["overwrite"] = flag, ["sheet"] = id }, {"out"}))
   tool("token_import", "Register tagged sheets as reusable test-token art by stem or explicit name.",
        obj({ ["files"] = files, ["names"] = files, ["replace"] = flag }, {"files"}))
   tool("token_edit", "Add, spawn, update, remove, route, turn, step or traverse test tokens. Coordinates describe top-left cells.",
@@ -357,9 +368,10 @@ local function catalog(): {Obj}
     return schema
   end
   tool("map_capture", "Render a temporary map camera, region or sight view to PNG. Above 2 Mi pixels set out and inline:false.", capture(map, true))
-  const open = obj({ ["path"] = id, ["id"] = id, ["discardDirty"] = flag })
+  const open = obj({ ["path"] = id, ["id"] = id, ["discardDirty"] = flag, ["quality"] = quality, ["lossless"] = lossless })
   open["oneOf"] = { { ["required"] = {"id"} as {string} }, { ["required"] = {"path"} as {string} } } as {Obj}
-  tool("sheet_open", "Open a PNG under root or a library id. A raw grid suggestion needs confirmation.", open)
+  tool("sheet_open", "Open a .webp sheet under root, a legacy PNG (encoded to WebP once, opening dirty; quality/lossless "
+       .. "apply only then) or a library id. A raw grid suggestion needs confirmation.", open)
   tool("sheet_detect", "Rank up to three grid, gutter and baseline candidates without changing the original pixels.",
        obj({ ["threshold"] = range(1,255,true), ["candidateCount"] = range(1,3,true) }))
   tool("sheet_inspect", "Inspect sheet metadata, clips or nontransparent frame bounds using zero-based indices.",
@@ -377,7 +389,8 @@ local function catalog(): {Obj}
   tool("sheet_preview", "Set animation, condition, facing, grounding, comparison and playback. Frame is relative to the clip.",
        obj({ ["view"] = sheet, ["advanceSeconds"] = seconds }))
   tool("sheet_capture", "Render the current or temporary sprite pose, condition or contact strip as a PNG. Above 2 Mi pixels set out and inline:false.", capture(sheet, false))
-  tool("sheet_export", "Save a pixel-preserving PNG, optionally registering it into the Map Editor sandbox library after save.",
+  tool("sheet_export", "Save the sheet .webp (only the ISOS metadata chunk changes; pixels are never re-encoded), "
+       .. "optionally registering it into the Map Editor sandbox library after save.",
        obj({ ["out"] = id, ["overwrite"] = flag, ["registerAs"] = id }, {"out"}))
   tool("history", "Undo or redo committed transactions for map, sheet, or sandbox.", obj({ ["target"] = choice({"map","sheet","sandbox"}),
        ["op"] = choice({"undo","redo"}), ["count"] = range(1,100,true) }, {"op","target"}))
@@ -593,8 +606,15 @@ local function execute(ws: Workspace, root: io.Root, name: string, q: Obj): Obj
   const inline = capture and t.flag(q["inline"], "inline", true)
   const out, overwrite = t.text(q["out"], "out", ""), t.flag(q["overwrite"], "overwrite", false)
   if out ~= "" then
-    const ext = name == "map_export" and ".zip" or ".png"
-    if str.lower(path.extension(out)) ~= ext then t.invalid("out", "Expected a " .. ext .. " destination") end
+    const lower = str.lower(out)
+    const bundle = str.sub(lower, -12) == ".isomap.webp"
+    if capture then
+      if path.extension(lower) ~= ".png" then t.invalid("out", "Expected a .png destination") end
+    elseif name == "map_export" then
+      if not bundle then t.invalid("out", "Expected a .isomap.webp destination") end
+    elseif bundle or path.extension(lower) ~= ".webp" then
+      t.invalid("out", "Expected a .webp destination (.isomap.webp is reserved for map bundles)")
+    end
   end
   if name == "sheet_export" and q["registerAs"] ~= nil then
     const reg = t.text(q["registerAs"], "registerAs")
@@ -626,7 +646,7 @@ local function execute(ws: Workspace, root: io.Root, name: string, q: Obj): Obj
     elseif name == "sheet_export" then
       const saved, reg_id, reg_bytes = ws.sheets:mark_saved(t.whole(reply.data["revision"], "revision"))
       if saved and reg_id ~= "" then
-        ws.maps:register_library(reg_id, t.File(reg_id .. ".png", reg_bytes))
+        ws.maps:register_library(reg_id, t.File(reg_id .. ".webp", reg_bytes))
       end
     end
     reply.data["out"] = out

@@ -12,7 +12,8 @@ local projection = import "studio.projection"
 local views = import "studio.views"
 local guides = import "studio.guides"
 local sheets = import "isomap.sheet"
-local png = import "image.png"
+local imagefile = import "isomap.imagefile"
+local bytes = import "archive.bytes"
 local explored = import "isomap.explored"
 local model = import "isomap.model"
 local iter = import "iteration"
@@ -22,7 +23,7 @@ local type Library = {string: t.File}
 
 const COMMANDS: const {string} = {
   "map_open", "map_new", "map_tileset", "map_bake", "map_inspect", "map_edit", "map_pick",
-  "map_validate", "map_export", "token_import", "token_edit", "map_preview", "map_capture",
+  "map_validate", "map_export", "tileset_export", "token_import", "token_edit", "map_preview", "map_capture",
   "history", "session"
 }
 local const known: {string: boolean} = {}
@@ -265,8 +266,8 @@ local function Session:open_map(op: t.Op): t.Reply
   if op.name == "map_open" then
     self:discard("map", q)
     const file = single(op)
-    if q["repair"] ~= nil then doc = maps.draft(file.bytes):build(ops_of(q["repair"]), self.limit)
-    else doc = maps.open(file.bytes, self.limit) end
+    if q["repair"] ~= nil then doc = maps.draft(file.bytes):build(ops_of(q["repair"]), self.limit, q)
+    else doc = maps.open(file.bytes, self.limit, q) end
   elseif op.name == "map_new" then
     self:discard("map", q)
     doc = maps.new_blank(q, self.limit)
@@ -277,7 +278,7 @@ local function Session:open_map(op: t.Op): t.Reply
       const current = self:document()
       spec["bake"] = op.name == "map_bake"
       if spec["prefix"] == nil then spec["prefix"] = "sheets/studio-" .. current.revision end
-      current:append(tilesets.compile(op.files, spec))
+      current:append(tilesets.compile(op.files, spec), spec)
       self:reproject(current)
       return t.success(current:inspect(), nil, current.issues)
     end
@@ -346,17 +347,18 @@ local function Session:import_tokens(op: t.Op): t.Reply
   for i = 1, #files do
     const file = files[i]
     local id = file.name
-    if str.lower(str.sub(id, -4)) == ".png" then id = str.sub(id, 1, -5) end
+    const lower = str.lower(id)
+    if str.sub(lower, -4) == ".png" then id = str.sub(id, 1, -5)
+    elseif str.sub(lower, -5) == ".webp" then id = str.sub(id, 1, -6) end
     if #names > 0 then id = t.text(names[i], "names") end
     if added[id] then t.invalid("names", "Two input files have the same sheet id: " .. id) end
     added[id] = true
     add_asset(lib, id, file, replace)
-    const im = png.decode(file.bytes)
-    if im.text["isomap"] == nil or im.text["isomap"] == "" then
+    const tagged = imagefile.tags(file.bytes)
+    if tagged.sheet == nil or tagged.sheet == "" then
       t.invalid("files", "Confirm the raw sprite grid in Token Editor first: " .. file.name)
     end
-    const s = sheets.Sheet(im)
-    const layout = s:pack(tile, self.limit)
+    const s, layout = sheets.decode_pack(file.bytes, tile, self.limit)
     results[i] = { ["id"] = id, ["cols"] = s.columns, ["rows"] = s.lines,
       ["atlasWidth"] = layout.width, ["atlasHeight"] = layout.height,
       ["effectiveScale"] = s.effective_scale, ["clamped"] = s.clamped }
@@ -497,9 +499,18 @@ local function Session:map_command(op: t.Op): t.Reply
   elseif name == "map_pick" then return t.success(doc:pick(q, self.live.live_model))
   elseif name == "map_validate" then return t.success(doc:inspect(), nil, doc:validate(q))
   end
+  if name == "tileset_export" then
+    -- A standalone tileset never saves the map: no pending ticket, the map stays dirty.
+    local sheet: string? = nil
+    if q["sheet"] ~= nil then sheet = t.text(q["sheet"], "sheet") end
+    const file = tilesets.export_from_map(doc.source, doc.assets, sheet)
+    return t.success({ ["bytes"] = #file.bytes, ["name"] = file.name, ["sha256"] = bytes.sha256_hex(file.bytes),
+                       ["sheets"] = tilesets.map_sheets(doc.source) }, { file })
+  end
   const data = doc:export()
   self.pending = Pending("map", doc.revision)
-  return t.success({ ["revision"] = doc.revision, ["bytes"] = #data }, { t.File("map.zip", data) }, doc:validate(q))
+  return t.success({ ["revision"] = doc.revision, ["bytes"] = #data, ["sha256"] = bytes.sha256_hex(data),
+                     ["spliced"] = doc.spliced }, { t.File("map.isomap.webp", data) }, doc:validate(q))
 end
 
 --- Mark saved only after a successful host write. A later command invalidates the pending ticket.

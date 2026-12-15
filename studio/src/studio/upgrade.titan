@@ -1,36 +1,32 @@
 --- Dedicated v1 -> v2 map bundle converter (used by tools/upgrade_v1_map.titan and --upgrade-v1).
--- Validates/renames unsafe v1 door IDs, sanitizes unknown v1 terrain bytes to '.',
--- normalizes ground-layer painter order, preserves all non-manifest assets, and verifies readback.
+-- Reads a v1 `.zip` or v1 `.isomap.webp`, validates/renames unsafe v1 door IDs, sanitizes unknown
+-- v1 terrain bytes to '.', normalizes ground-layer painter order, and writes a v2 `.isomap.webp`:
+-- legacy PNG entries are encoded to WebP once, every other entry is preserved byte for byte.
 local t = import "studio.core"
 local edits = import "studio.edits"
 local maps = import "studio.maps"
 local checks = import "studio.diagnostics"
 local geom = import "isomap.geometry"
 local model = import "isomap.model"
-local zip = import "archive.zip"
-local writer = import "archive.zip_writer"
+local bundle = import "isomap.bundle"
+local bundle_writer = import "isomap.bundle_writer"
+local tilesets = import "studio.tilesets"
 local iter = import "iteration"
 local strings = import "string"
 local type Obj = t.Obj
 local type List = {value}
 local const MANIFEST = "map.json"
 
-local function sort_strings(items: {string})
-  local gap = #items // 2
-  while gap > 0 do
-    for i = gap + 1, #items do
-      const v = items[i]
-      local j = i
-      while j > gap and items[j - gap] > v do items[j] = items[j - gap]; j = j - gap end
-      items[j] = v
-    end
-    gap = gap // 2
-  end
-end
-
 local function convert_inner(bytes: string, renames: {string: string}?): (string?, {t.Issue})
   const issues: {t.Issue} = {}
-  const input = maps.draft(bytes)
+  const raw = maps.draft(bytes)
+  if raw.source["version"] == 2 then
+    return nil, { t.Issue("error", "already_v2", "version", "Map bundle is already version 2") }
+  end
+  -- The container first (v1 stays v1; image paths are renamed X.png -> X.webp), then the schema.
+  local container = bytes
+  if raw.format == "zip" then container = bundle_writer.from_zip(bytes, nil, tilesets.normalize_embedded).data end
+  const input = maps.draft(container)
   const doc = edits.copy(input.source)
   if doc["version"] == 2 then
     return nil, { t.Issue("error", "already_v2", "version", "Map bundle is already version 2") }
@@ -63,6 +59,8 @@ local function convert_inner(bytes: string, renames: {string: string}?): (string
         const upd = edits.copy(d)
         upd["id"] = mapped
         doors[i] = upd
+        issues[#issues + 1] = t.Issue("info", "renamed_door", "doors." .. id,
+          "Renamed door " .. id .. " -> " .. mapped, { ["from"] = id, ["to"] = mapped })
       else
         doors[i] = d
       end
@@ -102,31 +100,36 @@ local function convert_inner(bytes: string, renames: {string: string}?): (string
     if issues[i].severity == "error" then return nil, issues end
   end
 
-  -- Package deterministic v2 ZIP preserving all original non-manifest files.
-  const out = writer.Writer()
-  out:add(MANIFEST, json, 8)
-  const asset_names: {string} = {}
-  for name, _ in iter.pairs(input.assets) do asset_names[#asset_names + 1] = name end
-  sort_strings(asset_names)
-  for i = 1, #asset_names do
-    const name = asset_names[i]
-    const stored = strings.lower(strings.sub(name, -4)) == ".png"
-    out:add(name, input.assets[name], stored and 0 or 8)
-  end
-  const archive = out:finish()
-  if #archive > t.MAX_FILE_BYTES then
-    return nil, { t.Issue("error", "file_limit", "files", "Upgraded ZIP exceeds the 64 MiB limit") }
+  -- Splice the v2 manifest into the (converted) bundle: every entry and the cover stay as they are.
+  const out = bundle_writer.update(container, json)
+  if #out > t.MAX_FILE_BYTES then
+    return nil, { t.Issue("error", "file_limit", "files", "Upgraded bundle exceeds the 64 MiB limit") }
   end
   -- Readback verification before returning bytes.
-  const reopened = zip.open(archive)
-  if reopened:read(MANIFEST) ~= json then
-    return nil, { t.Issue("error", "verify_failed", MANIFEST, "Archive verification failed") }
+  const reopened = bundle.open(out)
+  if reopened.manifest ~= json then
+    return nil, { t.Issue("error", "verify_failed", MANIFEST, "Bundle verification failed") }
+  end
+  for name, data in iter.pairs(input.assets) do
+    if not reopened:has(name) or reopened:read(name) ~= data then
+      return nil, { t.Issue("error", "verify_failed", name, "Bundle verification failed") }
+    end
   end
   model.parse(json)
-  return archive, issues
+  return out, issues
 end
 
---- Frozen public converter contract (B2): returns (v2_zip_bytes?, issues).
+--- Printed by the upgrade CLIs after a successful conversion (§1.5).
+const DOOR_STATE_NOTICE = "note: Foundry keeps v1 and v2 door states separately; a Scene switched to this "
+  .. "upgraded map starts with every door at its map default."
+
+--- True for an output path the upgrade may write (a v2 map bundle is always `.isomap.webp`).
+function valid_output(path: string): boolean
+  return #path > 12 and strings.lower(strings.sub(path, -12)) == ".isomap.webp"
+end
+
+--- Frozen public converter contract (B2): returns (v2 `.isomap.webp` bytes?, issues); `renamed_door`
+-- info issues list every door id the upgrade changed.
 function convert(bytes: string, renames: {string: string}?): (string?, {t.Issue})
   return convert_inner(bytes, renames)
 catch

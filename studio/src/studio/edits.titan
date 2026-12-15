@@ -2731,7 +2731,7 @@ function apply(source: Obj, ops: const? {Obj}): (Obj, {Obj})
   if #ops == 0 then t.invalid("ops", "A transaction needs at least one edit") end
   if source["version"] == 1 then
     raise t.Issue("error", "v1_unsupported", "version",
-      "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.zip first.")
+      "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.isomap.webp first.")
   end
   const result = copy(source)
   const reports: {Obj} = {}

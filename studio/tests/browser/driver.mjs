@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { decode, difference, mean } from "../../../tests/lib/png.mjs";
 import { renderer } from "../../../site/tests/host.mjs";
+import * as riff from "../riff.mjs";
 
 const output = "build/verify/studio-browser";
 mkdirSync(output, { recursive: true });
@@ -11,6 +12,9 @@ mkdirSync(output, { recursive: true });
 export const canvasOf = page => page.locator("#studio-panel canvas");
 export const inputOf = page => page.locator("#studio-panel textarea");
 
+const isWebp = bytes => bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+
+/** PNG chunks of a legacy input as `[type, body]`. */
 export function chunks(bytes) {
   assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a");
   const result = [];
@@ -23,20 +27,30 @@ export function chunks(bytes) {
   return result;
 }
 
+/** Sheet metadata: the ISOS chunk of a WebP, or the `isomap` tEXt of a legacy PNG. */
 export function metadata(bytes) {
+  if (isWebp(bytes)) return riff.meta(bytes, "ISOS");
   const texts = chunks(bytes).filter(([name, body]) => name === "tEXt" && body.toString("utf8", 0, 7) === "isomap\0");
   assert.equal(texts.length, 1);
   return JSON.parse(texts[0][1].toString("utf8", 7));
 }
 
+/** A saved sheet is WebP. From a WebP source only ISOS may change: every other chunk, pixels
+ * included, is copied byte for byte. A legacy PNG source is encoded once, so only its shape is checked. */
 export function sameArt(original, saved) {
-  const preserved = buf => chunks(buf).filter(([type, data]) => type !== "tEXt" || data.toString("utf8", 0, 7) !== "isomap\0");
+  assert.ok(isWebp(saved), "Studio saves WebP only");
+  const preserved = buf => riff.chunks(buf).filter(c => c.fourcc !== "ISOS");
+  assert.ok(preserved(saved).some(c => c.fourcc === "VP8 " || c.fourcc === "VP8L"));
+  assert.ok(riff.meta(saved, "ISOS"), "saved sheet carries ISOS metadata");
+  if (!isWebp(original)) return;
   const before = preserved(original);
-  assert.ok(before.some(([type]) => type === "IDAT"));
-  assert.deepEqual(preserved(saved), before, "Only the isomap text may change; preserve IDAT and other chunks");
+  assert.deepEqual(preserved(saved).map(c => c.fourcc), before.map(c => c.fourcc));
+  preserved(saved).forEach((c, i) => assert.ok(c.payload.equals(before[i].payload), `${c.fourcc} changed`));
 }
 
+/** The map.json of a map bundle: the ISOM chunk of an .isomap.webp, or a legacy ZIP entry. */
 export function manifest(bytes) {
+  if (isWebp(bytes)) return riff.meta(bytes, "ISOM");
   const end = bytes.lastIndexOf(Buffer.from("504b0506", "hex"));
   assert.ok(end > 0, "missing ZIP directory");
   let offset = bytes.readUInt32LE(end + 16);
@@ -57,7 +71,8 @@ export function manifest(bytes) {
 export const file = (name, buffer) => ({
   name,
   buffer,
-  mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".json") ? "application/json" : "application/zip",
+  mimeType: name.endsWith(".webp") ? "image/webp" : name.endsWith(".png") ? "image/png"
+    : name.endsWith(".json") ? "application/json" : "application/zip",
 });
 
 export const fromPath = filePath => file(basename(filePath), readFileSync(filePath));
@@ -144,7 +159,9 @@ export async function save(page, directory, name, trigger = null) {
   }
   const download = await pending;
   const suggested = download.suggestedFilename();
-  assert.ok(suggested.endsWith(name.slice(name.lastIndexOf("."))) && !/[<>:/\\]/.test(suggested), suggested);
+  const suffix = /\.isomap\.webp$/i.test(name) ? ".isomap.webp" : name.slice(name.lastIndexOf("."));
+  assert.ok(suggested.endsWith(suffix) && !/[<>:/\\]/.test(suggested), suggested);
+  assert.ok(suffix === ".isomap.webp" || !suggested.endsWith(".isomap.webp"), `${suggested} is not a map`);
   assert.equal(await page.locator("#studio-save").getAttribute("download"), suggested);
   assert.equal(await page.locator("#studio-save").isVisible(), true);
   const path = join(directory, name);

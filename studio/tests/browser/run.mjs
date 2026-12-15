@@ -13,23 +13,23 @@ import { tuner, tunerTouch } from "./tuner.mjs";
 async function interop(page, input, output) {
   assert.notEqual(resolve(input), resolve(output));
   mkdirSync(output, { recursive: true });
-  const bundle = readFileSync(join(input, "optics.zip"));
-  const sheet = readFileSync(join(input, "grid.png"));
+  const bundle = readFileSync(join(input, "optics.isomap.webp"));
+  const sheet = readFileSync(join(input, "grid.webp"));
   const map = manifest(bundle);
   assert.ok(map.lights.some(light => light.optics));
   assert.ok(metadata(sheet).frameGrid);
 
   await open(page, "/editor/");
-  await drop(page, join(input, "optics.zip"));
+  await drop(page, join(input, "optics.isomap.webp"));
   await waitFor(page, x => x.cols === map.grid.cols && x.rows === map.grid.rows && x.camera, "MCP map opened");
-  const saved = manifest(await save(page, output, "optics.zip"));
+  const saved = manifest(await save(page, output, "optics.isomap.webp"));
   assert.deepEqual(saved.lights, map.lights);
   assert.deepEqual(saved.layers, map.layers);
 
   await open(page, "/tokens/");
-  await drop(page, join(input, "grid.png"));
+  await drop(page, join(input, "grid.webp"));
   await waitFor(page, x => x.raw === false && x.anchor, "MCP sheet opened");
-  const savedSheet = await save(page, output, "grid.png");
+  const savedSheet = await save(page, output, "grid.webp");
   assert.deepEqual(metadata(savedSheet).frameGrid, metadata(sheet).frameGrid);
   sameArt(sheet, savedSheet);
 }
@@ -50,12 +50,13 @@ async function samples(page, { gets, dir }) {
   assert.equal(gets.filter(path => path.includes(".wasm.trace")).length, 0, "0 B cold trace on Map Editor");
   assert.ok(!gets.some(path => path.endsWith(".wasm")));
 
-  // 2. Arcane Library deep link loads upgraded v2 map bundle.
+  // 2. Arcane Library deep link loads the v2 .isomap.webp sample.
   await open(page, "/editor/?sample=library");
   await waitFor(page, f => f.cols === 24 && f.rows === 24 && f.camera, "Library v2 sample", 30000);
   await shot(page, "library");
-  const libZip = await save(page, dir, "library-v2.zip");
-  assert.equal(manifest(libZip).version, 2, "arcane-library.zip is v2");
+  const libWebp = await save(page, dir, "library-v2.isomap.webp");
+  assert.equal(manifest(libWebp).version, 2, "arcane-library.isomap.webp is v2");
+  assert.ok(gets.includes("/samples/arcane-library.isomap.webp"), "the sample is fetched as WebP");
 
   // 3. Sci-Fi Dungeon deep link zooms and fits cleanly.
   await open(page, "/editor/?sample=scifi");
@@ -100,17 +101,22 @@ async function optInDebugTrace(page, { gets }) {
 
 async function resilience(page, { dir }) {
   await open(page, "/editor/");
-  const map = "module/maps/arcane-library.zip";
+  const map = "module/maps/arcane-library.isomap.webp";
   await drop(page, map);
   const library = await waitFor(page, f => f.cols === 24 && f.camera, "local v2 library drop");
-  const bytes = await save(page, dir, "library.zip");
+  const bytes = await save(page, dir, "library.isomap.webp");
   assert.equal(manifest(bytes).version, 2);
   assert.deepEqual(manifest(bytes).doors, manifest(readFileSync(map)).doors);
 
-  // Bad ZIP leaves previous document open.
+  // A legacy v2 .zip converts once (dirty) and saves as .isomap.webp.
+  await drop(page, "tests/fixtures/legacy/arcane-library.zip");
+  await waitFor(page, f => f.cols === 24 && f.camera, "legacy v2 zip drop");
+  assert.equal(manifest(await save(page, dir, "library-from-zip.isomap.webp")).version, 2);
+
+  // Unrecognized bytes leave the previous document open.
   await drop(page, [file("not-valid.zip", Buffer.from("not a zip"))]);
   await page.locator("#studio-error:not(:empty)").waitFor();
-  assert.equal((await facts(page)).cols, 24, "bad ZIP leaves previous document open");
+  assert.equal((await facts(page)).cols, 24, "bad bundle leaves previous document open");
 
   // Legacy v1 ZIP is rejected with upgrade guidance without crashing or losing the open map.
   await drop(page, [legacyV1Map()]);
@@ -203,7 +209,7 @@ async function viewport(page, { viewport: size, deviceScaleFactor, dir, gets }) 
     await key(page, "=");
     await waitFor(page, x => x.camera?.[2] > info.camera[2], "responsive zoom");
     assert.ok(delta(image, await shot(page), info.viewport) > 3);
-    assert.equal(manifest(await save(page, dir, `responsive-${size.width}x${size.height}.zip`)).grid.cols, 24);
+    assert.equal(manifest(await save(page, dir, `responsive-${size.width}x${size.height}.isomap.webp`)).grid.cols, 24);
   }
 
   // Token Editor runs on EVERY viewport (desktop, tablet, portrait phone, landscape phone).
@@ -213,14 +219,15 @@ async function viewport(page, { viewport: size, deviceScaleFactor, dir, gets }) 
   assert.equal(sheet.compact, size.width < 860, `compact flag at ${size.width}×${size.height}`);
   assert.ok(sheet.viewport[2] > 180 && sheet.viewport[3] > 140);
   await shot(page, `tokens-${size.width}x${size.height}-${deviceScaleFactor}`);
-  sameArt(strip(true).buffer, await save(page, dir, `responsive-${size.width}x${size.height}.png`));
+  sameArt(strip(true).buffer, await save(page, dir, `responsive-${size.width}x${size.height}.webp`));
 }
 
 async function validateNative(dir) {
   const native = await connect(dir);
   try {
-    for (const name of ["library.zip", "room.zip", "grid.zip", "rect.zip", "baked.zip", "edited.png"]) {
-      const kind = name.endsWith(".zip") ? "map" : "sheet";
+    for (const name of ["library.isomap.webp", "room.isomap.webp", "grid.isomap.webp", "rect.isomap.webp",
+      "baked.isomap.webp", "edited.webp"]) {
+      const kind = name.endsWith(".isomap.webp") ? "map" : "sheet";
       await native.call(`${kind}_open`, { path: name, discardDirty: true });
       await native.call(`${kind}_validate`, {});
     }

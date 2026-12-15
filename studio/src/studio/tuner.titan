@@ -3,8 +3,8 @@
 local types = import "studio.core"
 local history = import "studio.history"
 local analysis = import "studio.analysis"
-local png = import "image.png"
-local writer = import "image.png_writer"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
 local img = import "image"
 local math = import "math"
 local strings = import "string"
@@ -133,11 +133,26 @@ catch
   raise
 end
 
-function open(file: types.File): Document
+local function webp_name(name: string): string
+  const lower = strings.lower(name)
+  if strings.sub(lower, -5) == ".webp" then return name end
+  if strings.sub(lower, -4) == ".png" then return strings.sub(name, 1, -5) .. ".webp" end
+  return name .. ".webp"
+end
+
+--- Opens a WebP sheet, or a legacy PNG whose pixels are encoded to WebP exactly once here (the
+-- document then opens dirty with empty history). Every export only splices `ISOS`.
+function open(file: types.File, spec: Obj?): Document
   types.check_size(1, 0, #file.bytes)
-  const im = png.decode(file.bytes)
+  const im, tagged = imagefile.decode(file.bytes)
+  const legacy = tagged.format ~= "webp"
+  const options = types.encode_options(spec, legacy)
+  local source = file
+  -- Grid detection and feet analysis read the exact source pixels; the WebP keeps alpha exact, so
+  -- every alpha-driven measurement is the same after the next reopen.
+  if legacy then source = types.File(webp_name(file.name), imagefile_writer.write(im, nil, nil, options)) end
   const issues: {types.Issue} = {}
-  local meta? = read_existing(im, im.text["isomap"], issues)
+  local meta? = read_existing(im, tagged.sheet, issues)
   const raw = meta == nil
   local guesses: {Obj}? = nil
   if raw then
@@ -149,13 +164,19 @@ function open(file: types.File): Document
   local file_meta: Obj? = nil
   if not raw then file_meta = meta end
   const file_json = raw and "" or encoded
+  if legacy and not raw then
+    issues[#issues + 1] = types.Issue("info", "legacy_converted", "file",
+      "Converted a legacy PNG sheet to WebP; save to keep the .webp version.")
+  end
   document_id = document_id + 1
-  return Document { file = file, image = im, meta = meta, revision = 0, dirty = false,
+  -- A converted legacy sheet differs from every saved state until the first confirmed save.
+  const unsaved = legacy and not raw
+  return Document { file = source, image = im, meta = meta, revision = 0, dirty = unsaved,
                     raw = raw, issues = issues, id = document_id, journal = history.Journal(),
                     unconfirmed = raw, initial_issues = issues,
                     file_meta = file_meta, file_json = file_json,
-                    current = history.State(meta, EMPTY_ASSETS, 0, #encoded), saved = 0,
-                    saved_json = file_json, ref_height = -1.0, ref_key = "",
+                    current = history.State(meta, EMPTY_ASSETS, 0, #encoded), saved = unsaved and -1 or 0,
+                    saved_json = unsaved and "" or file_json, ref_height = -1.0, ref_key = "",
                     candidates = guesses, threshold = 16, preview_rev = 0,
                     base_key = "", base_layout = nil, packed = nil }
 end
@@ -288,7 +309,7 @@ local function set_scale(im: img.Image, meta: Obj, args: Obj, patch: Obj, file_m
     if patch["tile_size"] ~= nil or patch["tileSize"] ~= nil or args["heightTiles"] ~= nil or args["scale"] ~= nil then
       types.invalid("resetScaleToFile", "Use only one of resetScaleToFile, heightTiles, scale and tile_size")
     end
-    if file_meta == nil then types.invalid("resetScaleToFile", "Original PNG has no embedded isomap metadata") end
+    if file_meta == nil then types.invalid("resetScaleToFile", "The opened sheet has no embedded isomap metadata") end
     meta["tileSize"] = nil
     if file_meta["tile_size"] ~= nil then meta["tile_size"] = file_meta["tile_size"]
     else meta["tile_size"] = file_meta["tileSize"] end
@@ -380,12 +401,12 @@ local function Document:commit(meta: Obj): boolean
   return true
 end
 
---- Restore the initial embedded metadata from the opened PNG as an undoable edit.
+--- Restore the initial embedded metadata from the opened sheet as an undoable edit.
 -- When `scale_only` is true, restores only `tile_size`. Returns false if already equal.
 function Document:reset_to_file(scale_only: boolean?): boolean
   const base? = self.file_meta
   if base == nil then
-    types.invalid("resetToFile", "Original PNG has no embedded isomap metadata")
+    types.invalid("resetToFile", "The opened sheet has no embedded isomap metadata")
   end
   if scale_only == true then
     const meta = clone(self.meta)
@@ -607,7 +628,7 @@ end
 function Document:export(options: Obj?): string
   const issues = self:validate(options)
   for i = 1, #issues do if issues[i].severity == "error" then raise issues[i] end end
-  const bytes = writer.replace_text(self.file.bytes, "isomap", types.encode(self.meta))
+  const bytes = imagefile_writer.set_meta(self.file.bytes, types.encode(self.meta), nil)
   types.check_size(1, 0, #bytes)
   return bytes
 end

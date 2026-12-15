@@ -131,12 +131,24 @@ end
 
 --- A text-path fallback for the desktop Save dialog. The normal picker asks
 -- for overwrite confirmation itself; typed paths default to no replacement.
+-- `.isomap.webp` is one compound suffix: a map bundle, never a standalone sheet or tileset.
+local function suffix(name: string): string
+  const lower = str.lower(name)
+  if str.sub(lower, -12) == ".isomap.webp" then return ".isomap.webp" end
+  return str.lower(path.extension(name))
+end
+
 function save_path(destination: string, file: types.File, overwrite: boolean?)
   check_path(destination)
-  const ext = str.lower(path.extension(file.name))
+  const ext = suffix(file.name)
   local out = destination
   if path.extension(out) == "" then out = out .. ext end
-  if str.lower(path.extension(out)) ~= ext then types.invalid("path", "Expected a " .. ext .. " filename") end
+  const got = suffix(out)
+  if got ~= ext then
+    if ext == ".isomap.webp" and got == ".webp" then types.invalid("path", "Map bundles end in .isomap.webp") end
+    if ext == ".webp" and got == ".isomap.webp" then types.invalid("path", ".isomap.webp is reserved for map bundles") end
+    types.invalid("path", "Expected a " .. ext .. " filename")
+  end
   const root = Root(path.dirname(out))
   defer root:close()
   root:write(path.basename(out), file.bytes, overwrite)
@@ -165,7 +177,7 @@ local function read_paths(action: string, names: {string}): types.Batch
       for j = 1, #entries do
         const f = entries[j]
         const ext = str.lower(path.extension(f))
-        if str.sub(f, 1, 1) ~= "." and (ext == ".png" or (action ~= "tokens" and ext == ".json")) then
+        if str.sub(f, 1, 1) ~= "." and (ext == ".png" or ext == ".webp" or (action ~= "tokens" and ext == ".json")) then
           types.check_size(#files + #selected + 1, total, 0)
           local k = #selected + 1
           while k > 1 and selected[k - 1] > f do selected[k] = selected[k - 1]; k = k - 1 end
@@ -177,7 +189,7 @@ local function read_paths(action: string, names: {string}): types.Batch
       total = append_file(files, name, total)
     end
   end
-  if #files == 0 then types.invalid("files", "No PNG or metadata files in that selection") end
+  if #files == 0 then types.invalid("files", "No WebP, PNG or metadata files in that selection") end
   return types.Batch(action, files)
 end
 
@@ -201,9 +213,9 @@ function port(initial_path: string?, token_path: string?): types.Port
       else
         action = what
         if what == "tiles" or what == "tokens" then
-          pending = window:file_dialog(app.FILE_FOLDER, "Choose a folder of PNG files")
+          pending = window:file_dialog(app.FILE_FOLDER, "Choose a folder of WebP or PNG files")
         else
-          const ext = what == "map" and "zip" or "png"
+          const ext = what == "map" and "webp;zip" or "webp;png"
           pending = window:file_dialog(app.FILE_OPEN, "Open in Isometric Studio", "Studio asset", ext)
         end
       end
@@ -240,13 +252,13 @@ function port(initial_path: string?, token_path: string?): types.Port
       do
         if typed ~= nil then
           save_path(typed, file, false)
-          return types.SaveResult.saved(path.extension(typed) == "" and (typed .. path.extension(file.name)) or typed)
+          return types.SaveResult.saved(path.extension(typed) == "" and (typed .. suffix(file.name)) or typed)
         end
         const name? = window:file_dialog(app.FILE_SAVE, "Save export", "Studio asset",
                                          str.sub(path.extension(file.name), 2), path.basename(file.name))
         if name == nil then return types.SaveResult.cancelled() end
         save_path(name, file, true)
-        return types.SaveResult.saved(path.extension(name) == "" and (name .. path.extension(file.name)) or name)
+        return types.SaveResult.saved(path.extension(name) == "" and (name .. suffix(file.name)) or name)
       catch
         if error is types.Issue then
           const issue: types.Issue = error

@@ -28,6 +28,7 @@ local summary_mod = import "studio.map_summary"
 local pcui = import "studio.platform_cui"
 local projection = import "studio.projection"
 local session = import "studio.session"
+local tilesets = import "studio.tilesets"
 local type Obj = t.Obj
 local type List = {value}
 
@@ -375,7 +376,7 @@ local function AppState:save_result(result: t.SaveResult, ticket: string, revisi
   self.port.status("busy", { ["busy"] = false })
 end
 
-local function AppState:export_zip(ui: cui.Context?)
+local function AppState:export_map(ui: cui.Context?)
   if self.save_ticket ~= "" then return end
   const s = self.session
   self.pending_save = false
@@ -395,7 +396,7 @@ local function AppState:export_zip(ui: cui.Context?)
   const m = s.live.live_model
   const facts: Obj = { ["kind"] = "map", ["revision"] = revision, ["version"] = m.version,
     ["cols"] = m.cols, ["rows"] = m.rows, ["bands"] = m.band_names, ["sha256"] = bytes.sha256_hex(rep.files[1].bytes) }
-  self:save_result(self.port.save(t.File(title .. ".zip", rep.files[1].bytes), "application/zip", facts),
+  self:save_result(self.port.save(t.File(title .. ".isomap.webp", rep.files[1].bytes), "image/webp", facts),
                    "", revision, "map")
   self:request_redraw(ui)
 end
@@ -876,8 +877,12 @@ function AppState:handle_action(ui: cui.Context, action: string)
     w.popover = "new_map"
   elseif action == "export" then
     self.pending_save = true
-  elseif action == "export_tileset" then
-    const reply = palette_mod.export_map_tileset(s, self.port)
+  elseif action == "export_tileset" and s.map ~= nil and #tilesets.map_sheets(s.map.source) > 1 then
+    w.popover = "export_sheets"
+  elseif action == "export_tileset" or str.sub(action, 1, 15) == "export_tileset:" then
+    local sheet: string? = nil
+    if action ~= "export_tileset" then sheet = str.sub(action, 16) end
+    const reply = palette_mod.export_map_tileset(s, self.port, sheet)
     w:feedback(reply, i18n.t("map.menu.export_tileset"))
     if reply:ok() then
       const ticket = t.text(reply.data["ticket"], "ticket", "")
@@ -1198,9 +1203,9 @@ function AppState:frame(ui: cui.Context, dt: float)
   self:track_doc()
 
   self.keys.modal = self.importer:entering_path() or w.confirm ~= nil or w.popover == "new_map"
-                    or w.popover == "features" or w.popover == "add_deck"
+                    or w.popover == "features" or w.popover == "add_deck" or w.popover == "export_sheets"
                     or w.confirm_kind ~= "" or w.pending_fill_ops ~= nil or w.v1_notice
-  if self.pending_save then self:export_zip(ui) end
+  if self.pending_save then self:export_map(ui) end
   self:sync_title()
 
   const good = self.surface:render(ui, s, self.port)

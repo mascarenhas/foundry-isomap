@@ -43,13 +43,20 @@ function test_corrupt_or_unbounded_assets(_: test.Context)
   const b = strings.find(archive, "art.png", a + 7) or 0
   test.assert(a > 0 and b > a)
   const traversal = strings.sub(archive, 1, a - 1) .. "../x.io" .. strings.sub(archive, a + 7, b - 1) .. "../x.io" .. strings.sub(archive, b + 7)
-  test.assert(refused(traversal, "non-canonical"))
+  test.assert(refused(traversal, "invalid path component"))
   const header = "IHDR" .. strings.pack(">I4I4", 8192, 8192) .. strings.sub(raw, 25, 29)
   const huge = strings.sub(raw, 1, 12) .. header .. strings.pack(">I4", bytes.crc32_string(header)) .. strings.sub(raw, 34)
   test.assert(refused(bundle(huge), "unsupported image size"))
+  -- The legacy ZIP converts once (dirty); its WebP export keeps unknown JSON and reopens clean.
   const ok = maps.open(archive)
-  test.assert(t.encode(ok.source["extra"]) == '{"opaque":[null,123,null]}')
-  test.assert(maps.open(ok:export()).assets["art.png"] == raw)
+  test.assert(ok.dirty and t.encode(ok.source["extra"]) == '{"opaque":[null,123,null]}')
+  const legacy? = ok.assets["art.png"]
+  const converted? = ok.assets["art.webp"]
+  test.assert(legacy == nil and converted ~= nil)
+  const exported = ok:export()
+  const reopened = maps.open(exported)
+  test.assert(not reopened.dirty and reopened.assets["art.webp"] == converted)
+  test.assert(reopened:export() == exported and reopened.spliced)
 end
 
 function test_history_eviction_and_branch(_: test.Context)

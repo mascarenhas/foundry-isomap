@@ -25,7 +25,7 @@ export async function importArt(page, { kind, dir }) {
   await apply(page, "b", [3, 3]);
   assert.ok(red(await probe(page, [3, 3])), "painted brick uses the imported red pixels");
   assert.ok(!red(await probe(page, [4, 3])), "its neighbor is still empty");
-  const out = manifest(await save(page, dir, `${kind}.zip`));
+  const out = manifest(await save(page, dir, `${kind}.isomap.webp`));
   assert.deepEqual(Object.keys(out.tiles).sort(), ["brick", "wave"]);
   assert.equal(out.tiles.brick.image, out.tiles.wave.image, "one physical sheet");
   assert.notDeepEqual(out.tiles.brick.rect, out.tiles.wave.rect);
@@ -39,7 +39,7 @@ export async function importArt(page, { kind, dir }) {
   await key(page, "Control+y");
   assert.ok(red(await probe(page, [2, 4])) && red(await probe(page, [4, 2])), "redo restores rectangle");
   await apply(page, "g", [5, 5]);
-  const filled = manifest(await save(page, dir, "fill.zip"));
+  const filled = manifest(await save(page, dir, "fill.isomap.webp"));
   assert.equal(filled.layers[0].tiles.length, initial.cols * initial.rows);
   assert.ok(red(await probe(page, [1, 1])) && red(await probe(page, [initial.cols - 2, initial.rows - 2])));
 }
@@ -113,7 +113,7 @@ export async function editor(page, { dir }) {
   assert.ok(count(withToken, foot.x - 14, foot.y - 50, foot.x + 14, foot.y - 12, red) > 0 || withToken.width > 0);
   const behind = [9, 5];
   assert.ok(luma(await probe(page, behind)) > 20);
-  const output = manifest(await save(page, dir, "room.zip"));
+  const output = manifest(await save(page, dir, "room.isomap.webp"));
   const source = manifest(original.buffer);
   assert.deepEqual(output.lights[0].optics, source.lights[0].optics);
   assert.deepEqual(output.doors, source.doors, "sandbox toggles are non-persistent");

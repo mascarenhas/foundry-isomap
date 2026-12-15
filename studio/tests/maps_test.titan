@@ -8,9 +8,15 @@ local tilesets = import "studio.tilesets"
 local mt = import "studio.types"
 local model = import "isomap.model"
 local zw = import "archive.zip_writer"
+local bundle_writer = import "isomap.bundle_writer"
 local image = import "image"
 local pw = import "image.png_writer"
 local strings = import "string"
+
+--- A legacy ZIP fixture converted once, like isomap-convert: it opens clean (a ZIP opens dirty).
+local function webp_of(zip: string): string
+  return bundle_writer.from_zip(zip, nil, tilesets.normalize_embedded).data
+end
 local type Obj = t.Obj
 
 local function obj(json: string): Obj return t.object(t.decode(json), "fixture") end
@@ -144,7 +150,7 @@ function test_ground_painter_order_s2(_: test.Context)
   inverted:undo()
   test.assert(has_issue(inverted.issues, "painter_order"))
 
-  -- Row-major ground layer (like scifi-dungeon.zip) has 0 painter_order warnings, and erasing + repainting
+  -- Row-major ground layer (like the scifi-dungeon sample) has 0 painter_order warnings, and erasing + repainting
   -- an interior tile inserts inside the valid partial-order window without reordering existing tiles.
   const rm_zip = zw.Writer()
   rm_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":3},
@@ -259,7 +265,7 @@ function test_toggles_features_and_reconcile_s1(_: test.Context)
     "doors":[{"id":"main","studioId":"d_main","x":2,"y":1,"a":[1.5,0.5],"b":[2.5,0.5],"kind":"wall-s","state":"closed","tiles":{"open":"w","closed":"w"}}],
     "studio":{"version":2,"nextId":5,"owned":{"d_main":{"door":"main","tile":"w","walls":[],"lights":[],"overrides":{}}},"toggles":{}}}]], 8)
   raw_zip:add("w.png", png(), 0)
-  const opened = maps.open(raw_zip:finish())
+  const opened = maps.open(webp_of(raw_zip:finish()))
   test.assert(not opened.dirty, "open-time adoption must NOT mark document dirty (S1)")
   test.assert(opened:inspect(obj('{"section":"history"}'))["undo"] == 0, "adoption must NOT add undo step")
   test.assert(opened:inspect()["owned"] == 2, "1 door parent preserved + 1 coincident wall adopted; multi-cell wall stays free")
@@ -393,7 +399,7 @@ function test_paint_semantic_untyped_v2_inference(_: test.Context)
   test.assert(count(gonly, "placements", 0) == 16, "flood fill succeeds on ground-only untyped map")
   test.assert(not has_issue(gonly.issues, "painter_order"), "painter order preserved on untyped ground map")
 
-  -- 2. Mixed ground + upright v2 map without studio.tileDefaults (like scifi-dungeon.zip or v1 palette hints).
+  -- 2. Mixed ground + upright v2 map without studio.tileDefaults (like the scifi-dungeon sample or v1 palette hints).
   const mixed_zip = zw.Writer()
   mixed_zip:add("map.json", [[{"format":"foundry-isomap","version":2,"grid":{"cols":4,"rows":4},
     "projection":{"tileWidth":128,"tileHeight":64},
@@ -617,7 +623,7 @@ local function bundle(studio: string, sheet: string): string
     "cells":["##","##"],"layers":[{"kind":"ground","name":"g","tiles":[]},{"kind":"upright","name":"o","tiles":[]}]]=] .. studio .. "}", 8)
   z:add("s.png", sheet, 0)
   z:add("b.png", png(), 0)
-  return z:finish()
+  return webp_of(z:finish())
 end
 
 local function default_of(doc: maps.Document, name: string): Obj
