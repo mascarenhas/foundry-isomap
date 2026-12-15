@@ -748,20 +748,20 @@ local function new_sheet_entry(): SheetEntry
   }
 end
 
--- Resolves raw PNG bytes into `(Sheet, Layout, put_key?)`, coalescing concurrent decodes and
--- per-mount RAM reuse across distinct URLs sharing identical full content identity
--- `(hash, fingerprint, source_len)` when persistent (without retaining raw PNG bytes).
+-- Resolves raw sheet bytes (WebP or legacy PNG) into `(Sheet, Layout, put_key?)`, coalescing
+-- concurrent decodes and per-mount RAM reuse across distinct URLs sharing identical full content
+-- identity `(hash, fingerprint, source_len)` when persistent (without retaining the raw bytes).
 -- Returns `put_key ~= nil` ONLY on a cold persistent miss that should be persisted after install.
-local function View:resolve_sheet_bytes(raw_png: string, target_tile_w: float, limit: integer,
+local function View:resolve_sheet_bytes(raw: string, target_tile_w: float, limit: integer,
                                         yield_ns: integer): (sheets.Sheet, atlas.Layout, cache.Key?)
   if not self.store:is_persistent() then
-    const s, l = sheets.decode_pack(raw_png, target_tile_w, limit, yield_ns)
+    const s, l = sheets.decode_pack(raw, target_tile_w, limit, yield_ns)
     return s, l, nil
   end
-  const k = cache.key(cache.KIND_SHEET, raw_png, target_tile_w, limit, 0)
+  const k = cache.key(cache.KIND_SHEET, raw, target_tile_w, limit, 0)
   const hex = k.hex
   if hex == "" then
-    const s, l = sheets.decode_pack(raw_png, target_tile_w, limit, yield_ns)
+    const s, l = sheets.decode_pack(raw, target_tile_w, limit, yield_ns)
     return s, l, nil
   end
   const full_key = strings.format("%s:%016x:%d", hex, k.fingerprint, k.source_len)
@@ -803,7 +803,7 @@ local function View:resolve_sheet_bytes(raw_png: string, target_tile_w: float, l
     self.store:discard(cache.KIND_SHEET, k)
   end
   do
-    const s, l = sheets.decode_pack(raw_png, target_tile_w, limit, yield_ns)
+    const s, l = sheets.decode_pack(raw, target_tile_w, limit, yield_ns)
     const fresh_entry = new_sheet_entry()
     fresh_entry.sheet, fresh_entry.layout = s, l
     self.sheet_by_key[full_key] = fresh_entry
@@ -818,9 +818,9 @@ end
 -- Leaf helper so `catch` stays compact (Wasm SjLj hygiene) and always propagates Task cancellation.
 local function fetch_and_resolve_sheet(v: View, url: string, target_tile_w: float,
                                        limit: integer): (sheets.Sheet?, atlas.Layout?, cache.Key?, value)
-  const raw_png = fetch(url)
+  const raw = fetch(url)
   if v.closed then return nil, nil, nil, nil end
-  const s, l, pk? = v:resolve_sheet_bytes(raw_png, target_tile_w, limit, SHEET_YIELD_NS)
+  const s, l, pk? = v:resolve_sheet_bytes(raw, target_tile_w, limit, SHEET_YIELD_NS)
   return s, l, pk, nil
 catch
   async.checkpoint()

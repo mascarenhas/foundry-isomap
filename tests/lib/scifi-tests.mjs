@@ -13,7 +13,7 @@ import { count, decode, difference, luma, mean } from "./png.mjs";
 import { MODULE_ID } from "./world.mjs";
 
 const dir = "isomap-tests/scifi";
-const bundle = "scifi-dungeon.zip";
+const bundle = "scifi-dungeon.isomap.webp";
 const lake = -1.5 * 128;
 // One high-resolution PC per cold batch keeps the 64 MiB pending-write queue bounded.
 const batches = [
@@ -26,7 +26,7 @@ function publishExample() {
   const example = path.join(repo, "examples", "scifi-dungeon");
   const copy = (kind, file) => publish(dataPath, `${dir}/${file}`, fs.readFileSync(path.join(example, kind, "build", file)));
   copy("map", bundle);
-  for (const [slug] of batches.flat()) copy("tokens", `${slug}.png`);
+  for (const [slug] of batches.flat()) copy("tokens", `${slug}.webp`);
 }
 
 async function leaveMap(page, plain) {
@@ -47,7 +47,7 @@ async function addParty(page, sceneId, ids, batch) {
         displayName: CONST.TOKEN_DISPLAY_MODES.NONE, movementAction: null,
         sight: { enabled: true, range: 30, angle: 360, visionMode: "basic" },
         light: new foundry.data.LightData().toObject(),
-        flags: { [module]: { spritesheet: `${dir}/${slug}.png`, surface: { levelId: level, band } } },
+        flags: { [module]: { spritesheet: `${dir}/${slug}.webp`, surface: { levelId: level, band } } },
       });
       docs.push(token);
     }

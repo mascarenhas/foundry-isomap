@@ -1,11 +1,12 @@
 --- Tilesheet decoding, sub-rectangle cropping, physical slot deduplication, preflight, and map
 -- atlas packing.
 --
--- For v2 maps, logical tiles sharing a ZIP image path are grouped so each PNG is decoded once,
--- sub-rectangles are validated and preflighted before slicing (using source PNG row strides with
--- no synthetic PNG encoding or mirrored pixel copies), identical `(path, normalized_rect)` pairs
--- share one physical atlas slot, and the full source PNG is released as soon as its group finishes
--- unless packed whole. V1 maps preserve exact 3-level 1:1 packing via `atlas.pack`.
+-- For v2 maps, logical tiles sharing a bundle image path are grouped so each image (WebP, or PNG
+-- in legacy bundles) is decoded once, sub-rectangles are validated and preflighted before slicing
+-- (using source row strides with no synthetic re-encoding or mirrored pixel copies), identical
+-- `(path, normalized_rect)` pairs share one physical atlas slot, and the full source image is
+-- released as soon as its group finishes unless packed whole. V1 maps preserve exact 3-level 1:1
+-- packing via `atlas.pack`.
 -- @module isomap.tilesheet
 local strings = import "string"
 local math = import "math"
@@ -22,7 +23,7 @@ local function align4(v: integer): integer
   return (v + 3) // 4 * 4
 end
 
--- Keep archive reads on their original byte slices; Studio already holds compressed PNG strings.
+-- Keep bundle reads lazy, one image at a time; Studio already holds the compressed image strings.
 local type Reader = function (string): img.Image?
 
 local function decode_source(read: Reader, path: string, tile_name: string): img.Image
@@ -117,7 +118,7 @@ local function preflight_fixed(im: img.Image, label: string, max_q3: integer, ar
   return cum_aligned + sa, cum_pixels + sp
 end
 
--- V2 tilesheet packing path: groups tiles by exact ZIP path, decodes each PNG once, validates and
+-- V2 tilesheet packing path: groups tiles by exact image path, decodes each once, validates and
 -- preflights all unique normalized rects in a path group before slicing, deduplicates physical
 -- slots across aliases (`flipX`/anchor/whole-image rect), drops unreferenced full sources after
 -- each group, appends pawns/ring, and packs via `atlas.pack_map(..., atlas.MAX_LEVELS)`.
@@ -220,7 +221,7 @@ local function pack_from(read: Reader, map: model.Map, pawn_images: const? {img.
   return pack_v2(read, map, pawn_images, ring_image, limit)
 end
 
---- Like `pack`, but read referenced PNGs lazily from an in-memory file collection.
+--- Like `pack`, but read referenced images lazily from an in-memory file collection.
 function pack_assets(map: model.Map, assets: {string: string}, pawn_images: const? {img.Image},
                      ring_image: img.Image, limit: integer): (atlas.Layout, integer, integer, integer, integer)
   return pack_from(function (path: string): img.Image?

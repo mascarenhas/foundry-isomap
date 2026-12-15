@@ -1,8 +1,8 @@
 // The test world's content, created through Foundry's own document API from the Gamemaster's
 // page: users, Actors, an isometric Scene on the sample bundle, and a plain Scene.
 export const MODULE_ID = "foundry-isomap";
-export const BUNDLE = "modules/foundry-isomap/maps/arcane-library.zip";
-export const SPRITESHEET = "modules/foundry-isomap/tokens/kenney-adventurer.png";
+export const BUNDLE = "modules/foundry-isomap/maps/arcane-library.isomap.webp";
+export const SPRITESHEET = "modules/foundry-isomap/tokens/kenney-adventurer.webp";
 
 /** Enables the module in the world; returns whether the page must reload for it to load. */
 export async function enableModule(page) {
