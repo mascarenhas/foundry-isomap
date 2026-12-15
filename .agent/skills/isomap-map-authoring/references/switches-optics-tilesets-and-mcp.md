@@ -99,7 +99,7 @@ Every compiled bundle now carries its tile semantics twice, both ignored by the 
 
 Pass `--no-tileset-metadata` to skip both.
 
-A plan may carry its own `studio` object. Scalar keys (`gridDistance`, `gridUnits`, `elevationStep`, `preview`) replace the defaults. `studio.tileDefaults.<tile>` and `studio.palette.<tile>` are **final** tileset v2 values (light `height` already in sheet pixels): they merge over the inferred entry field by field and reach both `map.json` and the sheet's chunk. An entry that names no runtime tile is dropped with a `[tileset]` note. Prefer `tileset` blocks in the manifest; use plan-level entries for a one-off fix to a single alias.
+A plan may carry its own `studio` object. Scalar keys (`gridDistance`, `gridUnits`, `elevationStep`, `preview`) replace the defaults. `studio.tileDefaults.<tile>` and `studio.palette.<tile>` are **final** tileset v2 values (light `height` already in sheet pixels): they merge over the inferred entry field by field and reach both `map.json` and the sheet's chunk. A palette entry's `label` (per language), `tags`, `category` and `role` are written to the tile default too, so a plan that only adds a `pt-BR` label under `studio.palette` keeps the `en` label and ships both in the standalone sheet; display hints such as `order` stay in `studio.palette`. Where both blocks set the same field, `tileDefaults` wins. An entry that names no runtime tile is dropped with a `[tileset]` note. Prefer `tileset` blocks in the manifest; use plan-level entries for a one-off fix to a single alias.
 
 ### What the compiler infers
 

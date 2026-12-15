@@ -22,6 +22,10 @@ Usage:
   python3 verify_mcp.py tileset build/sheets/terrain.png
   python3 verify_mcp.py sheet build/guard.png --tile-width 256 --capture build/guard_contact.png
   python3 verify_mcp.py sheet build/beast.png --footprint 2 --animation run --facing sw --capture qc/beast_run.png
+
+A `--walk` passes only on the exact expected outcome: a route record that ends on the requested
+cell (and surface, when named), or, for `!`, the engine's own `blocked` issue. Any other tool error
+fails the walk either way. Each result lists `cost`, `steps` and the `surfaces` the route crossed.
 """
 from __future__ import annotations
 
@@ -39,7 +43,11 @@ DEFAULT_EDITOR = os.path.expanduser("~/.local/titan/bin/isomap-editor")
 
 
 class McpError(RuntimeError):
-    pass
+    """A JSON-RPC error or a tool result flagged isError; `codes` holds the tool's issue codes."""
+
+    def __init__(self, message: str, codes: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.codes = codes
 
 
 class IsomapMcp:
@@ -89,7 +97,9 @@ class IsomapMcp:
                     payload = {"text": block["text"]}
                 break
         if result.get("isError"):
-            raise McpError(f"{tool}: {json.dumps(payload)}")
+            issues = payload.get("issues") if isinstance(payload.get("issues"), list) else []
+            codes = tuple(str(i.get("code")) for i in issues if isinstance(i, dict))
+            raise McpError(f"{tool}: {json.dumps(payload)}", codes)
         return payload
 
     def close(self) -> None:
@@ -159,9 +169,19 @@ def parse_walk(spec: str) -> dict[str, Any]:
     return {"spec": spec, "expect": expect_ok, "from": cell(src), "to": cell(dst), "action": action or "walk", "size": int(size or 1)}
 
 
+# The one tool error that means "the engine found no route": everything else is a broken probe.
+BLOCKED_CODES = ("blocked",)
+
+
 def run_walk(mcp: IsomapMcp, walk: dict[str, Any], index: int) -> dict[str, Any]:
     """Place a test token and ask the engine to route it: the same supports, steps, walls, doors,
-    links and footprint rules a Foundry token obeys in the current preview state."""
+    links and footprint rules a Foundry token obeys in the current preview state.
+
+    Outcomes: `route` (a route record came back and the token stands on the requested cell and,
+    when one was named, surface), `blocked` (the move failed with exactly the engine's `blocked`
+    issue), or a failure outcome that never satisfies either expectation: `cannot_place`,
+    `error` (any other tool error), `no_route_record`, `wrong_destination`.
+    """
     tid = f"verify-{index}"
     value = {**walk["from"], "action": walk["action"], "width": walk["size"], "height": walk["size"]}
     result: dict[str, Any] = {"walk": walk["spec"], "expected": "route" if walk["expect"] else "blocked"}
@@ -172,18 +192,30 @@ def run_walk(mcp: IsomapMcp, walk: dict[str, Any], index: int) -> dict[str, Any]
         result["pass"] = False
         return result
     try:
-        reply = mcp.call("token_edit", ops=[{"op": "move", "id": tid, "action": walk["action"], **walk["to"]}])
-        route = next((r for r in reply.get("routes", []) if r.get("id") == tid), {})
-        end = next((t for t in mcp.call("map_inspect", section="tokens").get("items", []) if t.get("id") == tid), {})
-        result.update(outcome="route", cost=route.get("cost"), steps=len(route.get("points", [])), end=[end.get("x"), end.get("y"), end.get("surface")])
-    except McpError as exc:
-        result.update(outcome="blocked", detail=str(exc))
+        try:
+            reply = mcp.call("token_edit", ops=[{"op": "move", "id": tid, "action": walk["action"], **walk["to"]}])
+        except McpError as exc:
+            only_blocked = bool(exc.codes) and all(code in BLOCKED_CODES for code in exc.codes)
+            result.update(outcome="blocked" if only_blocked else "error", detail=str(exc))
+        else:
+            route = next((r for r in reply.get("routes", []) if isinstance(r, dict) and r.get("id") == tid), None)
+            end = next((t for t in mcp.call("map_inspect", section="tokens").get("items", []) if t.get("id") == tid), {})
+            result.update(end=[end.get("x"), end.get("y"), end.get("surface")])
+            want = walk["to"]
+            arrived = end.get("x") == want["x"] and end.get("y") == want["y"] and ("surface" not in want or end.get("surface") == want["surface"])
+            if route is None or not route.get("points"):
+                result.update(outcome="no_route_record")
+            elif not arrived:
+                result.update(outcome="wrong_destination", cost=route.get("cost"), steps=len(route["points"]))
+            else:
+                surfaces = list(dict.fromkeys(p.get("surface") for p in route["points"] if isinstance(p, dict)))
+                result.update(outcome="route", cost=route.get("cost"), steps=len(route["points"]), surfaces=surfaces)
     finally:
         try:
             mcp.call("token_edit", ops=[{"op": "remove", "id": tid}])
         except McpError:
             pass
-    result["pass"] = (result["outcome"] == "route") == walk["expect"]
+    result["pass"] = result["outcome"] == ("route" if walk["expect"] else "blocked")
     return result
 
 

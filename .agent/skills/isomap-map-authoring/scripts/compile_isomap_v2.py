@@ -1347,6 +1347,8 @@ def infer_tile_semantics(
 
 
 TILESET_MERGE_BLOCKS = ("wall", "door", "prop", "label", "toggle")
+# Fields a `studio.palette` hint shares with its `studio.tileDefaults` entry (same meaning in both)
+PALETTE_SHARED_KEYS = ("label", "tags", "category", "role")
 
 
 def _merge_tileset_blocks(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
@@ -1501,25 +1503,32 @@ def build_tileset_metadata(
         tdef = normalize_tile_semantics(semantics.get(tid, {"label": {"en": _humanize_tile_name(tid)}}), scale_factor)
         tile_defaults[tid] = tdef
         palette[tid] = _palette_hint(tdef, order)
-    missing_pt = sum(1 for d in tile_defaults.values() if "pt-BR" not in d.get("label", {}))
-    if missing_pt:
-        notes.append(f"{missing_pt}/{len(tile_defaults)} tiles have no 'pt-BR' label (add tileset.label in tile-manifest.json)")
-
     plan_studio = gp.get("studio") if isinstance(gp.get("studio"), dict) else {}
     # Explicit plan-level `studio.tileDefaults` / `studio.palette` entries are final tileset v2
     # values (light heights already in sheet pixels). They merge over the inferred defaults field by
-    # field and travel into both map.json and the embedded sheet manifests.
+    # field and travel into both map.json and the embedded sheet manifests. A palette entry's
+    # semantic fields (label per language, tags, category, role) are shared with the tile default,
+    # so a plan that only edits the palette still reaches the standalone sheet; display-only hints
+    # (order, kind, side, ...) stay in studio.palette. An explicit tileDefaults field wins.
     plan_defaults = plan_studio.get("tileDefaults") if isinstance(plan_studio.get("tileDefaults"), dict) else {}
     plan_palette = plan_studio.get("palette") if isinstance(plan_studio.get("palette"), dict) else {}
     for tid in sorted(set(plan_defaults) | set(plan_palette)):
         if tid not in tile_defaults:
             notes.append(f"plan studio entry '{tid}' names no runtime tile; ignored")
             continue
-        if isinstance(plan_defaults.get(tid), dict):
-            tile_defaults[tid] = _merge_tileset_blocks(tile_defaults[tid], plan_defaults[tid])
+        pal_over = plan_palette[tid] if isinstance(plan_palette.get(tid), dict) else {}
+        def_over = plan_defaults[tid] if isinstance(plan_defaults.get(tid), dict) else {}
+        shared = {k: pal_over[k] for k in PALETTE_SHARED_KEYS if k in pal_over}
+        sem_over = _merge_tileset_blocks(shared, def_over)
+        if sem_over:
+            tile_defaults[tid] = _merge_tileset_blocks(tile_defaults[tid], sem_over)
             palette[tid] = _palette_hint(tile_defaults[tid], palette[tid]["order"])
-        if isinstance(plan_palette.get(tid), dict):
-            palette[tid] = {**palette[tid], **plan_palette[tid]}
+        hints = {k: v for k, v in pal_over.items() if k not in PALETTE_SHARED_KEYS}
+        if hints:
+            palette[tid] = {**palette[tid], **hints}
+    missing_pt = sum(1 for d in tile_defaults.values() if "pt-BR" not in d.get("label", {}))
+    if missing_pt:
+        notes.append(f"{missing_pt}/{len(tile_defaults)} tiles have no 'pt-BR' label (add tileset.label in tile-manifest.json)")
     studio: dict[str, Any] = {"version": 2, "elevationStep": 0.25, "gridDistance": 5, "gridUnits": "ft", "nextId": 1}
     if is_strict_num(gp.get("scaleMetersPerCell")) and float(gp["scaleMetersPerCell"]) > 0:
         studio["gridDistance"], studio["gridUnits"] = gp["scaleMetersPerCell"], "m"
