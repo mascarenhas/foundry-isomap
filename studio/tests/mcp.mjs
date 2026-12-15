@@ -106,6 +106,13 @@ async function wire(c) {
     "override_owned", "reset_owned", "detach_light", "feature_crud", "normalize_layer_order"]) {
     assert(opNames.has(requiredOp), `missing semantic map_edit op: ${requiredOp}`);
   }
+  for (const requiredOp of ["elevate", "move_placement", "clear_cells"]) {
+    assert(opNames.has(requiredOp), `missing UX-overhaul map_edit op: ${requiredOp}`);
+  }
+  const tokenOps = tools.find(t => t.name === "token_edit").inputSchema.properties.ops.items.oneOf;
+  assert(tokenOps.some(op => op.properties.op.enum.includes("spawn")), "token_edit spawn op");
+  const sections = tools.find(t => t.name === "map_inspect").inputSchema.properties.section.enum;
+  for (const section of ["landing", "resizeImpact"]) assert(sections.includes(section), `map_inspect ${section}`);
   assert(!opNames.has("upgrade"), "legacy v1 upgrade op removed from map_edit");
   assert(!JSON.stringify(edits).includes("wallHeight"));
   await c.write("\n\r\n \t \r\n" + packet("after-blank", "ping"));
@@ -234,6 +241,9 @@ async function negative(c, root, outer) {
   await refuse(c,"map_edit",{ops:[{op:"wallHeight",id:"x"}]});
   await refuse(c,"map_edit",{ops:[{op:"upgrade"}]});
   await refuse(c,"map_edit",{ops:[{op:"erase",layer:0,at:[1,1],typo:true}]});
+  await refuse(c,"map_edit",{ops:[{op:"elevate",surface:"base",at:[1,1],delta:0.5,value:1,scope:"cell"}]});
+  await refuse(c,"map_edit",{ops:[{op:"clear_cells",surface:"base",scope:"deck",at:[1,1]}]});
+  await refuse(c,"map_edit",{ops:[{op:"reorder",collection:"layers",index:0,to:1,swap:1}]});
   await refuse(c,"map_new",{cols:2,rows:2,discardDirty:1});
   assert.equal((await c.call("map_inspect")).name,"Unsaved");
   assert(!fs.readFileSync(`/proc/${c.pid}/maps`,"utf8").includes("/libEGL.so"),"bad arguments or non-rendering calls initialized EGL");
@@ -365,6 +375,113 @@ async function editAndBake(c, root) {
   assert(difference(top,lower)>2,"plane crop needs to show actual deck art");
 }
 
+// The enriched flagship sample: deck / layer accounting, explicit tile defaults, the shared landing
+// resolver, the cell stack, whole-cell elevation, sandbox spawn and a cropped resize.
+async function scifi(c) {
+  const {call} = c;
+  const page = {limit:200};
+  const opened = await call("map_open",{path:"mine.zip",discardDirty:true});
+  assert.deepEqual([opened.cols,opened.rows,opened.dirty],[76,54,false]);
+
+  const surfaces = (await call("map_inspect",{section:"surfaces",...page})).items;
+  const deck = id => surfaces.find(row => row.id === id);
+  const usage = row => [row.layers,row.tiles,row.objects,row.doors,row.foreign];
+  assert.deepEqual(surfaces.map(row => row.id),["base","catwalk"]);
+  assert.deepEqual(usage(deck("base")),[20,1980,562,8,0],"base usage by effective deck");
+  assert.deepEqual(usage(deck("catwalk")),[10,824,437,4,0],"catwalk usage by effective deck");
+  assert.deepEqual([deck("catwalk").elevation,deck("catwalk").definingLayer],[0,19]);
+
+  const layers = await call("map_inspect",{section:"layers",summary:true,...page});
+  assert.equal(layers.total,30);
+  const kinds = {};
+  for (const row of layers.items) kinds[row.kind] = (kinds[row.kind] ?? 0) + 1;
+  assert.deepEqual(kinds,{floor:19,decal:2,effects:7,objects:2});
+
+  // D-4: every tile carries an explicit (curated) default; the charter's 13 misfiled tiles are not floors.
+  const defaults = await call("map_inspect",{section:"tileDefaults",...page});
+  assert.deepEqual([defaults.total,defaults.items.length],[110,110]);
+  assert(defaults.items.every(row => row.inferred !== true),"scifi tile defaults are explicit");
+  const byName = Object.fromEntries(defaults.items.map(row => [row.id,row]));
+  for (const name of ["overlay_laser_grid_NW","prop_dead_mercs","prop_water_pump","stairs_industrial_E",
+    "stairs_industrial_S","wall_bulkhead_column","wall_bulkhead_corner_N","wall_bulkhead_corner_S",
+    "wall_cavern_corner_S","wall_cavern_overhang","wall_window_E","wall_window_N","wall_window_diag_TB_left"]) {
+    const row = byName[name];
+    assert(row && !(row.category === "floor" && row.floor !== false),`${name} must not classify as a floor`);
+  }
+
+  // The stairs trick: a decal over a floor, listed top to bottom; one elevate moves both.
+  const stack = async (x,y) => (await call("map_pick",{x,y,surface:"base"})).stack;
+  const stairs = await stack(49,13);
+  assert.deepEqual(stairs.map(e => [e.tile,e.role]),[["stairs_industrial_S","decal"],["floor_catwalk_grate","support"]]);
+  assert.deepEqual(stairs.map(e => e.elevation),[0.25,0.25]);
+  const raised = await call("map_edit",{ops:[{op:"elevate",surface:"base",at:[49,13],delta:0.5,scope:"cell"}]});
+  assert.equal(raised.report.length,1);
+  assert.deepEqual((await stack(49,13)).map(e => [e.tile,e.elevation]),
+    [["stairs_industrial_S",0.75],["floor_catwalk_grate",0.75]]);
+  await call("history",{target:"map",op:"undo"});
+  assert.deepEqual((await stack(49,13)).map(e => e.elevation),[0.25,0.25]);
+
+  // An id-less placement addressed by {layer, index}: the op mints its studioId and reports the clone.
+  const objects = (await call("map_inspect",{section:"placements",layer:28,...page})).items;
+  const index = objects.findIndex(p => p.studioId === undefined);
+  assert(index >= 0,"scifi has placements without studio ids");
+  const prop = objects[index];
+  const cloned = await call("map_edit",{ops:[{op:"clone_selection",refs:[{layer:28,index}],dx:prop.x > 0 ? -1 : 1,dy:0}]});
+  const [{refs:minted,created}] = cloned.report;
+  assert.equal(minted.length,1);
+  assert.equal(created.length,1);
+  assert.notEqual(created[0],minted[0]);
+  await call("history",{target:"map",op:"undo"});
+
+  // map_inspect landing is the resolver paint_semantic uses: preview, paint, compare, undo.
+  const before = await call("map_inspect");
+  const land = async (query,x,y) => {
+    const landing = await call("map_inspect",{section:"landing",surface:"base",x,y,...query});
+    assert.equal(landing.code,"",`${query.tile} at (${x},${y}) lands: ${JSON.stringify(landing)}`);
+    await call("map_edit",{ops:[{op:"paint_semantic",surface:"base",at:[x,y],...query}]});
+    const placed = (await stack(x,y)).find(e => e.tile === query.tile);
+    assert(placed,`${query.tile} painted at (${x},${y})`);
+    assert.deepEqual([placed.layer,placed.elevation],[landing.layer,landing.elevation],
+      `${query.tile} landed where map_inspect landing said`);
+    return landing;
+  };
+  const voidFloor = await land({tile:"floor_industrial_tile",elevation:0,snap:false},4,2);
+  assert.deepEqual([voidFloor.layer,voidFloor.elevation,voidFloor.replaces],[12,0,0],"void floor at 0 → base_ground_0p0");
+  const voidWall = await land({tile:"wall_cavern_rock_N",elevation:0,snap:true},4,2);
+  assert.equal(voidWall.elevation,0,"wall in the void snaps to the floor just painted at z 0");
+  assert.equal((await call("map_inspect")).walls,before.walls + 1,"a painted wall tile is a real wall");
+  const lake = await land({tile:"floor_catwalk_grate",elevation:0,snap:true},41,9);
+  assert.deepEqual([lake.elevation,lake.source],[-1.5,"floor"],"snap lands on the lake floor");
+  await call("history",{target:"map",op:"undo",count:3});
+  assert.equal((await call("map_inspect")).walls,before.walls);
+
+  // Test Sight: spawn on the nearest standable cell; a second spawn relocates instead of duplicating.
+  const spawned = await call("token_edit",{ops:[{op:"spawn",id:"preview",near:[38,27],surface:"top",value:{rotation:270}}]});
+  assert.equal(spawned.spawned.length,1);
+  const [cell] = spawned.spawned;
+  assert.equal(cell.id,"preview");
+  assert(["base","catwalk"].includes(cell.surface));
+  const again = await call("token_edit",{ops:[{op:"spawn",id:"preview",near:[38,27],surface:"top"}]});
+  assert.deepEqual(again.supports.map(s => s.id),["preview"]);
+  const sight = await call("map_preview",{view:{mode:"sight",viewer:"preview"}});
+  assert(sight.visible.includes("preview"));
+  await call("map_preview",{view:{mode:"gm"}});
+  await call("token_edit",{ops:[{op:"remove",id:"preview"}]});
+
+  // Resize: exact shrink impact, a cropped map that validates, and undo back to 76 × 54.
+  const impact = await call("map_inspect",{section:"resizeImpact",cols:60,rows:40});
+  assert.deepEqual([impact.cols,impact.rows],[60,40]);
+  assert(impact.tiles > 0 && impact.walls > 0,`shrink impact counts art and walls: ${JSON.stringify(impact)}`);
+  await call("map_edit",{ops:[{op:"resize",cols:60,rows:40,crop:true}]});
+  const cropped = await call("map_validate",{});
+  assert(!(cropped.issues || []).some(i => i.severity === "error"),`cropped map validates: ${JSON.stringify(cropped.issues)}`);
+  await call("history",{target:"map",op:"undo"});
+  const back = await call("map_inspect");
+  assert.deepEqual([back.cols,back.rows,back.walls],[76,54,before.walls]);
+  await call("session",{reset:"map",discardDirty:true});
+  console.log("MCP scifi: deck/layer usage, 110 explicit tile defaults, (49,13) stack + elevate, landing == paint, spawn, resize impact");
+}
+
 function idat(buf) {
   const chunks = [];
   for (let i=8;i<buf.length;) {
@@ -465,6 +582,7 @@ async function main() {
       await wire(c);
       await negative(c,root,outer);
       await editAndBake(c,root);
+      await scifi(c);
       await sheets(c,root);
       await pixels(c,root);
       assert.deepEqual([...c.ids].sort(),names.slice().sort());

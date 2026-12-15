@@ -71,19 +71,44 @@ local function edits(): Obj
   const terrain = choice({"#", ".", "x", "~", "_"})
   const move_rule: Obj = { ["oneOf"] = { flag, choice({"walk"}) } as {Obj} }
   const unset = list(id, 1, 1024)
+  const cells = list(point, 1, 40000)
+  -- The caller's hidden mask: never modify tiles in these layers or anything on these decks.
+  const except_layers, except_decks = list(index, 0, 4096), list(id, 0, 64)
+  const state = dictionary(flag)
+  const refs = list(obj({ ["layer"] = index, ["index"] = index }, {"layer", "index"}), 1, 4096)
+  const indices = list(index, 1, 4096)
+  const free = function (keys: {string}): Obj
+    const fields: Obj = {}
+    for i = 1, #keys do fields[keys[i]] = indices end
+    return obj(fields)
+  end
+  const addressed = function (schema: Obj, free_ok: boolean): Obj
+    const forms: {Obj} = { { ["required"] = {"ids"} as {string} }, { ["required"] = {"refs"} as {string} } }
+    if free_ok then forms[3] = { ["required"] = {"free"} as {string} } end
+    schema["anyOf"] = forms
+    return schema
+  end
+  --- A rule satisfied by exactly one (`oneOf`) or at least one (`anyOf`) of the named fields.
+  const requires = function (combinator: string, keys: {string}): Obj
+    const forms: {Obj} = {}
+    for i = 1, #keys do forms[i] = { ["required"] = { keys[i] } as {string} } end
+    return { [combinator] = forms }
+  end
+  const region = requires("oneOf", {"at", "rect", "points", "cells"})
   const ops: {Obj} = {
     variant("properties", { ["set"] = raw, ["unset"] = unset }),
-    variant("resize", { ["cols"] = grid, ["rows"] = grid, ["crop"] = flag }, {"cols", "rows"}),
+    variant("resize", { ["cols"] = grid, ["rows"] = grid, ["crop"] = flag, ["fill"] = terrain }, {"cols", "rows"}),
     variant("normalize_layer_order", { ["layer"] = index })
   }
   const brushes = {"terrain", "elevation", "paint", "erase", "rect", "fill"}
   for i = 1, #brushes do
     const op = brushes[i]
-    const fields: Obj = { ["layer"] = index, ["at"] = point, ["points"] = list(point, 1, 40000), ["rect"] = rect }
+    const fields: Obj = { ["layer"] = index, ["at"] = point, ["points"] = list(point, 1, 40000), ["rect"] = rect,
+                          ["cells"] = cells }
     const required: {string} = {}
     if op == "terrain" or op == "elevation" then
       fields["surface"], fields["value"] = id, op == "terrain" and terrain or number
-      if op == "terrain" then fields["fill"] = flag end
+      if op == "terrain" then fields["fill"], fields["skipUnsupported"] = flag, flag end
       required[1] = "value"
     else
       required[1] = "layer"
@@ -94,35 +119,60 @@ local function edits(): Obj
     end
     const schema = variant(op, fields, required)
     if op == "fill" then required[#required + 1] = "at"
-    else schema["oneOf"] = { { ["required"] = { "at" } as {string} }, { ["required"] = {"rect"} as {string} },
-                             { ["required"] = {"points"} as {string} } } as {Obj} end
+    else schema["oneOf"] = region["oneOf"] end
     ops[#ops + 1] = schema
   end
 
   -- Semantic authoring operations (v0.5.0 studio.owned / studio.toggles).
+  -- Every semantic paint lands through the editor's landing resolver (snap, state and hidden mask).
   const paint_sem = variant("paint_semantic", {
-    ["tile"] = id, ["at"] = point, ["points"] = list(point, 1, 40000), ["rect"] = rect,
-    ["fill"] = flag, ["surface"] = id, ["elevation"] = number, ["flipX"] = flag, ["layer"] = index,
+    ["tile"] = id, ["at"] = point, ["points"] = list(point, 1, 40000), ["rect"] = rect, ["cells"] = cells,
+    ["fill"] = flag, ["surface"] = id, ["elevation"] = number, ["snap"] = flag, ["flipX"] = flag, ["layer"] = index,
     ["replace"] = flag, ["emitLights"] = flag, ["feature"] = nullable_text,
-    ["invertFeature"] = flag, ["placement"] = raw
+    ["invertFeature"] = flag, ["placement"] = raw, ["state"] = state,
+    ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
   }, {"tile"})
-  paint_sem["oneOf"] = { { ["required"] = { "at" } as {string} }, { ["required"] = { "rect" } as {string} },
-                         { ["required"] = { "points" } as {string} } } as {Obj}
+  paint_sem["oneOf"] = region["oneOf"]
   ops[#ops + 1] = paint_sem
   ops[#ops + 1] = variant("toggle_place", {
-    ["tile"] = id, ["at"] = point, ["surface"] = id, ["elevation"] = number, ["flipX"] = flag,
+    ["tile"] = id, ["at"] = point, ["surface"] = id, ["elevation"] = number, ["snap"] = flag, ["flipX"] = flag,
     ["layer"] = index, ["feature"] = nullable_text, ["inverted"] = flag,
-    ["switch"] = flag, ["emitLights"] = flag
+    ["switch"] = flag, ["emitLights"] = flag, ["state"] = state,
+    ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
   }, {"tile", "at"})
+  const elevate = variant("elevate", {
+    ["surface"] = id, ["at"] = point, ["rect"] = rect, ["cells"] = cells, ["delta"] = number, ["value"] = number,
+    ["scope"] = choice({"support", "ground", "cell"}),
+    ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
+  })
+  elevate["allOf"] = { requires("oneOf", {"at", "rect", "cells"}), requires("oneOf", {"delta", "value"}) } as {Obj}
+  ops[#ops + 1] = elevate
+  ops[#ops + 1] = variant("move_placement", { ["layer"] = index, ["index"] = index, ["to"] = index },
+                          {"layer", "index", "to"})
+  const clear = variant("clear_cells", {
+    ["surface"] = id, ["at"] = point, ["rect"] = rect, ["cells"] = cells, ["scope"] = choice({"ground", "cell"}),
+    ["exceptLayers"] = except_layers, ["exceptDecks"] = except_decks
+  })
+  clear["oneOf"] = requires("oneOf", {"at", "rect", "cells"})["oneOf"]
+  ops[#ops + 1] = clear
   ops[#ops + 1] = variant("toggle_update", {
     ["id"] = id, ["active"] = flag, ["feature"] = nullable_text,
     ["inverted"] = flag, ["switch"] = flag, ["emitLights"] = flag
   }, {"id"})
-  ops[#ops + 1] = variant("move_selection", { ["ids"] = id_list, ["dx"] = delta, ["dy"] = delta }, {"ids", "dx", "dy"})
-  ops[#ops + 1] = variant("clone_selection", { ["ids"] = id_list, ["dx"] = delta, ["dy"] = delta }, {"ids"})
-  ops[#ops + 1] = variant("flip_selection", { ["ids"] = id_list }, {"ids"})
-  ops[#ops + 1] = variant("set_surface_elevation", { ["ids"] = id_list, ["surface"] = id, ["elevation"] = number }, {"ids"})
-  ops[#ops + 1] = variant("delete_selection", { ["ids"] = id_list }, {"ids"})
+  -- Selections address placements by studioId or by {layer, index} refs (ids minted inside the op)
+  -- and free walls / lights / doors / switches / links by index into the incoming document.
+  ops[#ops + 1] = addressed(variant("move_selection", { ["ids"] = id_list, ["refs"] = refs, ["dx"] = delta, ["dy"] = delta },
+                                    {"dx", "dy"}), false)
+  ops[#ops + 1] = addressed(variant("clone_selection", { ["ids"] = id_list, ["refs"] = refs, ["dx"] = delta, ["dy"] = delta }), false)
+  ops[#ops + 1] = addressed(variant("flip_selection", { ["ids"] = id_list, ["refs"] = refs }), false)
+  ops[#ops + 1] = addressed(variant("set_surface_elevation", {
+    ["ids"] = id_list, ["refs"] = refs, ["free"] = free({"walls", "lights", "doors", "switches"}), ["surface"] = id,
+    ["elevation"] = { ["oneOf"] = { number, null_type } as {Obj} }, ["delta"] = number,
+    ["exceptLayers"] = except_layers
+  }), true)
+  ops[#ops + 1] = addressed(variant("delete_selection", {
+    ["ids"] = id_list, ["refs"] = refs, ["free"] = free({"walls", "lights", "doors", "switches", "links"})
+  }), true)
   ops[#ops + 1] = variant("override_owned", {
     ["id"] = id,
     ["wall"] = obj({ ["move"] = move_rule, ["sight"] = flag }),
@@ -148,14 +198,18 @@ local function edits(): Obj
     if op == "delete" then collections[#collections + 1] = "assets" end
     const fields: Obj = { ["collection"] = choice(collections), ["index"] = index, ["id"] = id, ["layer"] = index }
     const required = {"collection"}
-    if op == "add" then fields["value"] = raw; required[2] = "value" end
-    if op == "rename" or op == "reorder" then required[2] = "to" end
+    if op == "add" then fields["value"], fields["objects"] = raw, flag; required[2] = "value" end
+    if op == "rename" then required[2] = "to" end
     if op == "rename" or op == "duplicate" then fields["to"] = id end
-    if op == "reorder" then fields["to"] = index end
+    if op == "reorder" then fields["to"], fields["swap"] = index, index end
+    if op == "delete" then fields["cascade"] = flag end
     if op == "update" or op == "duplicate" or op == "rename" then fields["set"], fields["unset"] = raw, unset end
     const schema = variant(op, fields, required)
     if op ~= "add" then
-      schema["anyOf"] = { { ["required"] = {"id"} as {string} }, { ["required"] = {"index"} as {string} } } as {Obj}
+      const target = requires("anyOf", {"id", "index"})
+      -- reorder moves to a position (to) or exchanges two layers (swap).
+      if op == "reorder" then schema["allOf"] = { target, requires("oneOf", {"to", "swap"}) } as {Obj}
+      else schema["anyOf"] = target["anyOf"] end
     end
     ops[#ops + 1] = schema
   end
@@ -182,7 +236,9 @@ local function token_ops(): Obj
     variant("turn", { ["id"] = id, ["rotation"] = number }, {"id", "rotation"}),
     variant("turn", { ["id"] = id, ["steps"] = range(-10000, 10000, true) }, {"id", "steps"}),
     variant("step", { ["id"] = id, ["dx"] = step, ["dy"] = step, ["action"] = action }, {"id", "dx", "dy"}),
-    variant("traverse", { ["id"] = id, ["surface"] = id, ["action"] = action }, {"id", "surface"})
+    variant("traverse", { ["id"] = id, ["surface"] = id, ["action"] = action }, {"id", "surface"}),
+    -- Nearest standable cell to `near` (default: map centre); relocates an existing id.
+    variant("spawn", { ["id"] = id, ["near"] = list(index, 2, 2), ["surface"] = id, ["value"] = obj(attributes) }, {"id"})
   }
   return list({ ["oneOf"] = ops }, 1, 4096)
 end
@@ -196,8 +252,10 @@ local function view_schema(map: boolean): Obj
     fields["mode"], fields["viewer"] = choice({"gm", "sight"}), text
     fields["darkness"], fields["sky"] = range(0, 1), list(range(0, 16), 3, 3)
     fields["globalLight"], fields["flicker"], fields["time"] = flag, flag, range(0, 1e9)
-    fields["overlays"] = list(choice({"grid", "walls", "doors", "lights", "links", "switches", "toggles", "terrain", "sight", "selection"}), 0, 10)
-    fields["hiddenLayers"] = list(index, 0, 4096)
+    fields["overlays"] = list(choice({"grid", "grid_surface", "walls", "doors", "lights", "links", "switches", "toggles",
+                                      "terrain", "sight", "selection"}), 0, 11)
+    fields["hiddenLayers"], fields["hiddenDecks"] = list(index, 0, 4096), list(id, 0, 64)
+    fields["lower"], fields["gridElevation"] = choice({"show", "dim", "hide"}), range(-64, 64)
   else
     fields["tileWidth"], fields["footprint"] = range(8,4096,true), range(1,3,true)
     fields["zoom"], fields["speed"] = range(0.001,64), range(0.01,64)
@@ -253,21 +311,29 @@ local function catalog(): {Obj}
   tool("map_bake", "Pack individual PNGs and optional metadata into shared v2 tilesheets.", tiles("files", files))
   const sections = choice({"summary","source","cells","tiles","palette","tileDefaults","owned","toggles",
                             "layers","placements","surfaces","walls","doors","lights","features",
-                            "switches","cellOverrides","links","tokens","preview","assets","history"})
-  tool("map_inspect", "Inspect authored map, studio metadata, assets, history or runtime state. Placement pages require layer.",
+                            "switches","cellOverrides","links","tokens","preview","assets","history",
+                            "resizeImpact","landing"})
+  const hidden_layers, hidden_decks = list(index, 0, 4096), list(id, 0, 64)
+  tool("map_inspect", "Inspect authored map, studio metadata, assets, history or runtime state. Placement pages require layer. "
+       .. "layers+summary gives per-layer kind/deck rows; resizeImpact {cols,rows} counts what a crop removes; "
+       .. "landing {tile,surface,x,y,elevation,snap} previews where paint_semantic would put a tile.",
        obj({ ["section"] = sections, ["id"] = id, ["index"] = index, ["layer"] = index, ["offset"] = index,
-             ["limit"] = page, ["rect"] = list(index,4,4) }))
+             ["limit"] = page, ["rect"] = list(index,4,4), ["summary"] = flag, ["cols"] = dim, ["rows"] = dim,
+             ["tile"] = id, ["surface"] = id, ["x"] = index, ["y"] = index, ["elevation"] = number, ["snap"] = flag,
+             ["state"] = dictionary(flag), ["hiddenLayers"] = hidden_layers, ["hiddenDecks"] = hidden_decks,
+             ["flipX"] = flag, ["replace"] = flag, ["feature"] = nullable_text, ["invertFeature"] = flag }))
   tool("map_edit", "Apply semantic, brush, or collection edits atomically. Layer and item indices are zero-based. Rectangles are [x,y,width,height].",
        obj({ ["ops"] = edit_list, ["ifRevision"] = revision }, {"ops"}))
-  tool("map_pick", "Pick a cell and inspect effective support, art and geometry.",
-       obj({ ["x"] = index, ["y"] = index, ["surface"] = id, ["layer"] = index }, {"x","y"}))
+  tool("map_pick", "Pick a cell and inspect effective support, art and geometry, its top-to-bottom stack and per-deck counts.",
+       obj({ ["x"] = index, ["y"] = index, ["surface"] = id, ["layer"] = index,
+             ["hiddenLayers"] = hidden_layers, ["hiddenDecks"] = hidden_decks }, {"x","y"}))
   tool("map_validate", "Validate v2 map diagnostics and optionally flood from a named walkable cell.",
        obj({ ["from"] = obj({ ["x"] = index, ["y"] = index, ["surface"] = id }, {"x","y"}) }))
   tool("map_export", "Validate then atomically save a v2 map bundle under root.",
        obj({ ["out"] = id, ["overwrite"] = flag }, {"out"}))
   tool("token_import", "Register tagged sheets as reusable test-token art by stem or explicit name.",
        obj({ ["files"] = files, ["names"] = files, ["replace"] = flag }, {"files"}))
-  tool("token_edit", "Add, update, remove, route, turn, step or traverse test tokens. Coordinates describe top-left cells.",
+  tool("token_edit", "Add, spawn, update, remove, route, turn, step or traverse test tokens. Coordinates describe top-left cells.",
        obj({ ["ops"] = token_ops(), ["ifRevision"] = revision }, {"ops"}))
   tool("map_preview", "Set camera, light, sight and transient overrides. applyInitial writes overrides to the map.",
        obj({ ["view"] = map, ["reset"] = flag, ["explore"] = flag, ["applyInitial"] = flag, ["switch"] = id,
@@ -354,6 +420,10 @@ local function matches(rule: Obj, v: value): boolean
         elseif extra == false or (extra is Obj and not matches(extra as Obj, value_in)) then return false end
       end
     end
+  end
+  if rule["allOf"] ~= nil then
+    const all: {Obj} = rule["allOf"]
+    for i = 1, #all do if not matches(all[i], v) then return false end end
   end
   const every = rule["oneOf"] ~= nil
   if every or rule["anyOf"] ~= nil then

@@ -31,8 +31,9 @@ LINT           := --lint --lint-enable=all --lint-deny=warnings --lint-deny=hint
 # titanc --lint checks named modules, not all imports. main and isomap.renderer are folder modules.
 APP_MODULES    := main isomap.renderer $(addprefix isomap.,$(patsubst %.browser,%,$(basename $(notdir $(wildcard src/isomap/*.titan)))))
 PKG_MODULES    := $(foreach dir,$(PACKAGE_DIRS),$(subst /,.,$(patsubst $(dir)/src/%.titan,%,$(filter $(dir)/%,$(PACKAGE_SRC)))))
-# upgrade_v1_map uses studio.upgrade and is linted/built under Studio's native trees, not ART_TOOLS.
-TOOL_MODULES   := $(filter-out upgrade_v1_map,$(basename $(notdir $(wildcard tools/*.titan))))
+# upgrade_v1_map and attach_tile_defaults use Studio modules and are linted/built under Studio's
+# native trees, not ART_TOOLS.
+TOOL_MODULES   := $(filter-out upgrade_v1_map attach_tile_defaults,$(basename $(notdir $(wildcard tools/*.titan))))
 UNIT_MODULES   := $(filter-out cache_unit_test,$(basename $(notdir $(wildcard tests/*_test.titan))))
 NATIVE         := build/native
 KENNEY_DIR     ?= $(HOME)/Downloads
@@ -182,7 +183,7 @@ STUDIO_TESTS   := $(basename $(notdir $(wildcard studio/tests/*_test.titan)))
 STUDIO_PORTABLE := $(filter-out native_%,$(STUDIO_TESTS))
 PREFIX         ?= $(TITAN_ROOT_DIR)
 
-.PHONY: studio-gen studio-gen-check studio-isolation studio-lint studio-native studio-browser \
+.PHONY: studio-gen studio-gen-check studio-isolation studio-lint studio-native studio-browser scifi-studio \
         studio-install test-studio-unit test-studio-unit-browser test-studio-mcp test-studio-desktop \
         test-studio-browser test-studio-interop site test-site site-dry clean-studio
 
@@ -223,6 +224,7 @@ studio-lint: studio-isolation | check-sdk
 	titanc $(LINT) -I studio/native $(STUDIO_TREES) $(call STUDIO_MODS,$(filter-out %.browser.titan,$(STUDIO_SRC)))
 	$(TITAN_ENV) titanc $(LINT) -T browser $(STUDIO_TREES) $(call STUDIO_MODS,$(filter-out %.native.titan,$(STUDIO_SRC)))
 	$(if $(wildcard tools/upgrade_v1_map.titan),titanc $(LINT) -I studio/native $(STUDIO_TREES) -t tools upgrade_v1_map)
+	titanc $(LINT) -I studio/native $(STUDIO_TREES) -t tools attach_tile_defaults
 	$(if $(STUDIO_TESTS),titanc $(LINT) --test -I studio/native $(STUDIO_TREES) -t studio/tests $(STUDIO_TESTS))
 	$(if $(STUDIO_PORTABLE),$(TITAN_ENV) titanc $(LINT) -T browser --test $(STUDIO_TREES) -t studio/tests $(STUDIO_PORTABLE))
 	@for f in $$(find studio site -type f -name '*.mjs' -not -path '*/.cloudflare/*' -not -path '*/node_modules/*' 2>/dev/null); do node --check "$$f" || exit 1; done
@@ -238,6 +240,16 @@ studio-native: studio-isolation
 	titanc -q --incremental --static -t tools $(STUDIO_TREES) -I studio/native $(STUDIO_C) \
 	  -o $(STUDIO_NATIVE)/obj-upgrade --exe $(STUDIO_NATIVE)/upgrade_v1_map upgrade_v1_map
 	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_NATIVE)/upgrade_v1_map $(STUDIO_FORBIDDEN)
+	titanc -q --incremental --static -t tools $(STUDIO_TREES) -I studio/native $(STUDIO_C) \
+	  -o $(STUDIO_NATIVE)/obj-attach --exe $(STUDIO_NATIVE)/attach_tile_defaults attach_tile_defaults
+	@node -e '$(STUDIO_CHECK_IMAGE)' $(STUDIO_NATIVE)/attach_tile_defaults $(STUDIO_FORBIDDEN)
+
+# Makes the flagship sample self-describing: curated tile semantics in map.json studio.tileDefaults
+# and an isomap.tileset tEXt chunk in each sheet PNG. Idempotent: rerunning reproduces the same bytes.
+SCIFI_ZIP      := examples/scifi-dungeon/map/build/scifi-dungeon.zip
+SCIFI_DEFAULTS := examples/scifi-dungeon/map/design/tileset-defaults.json
+scifi-studio: studio-native
+	$(STUDIO_NATIVE)/attach_tile_defaults $(SCIFI_ZIP) $(SCIFI_DEFAULTS) $(SCIFI_ZIP)
 
 studio-browser: studio-isolation studio-gen-check | check-sdk
 	$(TITAN_ENV) titanc -q --incremental -T browser $(STUDIO_TREES) \

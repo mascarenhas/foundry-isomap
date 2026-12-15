@@ -50,8 +50,10 @@ local function check_studio(src: Obj)
     if tiles[name] == nil then t.invalid("studio.palette." .. name, "Unknown tile") end
     t.object(def, "studio.palette." .. name)
   end
+  -- Defaults the editor materialised from heuristics carry `inferred: true`.
   for name, def in iter.pairs(edits.field(studio, "tileDefaults")) do
-    t.object(def, "studio.tileDefaults." .. name)
+    const p = "studio.tileDefaults." .. name
+    t.flag(t.object(def, p)["inferred"], p .. ".inferred", false)
   end
   for pid, rec in iter.pairs(edits.field(studio, "owned")) do
     t.object(rec, "studio.owned." .. pid)

@@ -527,25 +527,34 @@ local function edit_surface(doc: Obj, action: string, op: Obj)
   const layers = list(doc, "layers")
   const names: {string} = {}
   const indexed: {string: integer} = {}
-  for i = 1, #layers do
-    const layer = t.object(layers[i], "layers")
-    if layer["passUnder"] == true and indexed[surface(layer)] == nil then
-      names[#names + 1] = surface(layer)
-      indexed[surface(layer)] = #names
-    end
+  const bands = band_order(doc)
+  for i = 2, #bands do
+    names[#names + 1] = bands[i]
+    indexed[bands[i]] = #names
   end
   if action == "add" then
     if indexed[id] ~= nil then t.invalid("id", "Deck already exists") end
+    if #names >= model.MAX_BANDS - 1 then
+      raise t.Issue("error", "deck_limit", "surfaces", "Maximum 3 decks above Base")
+    end
     const layer = copy(field(op, "value"))
     layer["name"] = t.text(layer["name"], "name", id)
     layer["kind"], layer["surface"], layer["passUnder"], layer["floor"] = "ground", id, true, true
     if layer["tiles"] == nil then layer["tiles"] = {} as List end
     const result = clone(layers)
     result[#result + 1] = layer
+    if t.flag(op["objects"], "objects", false) then
+      result[#result + 1] = { ["kind"] = "upright", ["name"] = id .. "_objects", ["surface"] = id,
+                              ["tiles"] = {} as List } as Obj
+    end
     doc["layers"] = result
     return
   end
   if indexed[id] == nil then t.invalid("id", "No such deck: " .. id) end
+  if action == "delete" then
+    delete_deck(doc, id, t.flag(op["cascade"], "cascade", false))
+    return
+  end
   if action == "rename" then
     const name = require_name(op["to"])
     if indexed[name] ~= nil then t.invalid("to", "Deck already exists") end
@@ -628,7 +637,16 @@ end
 
 local function region(op: Obj, w: integer, h: integer): Mask
   const mask: Mask = {}
-  if op["points"] ~= nil then
+  if op["cells"] ~= nil then
+    const cells = list(op, "cells")
+    for i = 1, #cells do
+      const pair = t.array(cells[i], "cells")
+      if #pair ~= 2 then t.invalid("cells", "Expected [x,y] pairs") end
+      const x, y = t.whole(pair[1], "cells"), t.whole(pair[2], "cells")
+      if x < 0 or y < 0 or x >= w or y >= h then t.invalid("cells", "Cell outside the map") end
+      mask[y * w + x] = true
+    end
+  elseif op["points"] ~= nil then
     const points = list(op, "points")
     if #points == 0 then t.invalid("points", "Expected at least one point") end
     local px, py = 0, 0
@@ -674,6 +692,14 @@ local function cell_of(item: Obj, w: integer): integer
   return t.whole(item["y"], "y") * w + t.whole(item["x"], "x")
 end
 
+--- Cell index of a point item (light, door, switch) whose coordinates may be fractional, rounded
+-- like the runtime; -1 when it lies left or right of the grid (rows past the end exceed w*h).
+local function point_cell(item: Obj, w: integer): integer
+  const x, y = model.cell_of(t.number(item["x"], "x"), t.number(item["y"], "y"))
+  if x < 0 or x >= w or y < 0 then return -1 end
+  return y * w + x
+end
+
 local function ordered_cells(mask: Mask, w: integer, h: integer): {integer}
   const cells: {integer} = {}
   for cell = 0, w * h - 1 do
@@ -699,10 +725,7 @@ local function ordered_cells(mask: Mask, w: integer, h: integer): {integer}
 end
 
 local function tile_defaults_of(doc: Obj, tile: string): Obj
-  const studio = field(doc, "studio")
-  const defs = field(studio, "tileDefaults")
-  if defs[tile] ~= nil then return t.object(defs[tile], "studio.tileDefaults") end
-  return field(field(studio, "palette"), tile)
+  return semantic_default(doc, tile)
 end
 
 local function create_tile(tile: string, opts: Obj, defaults: Obj, upright: boolean, x: integer, y: integer): Obj
@@ -843,53 +866,6 @@ local function paint_base(doc: Obj, op: Obj, w: integer, h: integer)
   doc["cells"] = output
 end
 
-local function paint_support(doc: Obj, op: Obj, action: string)
-  const w, h = dimensions(doc)
-  const name = t.text(op["surface"], "surface", "base")
-  if action == "terrain" and name == "base" then paint_base(doc, op, w, h); return end
-  local v: value = op["value"]
-  if action == "terrain" then
-    if v ~= "." then v = terrain_code(v, false) end
-  else v = t.number(v, "value") end
-  const layers = clone(list(doc, "layers"))
-  local chosen = 0
-  if op["layer"] ~= nil then chosen = index_of(op["layer"], #layers, "layer") end
-  const mask = region(op, w, h)
-  const matches: {integer: integer} = {}
-  for i = 1, #layers do
-    const layer = t.object(layers[i], "layers")
-    if layer["kind"] == "ground" and surface(layer) == name and (chosen == 0 or chosen == i) then
-      const src = list(layer, "tiles")
-      const enabled = opt_flag(layer["floor"], "floor", true)
-      local changed = false
-      const out: List = {}
-      for j = 1, #src do
-        const item = t.object(src[j], "tiles")
-        const cell = cell_of(item, w)
-        if mask[cell] and opt_flag(item["floor"], "floor", enabled) then
-          if matches[cell] ~= nil then t.invalid("layer", "Ambiguous support; choose a layer or edit a placement") end
-          matches[cell] = i
-          changed = true
-          if v ~= "." then
-            const updated = copy(item)
-            updated[action] = v
-            out[#out + 1] = updated
-          end
-        else out[#out + 1] = item end
-      end
-      if changed then
-        const updated = copy(layer)
-        updated["tiles"] = out
-        layers[i] = updated
-      end
-    end
-  end
-  for cell, selected in iter.pairs(mask) do
-    if selected and matches[cell] == nil then t.invalid("surface", "Paint a floor tile before editing its support") end
-  end
-  doc["layers"] = layers
-end
-
 local function inside(x: float, y: float, w: integer, h: integer): boolean
   return x >= -0.5 and y >= -0.5 and x <= w - 0.5 and y <= h - 0.5
 end
@@ -907,63 +883,6 @@ function fits(item: Obj, w: integer, h: integer): boolean
     end
   end
   return true
-end
-
-local function crop_items(items: List, w: integer, h: integer, crop: boolean, key: string,
-                          removed: {string: boolean}): List
-  const result: List = {}
-  for i = 1, #items do
-    const item = t.object(items[i], key)
-    const target = t.text(item["secretDoor"], "secretDoor", "")
-    if fits(item, w, h) and not removed[target] then result[#result + 1] = item
-    elseif not crop then t.invalid(key, "Resize would discard geometry; pass crop:true to confirm")
-    elseif key == "doors" then removed[t.text(item["id"], "id")] = true end
-  end
-  if #result == #items then return items end
-  return result
-end
-
-local function resize(doc: Obj, op: Obj)
-  const old_w, old_h = dimensions(doc)
-  const grid = copy(field(doc, "grid"))
-  grid["cols"], grid["rows"] = op["cols"], op["rows"]
-  doc["grid"] = grid
-  const w, h = dimensions(doc)
-  const crop = t.flag(op["crop"], "crop", false)
-  const rows = list(doc, "cells")
-  const output: List = {}
-  const blank = strings.rep(".", w)
-  for i = 1, h do
-    if i > old_h then output[i] = blank
-    else output[i] = strings.sub(t.text(rows[i], "cells") .. blank, 1, w) end
-  end
-  if w < old_w or h < old_h then
-    if not crop then
-      for i = 1, old_h do
-        const row = t.text(rows[i], "cells")
-        const cut = i <= h and strings.sub(row, w + 1) or row
-        if cut ~= strings.rep(".", #cut) then t.invalid("cells", "Resize would crop terrain; pass crop:true") end
-      end
-    end
-    const removed: {string: boolean} = {}
-    const layers = clone(list(doc, "layers"))
-    for i = 1, #layers do
-      const layer = t.object(layers[i], "layers")
-      const src = list(layer, "tiles")
-      const tiles = crop_items(src, w, h, crop, "tiles", removed)
-      if src ~= tiles then
-        const edited = copy(layer)
-        edited["tiles"] = tiles
-        layers[i] = edited
-      end
-    end
-    if doc["layers"] ~= nil then doc["layers"] = layers end
-    for i = 2, #COLLECTIONS do
-      const key = COLLECTIONS[i]
-      if doc[key] ~= nil then doc[key] = crop_items(list(doc, key), w, h, crop, key, removed) end
-    end
-  end
-  doc["cells"] = output
 end
 
 local function properties(doc: Obj, op: Obj)
@@ -1135,21 +1054,6 @@ local function find_light_override(ov: Obj, slot: integer): Obj?
   return nil
 end
 
-local function find_layer_for(doc: Obj, kind: string, surf: string, explicit: value): integer
-  const layers = list(doc, "layers")
-  if explicit ~= nil then return index_of(explicit, #layers, "layer") end
-  for i = 1, #layers do
-    const layer = t.object(layers[i], "layers")
-    if layer["kind"] == kind and surface(layer) == surf then return i end
-  end
-  for i = 1, #layers do
-    const layer = t.object(layers[i], "layers")
-    if layer["kind"] == kind then return i end
-  end
-  t.invalid("layer", "No matching " .. kind .. " layer on surface " .. surf)
-  return 1
-end
-
 local function filter_by_studio_ids(items: List, drop: {string: boolean}, match_id_key: string?): List
   const out: List = {}
   for i = 1, #items do
@@ -1271,59 +1175,31 @@ local function delete_selection_ids(doc: Obj, ids: {string})
   end
 end
 
---- Remove any coincident wall (owned/adopted/free) and optionally door on the same edge & surface.
-local function remove_coincident_edge(doc: Obj, ax: float, ay: float, bx: float, by: float,
-                                      surf: string, remove_doors: boolean)
-  const studio = field(doc, "studio")
-  const owned_map = field(studio, "owned")
-  const wall_to_owner: {string: string} = {}
-  for pid, raw in iter.pairs(owned_map) do
-    const ws = list(t.object(raw, "owned"), "walls")
-    for i = 1, #ws do wall_to_owner[t.text(ws[i], "walls")] = pid end
-  end
-  const to_delete: {string} = {}
-  const free_wall_drop: {integer: boolean} = {}
-  const walls = list(doc, "walls")
-  for i = 1, #walls do
-    const w = t.object(walls[i], "walls")
-    if surface(w) == surf then
-      const a, b = list(w, "a"), list(w, "b")
-      if #a == 2 and #b == 2 and segments_coincide(ax, ay, bx, by,
-          t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"), t.number(b[2], "b"), EPS) then
-        const sid = opt_text(w["studioId"], "studioId")
-        if sid ~= "" and wall_to_owner[sid] ~= nil then
-          to_delete[#to_delete + 1] = wall_to_owner[sid]
-        elseif sid ~= "" then
-          to_delete[#to_delete + 1] = sid
-        else
-          free_wall_drop[i] = true
+--- Remove exactly what a landing approved: ground tiles and free walls by object identity.
+local function drop_by_identity(doc: Obj, tiles: {Obj}, walls: {Obj})
+  if #tiles > 0 then
+    const layers = clone(list(doc, "layers"))
+    local changed = false
+    for li = 1, #layers do
+      const layer = t.object(layers[li], "layers")
+      const src = list(layer, "tiles")
+      const kept: List = {}
+      for ti = 1, #src do
+        local hit = false
+        for k = 1, #tiles do
+          if src[ti] == tiles[k] then hit = true; break end
         end
+        if not hit then kept[#kept + 1] = src[ti] end
+      end
+      if #kept ~= #src then
+        const upd = copy(layer)
+        upd["tiles"] = kept
+        layers[li], changed = upd, true
       end
     end
+    if changed then doc["layers"] = layers end
   end
-  if remove_doors then
-    const doors = list(doc, "doors")
-    for i = 1, #doors do
-      const d = t.object(doors[i], "doors")
-      if surface(d) == surf then
-        const a, b = list(d, "a"), list(d, "b")
-        if #a == 2 and #b == 2 and segments_coincide(ax, ay, bx, by,
-            t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"), t.number(b[2], "b"), EPS) then
-          const sid = opt_text(d["studioId"], "studioId")
-          to_delete[#to_delete + 1] = sid ~= "" and sid or t.text(d["id"], "id")
-        end
-      end
-    end
-  end
-  -- Drop coincident free walls first (index-based before studioId filtering).
-  local dropped_free = false
-  for _, _ in iter.pairs(free_wall_drop) do dropped_free = true; break end
-  if dropped_free then
-    const kept: List = {}
-    for i = 1, #walls do if not free_wall_drop[i] then kept[#kept + 1] = walls[i] end end
-    doc["walls"] = kept
-  end
-  if #to_delete > 0 then delete_selection_ids(doc, to_delete) end
+  remove_identities(doc, "walls", walls)
 end
 
 local function emit_toggle_state_parts(doc: Obj, studio: Obj, state_def: Obj, tile_def: Obj,
@@ -1376,27 +1252,68 @@ local function emit_toggle_state_parts(doc: Obj, studio: Obj, state_def: Obj, ti
   return wall_ids, light_ids
 end
 
-local function toggle_place(doc: Obj, op: Obj)
-  const w, h = dimensions(doc)
-  const tile = require_name(op["tile"])
+local function op_hidden(op: Obj): mt.Hidden
+  const layers: {integer: boolean} = {}
+  const ls = list(op, "exceptLayers")
+  for i = 1, #ls do layers[t.whole(ls[i], "exceptLayers")] = true end
+  const decks: {string: boolean} = {}
+  const ds = list(op, "exceptDecks")
+  for i = 1, #ds do decks[t.text(ds[i], "exceptDecks")] = true end
+  return mt.Hidden(layers, decks)
+end
+
+local function op_state(op: Obj): {string: boolean}
+  const out: {string: boolean} = {}
+  for k, v in iter.pairs(field(op, "state")) do out[k] = t.flag(v, "state") end
+  return out
+end
+
+local function require_deck(doc: Obj, deck: string)
+  const decks = band_order(doc)
+  for i = 1, #decks do
+    if decks[i] == deck then return end
+  end
+  t.invalid("surface", "Unknown surface: " .. deck)
+end
+
+--- The landing query of a semantic paint op. Without `elevation` the deck's default is used.
+local function query_of(doc: Obj, op: Obj, tile: string): TargetQuery
+  const surf = t.text(op["surface"], "surface", "base")
+  require_deck(doc, surf)
+  local elev = deck_elevation(doc, surf)
+  if op["elevation"] ~= nil and op["elevation"] ~= t.NULL then elev = t.number(op["elevation"], "elevation") end
+  local layer = -1
+  if op["layer"] ~= nil then layer = index_of(op["layer"], #list(doc, "layers"), "layer") - 1 end
+  local feat = ""
+  if op["feature"] ~= nil and op["feature"] ~= t.NULL then
+    feat = t.text(op["feature"], "feature")
+    if feat ~= "" and field(doc, "features")[feat] == nil then t.invalid("feature", "Unknown feature: " .. feat) end
+  end
+  return TargetQuery(tile, surf, elev, t.flag(op["snap"], "snap", false), layer, feat,
+                     feat ~= "" and t.flag(op["invertFeature"], "invertFeature", false),
+                     t.flag(op["flipX"], "flipX", false), t.flag(op["replace"], "replace", true))
+end
+
+local function landing_issue(code: string, feature: string, q: TargetQuery, x: integer, y: integer)
+  raise t.Issue("error", code, "tile", "Cannot paint " .. q.tile .. " at (" .. x .. ", " .. y .. "): " .. code,
+    { ["deck"] = q.surface, ["feature"] = feature, ["x"] = x, ["y"] = y, ["count"] = 1, ["layer"] = q.layer } as Obj)
+end
+
+--- One ON/OFF object at (x, y) in the landing's layer. Its children take the effective values:
+-- the landing elevation and, for an unlinked toggle, the layer's gate.
+local function place_toggle(doc: Obj, op: Obj, q: TargetQuery, land: Landing, x: integer, y: integer, created: List)
+  const tile = q.tile
   const def = tile_defaults_of(doc, tile)
   if def["toggle"] == nil then t.invalid("tile", "Tile has no toggle definition: " .. tile) end
   const tg = t.object(def["toggle"], "toggle")
-  const x, y = rect(op["at"], w, h)
-  const surf = t.text(op["surface"], "surface", "base")
-  const elev: float? = op["elevation"] ~= nil and t.number(op["elevation"], "elevation")
-  const flip_x = t.flag(op["flipX"], "flipX", false)
+  const surf = q.surface
+  const elev = land.elevation
+  const flip_x = q.flip_x
   const inverted = t.flag(op["inverted"], "inverted", false)
   const emit_lights = t.flag(op["emitLights"], "emitLights", true)
   const want_switch = t.flag(op["switch"], "switch", false)
   local feat: string? = nil
-  if op["feature"] ~= nil and op["feature"] ~= t.NULL then
-    const f = t.text(op["feature"], "feature")
-    if f ~= "" then
-      if field(doc, "features")[f] == nil then t.invalid("feature", "Unknown feature: " .. f) end
-      feat = f
-    end
-  end
+  if q.feature ~= "" then feat = q.feature end
   if want_switch and feat == nil then
     raise t.Issue("error", "switch_unsupported", "switch", "Link a feature before enabling GM Switch")
   end
@@ -1405,8 +1322,14 @@ local function toggle_place(doc: Obj, op: Obj)
     if not ok then raise t.Issue("error", code, "switch", "Cannot place switch at (" .. x .. ", " .. y .. ") on " .. surf) end
   end
 
-  const li = find_layer_for(doc, "upright", surf, op["layer"])
-  const layer = mutable_layer(doc, li - 1)
+  const layer = mutable_layer(doc, land.layer)
+  if layer_gated(layer) and feat ~= nil then
+    raise t.Issue("error", "gate_conflict", "layer", "A linked ON/OFF object cannot live in a gated layer",
+                  { ["layer"] = land.layer, ["count"] = 1 } as Obj)
+  end
+  local layer_feat: string? = nil
+  if layer_gated(layer) then layer_feat = t.text(layer["feature"], "feature") end
+  const layer_inv = layer["invertFeature"] == true
   const tiles = clone(list(layer, "tiles"))
   const studio = ensure_studio(doc)
   const toggles = copy(field(studio, "toggles"))
@@ -1418,8 +1341,7 @@ local function toggle_place(doc: Obj, op: Obj)
   const on_state = field(tg, "onState")
 
   const base_opts: Obj = {}
-  if surf ~= "base" then base_opts["surface"] = surf end
-  if elev ~= nil then base_opts["elevation"] = elev end
+  if not same_elev(elev, layer_elev(layer)) then base_opts["elevation"] = elev end
   if flip_x then base_opts["flipX"] = true end
 
   local off_pid: string? = nil
@@ -1439,10 +1361,12 @@ local function toggle_place(doc: Obj, op: Obj)
     tiles[#tiles + 1] = p
     if is_on then
       on_pid = pid
-      on_walls, on_lights = emit_toggle_state_parts(doc, studio, on_state, def, x, y, flip_x, surf, elev, nil, nil, emit_lights)
+      on_walls, on_lights = emit_toggle_state_parts(doc, studio, on_state, def, x, y, flip_x, surf, elev,
+                                                     layer_feat, layer_inv, emit_lights)
     else
       off_pid = pid
-      off_walls, off_lights = emit_toggle_state_parts(doc, studio, off_state, def, x, y, flip_x, surf, elev, nil, nil, emit_lights)
+      off_walls, off_lights = emit_toggle_state_parts(doc, studio, off_state, def, x, y, flip_x, surf, elev,
+                                                       layer_feat, layer_inv, emit_lights)
     end
   else
     off_pid = alloc_id(studio, "p")
@@ -1484,6 +1408,19 @@ local function toggle_place(doc: Obj, op: Obj)
   if not emit_lights then rec["emitLights"] = false end
   toggles[tid] = rec
   studio["toggles"] = toggles
+  created[#created + 1] = tid
+end
+
+local function toggle_place(doc: Obj, op: Obj, report: Obj)
+  const w, h = dimensions(doc)
+  const tile = require_name(op["tile"])
+  const x, y = rect(op["at"], w, h)
+  const q = query_of(doc, op, tile)
+  const plan = target_index(doc, op_state(op), op_hidden(op)):plan(q, x, y)
+  if plan.landing.code ~= "" then landing_issue(plan.landing.code, plan.feature, q, x, y) end
+  const created: List = {}
+  place_toggle(doc, op, q, plan.landing, x, y, created)
+  report["landed"], report["created"] = 1, created
 end
 
 local function locate_placement(doc: Obj, pid: string): (integer, integer, Obj?)
@@ -1530,9 +1467,13 @@ local function toggle_update(doc: Obj, op: Obj)
   if sample == nil or li == 0 then raise t.Issue("error", "missing_id", "id", "Toggle placement missing from layers") end
   const x, y = t.whole(sample["x"], "x"), t.whole(sample["y"], "y")
   const layer_obj = t.object(list(doc, "layers")[li], "layers")
-  const surf = sample["surface"] ~= nil and t.text(sample["surface"], "surface") or surface(layer_obj)
-  const elev: float? = sample["elevation"] ~= nil and t.number(sample["elevation"], "elevation")
+  const eff = effective(layer_obj, sample)
+  const surf = eff.surface
+  const elev: float? = eff.elevation
   const flip_x = sample["flipX"] == true
+  local layer_feat: string? = nil
+  if layer_gated(layer_obj) then layer_feat = t.text(layer_obj["feature"], "feature") end
+  const layer_inv = layer_obj["invertFeature"] == true
   const tile = t.text(rec["tile"], "tile")
 
   local next_feat: string? = old_feat
@@ -1551,6 +1492,10 @@ local function toggle_update(doc: Obj, op: Obj)
 
   if next_feat ~= nil and field(doc, "features")[next_feat] == nil then
     t.invalid("feature", "Unknown feature: " .. next_feat)
+  end
+  if next_feat ~= nil and layer_feat ~= nil then
+    raise t.Issue("error", "gate_conflict", "feature", "A linked ON/OFF object cannot live in a gated layer",
+                  { ["layer"] = li - 1, ["count"] = 1 } as Obj)
   end
   if next_sw then
     const old_sw: string? = had_sw and t.text(rec["switchId"], "switchId")
@@ -1573,8 +1518,8 @@ local function toggle_update(doc: Obj, op: Obj)
   const layer = mutable_layer(doc, li - 1)
   const tiles = clone(list(layer, "tiles"))
   const base_opts: Obj = {}
-  if surf ~= "base" then base_opts["surface"] = surf end
-  if elev ~= nil then base_opts["elevation"] = elev end
+  if sample["surface"] ~= nil then base_opts["surface"] = sample["surface"] end
+  if sample["elevation"] ~= nil then base_opts["elevation"] = sample["elevation"] end
   if flip_x then base_opts["flipX"] = true end
 
   local off_pid: string? = nil
@@ -1593,10 +1538,12 @@ local function toggle_update(doc: Obj, op: Obj)
     tiles[#tiles + 1] = p
     if is_on then
       on_pid = pid
-      on_walls, on_lights = emit_toggle_state_parts(doc, studio, on_state, def, x, y, flip_x, surf, elev, nil, nil, next_emit)
+      on_walls, on_lights = emit_toggle_state_parts(doc, studio, on_state, def, x, y, flip_x, surf, elev, layer_feat,
+                                                     layer_inv, next_emit)
     else
       off_pid = pid
-      off_walls, off_lights = emit_toggle_state_parts(doc, studio, off_state, def, x, y, flip_x, surf, elev, nil, nil, next_emit)
+      off_walls, off_lights = emit_toggle_state_parts(doc, studio, off_state, def, x, y, flip_x, surf, elev, layer_feat,
+                                                       layer_inv, next_emit)
     end
   else
     off_pid = alloc_id(studio, "p")
@@ -1633,265 +1580,229 @@ local function toggle_update(doc: Obj, op: Obj)
   studio["toggles"] = toggles
 end
 
---- Infer whether an untyped tile paints on a ground layer when tileDefaults has no explicit category/floor.
--- LEGACY-JOIN: replaced by `semantic_default`.
-local function infer_is_floor(doc: Obj, tile: string, def: Obj,
-                              has_wall: boolean, has_door: boolean, has_prop: boolean): boolean
-  if has_wall or has_door or has_prop then return false end
-  if def["floor"] == true or def["category"] == "floor" then return true end
-  if (def["floor"] ~= nil and def["floor"] ~= t.NULL) or
-     (def["category"] ~= nil and def["category"] ~= t.NULL) then
-    return false
-  end
-  const hint = field(field(field(doc, "studio"), "palette"), tile)
-  const hk = opt_text(hint["kind"], "kind")
-  if hk == "ground" then return true end
-  if hk == "wall" or hk == "upright" then return false end
-  const layers = list(doc, "layers")
-  for li = 1, #layers do
-    const layer = t.object(layers[li], "layers")
-    const items = list(layer, "tiles")
-    for ti = 1, #items do
-      const p = t.object(items[ti], "tiles")
-      if t.text(p["tile"], "tile", "") == tile then
-        return layer["kind"] == "ground"
-      end
-    end
-  end
-  for li = 1, #layers do
-    if t.object(layers[li], "layers")["kind"] == "ground" then return true end
-  end
-  return false
+local function base_char(doc: Obj, x: integer, y: integer): string
+  const rows = list(doc, "cells")
+  if y + 1 > #rows then return "." end
+  return strings.sub(t.text(rows[y + 1], "cells"), x + 1, x + 1)
 end
 
-local function paint_semantic(doc: Obj, op: Obj)
+--- A door from a tileset `door` default, its owned lights and its studio.owned record.
+local function place_door(doc: Obj, q: TargetQuery, elev: float, x: integer, y: integer, def: Obj, emit: boolean,
+                          created: List)
+  const ddef = t.object(def["door"], "door")
+  const pair_tile = t.text(ddef["pair"], "door.pair")
+  const side0 = t.text(ddef["side"], "door.side")
+  const side = q.flip_x and flip_side(side0) or side0
+  const span_rel: List? = ddef["span"] ~= nil and list(ddef, "span")
+  const ax, ay, bx, by = wall_segment(side, x, y, span_rel)
+  const studio = ensure_studio(doc)
+  const cur_owned = copy(field(studio, "owned"))
+  const doors = clone(list(doc, "doors"))
+  const did = alloc_id(studio, "d")
+  const door: Obj = {
+    ["id"] = did, ["studioId"] = did, ["x"] = x, ["y"] = y,
+    ["a"] = { ax, ay } as {float}, ["b"] = { bx, by } as {float},
+    ["kind"] = "wall-" .. side,
+    ["state"] = t.text(ddef["defaultState"], "defaultState", "closed"),
+    ["blockMove"] = t.flag(ddef["move"], "move", true),
+    ["blockSight"] = t.flag(ddef["sight"], "sight", true),
+    ["cutaway"] = t.flag(ddef["cutaway"], "cutaway", true),
+    ["twoSided"] = t.flag(ddef["twoSided"], "twoSided", true),
+    ["tiles"] = { ["closed"] = q.tile, ["open"] = pair_tile } as Obj
+  }
+  if q.surface ~= "base" then door["surface"] = q.surface end
+  if not same_elev(elev, 0.0) then door["elevation"] = elev end
+  if q.flip_x then door["flipX"] = true end
+  if side == "custom" then door["span"] = { { ax, ay } as {float}, { bx, by } as {float} } as List end
+  apply_gate(door, q.feature, q.invert)
+  doors[#doors + 1] = door
+  doc["doors"] = doors
+  const lspecs = list(def, "lights")
+  const owned_lights: List = {}
+  const ov_lights: List = {}
+  if #lspecs > 0 then
+    const lights = clone(list(doc, "lights"))
+    for i = 1, #lspecs do
+      if emit then
+        const lid = alloc_id(studio, "l")
+        lights[#lights + 1] = make_light_obj(t.object(lspecs[i], "lights"), nil, x, y, q.flip_x, q.surface, elev,
+                                             q.feature, q.invert, lid)
+        owned_lights[#owned_lights + 1] = lid
+      else
+        ov_lights[#ov_lights + 1] = { ["slot"] = i - 1, ["enabled"] = false } as Obj
+      end
+    end
+    doc["lights"] = lights
+  end
+  const ov: Obj = {}
+  if #ov_lights > 0 then ov["lights"] = ov_lights end
+  cur_owned[did] = { ["tile"] = q.tile, ["door"] = did, ["walls"] = {} as List, ["lights"] = owned_lights,
+                 ["overrides"] = ov } as Obj
+  studio["owned"] = cur_owned
+  created[#created + 1] = did
+end
+
+--- Commit one preflighted landing: remove what it approved, then add the tile and its children
+-- (created from the effective values: landing elevation and the layer + tile gate).
+local function commit_plan(doc: Obj, op: Obj, q: TargetQuery, plan: Plan, x: integer, y: integer, def: Obj,
+                           created: List)
+  const land = plan.landing
+  drop_by_identity(doc, plan.drop_tiles, plan.drop_walls)
+  if #plan.drop_ids > 0 then delete_selection_ids(doc, plan.drop_ids) end
+  const emit = t.flag(op["emitLights"], "emitLights", true)
+  if land.tile_class == "door" then
+    place_door(doc, q, land.elevation, x, y, def, emit, created)
+    return
+  end
+  if land.tile_class == "toggle" then
+    place_toggle(doc, op, q, land, x, y, created)
+    return
+  end
+  const layer = mutable_layer(doc, land.layer)
+  const opts = copy(field(op, "placement"))
+  opts["surface"] = nil
+  if same_elev(land.elevation, layer_elev(layer)) then opts["elevation"] = nil else opts["elevation"] = land.elevation end
+  if q.flip_x then opts["flipX"] = true end
+  apply_gate(opts, q.feature, q.invert)
+  const tiles = clone(list(layer, "tiles"))
+  if land.tile_class == "floor" or land.tile_class == "decal" then
+    const p = create_tile(q.tile, opts, def, false, x, y)
+    const lfloor = layer_floor(layer)
+    if land.tile_class == "floor" and not lfloor then p["floor"] = true end
+    if land.tile_class == "decal" and lfloor then p["floor"] = false end
+    if land.tile_class == "floor" then
+      const code = opt_text(def["terrain"], "terrain")
+      if q.surface == "base" then
+        if code ~= "" then set_base_cell(doc, x, y, terrain_code(code, true))
+        elseif base_char(doc, x, y) == "." then set_base_cell(doc, x, y, "#") end
+      elseif code ~= "" and code ~= "." then p["terrain"] = code end
+    end
+    if is_sortable_ground(layer) then insert_ground_tile(tiles, p) else tiles[#tiles + 1] = p end
+    layer["tiles"] = tiles
+    return
+  end
+  const p = create_tile(q.tile, opts, def, true, x, y)
+  const eff = effective(layer, p)
+  if eff.conflict and has_children(def) then
+    raise t.Issue("error", "gate_conflict", "layer", "The tile gate cannot be combined with the layer gate",
+                  { ["layer"] = land.layer, ["count"] = 1 } as Obj)
+  end
+  local ax, ay, bx, by = 0.0, 0.0, 0.0, 0.0
+  const has_wall = def["wall"] ~= nil
+  if has_wall then
+    const wdef = t.object(def["wall"], "wall")
+    const side = q.flip_x and flip_side(t.text(wdef["side"], "side")) or t.text(wdef["side"], "side")
+    const span_rel: List? = wdef["span"] ~= nil and list(wdef, "span")
+    ax, ay, bx, by = wall_segment(side, x, y, span_rel)
+    p["kind"] = "wall-" .. side
+    if side == "custom" then p["span"] = { { ax, ay } as {float}, { bx, by } as {float} } as List end
+  end
+  const studio = ensure_studio(doc)
+  const cur_owned = copy(field(studio, "owned"))
+  const pid = alloc_id(studio, "p")
+  p["studioId"] = pid
+  tiles[#tiles + 1] = p
+  layer["tiles"] = tiles
+
+  const owned_walls: List = {}
+  if has_wall then
+    const wdef = t.object(def["wall"], "wall")
+    local mv: value = true
+    if wdef["move"] ~= nil then mv = wdef["move"] end
+    const sv = t.flag(wdef["sight"], "sight", true)
+    if mv ~= false or sv then
+      const walls = clone(list(doc, "walls"))
+      const wid = alloc_id(studio, "w")
+      walls[#walls + 1] = make_wall_obj(ax, ay, bx, by, mv, sv, eff.surface, eff.feature, eff.invert, wid)
+      owned_walls[#owned_walls + 1] = wid
+      doc["walls"] = walls
+    end
+  elseif def["prop"] ~= nil then
+    const pdef = t.object(def["prop"], "prop")
+    local mv: value = false
+    if pdef["move"] ~= nil then mv = pdef["move"] end
+    const sv = t.flag(pdef["sight"], "sight", false)
+    if mv ~= false or sv then
+      const fp = list(pdef, "footprint")
+      const fw, fh = #fp >= 1 and t.whole(fp[1], "fp", 1) or 1, #fp >= 2 and t.whole(fp[2], "fp", 1) or 1
+      const segs = footprint_segments(x, y, fw, fh)
+      const walls = clone(list(doc, "walls"))
+      for si = 1, #segs do
+        const s = segs[si]
+        const wid = alloc_id(studio, "w")
+        walls[#walls + 1] = make_wall_obj(s[1], s[2], s[3], s[4], mv, sv, eff.surface, eff.feature, eff.invert, wid)
+        owned_walls[#owned_walls + 1] = wid
+      end
+      doc["walls"] = walls
+    end
+  end
+  const lspecs = list(def, "lights")
+  const owned_lights: List = {}
+  const ov_lights: List = {}
+  if #lspecs > 0 then
+    const lights = clone(list(doc, "lights"))
+    for i = 1, #lspecs do
+      if emit then
+        const lid = alloc_id(studio, "l")
+        lights[#lights + 1] = make_light_obj(t.object(lspecs[i], "lights"), nil, x, y, q.flip_x, eff.surface,
+                                             eff.elevation, eff.feature, eff.invert, lid)
+        owned_lights[#owned_lights + 1] = lid
+      else
+        ov_lights[#ov_lights + 1] = { ["slot"] = i - 1, ["enabled"] = false } as Obj
+      end
+    end
+    doc["lights"] = lights
+  end
+  const ov: Obj = {}
+  if #ov_lights > 0 then ov["lights"] = ov_lights end
+  cur_owned[pid] = { ["tile"] = q.tile, ["walls"] = owned_walls, ["lights"] = owned_lights, ["overrides"] = ov } as Obj
+  studio["owned"] = cur_owned
+  created[#created + 1] = pid
+end
+
+--- Semantic paint: every cell is preflighted through `TargetIndex:plan` before the first mutation;
+-- cells that cannot take the tile are skipped and counted, the rest commit exactly what their
+-- landing said. Fails (with the first reason) only when no cell lands.
+local function paint_semantic(doc: Obj, op: Obj, report: Obj)
   const w, h = dimensions(doc)
   const tile = require_name(op["tile"])
   if field(doc, "tiles")[tile] == nil then t.invalid("tile", "Unknown tile: " .. tile) end
+  const q = query_of(doc, op, tile)
+  const index = target_index(doc, op_state(op), op_hidden(op))
   const def = tile_defaults_of(doc, tile)
-
-  -- Toggle tiles delegate straight to toggle_place per cell.
-  if def["toggle"] ~= nil then
-    const mask = region(op, w, h)
-    const cells = ordered_cells(mask, w, h)
-    for i = 1, #cells do
-      const c = cells[i]
-      const sub = copy(op)
-      sub["at"], sub["rect"], sub["points"] = { c % w, c // w } as {integer}, nil, nil
-      toggle_place(doc, sub)
-    end
-    return
-  end
-
-  const surf = t.text(op["surface"], "surface", "base")
-  const elev: float? = op["elevation"] ~= nil and t.number(op["elevation"], "elevation")
-  const flip_x = t.flag(op["flipX"], "flipX", false)
-  const replace = t.flag(op["replace"], "replace", true)
-  const emit_lights = t.flag(op["emitLights"], "emitLights", true)
-  local feat: string? = nil
-  if op["feature"] ~= nil and op["feature"] ~= t.NULL then
-    const f = t.text(op["feature"], "feature")
-    if f ~= "" then
-      if field(doc, "features")[f] == nil then t.invalid("feature", "Unknown feature: " .. f) end
-      feat = f
-    end
-  end
-  const inv = t.flag(op["invertFeature"], "invertFeature", false)
-  const has_door = def["door"] ~= nil
-  const has_wall = def["wall"] ~= nil
-  const has_prop = def["prop"] ~= nil
-  const is_floor = infer_is_floor(doc, tile, def, has_wall, has_door, has_prop)
-
-  const li = has_door and 0 or find_layer_for(doc, is_floor and "ground" or "upright", surf, op["layer"])
   local mask: Mask
   if t.flag(op["fill"], "fill", false) then
-    if is_floor and li > 0 then
-      const layer = t.object(list(doc, "layers")[li], "layers")
-      const src = list(layer, "tiles")
-      const top: {integer: integer} = {}
-      for i = 1, #src do top[cell_of(t.object(src[i], "tiles"), w)] = i end
-      const x, y = rect(op["at"], w, h)
-      const eq = function (cell: integer): string
-        const idx? = top[cell]
-        if idx == nil then return "" end
-        return t.text(t.object(src[idx], "tiles")["tile"], "tile")
-      end
-      const goal = eq(y * w + x)
-      mask = flood(op, w, h, function (cell: integer): boolean return eq(cell) == goal end)
-    else
-      mask = region(op, w, h)
-    end
+    const x, y = rect(op["at"], w, h)
+    const goal = index:snap_name(q.surface, x, y)
+    mask = flood(op, w, h, function (cell: integer): boolean
+      return index:snap_name(q.surface, cell % w, cell // w) == goal
+    end)
   else
     mask = region(op, w, h)
   end
   const cells = ordered_cells(mask, w, h)
-  const opts = copy(field(op, "placement"))
-  if surf ~= "base" then opts["surface"] = surf end
-  if elev ~= nil then opts["elevation"] = elev end
-  if flip_x then opts["flipX"] = true end
-  apply_gate(opts, feat, inv)
-
-  if has_door then
-    const ddef = t.object(def["door"], "door")
-    const pair_tile = t.text(ddef["pair"], "door.pair")
-    const side = flip_x and flip_side(t.text(ddef["side"], "door.side")) or t.text(ddef["side"], "door.side")
-    const span_rel: List? = ddef["span"] ~= nil and list(ddef, "span")
-    const lspecs = list(def, "lights")
-    for i = 1, #cells do
-      const cx, cy = cells[i] % w, cells[i] // w
-      const ax, ay, bx, by = wall_segment(side, cx, cy, span_rel)
-      remove_coincident_edge(doc, ax, ay, bx, by, surf, true)
-      -- Re-fetch studio/doors/lights because remove_coincident_edge may replace doc["studio"].
-      const cur_studio = ensure_studio(doc)
-      const cur_owned = copy(field(cur_studio, "owned"))
-      const cur_doors = clone(list(doc, "doors"))
-      const did = alloc_id(cur_studio, "d")
-      const door_obj: Obj = {
-        ["id"] = did, ["studioId"] = did, ["x"] = cx, ["y"] = cy,
-        ["a"] = { ax, ay } as {float}, ["b"] = { bx, by } as {float},
-        ["kind"] = "wall-" .. side,
-        ["state"] = t.text(ddef["defaultState"], "defaultState", "closed"),
-        ["blockMove"] = t.flag(ddef["move"], "move", true),
-        ["blockSight"] = t.flag(ddef["sight"], "sight", true),
-        ["cutaway"] = t.flag(ddef["cutaway"], "cutaway", true),
-        ["twoSided"] = t.flag(ddef["twoSided"], "twoSided", true),
-        ["tiles"] = { ["closed"] = tile, ["open"] = pair_tile } as Obj
-      }
-      if surf ~= "base" then door_obj["surface"] = surf end
-      if elev ~= nil and elev ~= 0.0 then door_obj["elevation"] = elev end
-      if flip_x then door_obj["flipX"] = true end
-      if side == "custom" then door_obj["span"] = { { ax, ay } as {float}, { bx, by } as {float} } as List end
-      apply_gate(door_obj, feat, inv)
-      cur_doors[#cur_doors + 1] = door_obj
-      doc["doors"] = cur_doors
-      const owned_lights: List = {}
-      const ov_lights: List = {}
-      if #lspecs > 0 then
-        const cur_lights = clone(list(doc, "lights"))
-        for li_idx = 1, #lspecs do
-          if emit_lights then
-            const lid = alloc_id(cur_studio, "l")
-            cur_lights[#cur_lights + 1] = make_light_obj(t.object(lspecs[li_idx], "lights"), nil, cx, cy, flip_x, surf, elev, feat, inv, lid)
-            owned_lights[#owned_lights + 1] = lid
-          else
-            ov_lights[#ov_lights + 1] = { ["slot"] = li_idx - 1, ["enabled"] = false } as Obj
-          end
-        end
-        doc["lights"] = cur_lights
-      end
-      const ov: Obj = {}
-      if #ov_lights > 0 then ov["lights"] = ov_lights end
-      cur_owned[did] = { ["tile"] = tile, ["door"] = did, ["walls"] = {} as List, ["lights"] = owned_lights, ["overrides"] = ov } as Obj
-      cur_studio["owned"] = cur_owned
-    end
-    return
-  end
-
-  if is_floor then
-    const layer = mutable_layer(doc, li - 1)
-    const src = list(layer, "tiles")
-    const top: {integer: integer} = {}
-    for i = 1, #src do top[cell_of(t.object(src[i], "tiles"), w)] = i end
-    const output: List = {}
-    for i = 1, #src do
-      const cell = cell_of(t.object(src[i], "tiles"), w)
-      if not (mask[cell] and replace and top[cell] == i) then output[#output + 1] = src[i] end
-    end
-    const tcode: string? = def["terrain"] ~= nil and t.text(def["terrain"], "terrain")
-    const sortable = is_sortable_ground(layer)
-    for i = 1, #cells do
-      const cx, cy = cells[i] % w, cells[i] // w
-      const p = create_tile(tile, opts, def, false, cx, cy)
-      if tcode ~= nil then
-        if surf == "base" then set_base_cell(doc, cx, cy, tcode)
-        elseif tcode ~= "." then p["terrain"] = tcode end
-      end
-      if sortable then insert_ground_tile(output, p) else output[#output + 1] = p end
-    end
-    layer["tiles"] = output
-    return
-  end
-
-  -- Upright semantic tile (wall, prop, or light-bearing piece).
-  const lspecs = list(def, "lights")
+  const plans: {Plan} = {}
+  const at: {integer} = {}
+  const skipped: Obj = {}
+  local first: Plan? = nil
+  local first_cell = 0
   for i = 1, #cells do
-    const cx, cy = cells[i] % w, cells[i] // w
-    local ax, ay, bx, by = 0.0, 0.0, 0.0, 0.0
-    local side = ""
-    if has_wall then
-      const wdef = t.object(def["wall"], "wall")
-      side = flip_x and flip_side(t.text(wdef["side"], "side")) or t.text(wdef["side"], "side")
-      const span_rel: List? = wdef["span"] ~= nil and list(wdef, "span")
-      ax, ay, bx, by = wall_segment(side, cx, cy, span_rel)
-      if replace then remove_coincident_edge(doc, ax, ay, bx, by, surf, false) end
+    const c = cells[i]
+    const p = index:plan(q, c % w, c // w)
+    if p.landing.code == "" then
+      plans[#plans + 1], at[#at + 1] = p, c
+    else
+      if first == nil then first, first_cell = p, c end
+      skipped[p.landing.code] = t.whole(skipped[p.landing.code], "skipped", 0) + 1
     end
-    const cur_studio = ensure_studio(doc)
-    const cur_owned = copy(field(cur_studio, "owned"))
-    const layer = mutable_layer(doc, li - 1)
-    const tiles = clone(list(layer, "tiles"))
-    const pid = alloc_id(cur_studio, "p")
-    const p = create_tile(tile, opts, def, true, cx, cy)
-    if has_wall then
-      p["kind"] = "wall-" .. side
-      if side == "custom" then p["span"] = { { ax, ay } as {float}, { bx, by } as {float} } as List end
-    end
-    p["studioId"] = pid
-    tiles[#tiles + 1] = p
-    layer["tiles"] = tiles
-
-    const owned_walls: List = {}
-    if has_wall then
-      const wdef = t.object(def["wall"], "wall")
-      local mv: value = true
-      if wdef["move"] ~= nil then mv = wdef["move"] end
-      const sv = t.flag(wdef["sight"], "sight", true)
-      if mv ~= false or sv then
-        const walls = clone(list(doc, "walls"))
-        const wid = alloc_id(cur_studio, "w")
-        walls[#walls + 1] = make_wall_obj(ax, ay, bx, by, mv, sv, surf, feat, inv, wid)
-        owned_walls[#owned_walls + 1] = wid
-        doc["walls"] = walls
-      end
-    elseif has_prop then
-      const pdef = t.object(def["prop"], "prop")
-      local mv: value = false
-      if pdef["move"] ~= nil then mv = pdef["move"] end
-      const sv = t.flag(pdef["sight"], "sight", false)
-      if mv ~= false or sv then
-        const fp = list(pdef, "footprint")
-        const fw, fh = #fp >= 1 and t.whole(fp[1], "fp", 1) or 1, #fp >= 2 and t.whole(fp[2], "fp", 1) or 1
-        const segs = footprint_segments(cx, cy, fw, fh)
-        const walls = clone(list(doc, "walls"))
-        for si = 1, #segs do
-          const s = segs[si]
-          const wid = alloc_id(cur_studio, "w")
-          walls[#walls + 1] = make_wall_obj(s[1], s[2], s[3], s[4], mv, sv, surf, feat, inv, wid)
-          owned_walls[#owned_walls + 1] = wid
-        end
-        doc["walls"] = walls
-      end
-    end
-
-    const owned_lights: List = {}
-    const ov_lights: List = {}
-    if #lspecs > 0 then
-      const lights = clone(list(doc, "lights"))
-      for li_idx = 1, #lspecs do
-        if emit_lights then
-          const lid = alloc_id(cur_studio, "l")
-          lights[#lights + 1] = make_light_obj(t.object(lspecs[li_idx], "lights"), nil, cx, cy, flip_x, surf, elev, feat, inv, lid)
-          owned_lights[#owned_lights + 1] = lid
-        else
-          ov_lights[#ov_lights + 1] = { ["slot"] = li_idx - 1, ["enabled"] = false } as Obj
-        end
-      end
-      doc["lights"] = lights
-    end
-    const ov: Obj = {}
-    if #ov_lights > 0 then ov["lights"] = ov_lights end
-    cur_owned[pid] = { ["tile"] = tile, ["walls"] = owned_walls, ["lights"] = owned_lights, ["overrides"] = ov } as Obj
-    cur_studio["owned"] = cur_owned
   end
+  if #plans == 0 then
+    if first ~= nil then landing_issue(first.landing.code, first.feature, q, first_cell % w, first_cell // w) end
+    t.invalid("cells", "Nothing to paint")
+  end
+  const created: List = {}
+  for i = 1, #plans do commit_plan(doc, op, q, plans[i], at[i] % w, at[i] // w, def, created) end
+  report["landed"], report["skipped"], report["created"] = #plans, skipped, created
 end
 
 --- Preview how many new lights a batch of semantic ops will emit (for > 8 fill light guard).
@@ -1920,20 +1831,12 @@ function preview_light_count(doc: Obj, ops: const? {Obj}): integer
           const surf = t.text(op["surface"], "surface", "base")
           local count = 0
           if action == "paint_semantic" and t.flag(op["fill"], "fill", false) then
-            const has_u = def["wall"] ~= nil or def["door"] ~= nil or def["prop"] ~= nil
-            const li = find_layer_for(doc, has_u and "upright" or "ground", surf, op["layer"])
-            const layer = t.object(list(doc, "layers")[li], "layers")
-            const src = list(layer, "tiles")
-            const top: {integer: integer} = {}
-            for j = 1, #src do top[cell_of(t.object(src[j], "tiles"), w)] = j end
+            const index = target_index(doc, op_state(op), op_hidden(op))
             const x, y = rect(op["at"], w, h)
-            const eq = function (cell: integer): string
-              const idx? = top[cell]
-              if idx == nil then return "" end
-              return t.text(t.object(src[idx], "tiles")["tile"], "tile")
-            end
-            const goal = eq(y * w + x)
-            const mask = flood(op, w, h, function (cell: integer): boolean return eq(cell) == goal end)
+            const goal = index:snap_name(surf, x, y)
+            const mask = flood(op, w, h, function (cell: integer): boolean
+              return index:snap_name(surf, cell % w, cell // w) == goal
+            end)
             for cell = 0, w * h - 1 do if mask[cell] then count = count + 1 end end
           else
             const mask = region(op, w, h)
@@ -1945,13 +1848,6 @@ function preview_light_count(doc: Obj, ops: const? {Obj}): integer
     end
   end
   return total
-end
-
-local function ids_of(op: Obj): {string}
-  const arr = t.array(op["ids"], "ids")
-  const out: {string} = {}
-  for i = 1, #arr do out[i] = require_name(arr[i]) end
-  return out
 end
 
 local function shift_point(pt: List, dx: integer, dy: integer): List
@@ -1972,15 +1868,15 @@ local function shift_item(item: Obj, dx: integer, dy: integer, w: integer, h: in
       out["span"] = { shift_point(t.array(sp[1], "span"), dx, dy), shift_point(t.array(sp[2], "span"), dx, dy) } as List
     end
   end
-  if not fits(out, w, h) then t.invalid("move", "Moved selection extends outside the map") end
+  if not fits(out, w, h) then raise t.Issue("error", "outside_map", "move", "The selection would leave the map") end
   return out
 end
 
-local function move_selection(doc: Obj, op: Obj)
+local function move_selection(doc: Obj, op: Obj, report: Obj)
   const w, h = dimensions(doc)
   const dx, dy = t.whole(op["dx"], "dx"), t.whole(op["dy"], "dy")
+  const ids = selection_ids(doc, op, report)
   if dx == 0 and dy == 0 then return end
-  const ids = ids_of(op)
   const move_set, _, _ = collect_owned_drops(doc, ids)
   const layers = clone(list(doc, "layers"))
   for li = 1, #layers do
@@ -2030,10 +1926,10 @@ local function move_selection(doc: Obj, op: Obj)
   end
 end
 
-local function clone_selection(doc: Obj, op: Obj)
+local function clone_selection(doc: Obj, op: Obj, report: Obj)
   const w, h = dimensions(doc)
   const dx, dy = t.whole(op["dx"], "dx", 0), t.whole(op["dy"], "dy", 0)
-  const ids = ids_of(op)
+  const ids = selection_ids(doc, op, report)
   const studio = ensure_studio(doc)
   const owned_map = copy(field(studio, "owned"))
   const toggles = copy(field(studio, "toggles"))
@@ -2171,6 +2067,7 @@ local function clone_selection(doc: Obj, op: Obj)
     end
     owned_map[new_pid] = rec
   end
+  const created: List = {}
   for i = 1, #cloned_toggles do
     const old_tid = cloned_toggles[i]
     const new_tid = alloc_id(studio, "t")
@@ -2188,8 +2085,17 @@ local function clone_selection(doc: Obj, op: Obj)
       if valid_cloned_switches[mapped_sw] then rec["switchId"] = mapped_sw else rec["switchId"] = nil end
     end
     toggles[new_tid] = rec
+    created[#created + 1] = new_tid
   end
   studio["owned"], studio["toggles"] = owned_map, toggles
+  for i = 1, #ids do
+    const raw_id = ids[i]
+    if toggles[raw_id] == nil and place_to_toggle[raw_id] == nil then
+      const fresh? = id_map[raw_id]
+      if fresh ~= nil then created[#created + 1] = fresh end
+    end
+  end
+  report["created"] = created
 end
 
 local function flip_point_around(pt: List, cx: float, cy: float): List
@@ -2198,8 +2104,8 @@ local function flip_point_around(pt: List, cx: float, cy: float): List
   return { cx + dy, cy + dx }
 end
 
-local function flip_selection(doc: Obj, op: Obj)
-  const ids = ids_of(op)
+local function flip_selection(doc: Obj, op: Obj, report: Obj)
+  const ids = selection_ids(doc, op, report)
   const studio = field(doc, "studio")
   const owned_map = field(studio, "owned")
   const flip_set, _, _ = collect_owned_drops(doc, ids)
@@ -2325,77 +2231,25 @@ local function flip_selection(doc: Obj, op: Obj)
   end
 end
 
-local function set_surface_elevation(doc: Obj, op: Obj)
-  const ids = ids_of(op)
-  const has_surf = op["surface"] ~= nil
-  const has_elev = op["elevation"] ~= nil
-  if not has_surf and not has_elev then t.invalid("op", "Supply surface and/or elevation") end
-  const next_surf = has_surf and t.text(op["surface"], "surface") or ""
-  const next_elev = has_elev and t.number(op["elevation"], "elevation") or 0.0
-  const target_set, _, _ = collect_owned_drops(doc, ids)
-
-  const layers = clone(list(doc, "layers"))
-  for li = 1, #layers do
-    const layer = t.object(layers[li], "layers")
-    const src = clone(list(layer, "tiles"))
-    local changed = false
-    for ti = 1, #src do
-      const p = t.object(src[ti], "tiles")
-      const sid = opt_text(p["studioId"], "studioId")
-      if sid ~= "" and target_set[sid] then
-        const upd = copy(p)
-        if has_surf then upd["surface"] = next_surf end
-        if has_elev then upd["elevation"] = next_elev end
-        src[ti] = upd
-        changed = true
-      end
-    end
-    if changed then
-      const upd = copy(layer)
-      upd["tiles"] = src
-      layers[li] = upd
-    end
-  end
-  doc["layers"] = layers
-
-  for _, coll in iter.ipairs({ "walls", "doors", "lights", "switches" } as {string}) do
-    if doc[coll] ~= nil then
-      const items = clone(list(doc, coll))
-      const key: string? = (coll == "doors" or coll == "switches") and "id"
-      local changed = false
-      for i = 1, #items do
-        const item = t.object(items[i], coll)
-        const sid = opt_text(item["studioId"], "studioId")
-        const eid = key ~= nil and t.text(item[key], key, "") or ""
-        if (sid ~= "" and target_set[sid]) or (eid ~= "" and target_set[eid]) then
-          const upd = copy(item)
-          if has_surf then
-            if coll == "switches" then
-              const ok, code = can_host_switch(doc, t.whole(upd["x"], "x"), t.whole(upd["y"], "y"), next_surf, t.text(upd["id"], "id", ""))
-              if not ok then raise t.Issue("error", code, "switches", "Switch has no support on surface " .. next_surf) end
-            end
-            upd["surface"] = next_surf
-          end
-          if has_elev and (coll == "doors" or coll == "lights") then upd["elevation"] = next_elev end
-          items[i] = upd
-          changed = true
-        end
-      end
-      if changed then doc[coll] = items end
-    end
-  end
-end
-
+--- Rebuild an owned parent's children from defaults + overrides, using the parent's effective
+-- surface, elevation and gate (`layer` is nil for a door parent).
 local function rebuild_owned_children(doc: Obj, studio: Obj, pid: string, rec: Obj, parent: Obj,
-                                      parent_surf: string, is_door: boolean)
+                                      layer: Obj?, is_door: boolean)
   const tile = t.text(rec["tile"], "tile")
   const def = tile_defaults_of(doc, tile)
   const ov = field(rec, "overrides")
   const x, y = t.whole(parent["x"], "x"), t.whole(parent["y"], "y")
-  const elev: float? = parent["elevation"] ~= nil and t.number(parent["elevation"], "elevation")
+  local e = effective({}, parent)
+  if layer ~= nil then e = effective(layer, parent) end
+  if e.conflict then
+    raise t.Issue("error", "gate_conflict", "layers", "The object's gate cannot be combined with its layer's",
+                  { ["count"] = 1 } as Obj)
+  end
+  const parent_surf = is_door and surface(parent) or e.surface
+  const elev: float? = e.elevation
   const flip_x = parent["flipX"] == true
-  const feat: string? = parent["feature"] ~= nil and t.text(parent["feature"], "feature")
-  const inv = parent["invertFeature"] == true
+  const feat: string? = e.feature ~= "" and e.feature
+  const inv = e.invert
 
   -- Remove existing owned walls/lights before recreating from defaults + overrides.
   const drop: {string: boolean} = {}
@@ -2485,22 +2339,23 @@ local function rebuild_owned_children(doc: Obj, studio: Obj, pid: string, rec: O
   const _ = pid
 end
 
-local function find_owned_parent(doc: Obj, pid: string): (Obj, string, boolean, integer, integer)
+local function find_owned_parent(doc: Obj, pid: string): (Obj, boolean, integer, integer)
   const li, ti, p? = locate_placement(doc, pid)
-  if p ~= nil then
-    const layer = t.object(list(doc, "layers")[li], "layers")
-    const surf = p["surface"] ~= nil and t.text(p["surface"], "surface") or surface(layer)
-    return p, surf, false, li, ti
-  end
+  if p ~= nil then return p, false, li, ti end
   const doors = list(doc, "doors")
   for di = 1, #doors do
     const d = t.object(doors[di], "doors")
     if d["studioId"] == pid or d["id"] == pid then
-      return d, surface(d), true, 0, di
+      return d, true, 0, di
     end
   end
   raise t.Issue("error", "missing_id", "id", "No such owned parent: " .. pid)
-  return {}, "base", false, 0, 0
+  return {}, false, 0, 0
+end
+
+local function parent_layer(doc: Obj, is_door: boolean, li: integer): Obj?
+  if is_door then return nil end
+  return t.object(list(doc, "layers")[li], "layers")
 end
 
 local function override_owned(doc: Obj, op: Obj)
@@ -2510,7 +2365,7 @@ local function override_owned(doc: Obj, op: Obj)
   if owned_map[pid] == nil then raise t.Issue("error", "missing_id", "id", "No such owned entry: " .. pid) end
   const rec = copy(t.object(owned_map[pid], "studio.owned"))
   const ov = copy(field(rec, "overrides"))
-  const parent_orig, surf, is_door, li, ti = find_owned_parent(doc, pid)
+  const parent_orig, is_door, li, ti = find_owned_parent(doc, pid)
   const parent = copy(parent_orig)
 
   -- Feature gate propagation on parent + children.
@@ -2561,7 +2416,7 @@ local function override_owned(doc: Obj, op: Obj)
   end
 
   rec["overrides"] = ov
-  rebuild_owned_children(doc, studio, pid, rec, parent, surf, is_door)
+  rebuild_owned_children(doc, studio, pid, rec, parent, parent_layer(doc, is_door, li), is_door)
   owned_map[pid] = rec
   studio["owned"] = owned_map
 end
@@ -2573,8 +2428,8 @@ local function reset_owned(doc: Obj, op: Obj)
   if owned_map[pid] == nil then raise t.Issue("error", "missing_id", "id", "No such owned entry: " .. pid) end
   const rec = copy(t.object(owned_map[pid], "studio.owned"))
   rec["overrides"] = {} as Obj
-  const parent, surf, is_door, _, _ = find_owned_parent(doc, pid)
-  rebuild_owned_children(doc, studio, pid, rec, parent, surf, is_door)
+  const parent, is_door, li, _ = find_owned_parent(doc, pid)
+  rebuild_owned_children(doc, studio, pid, rec, parent, parent_layer(doc, is_door, li), is_door)
   owned_map[pid] = rec
   studio["owned"] = owned_map
 end
@@ -2760,8 +2615,8 @@ end
 
 --- Stages one or more v2 operations without mutating the current source. The caller
 -- validates the resulting model and atlas before publishing it. The second result is one
--- report object per op (minted ids, created ids, landed / skipped counts); WAVE0-SCAFFOLD: the
--- reports are empty until the engine slice fills them.
+-- report object per op: `refs` (studioIds of `refs` inputs, "" for hidden ones), `created`,
+-- `landed`, `changed`, `rehomed` and `skipped: {code: n}`, each only when it applies.
 function apply(source: Obj, ops: const? {Obj}): (Obj, {Obj})
   if #ops == 0 then t.invalid("ops", "A transaction needs at least one edit") end
   if source["version"] == 1 then
@@ -2769,24 +2624,35 @@ function apply(source: Obj, ops: const? {Obj}): (Obj, {Obj})
       "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.zip first.")
   end
   const result = copy(source)
+  const reports: {Obj} = {}
   for i = 1, #ops do
     const op = ops[i]
+    const report: Obj = {}
+    reports[i] = report
     const action = t.text(op["op"], "op")
+    const coll = opt_text(op["collection"], "collection")
+    const guarded = not (coll == "surfaces" and (action == "add" or action == "delete" or action == "reorder"
+                                                or action == "rename"))
+    local before: {string} = {}
+    if guarded then before = band_order(result) end
     if action == "properties" then properties(result, op)
     elseif action == "resize" then resize(result, op)
     elseif action == "normalize_layer_order" then
       const li: integer? = op["layer"] ~= nil and t.whole(op["layer"], "layer")
       normalize_layer_order(result, li)
-    elseif action == "terrain" or action == "elevation" then paint_support(result, op, action)
+    elseif action == "terrain" or action == "elevation" then paint_support(result, op, action, report)
+    elseif action == "elevate" then elevate(result, op, report)
+    elseif action == "clear_cells" then clear_cells(result, op, report)
+    elseif action == "move_placement" then move_placement(result, op, report)
     elseif action == "paint" or action == "erase" or action == "rect" or action == "fill" then paint(result, op, action)
-    elseif action == "paint_semantic" then paint_semantic(result, op)
-    elseif action == "toggle_place" then toggle_place(result, op)
+    elseif action == "paint_semantic" then paint_semantic(result, op, report)
+    elseif action == "toggle_place" then toggle_place(result, op, report)
     elseif action == "toggle_update" then toggle_update(result, op)
-    elseif action == "move_selection" then move_selection(result, op)
-    elseif action == "clone_selection" then clone_selection(result, op)
-    elseif action == "flip_selection" then flip_selection(result, op)
-    elseif action == "set_surface_elevation" then set_surface_elevation(result, op)
-    elseif action == "delete_selection" then delete_selection_ids(result, ids_of(op))
+    elseif action == "move_selection" then move_selection(result, op, report)
+    elseif action == "clone_selection" then clone_selection(result, op, report)
+    elseif action == "flip_selection" then flip_selection(result, op, report)
+    elseif action == "set_surface_elevation" then set_surface_elevation(result, op, report)
+    elseif action == "delete_selection" then delete_selection(result, op, report)
     elseif action == "override_owned" then override_owned(result, op)
     elseif action == "reset_owned" then reset_owned(result, op)
     elseif action == "detach_light" then detach_light(result, op)
@@ -2794,19 +2660,209 @@ function apply(source: Obj, ops: const? {Obj}): (Obj, {Obj})
     else
       const coll = t.text(op["collection"], "collection")
       if coll == "surfaces" then edit_surface(result, action, op)
+      elseif coll == "layers" then edit_layers(result, action, op)
       elseif coll == "tiles" or coll == "features" then edit_keyed(result, coll, action, op)
       else edit_array(result, coll, action, op) end
     end
+    if guarded then band_guard(result, before) end
   end
-  const reports: {Obj} = {}
-  for i = 1, #ops do reports[i] = {} end
   return result, reports
 end
 
+local function deck_referenced(doc: Obj, deck: string): boolean
+  const layers = list(doc, "layers")
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if layer["surface"] == deck then return true end
+    const tiles = list(layer, "tiles")
+    for j = 1, #tiles do
+      if t.object(tiles[j], "tiles")["surface"] == deck then return true end
+    end
+  end
+  for _, coll in iter.ipairs({ "walls", "doors", "lights", "switches", "cellOverrides" } as {string}) do
+    const items = list(doc, coll)
+    for i = 1, #items do
+      if t.object(items[i], coll)["surface"] == deck then return true end
+    end
+  end
+  const links = list(doc, "links")
+  for i = 1, #links do
+    const link = t.object(links[i], "links")
+    for _, key in iter.ipairs({ "from", "to" } as {string}) do
+      const ends = list(link, key)
+      if #ends == 3 and ends[3] == deck then return true end
+    end
+  end
+  return false
+end
+
+--- Post-condition of every op except surfaces add / delete / reorder / rename: the decks that
+-- still exist keep their order (new decks may only be appended), and a deck may vanish only when
+-- nothing references it any more.
+local function band_guard(doc: Obj, before: {string})
+  const after = band_order(doc)
+  const now: {string: integer} = {}
+  for i = 1, #after do now[after[i]] = i end
+  local next_pos = 1
+  for i = 1, #before do
+    const name = before[i]
+    const pos? = now[name]
+    if pos == nil then
+      if deck_referenced(doc, name) then
+        raise t.Issue("error", "deck_not_empty", "surfaces", "Deck " .. name .. " is still referenced",
+                      { ["deck"] = name } as Obj)
+      end
+    else
+      if pos ~= next_pos then
+        raise t.Issue("error", "deck_order", "layers", "This edit would reorder decks", { ["deck"] = name } as Obj)
+      end
+      next_pos = next_pos + 1
+    end
+  end
+end
+
 -- ================================================================================================
--- Map Editor UX overhaul contracts. Signatures and record shapes below are frozen; bodies tagged
--- WAVE0-SCAFFOLD are behaviour-neutral placeholders that the engine slice replaces in place.
+-- Map Editor UX overhaul engine: effective values, decks, tile classification and the one landing
+-- resolver shared by the editor's hover, target bar, palette card, previews and the commit.
 -- ================================================================================================
+
+local const ELEV_EPS: float = 1.0e-6
+local const DIRECTIONS: {string: boolean} = { ["n"] = true, ["s"] = true, ["e"] = true, ["w"] = true,
+  ["ne"] = true, ["nw"] = true, ["se"] = true, ["sw"] = true }
+local const PIECE_KINDS: {string: boolean} = { ["prop"] = true, ["pillar"] = true, ["corner-s"] = true,
+  ["corner-n"] = true, ["column-top"] = true, ["column-left"] = true, ["column-right"] = true }
+local const WALL_WORDS: {string: boolean} = { ["wall"] = true, ["railing"] = true, ["rail"] = true,
+  ["fence"] = true, ["window"] = true, ["bulkhead"] = true, ["bevel"] = true, ["door"] = true,
+  ["hatch"] = true, ["gate"] = true }
+local const DOOR_WORDS: {string: boolean} = { ["door"] = true, ["hatch"] = true, ["gate"] = true }
+local const SEE_THROUGH: {string: boolean} = { ["window"] = true, ["glass"] = true, ["grate"] = true }
+local const LOW_WORDS: {string: boolean} = { ["railing"] = true, ["rail"] = true, ["fence"] = true }
+local const DECAL_WORDS: {string: boolean} = { ["overlay"] = true, ["decal"] = true, ["rug"] = true,
+  ["carpet"] = true, ["stain"] = true }
+local const PROP_WORDS: {string: boolean} = { ["prop"] = true, ["light"] = true, ["lamp"] = true,
+  ["torch"] = true, ["crate"] = true, ["barrel"] = true }
+local const FLOOR_WORDS: {string: boolean} = { ["floor"] = true, ["ground"] = true }
+local const CORNER_WORDS: {string: boolean} = { ["corner"] = true }
+local const PILLAR_WORDS: {string: boolean} = { ["column"] = true, ["pillar"] = true }
+
+local function same_elev(a: float, b: float): boolean
+  return math.abs(a - b) <= ELEV_EPS
+end
+
+local function sorted_keys(obj: Obj): {string}
+  const names: {string} = {}
+  for k, _ in iter.pairs(obj) do names[#names + 1] = k end
+  local gap = #names // 2
+  while gap > 0 do
+    for i = gap + 1, #names do
+      const v = names[i]
+      local j = i
+      while j > gap and names[j - gap] > v do names[j] = names[j - gap]; j = j - gap end
+      names[j] = v
+    end
+    gap = gap // 2
+  end
+  return names
+end
+
+local function layer_floor(layer: Obj): boolean
+  return opt_flag(layer["floor"], "floor", true)
+end
+
+local function tile_floor(layer: Obj, tile: Obj): boolean
+  return opt_flag(tile["floor"], "floor", layer_floor(layer))
+end
+
+local function is_additive(layer: Obj): boolean
+  return layer["blend"] == "additive"
+end
+
+local function layer_gated(layer: Obj): boolean
+  return opt_text(layer["feature"], "feature") ~= ""
+end
+
+local function layer_elev(layer: Obj): float
+  return t.number(layer["elevation"], "elevation", 0.0)
+end
+
+--- Document feature activity (`features[id].active`, default true) overlaid with `state`.
+local function feature_state(doc: Obj, state: {string: boolean}?): {string: boolean}
+  const out: {string: boolean} = {}
+  for id, raw in iter.pairs(field(doc, "features")) do
+    out[id] = opt_flag(t.object(raw, "features")["active"], "active", true)
+  end
+  if state ~= nil then
+    for id, on in iter.pairs(state) do out[id] = on end
+  end
+  return out
+end
+
+local function gate_terms(key: string): {string}
+  const out: {string} = {}
+  if key == "" then return out end
+  local start = 1
+  while true do
+    const i? = strings.find(key, "&", start, true)
+    if i == nil then
+      out[#out + 1] = strings.sub(key, start)
+      break
+    end
+    out[#out + 1] = strings.sub(key, start, i - 1)
+    start = i + 1
+  end
+  return out
+end
+
+local function negated(term: string): string
+  if strings.sub(term, -1) == "!" then return strings.sub(term, 1, #term - 1) end
+  return term .. "!"
+end
+
+local function item_term(item: Obj): string
+  const f = opt_text(item["feature"], "feature")
+  if f == "" then return "" end
+  return item["invertFeature"] == true and (f .. "!") or f
+end
+
+--- Canonical key of the conjunction of a layer gate and an item gate ("" = always).
+local function gate_key(layer: Obj?, item: Obj): string
+  const b = item_term(item)
+  if layer == nil then return b end
+  const a = item_term(layer)
+  if a == "" or a == b then return b end
+  if b == "" then return a end
+  if a < b then return a .. "&" .. b end
+  return b .. "&" .. a
+end
+
+local function gate_holds(key: string, fstate: {string: boolean}): boolean
+  const terms = gate_terms(key)
+  for i = 1, #terms do
+    const term = terms[i]
+    const inv = strings.sub(term, -1) == "!"
+    const feat = inv and strings.sub(term, 1, #term - 1) or term
+    if (fstate[feat] == true) == inv then return false end
+  end
+  return true
+end
+
+--- Whether two gate conjunctions can hold at the same time.
+local function gates_compatible(a: string, b: string): boolean
+  if a == "" or b == "" then return true end
+  const ta, tb = gate_terms(a), gate_terms(b)
+  for i = 1, #ta do
+    const n = negated(ta[i])
+    for j = 1, #tb do if tb[j] == n then return false end end
+  end
+  return true
+end
+
+--- Exactly one feature, once plain and once inverted: alternates that never coexist.
+local function complementary(a: string, b: string): boolean
+  if a == "" or b == "" then return false end
+  if strings.find(a, "&", 1, true) ~= nil or strings.find(b, "&", 1, true) ~= nil then return false end
+  return negated(a) == b
+end
 
 --- Effective surface, elevation and gate of a placement: its own fields first, then its layer's.
 -- The runtime requires the layer gate and the tile gate to both hold; owned children carry a
@@ -2829,6 +2885,11 @@ function effective(layer: Obj, placement: Obj): Effective
   if layer_feat == "" then return Effective(surf, elev, tile_feat, tile_feat ~= "" and tile_inv, false) end
   if tile_feat == "" then return Effective(surf, elev, layer_feat, layer_inv, false) end
   return Effective(surf, elev, tile_feat, tile_inv, layer_feat ~= tile_feat or layer_inv ~= tile_inv)
+end
+
+local function effective_key(e: Effective): string
+  if e.feature == "" then return "" end
+  return e.invert and (e.feature .. "!") or e.feature
 end
 
 --- Band names in runtime order, `base` first. Mirrors the parser: a deck exists from the first
@@ -2873,10 +2934,385 @@ function deck_of(kind: string, layer: Obj?, item: Obj): string
   return surface(layer)
 end
 
---- Tileset-v2 shaped semantic default of a tile (category, floor, wall, door, prop…).
--- WAVE0-SCAFFOLD: returns today's `studio.tileDefaults` / palette-hint lookup unchanged.
+--- Zero-based index of the layer that makes `deck` exist (-1 for base or an unknown deck).
+function defining_layer(doc: Obj, deck: string): integer
+  if deck == "base" then return -1 end
+  const layers = list(doc, "layers")
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if layer["kind"] == "ground" and layer["passUnder"] == true and surface(layer) == deck then
+      local defines = layer_floor(layer)
+      if not defines then
+        const tiles = list(layer, "tiles")
+        for j = 1, #tiles do
+          if t.object(tiles[j], "tiles")["floor"] == true then defines = true; break end
+        end
+      end
+      if defines then return i - 1 end
+    end
+  end
+  return -1
+end
+
+--- Default paint elevation of a deck: 0 on Base, the defining layer's elevation on a deck.
+function deck_elevation(doc: Obj, deck: string): float
+  const li = defining_layer(doc, deck)
+  if li < 0 then return 0.0 end
+  return layer_elev(t.object(list(doc, "layers")[li + 1], "layers"))
+end
+
+--- Paint class of a tileset-v2 default: floor | decal | wall | prop | door | toggle.
+function tile_class(def: Obj): string
+  if def["toggle"] ~= nil then return "toggle" end
+  if def["door"] ~= nil then return "door" end
+  if def["wall"] ~= nil then return "wall" end
+  if def["prop"] ~= nil then return "prop" end
+  const cat = opt_text(def["category"], "category")
+  if cat == "wall" or cat == "prop" or cat == "light" or cat == "door" then return "prop" end
+  if def["floor"] == false then return "decal" end
+  return "floor"
+end
+
+local record Evidence
+  const closed: {string: Obj}
+  const opened: {string: string}
+  const ground: {string: boolean}
+  const upright: {string: Obj}
+  const blocker: {string: Obj}
+end
+
+--- One deterministic scan of the document: door leaves, first placement per tile, adopted blockers.
+local function scan_evidence(doc: Obj): Evidence
+  const ev = Evidence({}, {}, {}, {}, {})
+  const doors = list(doc, "doors")
+  for i = 1, #doors do
+    const d = t.object(doors[i], "doors")
+    const leaf = field(d, "tiles")
+    const closed = opt_text(leaf["closed"], "closed")
+    const opened = opt_text(leaf["open"], "open")
+    if closed ~= "" and ev.closed[closed] == nil then ev.closed[closed] = d end
+    if opened ~= "" and closed ~= "" and ev.opened[opened] == nil then ev.opened[opened] = closed end
+  end
+  const owned_map = field(field(doc, "studio"), "owned")
+  const wall_by_sid: {string: Obj} = {}
+  const walls = list(doc, "walls")
+  for i = 1, #walls do
+    const w = t.object(walls[i], "walls")
+    const sid = opt_text(w["studioId"], "studioId")
+    if sid ~= "" then wall_by_sid[sid] = w end
+  end
+  const layers = list(doc, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const upright = layer["kind"] == "upright"
+    const tiles = list(layer, "tiles")
+    for ti = 1, #tiles do
+      const p = t.object(tiles[ti], "tiles")
+      const name = opt_text(p["tile"], "tile")
+      if upright then
+        if ev.upright[name] == nil then ev.upright[name] = p end
+        const sid = opt_text(p["studioId"], "studioId")
+        if sid ~= "" and ev.blocker[name] == nil and owned_map[sid] ~= nil then
+          const ws = list(t.object(owned_map[sid], "studio.owned"), "walls")
+          if #ws > 0 then
+            const w? = wall_by_sid[opt_text(ws[1], "walls")]
+            if w ~= nil then ev.blocker[name] = w end
+          end
+        end
+      elseif ev.ground[name] == nil then
+        ev.ground[name] = tile_floor(layer, p)
+      end
+    end
+  end
+  return ev
+end
+
+--- Lower-cased name tokens split on `_`, `-`, spaces and camelCase boundaries.
+local function lower_tokens(name: string): {string}
+  const out: {string} = {}
+  local start = 1
+  for i = 1, #name do
+    const b = strings.byte(name, i)
+    if b == 95 or b == 45 or b == 32 then
+      if i > start then out[#out + 1] = strings.lower(strings.sub(name, start, i - 1)) end
+      start = i + 1
+    elseif b >= 65 and b <= 90 and i > start then
+      const prev = strings.byte(name, i - 1)
+      if prev >= 97 and prev <= 122 then
+        out[#out + 1] = strings.lower(strings.sub(name, start, i - 1))
+        start = i
+      end
+    end
+  end
+  if start <= #name then out[#out + 1] = strings.lower(strings.sub(name, start)) end
+  return out
+end
+
+local function has_any(tokens: {string}, words: {string: boolean}): boolean
+  for i = 1, #tokens do
+    if words[tokens[i]] then return true end
+  end
+  return false
+end
+
+--- `wall_window_E` -> ("wall_window", "e"); a name without a direction suffix -> (name, "").
+local function split_direction(name: string): (string, string)
+  local cut = 0
+  for i = #name, 1, -1 do
+    const b = strings.byte(name, i)
+    if b == 95 or b == 45 then cut = i; break end
+  end
+  if cut <= 1 or cut == #name then return name, "" end
+  const suffix = strings.lower(strings.sub(name, cut + 1))
+  if DIRECTIONS[suffix] then return strings.sub(name, 1, cut - 1), suffix end
+  return name, ""
+end
+
+--- Replace the first `from` word (any case) by `to` in the same case style; "" when absent.
+local function swap_word(name: string, from: string, to: string): string
+  const i? = strings.find(strings.lower(name), from, 1, true)
+  if i == nil then return "" end
+  const seg = strings.sub(name, i, i + #from - 1)
+  local rep = to
+  if seg == strings.upper(seg) then rep = strings.upper(to)
+  elseif strings.sub(seg, 1, 1) == strings.upper(strings.sub(seg, 1, 1)) then
+    rep = strings.upper(strings.sub(to, 1, 1)) .. strings.sub(to, 2)
+  end
+  return strings.sub(name, 1, i - 1) .. rep .. strings.sub(name, i + #from)
+end
+
+local function wall_block(side: string, two_sided: boolean, mv: value, sv: boolean, cutaway: boolean,
+                          span: List?): Obj
+  const out: Obj = { ["side"] = side, ["twoSided"] = two_sided, ["move"] = mv, ["sight"] = sv, ["cutaway"] = cutaway }
+  if span ~= nil then out["span"] = span end
+  return out
+end
+
+local function prop_block(piece: string, fw: integer, fh: integer, cutaway: boolean, mv: value, sv: boolean): Obj
+  return { ["piece"] = piece, ["footprint"] = { fw, fh } as {integer}, ["cutaway"] = cutaway,
+           ["move"] = mv, ["sight"] = sv }
+end
+
+local function token_blocker(tokens: {string}): (value, boolean)
+  if has_any(tokens, SEE_THROUGH) then return true, false end
+  if has_any(tokens, LOW_WORDS) then return "walk", false end
+  return true, true
+end
+
+local function relative_span(a: List, b: List, x: float, y: float): List
+  return { { t.number(a[1], "span") - x, t.number(a[2], "span") - y } as {float},
+           { t.number(b[1], "span") - x, t.number(b[2], "span") - y } as {float} } as List
+end
+
+--- A v1 palette hint mapped exactly like a tileset export maps it (tilesets.build_manifest).
+local function from_hint(hint: Obj): Obj?
+  const kind = opt_text(hint["kind"], "kind")
+  if kind == "" then return nil end
+  local out: Obj = { ["category"] = "floor", ["floor"] = true }
+  if kind == "wall" and hint["side"] ~= nil then
+    local span: List? = nil
+    if hint["span"] ~= nil then span = deep_copy(hint["span"]) as List end
+    out = { ["category"] = "wall",
+            ["wall"] = wall_block(t.text(hint["side"], "side"), hint["twoSided"] == true, true, true, true, span) }
+  elseif kind == "upright" or kind == "wall" then
+    const piece = opt_text(hint["piece"], "piece", "prop")
+    const known = PIECE_KINDS[piece] == true
+    out = { ["category"] = (kind == "wall" or (known and piece ~= "prop")) and "wall" or "prop",
+            ["prop"] = prop_block(known and piece or "prop", 1, 1, kind == "wall", false, false) }
+  end
+  if hint["label"] ~= nil then out["label"] = deep_copy(hint["label"]) end
+  if hint["tags"] ~= nil then out["tags"] = deep_copy(hint["tags"]) end
+  return out
+end
+
+--- What the document itself proves about a tile: doors[] leaves, then its first placement.
+local function from_evidence(name: string, ev: Evidence, tokens: {string}): Obj?
+  const door? = ev.closed[name]
+  if door ~= nil then
+    const leaf = field(door, "tiles")
+    const kind = opt_text(door["kind"], "kind", "wall-s")
+    local side = "s"
+    if strings.sub(kind, 1, 5) == "wall-" then side = strings.sub(kind, 6) end
+    const ddef: Obj = { ["pair"] = opt_text(leaf["open"], "open", name), ["side"] = side,
+      ["defaultState"] = "closed",
+      ["move"] = opt_flag(door["blockMove"], "blockMove", true),
+      ["sight"] = opt_flag(door["blockSight"], "blockSight", true),
+      ["cutaway"] = opt_flag(door["cutaway"], "cutaway", true),
+      ["twoSided"] = opt_flag(door["twoSided"], "twoSided", true) }
+    if side == "custom" and door["a"] ~= nil and door["b"] ~= nil then
+      ddef["span"] = relative_span(list(door, "a"), list(door, "b"), t.number(door["x"], "x", 0.0),
+                                   t.number(door["y"], "y", 0.0))
+    end
+    return { ["category"] = "door", ["door"] = ddef }
+  end
+  if ev.opened[name] ~= nil then return { ["category"] = "door", ["role"] = "openLeaf" } end
+  const placed? = ev.upright[name]
+  if placed ~= nil then
+    const kind = opt_text(placed["kind"], "kind", "prop")
+    const w? = ev.blocker[name]
+    if strings.sub(kind, 1, 5) == "wall-" then
+      const side = strings.sub(kind, 6)
+      local mv, sv = token_blocker(tokens)
+      if w ~= nil then
+        if w["move"] ~= nil then mv = w["move"] end
+        sv = opt_flag(w["sight"], "sight", true)
+      end
+      local span: List? = nil
+      if side == "custom" and placed["span"] ~= nil then
+        const sp = list(placed, "span")
+        span = relative_span(t.array(sp[1], "span"), t.array(sp[2], "span"), t.number(placed["x"], "x"),
+                             t.number(placed["y"], "y"))
+      end
+      return { ["category"] = "wall", ["wall"] = wall_block(side, placed["twoSided"] == true, mv, sv,
+               opt_flag(placed["cutaway"], "cutaway", true), span) }
+    end
+    local mv: value = false
+    local sv = false
+    if w ~= nil then
+      if w["move"] ~= nil then mv = w["move"] end
+      sv = opt_flag(w["sight"], "sight", false)
+    end
+    const fp = list(placed, "footprint")
+    const piece = PIECE_KINDS[kind] == true and kind or "prop"
+    return { ["category"] = piece == "prop" and "prop" or "wall",
+             ["prop"] = prop_block(piece, t.whole(fp[1], "footprint", 1), t.whole(fp[2], "footprint", 1),
+                                   placed["cutaway"] == true, mv, sv) }
+  end
+  const floor? = ev.ground[name]
+  if floor ~= nil then return { ["category"] = "floor", ["floor"] = floor } end
+  return nil
+end
+
+--- A resolved sibling (`wall_window_S` for `wall_window_E`) with this tile's side.
+local function sibling_copy(src: Obj, side: string): Obj?
+  if src["door"] ~= nil or src["toggle"] ~= nil or src["role"] ~= nil then return nil end
+  const out = deep_copy(src) as Obj
+  out["label"], out["tags"], out["inferred"] = nil, nil, nil
+  if out["wall"] ~= nil then
+    const w = t.object(out["wall"], "wall")
+    if w["side"] ~= "custom" then
+      w["side"] = side
+      w["span"] = nil
+    end
+  end
+  return out
+end
+
+local function from_tokens(name: string, tokens: {string}, tiles: Obj): Obj?
+  local side = ""
+  if #tokens > 0 and DIRECTIONS[tokens[#tokens]] then side = tokens[#tokens] end
+  if has_any(tokens, DOOR_WORDS) then
+    const open_leaf = swap_word(name, "closed", "open")
+    if open_leaf ~= "" and tiles[open_leaf] ~= nil then
+      return { ["category"] = "door", ["door"] = { ["pair"] = open_leaf, ["side"] = side ~= "" and side or "s",
+               ["defaultState"] = "closed", ["move"] = true, ["sight"] = true, ["cutaway"] = true,
+               ["twoSided"] = true } as Obj }
+    end
+    const closed_leaf = swap_word(name, "open", "closed")
+    if closed_leaf ~= "" and tiles[closed_leaf] ~= nil then return { ["category"] = "door", ["role"] = "openLeaf" } end
+  end
+  if has_any(tokens, WALL_WORDS) then
+    if has_any(tokens, CORNER_WORDS) and (side == "n" or side == "s") then
+      return { ["category"] = "wall", ["prop"] = prop_block("corner-" .. side, 1, 1, true, false, false) }
+    end
+    if has_any(tokens, PILLAR_WORDS) then
+      return { ["category"] = "wall", ["prop"] = prop_block("pillar", 1, 1, true, false, false) }
+    end
+    if side ~= "" then
+      const mv, sv = token_blocker(tokens)
+      return { ["category"] = "wall", ["wall"] = wall_block(side, false, mv, sv, true, nil) }
+    end
+    return { ["category"] = "wall", ["prop"] = prop_block("prop", 1, 1, true, false, false) }
+  end
+  if has_any(tokens, DECAL_WORDS) then return { ["category"] = "floor", ["floor"] = false } end
+  if has_any(tokens, PROP_WORDS) then
+    return { ["category"] = "prop", ["prop"] = prop_block("prop", 1, 1, false, false, false) }
+  end
+  if has_any(tokens, FLOOR_WORDS) then return { ["category"] = "floor", ["floor"] = true } end
+  return nil
+end
+
+--- Last resort: a crop much taller than a tile and anchored near its bottom stands up.
+local function from_geometry(doc: Obj, name: string): Obj
+  const tile = field(field(doc, "tiles"), name)
+  const r, a = list(tile, "rect"), list(tile, "anchor")
+  if #r == 4 and #a == 2 then
+    const th = t.number(field(doc, "projection")["tileHeight"], "tileHeight", 64.0)
+    const h = t.number(r[4], "rect")
+    if h > 1.25 * th and t.number(a[2], "anchor") >= 0.75 * h then
+      return { ["category"] = "prop", ["prop"] = prop_block("prop", 1, 1, false, false, false) }
+    end
+  end
+  return { ["category"] = "floor", ["floor"] = true }
+end
+
+--- Inferred tileset-v2 defaults (each flagged `inferred: true`) for every tile of the document
+-- without an explicit `studio.tileDefaults` entry. Resolution order: palette hint, document
+-- evidence, resolved sibling variant, name tokens, crop geometry. Tiles are processed in sorted
+-- name order, so the result never depends on table iteration.
+function infer_defaults(doc: Obj): Obj
+  const tiles = field(doc, "tiles")
+  const studio = field(doc, "studio")
+  const explicit = field(studio, "tileDefaults")
+  const hints = field(studio, "palette")
+  const names = sorted_keys(tiles)
+  const ev = scan_evidence(doc)
+  const known: Obj = {}
+  const out: Obj = {}
+  for i = 1, #names do
+    const name = names[i]
+    if explicit[name] ~= nil then known[name] = explicit[name]
+    else
+      local d? = from_hint(field(hints, name))
+      if d == nil then d = from_evidence(name, ev, lower_tokens(name)) end
+      if d ~= nil then known[name], out[name] = d, d end
+    end
+  end
+  for i = 1, #names do
+    const name = names[i]
+    if explicit[name] == nil and out[name] == nil then
+      const base, side = split_direction(name)
+      local d: Obj? = nil
+      if side ~= "" then
+        for j = 1, #names do
+          const other = names[j]
+          if other ~= name and known[other] ~= nil then
+            const obase, oside = split_direction(other)
+            if oside ~= "" and obase == base then
+              d = sibling_copy(t.object(known[other], "tileDefaults"), side)
+              if d ~= nil then break end
+            end
+          end
+        end
+      end
+      if d == nil then d = from_tokens(name, lower_tokens(name), tiles) end
+      if d == nil then d = from_geometry(doc, name) end
+      out[name] = d
+    end
+  end
+  for _, d in iter.pairs(out) do t.object(d, "tileDefaults")["inferred"] = true end
+  return out
+end
+
+--- Tileset-v2 shaped semantic default of a tile. An explicit `studio.tileDefaults` entry is
+-- returned unchanged; otherwise the inference of `infer_defaults` (`inferred: true`).
 function semantic_default(doc: Obj, tile: string): Obj
-  return tile_defaults_of(doc, tile)
+  const defs = field(field(doc, "studio"), "tileDefaults")
+  if defs[tile] ~= nil then return t.object(defs[tile], "studio.tileDefaults") end
+  return field(infer_defaults(doc), tile)
+end
+
+local function has_children(def: Obj): boolean
+  if def["toggle"] ~= nil or #list(def, "lights") > 0 then return true end
+  if def["wall"] ~= nil then
+    const w = t.object(def["wall"], "wall")
+    return w["move"] ~= false or w["sight"] ~= false
+  end
+  if def["prop"] ~= nil then
+    const p = t.object(def["prop"], "prop")
+    return (p["move"] ~= nil and p["move"] ~= false) or p["sight"] == true
+  end
+  return false
 end
 
 --- "What happens if this tile is painted at this cell" — the single resolver shared by hover,
@@ -2912,76 +3348,1892 @@ record RectLanding
   const skipped: integer
 end
 
+--- One ground tile of the index (file order kept per cell).
+local record GroundRef
+  const li: integer
+  const ti: integer
+  const tile: Obj
+  const name: string
+  const floor: boolean
+  const additive: boolean
+  const elevation: float
+  const gate: string
+  const holds: boolean
+  const hidden: boolean
+end
+
+--- What a landing removes, by object identity (indices shift between cells of one op).
+local record Plan
+  const landing: Landing
+  const drop_tiles: {Obj}
+  const drop_ids: {string}
+  const drop_walls: {Obj}
+  const feature: string
+end
+
 record TargetIndex
   const doc: Obj
   const state: {string: boolean}
   const hidden: mt.Hidden
+  local const cols: integer
+  local const rows: integer
+  local const decks: {string}
+  local const fstate: {string: boolean}
+  local const ground: {string: {integer: {GroundRef}}}
+  local const defs: Obj
+  local const edge_walls: {string: {integer}}
+  local const wall_owner: {string: string}
+  local const owner_layer: {string: integer}
 end
 
---- `state` overlays feature activity (default: the document's own); `hidden` is the caller's mask.
+local function edge_key(ax: float, ay: float, bx: float, by: float): string
+  const mx = math.tointeger(math.floor(ax + bx + 0.5)) or 0
+  const my = math.tointeger(math.floor(ay + by + 0.5)) or 0
+  return mx .. ":" .. my
+end
+
+--- `state` overlays feature activity on the document's own; `hidden` is the caller's mask.
+-- Build once per document revision / feature state / mask; every query is then cheap.
 function target_index(doc: Obj, state: {string: boolean}, hidden: mt.Hidden): TargetIndex
-  return TargetIndex(doc, state, hidden)
+  local cols, rows = 0, 0
+  if doc["grid"] ~= nil then cols, rows = dimensions(doc) end
+  const fstate = feature_state(doc, state)
+  const ground: {string: {integer: {GroundRef}}} = {}
+  const owner_layer: {string: integer} = {}
+  const layers = list(doc, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const deck = surface(layer)
+    const tiles = list(layer, "tiles")
+    if layer["kind"] == "ground" then
+      local cells? = ground[deck]
+      if cells == nil then
+        cells = {}
+        ground[deck] = cells
+      end
+      const lhidden = hidden.layers[li - 1] == true or hidden.decks[deck] == true
+      const lelev, add = layer_elev(layer), is_additive(layer)
+      for ti = 1, #tiles do
+        const p = t.object(tiles[ti], "tiles")
+        const x, y = t.whole(p["x"], "x"), t.whole(p["y"], "y")
+        if x >= 0 and y >= 0 and x < cols and y < rows then
+          const key = gate_key(layer, p)
+          const c = y * cols + x
+          local at? = cells[c]
+          if at == nil then
+            at = {}
+            cells[c] = at
+          end
+          at[#at + 1] = GroundRef { li = li, ti = ti, tile = p, name = opt_text(p["tile"], "tile"),
+            floor = tile_floor(layer, p), additive = add,
+            elevation = t.number(p["elevation"], "elevation", lelev), gate = key,
+            holds = gate_holds(key, fstate), hidden = lhidden }
+        end
+      end
+    else
+      for ti = 1, #tiles do
+        const sid = opt_text(t.object(tiles[ti], "tiles")["studioId"], "studioId")
+        if sid ~= "" and owner_layer[sid] == nil then owner_layer[sid] = li end
+      end
+    end
+  end
+  const studio = field(doc, "studio")
+  const wall_owner: {string: string} = {}
+  for pid, raw in iter.pairs(field(studio, "owned")) do
+    const ws = list(t.object(raw, "studio.owned"), "walls")
+    for i = 1, #ws do wall_owner[t.text(ws[i], "walls")] = pid end
+  end
+  for tid, raw in iter.pairs(field(studio, "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    for _, wk in iter.ipairs({ "offWalls", "onWalls" } as {string}) do
+      const ws = list(rec, wk)
+      for i = 1, #ws do wall_owner[t.text(ws[i], wk)] = tid end
+    end
+    for _, pk in iter.ipairs({ "offPlacement", "onPlacement" } as {string}) do
+      const pid = opt_text(rec[pk], pk)
+      if pid ~= "" and owner_layer[pid] ~= nil and owner_layer[tid] == nil then owner_layer[tid] = owner_layer[pid] end
+    end
+  end
+  const edge_walls: {string: {integer}} = {}
+  const walls = list(doc, "walls")
+  for i = 1, #walls do
+    const w = t.object(walls[i], "walls")
+    const a, b = list(w, "a"), list(w, "b")
+    if #a == 2 and #b == 2 then
+      const key = edge_key(t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"), t.number(b[2], "b"))
+      local at? = edge_walls[key]
+      if at == nil then
+        at = {}
+        edge_walls[key] = at
+      end
+      at[#at + 1] = i
+    end
+  end
+  return { doc = doc, state = state, hidden = hidden, cols = cols, rows = rows, decks = band_order(doc),
+           fstate = fstate, ground = ground, defs = {}, edge_walls = edge_walls, wall_owner = wall_owner,
+           owner_layer = owner_layer }
 end
 
---- The snap floor of a cell: an active floor tile of that deck (never a bare cell).
--- WAVE0-SCAFFOLD
-function TargetIndex:floor_at(deck: string, x: integer, y: integer): (boolean, float)
-  if deck == "" or x < 0 or y < 0 or self.doc["layers"] == nil then return false, 0.0 end
-  return false, 0.0
+local function TargetIndex:def(tile: string): Obj
+  if self.defs[tile] == nil then self.defs[tile] = semantic_default(self.doc, tile) end
+  return t.object(self.defs[tile], "tileDefaults")
 end
 
---- Distinct snap elevations of a deck, descending. WAVE0-SCAFFOLD
-function TargetIndex:levels(deck: string): {float}
-  if deck == "" or self.doc["layers"] == nil then return {} end
-  return {}
-end
-
---- Whether `layer` (zero-based) may be pinned for this class on this deck. WAVE0-SCAFFOLD
-function TargetIndex:eligible(layer: integer, tile_class: string, deck: string): boolean
-  if layer < 0 or tile_class == "" or deck == "" or self.hidden.layers[layer] == true then return false end
+local function TargetIndex:has_deck(deck: string): boolean
+  for i = 1, #self.decks do
+    if self.decks[i] == deck then return true end
+  end
   return false
 end
 
---- WAVE0-SCAFFOLD: nothing lands until the engine slice implements the resolver.
+local function TargetIndex:refs(deck: string, x: integer, y: integer): {GroundRef}
+  const cells? = self.ground[deck]
+  if cells == nil then return {} end
+  const at? = cells[y * self.cols + x]
+  if at == nil then return {} end
+  return at
+end
+
+--- The runtime support tile of a deck cell in the current feature state: Base keeps the highest
+-- (later file order on ties), a deck the last one in file order.
+local function TargetIndex:snap(deck: string, x: integer, y: integer): GroundRef?
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return nil end
+  const refs = self:refs(deck, x, y)
+  local best: GroundRef? = nil
+  for i = 1, #refs do
+    const r = refs[i]
+    if r.floor and r.holds and not r.additive then
+      if deck ~= "base" or best == nil or r.elevation >= best.elevation then best = r end
+    end
+  end
+  return best
+end
+
+--- Name of the snap floor tile ("" when none); Fill floods over equal names.
+function TargetIndex:snap_name(deck: string, x: integer, y: integer): string
+  const r? = self:snap(deck, x, y)
+  if r == nil then return "" end
+  return r.name
+end
+
+--- The snap floor of a cell: an active floor tile of that deck (never a bare cell).
+function TargetIndex:floor_at(deck: string, x: integer, y: integer): (boolean, float)
+  const r? = self:snap(deck, x, y)
+  if r == nil then return false, 0.0 end
+  return true, r.elevation
+end
+
+--- Distinct snap elevations of a deck, descending.
+function TargetIndex:levels(deck: string): {float}
+  const out: {float} = {}
+  const cells? = self.ground[deck]
+  if cells == nil then return out end
+  for c, _ in iter.pairs(cells) do
+    const r? = self:snap(deck, c % self.cols, c // self.cols)
+    if r ~= nil then
+      local seen = false
+      for i = 1, #out do
+        if same_elev(out[i], r.elevation) then seen = true; break end
+      end
+      if not seen then
+        local i = #out
+        while i >= 1 and out[i] < r.elevation do out[i + 1] = out[i]; i = i - 1 end
+        out[i + 1] = r.elevation
+      end
+    end
+  end
+  return out
+end
+
+--- Whether `layer` (zero-based) may be pinned for this class on this deck. A gated layer is
+-- eligible (that is how feature alternates are authored); visibility is checked separately.
+function TargetIndex:eligible(layer: integer, tile_class: string, deck: string): boolean
+  const layers = list(self.doc, "layers")
+  if layer < 0 or layer >= #layers or tile_class == "door" then return false end
+  const l = t.object(layers[layer + 1], "layers")
+  if surface(l) ~= deck then return false end
+  if tile_class == "wall" or tile_class == "prop" or tile_class == "toggle" then return l["kind"] == "upright" end
+  if l["kind"] ~= "ground" or is_additive(l) then return false end
+  return tile_class == "decal" or deck == "base" or l["passUnder"] == true
+end
+
+--- Auto target (zero-based, -1 = none): always an ungated layer of the deck; never another deck's.
+local function TargetIndex:auto(tile_class: string, deck: string, e: float, with_hidden: boolean): integer
+  const layers = list(self.doc, "layers")
+  local floor_exact, floor_zero, floor_near = -1, -1, -1
+  local near = math.huge
+  local decal = -1
+  for i = 1, #layers do
+    const l = t.object(layers[i], "layers")
+    if surface(l) == deck and not layer_gated(l) and (with_hidden or self.hidden.layers[i - 1] ~= true) then
+      if l["kind"] == "upright" then
+        if (tile_class == "wall" or tile_class == "prop" or tile_class == "toggle") then return i - 1 end
+      elseif not is_additive(l) then
+        if not layer_floor(l) then
+          if decal < 0 then decal = i - 1 end
+        elseif deck == "base" or l["passUnder"] == true then
+          const el = layer_elev(l)
+          if same_elev(el, e) and floor_exact < 0 then floor_exact = i - 1 end
+          if same_elev(el, 0.0) and floor_zero < 0 then floor_zero = i - 1 end
+          if math.abs(el - e) < near - ELEV_EPS then near, floor_near = math.abs(el - e), i - 1 end
+        end
+      end
+    end
+  end
+  if tile_class == "wall" or tile_class == "prop" or tile_class == "toggle" then return -1 end
+  if tile_class == "decal" and decal >= 0 then return decal end
+  if floor_exact >= 0 then return floor_exact end
+  if floor_zero >= 0 then return floor_zero end
+  return floor_near
+end
+
+local function refused(code: string, cls: string, e: float, src: string, layer: integer, q: TargetQuery,
+                       feature: string?): Plan
+  return Plan(Landing(code, cls, e, src, layer, q.layer >= 0, 0), {}, {}, {}, feature or "")
+end
+
+--- Layer resolution shared by `plan` and `idle`: (code, zero-based layer).
+local function TargetIndex:target_layer(q: TargetQuery, cls: string, e: float): (string, integer)
+  if not self:has_deck(q.surface) then return "no_target_layer", -1 end
+  if self.hidden.decks[q.surface] == true then return "target_hidden", -1 end
+  if cls == "door" then return "", -1 end
+  local li = q.layer
+  if li >= 0 then
+    if not self:eligible(li, cls, q.surface) then return "target_mismatch", li end
+  else
+    li = self:auto(cls, q.surface, e, false)
+    if li < 0 then
+      if self:auto(cls, q.surface, e, true) >= 0 then return "target_hidden", -1 end
+      return "no_target_layer", -1
+    end
+  end
+  if self.hidden.layers[li] == true then return "target_hidden", li end
+  return "", li
+end
+
+--- Owner of a coincident blocker is hidden when its layer or its deck is hidden.
+local function TargetIndex:owner_hidden(owner: string, deck: string): boolean
+  if self.hidden.decks[deck] == true then return true end
+  const li? = self.owner_layer[owner]
+  return li ~= nil and self.hidden.layers[li - 1] == true
+end
+
+--- The full answer for one cell: landing plus exactly what the commit would remove.
+local function TargetIndex:plan(q: TargetQuery, x: integer, y: integer): Plan
+  const def = self:def(q.tile)
+  const cls = tile_class(def)
+  local e, src = q.elevation, "paint"
+  if x < 0 or y < 0 or x >= self.cols or y >= self.rows then return refused("outside_map", cls, e, src, -1, q) end
+  const d = q.surface
+  if q.snap and self:has_deck(d) then
+    const f? = self:snap(d, x, y)
+    if f ~= nil then e, src = f.elevation, "floor" end
+  end
+  const code, li = self:target_layer(q, cls, e)
+  if code ~= "" then return refused(code, cls, e, src, li, q) end
+  local target: Obj = {}
+  if li >= 0 then target = t.object(list(self.doc, "layers")[li + 1], "layers") end
+  const own: Obj = {}
+  if q.feature ~= "" then
+    own["feature"] = q.feature
+    if q.invert then own["invertFeature"] = true end
+  end
+  const key = gate_key(target, own)
+  if layer_gated(target) and q.feature ~= "" and gate_key(target, {}) ~= item_term(own) and has_children(def) then
+    return refused("gate_conflict", cls, e, src, li, q)
+  end
+  const drop_tiles: {Obj} = {}
+  const drop_ids: {string} = {}
+  const drop_walls: {Obj} = {}
+  if cls == "floor" then
+    const refs = self:refs(d, x, y)
+    for i = 1, #refs do
+      const r = refs[i]
+      if r.floor and not r.additive then
+        if r.gate == key and q.replace then
+          if r.hidden then return refused("target_hidden", cls, e, src, li, q) end
+          drop_tiles[#drop_tiles + 1] = r.tile
+        elseif d ~= "base" and not complementary(r.gate, key) then
+          if r.gate == key then return refused("cell_occupied", cls, e, src, li, q) end
+          return refused("gated_floor", cls, e, src, li, q, gate_terms(r.gate)[1] or "")
+        end
+      end
+    end
+    -- Strictly increasing elevation against every compatible floor of the other decks.
+    local di = 0
+    for i = 1, #self.decks do if self.decks[i] == d then di = i end end
+    for bi = 1, #self.decks do
+      if bi ~= di then
+        const others = self:refs(self.decks[bi], x, y)
+        local uncond_base = false
+        for i = 1, #others do
+          const r = others[i]
+          if r.floor and not r.additive and gates_compatible(r.gate, key) then
+            if r.gate == "" and bi == 1 then uncond_base = true end
+            if (bi < di and e <= r.elevation + ELEV_EPS) or (bi > di and e >= r.elevation - ELEV_EPS) then
+              return refused("surface_order", cls, e, src, li, q)
+            end
+          end
+        end
+        if bi == 1 and di > 1 and not uncond_base and e <= ELEV_EPS and self:base_char(x, y) ~= "." then
+          return refused("surface_order", cls, e, src, li, q)
+        end
+      end
+    end
+  elseif cls == "decal" and q.replace then
+    const refs = self:refs(d, x, y)
+    for i = #refs, 1, -1 do
+      const r = refs[i]
+      if r.li == li + 1 and not r.floor and r.gate == key then
+        if r.hidden then return refused("target_hidden", cls, e, src, li, q) end
+        drop_tiles[1] = r.tile
+        break
+      end
+    end
+  elseif (cls == "wall" or cls == "door") and q.replace then
+    local block: Obj = {}
+    if cls == "wall" then block = field(def, "wall") else block = field(def, "door") end
+    if block["side"] ~= nil then
+      const side0 = t.text(block["side"], "side")
+      const side = q.flip_x and flip_side(side0) or side0
+      const span_rel: List? = block["span"] ~= nil and list(block, "span")
+      const ax, ay, bx, by = wall_segment(side, x, y, span_rel)
+      const walls = list(self.doc, "walls")
+      const near? = self.edge_walls[edge_key(ax, ay, bx, by)]
+      if near ~= nil then
+        for k = 1, #near do
+          const w = t.object(walls[near[k]], "walls")
+          const a, b = list(w, "a"), list(w, "b")
+          if deck_of("wall", nil, w) == d and gate_key(nil, w) == key and segments_coincide(ax, ay, bx, by,
+              t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"), t.number(b[2], "b"), EPS) then
+            const sid = opt_text(w["studioId"], "studioId")
+            const owner? = self.wall_owner[sid]
+            if owner ~= nil then
+              if self:owner_hidden(owner, d) then return refused("target_hidden", cls, e, src, li, q) end
+              drop_ids[#drop_ids + 1] = owner
+            elseif sid ~= "" then drop_ids[#drop_ids + 1] = sid
+            else drop_walls[#drop_walls + 1] = w end
+          end
+        end
+      end
+      if cls == "door" then
+        const doors = list(self.doc, "doors")
+        for k = 1, #doors do
+          const door = t.object(doors[k], "doors")
+          const a, b = list(door, "a"), list(door, "b")
+          if surface(door) == d and gate_key(nil, door) == key and #a == 2 and #b == 2 and segments_coincide(
+              ax, ay, bx, by, t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"), t.number(b[2], "b"), EPS) then
+            const sid = opt_text(door["studioId"], "studioId")
+            drop_ids[#drop_ids + 1] = sid ~= "" and sid or t.text(door["id"], "id")
+          end
+        end
+      end
+    end
+  end
+  return Plan(Landing("", cls, e, src, li, q.layer >= 0, #drop_tiles + #drop_ids + #drop_walls),
+              drop_tiles, drop_ids, drop_walls, "")
+end
+
+local function TargetIndex:base_char(x: integer, y: integer): string
+  const rows = list(self.doc, "cells")
+  if y + 1 > #rows then return "." end
+  const row = t.text(rows[y + 1], "cells")
+  return strings.sub(row, x + 1, x + 1)
+end
+
+--- What happens if this tile is painted at this cell (the single resolver, §4.2).
 function TargetIndex:landing(q: TargetQuery, x: integer, y: integer): Landing
-  if x < 0 or y < 0 or self.doc["layers"] == nil then return Landing("outside", "", q.elevation, "paint", -1, false, 0) end
-  return Landing("no_target_layer", "", q.elevation, "paint", -1, q.layer >= 0, 0)
+  return self:plan(q, x, y).landing
 end
 
 --- Landing of an empty cell at the paint elevation (target bar / palette card idle text).
 function TargetIndex:idle(q: TargetQuery): Landing
-  return self:landing(q, 0, 0)
+  const cls = tile_class(self:def(q.tile))
+  const code, li = self:target_layer(q, cls, q.elevation)
+  return Landing(code, cls, q.elevation, "paint", li, q.layer >= 0, 0)
 end
 
---- Summary for a rectangle preview. WAVE0-SCAFFOLD
+--- Summary for a rectangle preview: landed cells, elevation range and skipped cells.
 function TargetIndex:rect(q: TargetQuery, x0: integer, y0: integer, x1: integer, y1: integer): RectLanding
-  const cells = (x1 - x0 + 1) * (y1 - y0 + 1)
-  if self.doc["layers"] == nil then return RectLanding(0, q.elevation, q.elevation, cells) end
-  return RectLanding(0, q.elevation, q.elevation, cells)
+  local cells, skipped = 0, 0
+  local lo, hi = q.elevation, q.elevation
+  const ax, bx = math.imax(0, math.imin(x0, x1)), math.imin(self.cols - 1, math.imax(x0, x1))
+  const ay, by = math.imax(0, math.imin(y0, y1)), math.imin(self.rows - 1, math.imax(y0, y1))
+  for y = ay, by do
+    for x = ax, bx do
+      const l = self:plan(q, x, y).landing
+      if l.code == "" then
+        if cells == 0 then lo, hi = l.elevation, l.elevation
+        else lo, hi = math.min(lo, l.elevation), math.max(hi, l.elevation) end
+        cells = cells + 1
+      else skipped = skipped + 1 end
+    end
+  end
+  return RectLanding(cells, lo, hi, skipped)
+end
+
+-- ------------------------------------------------------------------------------------------------
+-- Ownership sync (§4.3a): owned children carry their parent's effective surface, elevation, gate.
+-- ------------------------------------------------------------------------------------------------
+
+local record ChildWant
+  const surface: string
+  const elevation: float
+  const feature: string
+  const invert: boolean
+end
+
+--- A placement (`li` > 0, 1-based layer) or a door (`li` == 0), with its 1-based index.
+local record Located
+  const li: integer
+  const ti: integer
+  const item: Obj
+  const layer: Obj
+end
+
+local function placement_index(doc: Obj): {string: Located}
+  const out: {string: Located} = {}
+  const layers = list(doc, "layers")
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const tiles = list(layer, "tiles")
+    for ti = 1, #tiles do
+      const p = t.object(tiles[ti], "tiles")
+      const sid = opt_text(p["studioId"], "studioId")
+      if sid ~= "" and out[sid] == nil then out[sid] = Located(li, ti, p, layer) end
+    end
+  end
+  return out
+end
+
+local function door_index(doc: Obj): {string: Located}
+  const out: {string: Located} = {}
+  const doors = list(doc, "doors")
+  for i = 1, #doors do
+    const d = t.object(doors[i], "doors")
+    for _, key in iter.ipairs({ "studioId", "id" } as {string}) do
+      const k = opt_text(d[key], key)
+      if k ~= "" and out[k] == nil then out[k] = Located(0, i, d, {}) end
+    end
+  end
+  return out
+end
+
+local function door_want(d: Obj): ChildWant
+  const f = opt_text(d["feature"], "feature")
+  return ChildWant(surface(d), t.number(d["elevation"], "elevation", 0.0), f, f ~= "" and d["invertFeature"] == true)
+end
+
+local function put_wants(out: {string: ChildWant}, rec: Obj, keys: {string}, want: ChildWant)
+  for _, k in iter.ipairs(keys) do
+    const arr = list(rec, k)
+    for i = 1, #arr do out[t.text(arr[i], k)] = want end
+  end
+end
+
+--- Wanted child values for the parents in `only` (nil = every parent); the last result counts
+-- parents whose layer gate and own gate cannot be carried by one child gate.
+local function owned_wants(doc: Obj, only: {string: boolean}?): ({string: ChildWant}, {string: ChildWant}, integer)
+  const studio = field(doc, "studio")
+  const places = placement_index(doc)
+  const doors = door_index(doc)
+  const wants: {string: ChildWant} = {}
+  const switches: {string: ChildWant} = {}
+  local conflicts = 0
+  for pid, raw in iter.pairs(field(studio, "owned")) do
+    if only == nil or only[pid] == true then
+      const rec = t.object(raw, "studio.owned")
+      const door_id = opt_text(rec["door"], "door")
+      if door_id ~= "" then
+        const d? = doors[door_id]
+        if d ~= nil then put_wants(wants, rec, { "lights" }, door_want(d.item)) end
+      else
+        const at? = places[pid]
+        if at ~= nil then
+          const e = effective(at.layer, at.item)
+          if e.conflict then conflicts = conflicts + 1
+          else put_wants(wants, rec, { "walls", "lights" }, ChildWant(e.surface, e.elevation, e.feature, e.invert)) end
+        end
+      end
+    end
+  end
+  for tid, raw in iter.pairs(field(studio, "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    const offp, onp = opt_text(rec["offPlacement"], "offPlacement"), opt_text(rec["onPlacement"], "onPlacement")
+    if only == nil or only[tid] == true or only[offp] == true or only[onp] == true then
+      local half? = places[offp]
+      if half == nil then half = places[onp] end
+      if half ~= nil then
+        const e = effective(half.layer, half.item)
+        const feat = opt_text(rec["feature"], "feature")
+        if feat ~= "" then
+          if layer_gated(half.layer) then conflicts = conflicts + 1
+          else
+            const inv = rec["inverted"] == true
+            put_wants(wants, rec, { "offWalls", "offLights" }, ChildWant(e.surface, e.elevation, feat, not inv))
+            put_wants(wants, rec, { "onWalls", "onLights" }, ChildWant(e.surface, e.elevation, feat, inv))
+          end
+        elseif e.conflict then conflicts = conflicts + 1
+        else
+          put_wants(wants, rec, { "offWalls", "offLights", "onWalls", "onLights" },
+                    ChildWant(e.surface, e.elevation, e.feature, e.invert))
+        end
+        const sw = opt_text(rec["switchId"], "switchId")
+        if sw ~= "" then switches[sw] = ChildWant(e.surface, 0.0, "", false) end
+      end
+    end
+  end
+  return wants, switches, conflicts
+end
+
+local function child_matches(item: Obj, want: ChildWant, coll: string): boolean
+  if opt_text(item["surface"], "surface", "base") ~= want.surface then return false end
+  if coll == "switches" then return true end
+  if coll == "lights" and not same_elev(t.number(item["elevation"], "elevation", 0.0), want.elevation) then
+    return false
+  end
+  if opt_text(item["feature"], "feature") ~= want.feature then return false end
+  return want.feature == "" or (item["invertFeature"] == true) == want.invert
+end
+
+local function child_synced(item: Obj, want: ChildWant, coll: string): Obj
+  const out = copy(item)
+  if coll == "walls" or want.surface ~= "base" then out["surface"] = want.surface else out["surface"] = nil end
+  if coll == "lights" then
+    if same_elev(want.elevation, 0.0) then out["elevation"] = nil else out["elevation"] = want.elevation end
+  end
+  if coll ~= "switches" then
+    if want.feature == "" then apply_gate(out, nil, nil) else apply_gate(out, want.feature, want.invert) end
+  end
+  return out
+end
+
+--- Field sync (never a rebuild) of the owned children of `only` (nil = all parents). With `write`
+-- the children are rewritten and an unrepresentable gate raises `gate_conflict`; either way the
+-- number of out-of-sync children (plus unrepresentable parents) is returned.
+local function sync_owned(doc: Obj, only: {string: boolean}?, write: boolean): integer
+  const wants, switches, conflicts = owned_wants(doc, only)
+  if write and conflicts > 0 then
+    raise t.Issue("error", "gate_conflict", "layers", conflicts .. " objects have their own feature condition",
+                  { ["count"] = conflicts } as Obj)
+  end
+  local drift = conflicts
+  for _, coll in iter.ipairs({ "walls", "lights", "switches" } as {string}) do
+    const items = list(doc, coll)
+    local out = items
+    local copied = false
+    for i = 1, #items do
+      const item = t.object(items[i], coll)
+      const sid = opt_text(item["studioId"], "studioId")
+      if sid ~= "" then
+        local want: ChildWant? = nil
+        if coll == "switches" then want = switches[sid] else want = wants[sid] end
+        if want ~= nil and not child_matches(item, want, coll) then
+          drift = drift + 1
+          if write then
+            if coll == "switches" then
+              const ok, code = can_host_switch(doc, t.whole(item["x"], "x"), t.whole(item["y"], "y"), want.surface,
+                                               opt_text(item["id"], "id"))
+              if not ok then
+                raise t.Issue("error", code, "switches", "Switch has no support on surface " .. want.surface)
+              end
+            end
+            if not copied then out, copied = clone(items), true end
+            out[i] = child_synced(item, want, coll)
+          end
+        end
+      end
+    end
+    if copied then doc[coll] = out end
+  end
+  return drift
+end
+
+--- Number of owned children whose surface, elevation (lights) or gate differ from their parent's
+-- effective values (0 on a consistent document). Test helper, not a user-facing diagnostic.
+function owned_drift(doc: Obj): integer
+  return sync_owned(doc, nil, false)
+end
+
+local function id_set(ids: {string}): {string: boolean}
+  const out: {string: boolean} = {}
+  for i = 1, #ids do out[ids[i]] = true end
+  return out
+end
+
+local function layer_parents(layer: Obj): {string: boolean}
+  const out: {string: boolean} = {}
+  const tiles = list(layer, "tiles")
+  for i = 1, #tiles do
+    const sid = opt_text(t.object(tiles[i], "tiles")["studioId"], "studioId")
+    if sid ~= "" then out[sid] = true end
+  end
+  return out
+end
+
+-- ------------------------------------------------------------------------------------------------
+-- Selection addressing (§4.4): ids, refs (lazy studioId minting) and free indices, all resolved
+-- against the incoming document before anything moves.
+-- ------------------------------------------------------------------------------------------------
+
+local const FREE_COLLECTIONS: {string} = { "walls", "lights", "doors", "switches", "links" }
+
+local function owned_children_set(doc: Obj): {string: boolean}
+  const out: {string: boolean} = {}
+  const studio = field(doc, "studio")
+  for _, raw in iter.pairs(field(studio, "owned")) do
+    const rec = t.object(raw, "studio.owned")
+    for _, k in iter.ipairs({ "walls", "lights" } as {string}) do
+      const arr = list(rec, k)
+      for i = 1, #arr do out[t.text(arr[i], k)] = true end
+    end
+  end
+  for _, raw in iter.pairs(field(studio, "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    for _, k in iter.ipairs({ "offWalls", "onWalls", "offLights", "onLights" } as {string}) do
+      const arr = list(rec, k)
+      for i = 1, #arr do out[t.text(arr[i], k)] = true end
+    end
+    const sw = opt_text(rec["switchId"], "switchId")
+    if sw ~= "" then out[sw] = true end
+  end
+  return out
+end
+
+local function add_skipped(report: Obj, code: string, n: integer)
+  if n <= 0 then return end
+  const skipped = copy(field(report, "skipped"))
+  skipped[code] = t.whole(skipped[code], "skipped", 0) + n
+  report["skipped"] = skipped
+end
+
+local function missing(path: string, what: string)
+  raise t.Issue("error", "missing_id", path, "No such " .. what)
+end
+
+local function link_hidden(link: Obj, hidden: mt.Hidden): boolean
+  for _, key in iter.ipairs({ "from", "to" } as {string}) do
+    const ends = list(link, key)
+    if #ends == 3 and hidden.decks[t.text(ends[3], key)] == true then return true end
+    if #ends == 2 and hidden.decks["base"] == true then return true end
+  end
+  return false
+end
+
+local function item_hidden(coll: string, item: Obj, hidden: mt.Hidden): boolean
+  if coll == "links" then return link_hidden(item, hidden) end
+  local kind = "light"
+  if coll == "walls" then kind = "wall" elseif coll == "doors" then kind = "door" elseif coll == "switches" then kind = "switch" end
+  return hidden.decks[deck_of(kind, nil, item)] == true
+end
+
+local function placement_hidden(li: integer, layer: Obj, p: Obj, hidden: mt.Hidden): boolean
+  if hidden.layers[li - 1] == true then return true end
+  const kind = layer["kind"] == "upright" and "upright" or "ground"
+  return hidden.decks[deck_of(kind, layer, p)] == true
+end
+
+--- Ids (placements, doors, switches; minted for id-less refs) and free item identities of a
+-- selection op. Hidden targets are skipped and counted (`skipped.target_hidden`); unknown
+-- indices raise `missing_id`, an owned child's index raises `owned_item`; nothing has changed then.
+local function resolve_selection(doc: Obj, op: Obj, report: Obj, allow_free: boolean): ({string}, {string: {Obj}})
+  const hidden = op_hidden(op)
+  const ids: {string} = {}
+  local skipped = 0
+  const raw_ids = list(op, "ids")
+  if #raw_ids > 0 then
+    const places = placement_index(doc)
+    const doors = door_index(doc)
+    for i = 1, #raw_ids do
+      const id = require_name(raw_ids[i])
+      local hide = false
+      const at? = places[id]
+      if at ~= nil then hide = placement_hidden(at.li, at.layer, at.item, hidden)
+      else
+        const d? = doors[id]
+        if d ~= nil then hide = hidden.decks[surface(d.item)] == true end
+      end
+      if hide then skipped = skipped + 1 else ids[#ids + 1] = id end
+    end
+  end
+  const refs = list(op, "refs")
+  const minted: List = {}
+  for i = 1, #refs do
+    const r = t.object(refs[i], "refs")
+    const lz, iz = t.whole(r["layer"], "refs.layer"), t.whole(r["index"], "refs.index")
+    const layers = list(doc, "layers")
+    if lz < 0 or lz >= #layers then missing("refs", "layer") end
+    const layer = t.object(layers[lz + 1], "layers")
+    const tiles = list(layer, "tiles")
+    if iz < 0 or iz >= #tiles then missing("refs", "placement") end
+    const p = t.object(tiles[iz + 1], "tiles")
+    if placement_hidden(lz + 1, layer, p, hidden) then
+      skipped = skipped + 1
+      minted[#minted + 1] = ""
+    else
+      local sid = opt_text(p["studioId"], "studioId")
+      if sid == "" then
+        sid = alloc_id(ensure_studio(doc), "p")
+        const ml = mutable_layer(doc, lz)
+        const mtiles = clone(list(ml, "tiles"))
+        const np = copy(p)
+        np["studioId"] = sid
+        mtiles[iz + 1] = np
+        ml["tiles"] = mtiles
+      end
+      ids[#ids + 1] = sid
+      minted[#minted + 1] = sid
+    end
+  end
+  if #refs > 0 then report["refs"] = minted end
+  const free_out: {string: {Obj}} = {}
+  const free = field(op, "free")
+  local any = false
+  for k, _ in iter.pairs(free) do
+    local known = false
+    for j = 1, #FREE_COLLECTIONS do if FREE_COLLECTIONS[j] == k then known = true end end
+    if not known then t.invalid("free", "Unknown collection: " .. k) end
+    any = true
+  end
+  if any then
+    if not allow_free then t.invalid("free", "This op does not take free items") end
+    const children = owned_children_set(doc)
+    for _, coll in iter.ipairs(FREE_COLLECTIONS) do
+      const idx = list(free, coll)
+      const items = list(doc, coll)
+      const seen: {integer: boolean} = {}
+      const objs: {Obj} = {}
+      for j = 1, #idx do
+        const n = t.whole(idx[j], "free." .. coll)
+        if n < 0 or n >= #items then missing("free." .. coll, "item") end
+        if not seen[n] then
+          seen[n] = true
+          const item = t.object(items[n + 1], coll)
+          const sid = opt_text(item["studioId"], "studioId")
+          if sid ~= "" and children[sid] then
+            raise t.Issue("error", "owned_item", "free." .. coll, "Item belongs to an object; edit the object")
+          end
+          if item_hidden(coll, item, hidden) then skipped = skipped + 1
+          elseif coll == "doors" or coll == "switches" then ids[#ids + 1] = t.text(item["id"], "id")
+          else objs[#objs + 1] = item end
+        end
+      end
+      free_out[coll] = objs
+    end
+  end
+  add_skipped(report, "target_hidden", skipped)
+  return ids, free_out
+end
+
+local function selection_ids(doc: Obj, op: Obj, report: Obj): {string}
+  const ids, _ = resolve_selection(doc, op, report, false)
+  return ids
+end
+
+--- Remove items of one collection by object identity.
+local function remove_identities(doc: Obj, coll: string, objs: {Obj})
+  if #objs == 0 then return end
+  const src = list(doc, coll)
+  const kept: List = {}
+  for i = 1, #src do
+    local hit = false
+    for k = 1, #objs do
+      if src[i] == objs[k] then hit = true; break end
+    end
+    if not hit then kept[#kept + 1] = src[i] end
+  end
+  doc[coll] = kept
+end
+
+local function delete_selection(doc: Obj, op: Obj, report: Obj)
+  const ids, free = resolve_selection(doc, op, report, true)
+  for _, coll in iter.ipairs({ "walls", "lights", "links" } as {string}) do
+    const objs? = free[coll]
+    if objs ~= nil then remove_identities(doc, coll, objs) end
+  end
+  delete_selection_ids(doc, ids)
+end
+
+--- First ungated Objects layer of a deck (zero-based; -1 = none).
+local function objects_layer(doc: Obj, deck: string): integer
+  const layers = list(doc, "layers")
+  for i = 1, #layers do
+    const l = t.object(layers[i], "layers")
+    if l["kind"] == "upright" and surface(l) == deck and not layer_gated(l) then return i - 1 end
+  end
+  return -1
+end
+
+local function own_elevation(item: Obj, base: float, reset: boolean, has_value: boolean, value: float,
+                             has_delta: boolean, delta: float)
+  if reset then item["elevation"] = nil
+  elseif has_value then item["elevation"] = value
+  elseif has_delta then item["elevation"] = base + delta end
+end
+
+local function patch_free_item(coll: string, item: Obj, doc: Obj, next_surf: string, reset: boolean, has_value: boolean,
+                               value: float, has_delta: boolean, delta: float): Obj
+  const upd = copy(item)
+  if next_surf ~= "" then
+    if coll == "switches" then
+      const ok, code = can_host_switch(doc, t.whole(upd["x"], "x"), t.whole(upd["y"], "y"), next_surf,
+                                       opt_text(upd["id"], "id"))
+      if not ok then raise t.Issue("error", code, "switches", "Switch has no support on surface " .. next_surf) end
+    end
+    if coll == "walls" or next_surf ~= "base" then upd["surface"] = next_surf else upd["surface"] = nil end
+  end
+  if coll == "lights" or coll == "doors" then
+    own_elevation(upd, t.number(item["elevation"], "elevation", 0.0), reset, has_value, value, has_delta, delta)
+    if upd["elevation"] ~= nil and same_elev(t.number(upd["elevation"], "elevation"), 0.0) then upd["elevation"] = nil end
+  end
+  return upd
+end
+
+--- Deck transfer and elevation of a selection (§4.1 rehome, §4.3a). `elevation: null` resets a
+-- placement to its layer's elevation; `delta` shifts the effective elevation; `surface` rehomes
+-- upright placements into the destination deck's Objects layer with their effective gate.
+local function set_surface_elevation(doc: Obj, op: Obj, report: Obj)
+  const has_surf = op["surface"] ~= nil
+  const reset = op["elevation"] == t.NULL
+  const has_value = op["elevation"] ~= nil and not reset
+  const has_delta = op["delta"] ~= nil
+  if not has_surf and not has_value and not has_delta and not reset then
+    t.invalid("op", "Supply surface, elevation or delta")
+  end
+  if has_delta and (has_value or reset) then t.invalid("delta", "Use either elevation or delta") end
+  const next_surf = has_surf and t.text(op["surface"], "surface") or ""
+  if has_surf then require_deck(doc, next_surf) end
+  const value = has_value and t.number(op["elevation"], "elevation") or 0.0
+  const delta = has_delta and t.number(op["delta"], "delta") or 0.0
+  const hidden = op_hidden(op)
+  const ids, free = resolve_selection(doc, op, report, true)
+  const target_set, _, _ = collect_owned_drops(doc, ids)
+  const children = owned_children_set(doc)
+
+  local dest = -1
+  if has_surf then dest = objects_layer(doc, next_surf) end
+  local floors, rehomed = 0, 0
+  const moved: List = {}
+  const layers = clone(list(doc, "layers"))
+  for li = 1, #layers do
+    const layer = t.object(layers[li], "layers")
+    const src = list(layer, "tiles")
+    const upright = layer["kind"] == "upright"
+    const kept: List = {}
+    local changed = false
+    for ti = 1, #src do
+      const p = t.object(src[ti], "tiles")
+      const sid = opt_text(p["studioId"], "studioId")
+      if sid ~= "" and target_set[sid] then
+        const e = effective(layer, p)
+        const upd = copy(p)
+        own_elevation(upd, e.elevation, reset, has_value, value, has_delta, delta)
+        if has_surf and not upright then floors = floors + 1 end
+        if has_surf and upright and deck_of("upright", layer, p) ~= next_surf then
+          if dest < 0 then
+            raise t.Issue("error", "no_target_layer", "surface", "Deck " .. next_surf .. " has no Objects layer",
+                          { ["deck"] = next_surf } as Obj)
+          end
+          if hidden.layers[dest] == true or hidden.decks[next_surf] == true then
+            raise t.Issue("error", "target_hidden", "surface", "The target layer is hidden")
+          end
+          if e.conflict then
+            raise t.Issue("error", "gate_conflict", "surface", "The object's gates cannot be combined",
+                          { ["count"] = 1 } as Obj)
+          end
+          const target = t.object(layers[dest + 1], "layers")
+          upd["surface"] = nil
+          apply_gate(upd, e.feature, e.invert)
+          if not reset and upd["elevation"] == nil then upd["elevation"] = e.elevation end
+          if upd["elevation"] ~= nil and same_elev(t.number(upd["elevation"], "elevation"), layer_elev(target)) then
+            upd["elevation"] = nil
+          end
+          moved[#moved + 1] = upd
+          rehomed = rehomed + 1
+        else
+          kept[#kept + 1] = upd
+        end
+        changed = true
+      else
+        kept[#kept + 1] = p
+      end
+    end
+    if changed then
+      const nl = copy(layer)
+      nl["tiles"] = kept
+      layers[li] = nl
+    end
+  end
+  if #moved > 0 then
+    const target = copy(t.object(layers[dest + 1], "layers"))
+    const tiles = clone(list(target, "tiles"))
+    for i = 1, #moved do tiles[#tiles + 1] = moved[i] end
+    target["tiles"] = tiles
+    layers[dest + 1] = target
+  end
+  doc["layers"] = layers
+  add_skipped(report, "floor", floors)
+  if rehomed > 0 then report["rehomed"] = rehomed end
+
+  local surf_arg = ""
+  if has_surf then surf_arg = next_surf end
+  for _, coll in iter.ipairs({ "walls", "doors", "lights", "switches" } as {string}) do
+    const items = list(doc, coll)
+    const objs? = free[coll]
+    local out = items
+    local copied = false
+    for i = 1, #items do
+      const item = t.object(items[i], coll)
+      const sid = opt_text(item["studioId"], "studioId")
+      const eid = (coll == "doors" or coll == "switches") and opt_text(item["id"], "id") or ""
+      local hit = (sid ~= "" and target_set[sid] == true and not children[sid]) or (eid ~= "" and target_set[eid] == true)
+      if not hit and objs ~= nil then
+        for k = 1, #objs do
+          if objs[k] == items[i] then hit = true; break end
+        end
+      end
+      if hit then
+        if not copied then out, copied = clone(items), true end
+        out[i] = patch_free_item(coll, item, doc, surf_arg, reset, has_value, value, has_delta, delta)
+      end
+    end
+    if copied then doc[coll] = out end
+  end
+  sync_owned(doc, target_set, true)
+end
+
+-- ------------------------------------------------------------------------------------------------
+-- Cell ops (§4.3, §4.4): elevate, clear_cells, move_placement, support edits.
+-- ------------------------------------------------------------------------------------------------
+
+--- The editable support of a deck cell: the highest (Base) / last (deck) ungated floor, else the
+-- active snap floor.
+local function TargetIndex:support(deck: string, x: integer, y: integer): GroundRef?
+  const refs = self:refs(deck, x, y)
+  local best: GroundRef? = nil
+  for i = 1, #refs do
+    const r = refs[i]
+    if r.floor and not r.additive and r.gate == "" then
+      if deck ~= "base" or best == nil or r.elevation >= best.elevation then best = r end
+    end
+  end
+  if best ~= nil then return best end
+  return self:snap(deck, x, y)
+end
+
+--- Strictly increasing elevation against the other decks' compatible floors at a cell.
+local function TargetIndex:order_ok(deck: string, gate: string, e: float, x: integer, y: integer): boolean
+  local di = 0
+  for i = 1, #self.decks do if self.decks[i] == deck then di = i end end
+  for bi = 1, #self.decks do
+    if bi ~= di then
+      const others = self:refs(self.decks[bi], x, y)
+      for i = 1, #others do
+        const r = others[i]
+        if r.floor and not r.additive and gates_compatible(r.gate, gate) then
+          if (bi < di and e <= r.elevation + ELEV_EPS) or (bi > di and e >= r.elevation - ELEV_EPS) then return false end
+        end
+      end
+    end
+  end
+  return true
+end
+
+local function order_issue(x: integer, y: integer)
+  raise t.Issue("error", "surface_order", "elevation", "A deck must stay above the floor below it at (" .. x .. ", " ..
+                y .. ")", { ["x"] = x, ["y"] = y } as Obj)
+end
+
+--- Patches keyed by 1-based layer then 1-based tile index; nil value = remove the tile.
+local type TilePatches = {integer: {integer: Obj}}
+
+local function put_patch(patches: TilePatches, li: integer, ti: integer, p: Obj)
+  local at? = patches[li]
+  if at == nil then
+    at = {}
+    patches[li] = at
+  end
+  at[ti] = p
+end
+
+local function apply_patches(doc: Obj, patches: TilePatches, removed: {integer: {integer: boolean}})
+  const layers = clone(list(doc, "layers"))
+  local changed = false
+  for li = 1, #layers do
+    const ps? = patches[li]
+    const rm? = removed[li]
+    if ps ~= nil or rm ~= nil then
+      const layer = copy(t.object(layers[li], "layers"))
+      const src = list(layer, "tiles")
+      const out: List = {}
+      for ti = 1, #src do
+        if rm == nil or rm[ti] ~= true then
+          local p: value = src[ti]
+          if ps ~= nil and ps[ti] ~= nil then p = ps[ti] end
+          out[#out + 1] = p
+        end
+      end
+      layer["tiles"] = out
+      layers[li] = layer
+      changed = true
+    end
+  end
+  if changed then doc["layers"] = layers end
+end
+
+local function with_elevation(layer: Obj, p: Obj, e: float): Obj
+  const upd = copy(p)
+  if same_elev(e, layer_elev(layer)) then upd["elevation"] = nil else upd["elevation"] = e end
+  return upd
+end
+
+--- `elevate {surface, at|rect|cells, delta|value, scope}`: support | ground | cell (§4.3).
+local function elevate(doc: Obj, op: Obj, report: Obj)
+  const w, h = dimensions(doc)
+  const deck = t.text(op["surface"], "surface", "base")
+  require_deck(doc, deck)
+  const scope = t.text(op["scope"], "scope", "support")
+  if scope ~= "support" and scope ~= "ground" and scope ~= "cell" then t.invalid("scope", "Unknown scope") end
+  const has_value = op["value"] ~= nil
+  if has_value == (op["delta"] ~= nil) then t.invalid("delta", "Supply exactly one of delta or value") end
+  const value = has_value and t.number(op["value"], "value") or 0.0
+  const delta = has_value and 0.0 or t.number(op["delta"], "delta")
+  const hidden = op_hidden(op)
+  const index = target_index(doc, op_state(op), hidden)
+  const cells = ordered_cells(region(op, w, h), w, h)
+  const layers = list(doc, "layers")
+  const patches: TilePatches = {}
+  const moved_parents: {string: boolean} = {}
+  const door_patch: {integer: Obj} = {}
+  const light_patch: {integer: Obj} = {}
+  local changed, bare, hid = 0, 0, 0
+  const cell_set: {integer: boolean} = {}
+  for i = 1, #cells do cell_set[cells[i]] = true end
+  for i = 1, #cells do
+    const c = cells[i]
+    const x, y = c % w, c // w
+    const refs = index:refs(deck, x, y)
+    const sup? = index:support(deck, x, y)
+    if #refs == 0 then bare = bare + 1
+    elseif sup ~= nil and sup.hidden then hid = hid + 1
+    else
+      local d = delta
+      if has_value and sup ~= nil then d = value - sup.elevation end
+      if sup ~= nil then
+        if not index:order_ok(deck, sup.gate, sup.elevation + d, x, y) then order_issue(x, y) end
+      end
+      for k = 1, #refs do
+        const r = refs[k]
+        const pick = (scope == "support" and sup ~= nil and r.tile == sup.tile) or (scope ~= "support" and not r.hidden)
+        if pick then
+          local e = r.elevation + d
+          if has_value and sup == nil then e = value end
+          const layer = t.object(layers[r.li], "layers")
+          put_patch(patches, r.li, r.ti, with_elevation(layer, r.tile, e))
+          changed = changed + 1
+        end
+      end
+    end
+  end
+  if scope == "cell" then
+    -- Upright placements, doors and free lights of this deck on the selected cells move with them.
+    for li = 1, #layers do
+      const layer = t.object(layers[li], "layers")
+      if layer["kind"] == "upright" and hidden.layers[li - 1] ~= true then
+        const tiles = list(layer, "tiles")
+        for ti = 1, #tiles do
+          const p = t.object(tiles[ti], "tiles")
+          const c = t.whole(p["y"], "y") * w + t.whole(p["x"], "x")
+          if cell_set[c] and deck_of("upright", layer, p) == deck and hidden.decks[deck] ~= true then
+            const x, y = c % w, c // w
+            const sup? = index:support(deck, x, y)
+            if index:refs(deck, x, y)[1] ~= nil and (sup == nil or not sup.hidden) then
+              const e = effective(layer, p)
+              local d = delta
+              if has_value and sup ~= nil then d = value - sup.elevation end
+              const upd = copy(p)
+              if has_value and sup == nil then upd["elevation"] = value else upd["elevation"] = e.elevation + d end
+              put_patch(patches, li, ti, upd)
+              const sid = opt_text(p["studioId"], "studioId")
+              if sid ~= "" then moved_parents[sid] = true end
+              changed = changed + 1
+            end
+          end
+        end
+      end
+    end
+    const children = owned_children_set(doc)
+    for _, coll in iter.ipairs({ "doors", "lights" } as {string}) do
+      const items = list(doc, coll)
+      for i = 1, #items do
+        const item = t.object(items[i], coll)
+        const sid = opt_text(item["studioId"], "studioId")
+        const c = point_cell(item, w)
+        if deck_of(coll == "doors" and "door" or "light", nil, item) == deck and not children[sid] and cell_set[c] then
+          const x, y = c % w, c // w
+          const sup? = index:support(deck, x, y)
+          if index:refs(deck, x, y)[1] ~= nil and (sup == nil or not sup.hidden) then
+            local d = delta
+            if has_value and sup ~= nil then d = value - sup.elevation end
+            const upd = copy(item)
+            local e = t.number(item["elevation"], "elevation", 0.0) + d
+            if has_value and sup == nil then e = value end
+            if same_elev(e, 0.0) then upd["elevation"] = nil else upd["elevation"] = e end
+            if coll == "doors" then
+              door_patch[i] = upd
+              if sid ~= "" then moved_parents[sid] = true end
+              moved_parents[opt_text(item["id"], "id")] = true
+            else light_patch[i] = upd end
+            changed = changed + 1
+          end
+        end
+      end
+    end
+  end
+  apply_patches(doc, patches, {})
+  for _, coll in iter.ipairs({ "doors", "lights" } as {string}) do
+    local ps = light_patch
+    if coll == "doors" then ps = door_patch end
+    local any = false
+    for _, _ in iter.pairs(ps) do any = true end
+    if any then
+      const items = clone(list(doc, coll))
+      for i, p in iter.pairs(ps) do items[i] = p end
+      doc[coll] = items
+    end
+  end
+  sync_owned(doc, moved_parents, true)
+  report["changed"] = changed
+  add_skipped(report, "bare", bare)
+  add_skipped(report, "target_hidden", hid)
+end
+
+--- `clear_cells {surface, at|rect|cells, scope}`: removes the visible ground tiles of the deck at
+-- those cells; `cell` also deletes the deck's visible objects there (owned children included).
+local function clear_cells(doc: Obj, op: Obj, report: Obj)
+  const w, h = dimensions(doc)
+  const deck = t.text(op["surface"], "surface", "base")
+  require_deck(doc, deck)
+  const scope = t.text(op["scope"], "scope", "ground")
+  if scope ~= "ground" and scope ~= "cell" then t.invalid("scope", "Unknown scope") end
+  const hidden = op_hidden(op)
+  const index = target_index(doc, {}, hidden)
+  const cells = ordered_cells(region(op, w, h), w, h)
+  const cell_set: {integer: boolean} = {}
+  const removed: {integer: {integer: boolean}} = {}
+  local count = 0
+  for i = 1, #cells do
+    const c = cells[i]
+    cell_set[c] = true
+    const refs = index:refs(deck, c % w, c // w)
+    for k = 1, #refs do
+      const r = refs[k]
+      if not r.hidden then
+        local at? = removed[r.li]
+        if at == nil then
+          at = {}
+          removed[r.li] = at
+        end
+        at[r.ti] = true
+        count = count + 1
+      end
+    end
+  end
+  const ids: {string} = {}
+  const objs: {Obj} = {}
+  if scope == "cell" and hidden.decks[deck] ~= true then
+    const layers = list(doc, "layers")
+    for li = 1, #layers do
+      const layer = t.object(layers[li], "layers")
+      if layer["kind"] == "upright" and hidden.layers[li - 1] ~= true then
+        const tiles = list(layer, "tiles")
+        for ti = 1, #tiles do
+          const p = t.object(tiles[ti], "tiles")
+          if cell_set[cell_of(p, w)] and deck_of("upright", layer, p) == deck then
+            const sid = opt_text(p["studioId"], "studioId")
+            if sid ~= "" then ids[#ids + 1] = sid
+            else
+              local at? = removed[li]
+              if at == nil then
+                at = {}
+                removed[li] = at
+              end
+              at[ti] = true
+            end
+            count = count + 1
+          end
+        end
+      end
+    end
+    const children = owned_children_set(doc)
+    for _, coll in iter.ipairs({ "doors", "switches", "lights" } as {string}) do
+      const items = list(doc, coll)
+      for i = 1, #items do
+        const item = t.object(items[i], coll)
+        const sid = opt_text(item["studioId"], "studioId")
+        if not children[sid] and deck_of(coll == "lights" and "light" or "door", nil, item) == deck
+            and cell_set[point_cell(item, w)] then
+          if coll == "lights" then objs[#objs + 1] = item else ids[#ids + 1] = t.text(item["id"], "id") end
+          count = count + 1
+        end
+      end
+    end
+  end
+  apply_patches(doc, {}, removed)
+  remove_identities(doc, "lights", objs)
+  delete_selection_ids(doc, ids)
+  report["changed"] = count
+end
+
+--- `move_placement {layer, index, to}`: the same tile into another layer of the same kind and deck,
+-- preserving its effective elevation and floor flag (§4.3).
+local function move_placement(doc: Obj, op: Obj, report: Obj)
+  const layers = list(doc, "layers")
+  const from = index_of(op["layer"], #layers, "layer")
+  const to = index_of(op["to"], #layers, "to")
+  const src = t.object(layers[from], "layers")
+  const tiles = list(src, "tiles")
+  const ti = index_of(op["index"], #tiles, "index")
+  if from == to then return end
+  const p = t.object(tiles[ti], "tiles")
+  const dst = t.object(layers[to], "layers")
+  const ground = src["kind"] == "ground"
+  const kind = ground and "ground" or "upright"
+  const deck = deck_of(kind, src, p)
+  if (dst["kind"] == "ground") ~= ground or surface(dst) ~= deck then
+    raise t.Issue("error", "target_mismatch", "to", "The target layer cannot hold this tile", { ["layer"] = to - 1 } as Obj)
+  end
+  const hidden = op_hidden(op)
+  if hidden.layers[to - 1] == true or hidden.decks[deck] == true then
+    raise t.Issue("error", "target_hidden", "to", "The target layer is hidden")
+  end
+  const e = effective(src, p)
+  const upd = with_elevation(dst, p, e.elevation)
+  upd["surface"] = nil
+  if not ground and deck ~= surface(dst) then upd["surface"] = deck end
+  if ground then
+    const was_floor = tile_floor(src, p)
+    if was_floor == layer_floor(dst) then upd["floor"] = nil else upd["floor"] = was_floor end
+    if was_floor then
+      const w, _ = dimensions(doc)
+      const index = target_index(doc, {}, hidden)
+      const key = gate_key(dst, p)
+      const refs = index:refs(deck, t.whole(p["x"], "x"), t.whole(p["y"], "y"))
+      for i = 1, #refs do
+        const r = refs[i]
+        if r.floor and r.tile ~= p and r.gate == key then
+          raise t.Issue("error", "cell_occupied", "to", "That deck already has a floor at this cell",
+                        { ["x"] = r.tile["x"], ["y"] = r.tile["y"] } as Obj)
+        end
+      end
+      const _ = w
+    end
+  end
+  const out = clone(layers)
+  const ns = copy(src)
+  const nt = clone(tiles)
+  remove_at(nt, ti)
+  ns["tiles"] = nt
+  out[from] = ns
+  const nd = copy(dst)
+  const dt = clone(list(dst, "tiles"))
+  if is_sortable_ground(nd) then insert_ground_tile(dt, upd) else dt[#dt + 1] = upd end
+  nd["tiles"] = dt
+  out[to] = nd
+  doc["layers"] = out
+  const sid = opt_text(p["studioId"], "studioId")
+  if sid ~= "" then sync_owned(doc, { [sid] = true }, true) end
+  report["changed"] = 1
+end
+
+--- `terrain` / `elevation` on deck supports (and Base `elevation`): addresses each cell's effective
+-- support; with `skipUnsupported` (terrain) cells without a visible floor are skipped and counted.
+local function paint_support(doc: Obj, op: Obj, action: string, report: Obj)
+  const w, h = dimensions(doc)
+  const name = t.text(op["surface"], "surface", "base")
+  if action == "terrain" and name == "base" then paint_base(doc, op, w, h); return end
+  local v: value = op["value"]
+  if action == "terrain" then
+    if v ~= "." then v = terrain_code(v, false) end
+  else v = t.number(v, "value") end
+  const skip = action == "terrain" and t.flag(op["skipUnsupported"], "skipUnsupported", false)
+  const layers = list(doc, "layers")
+  local chosen = 0
+  if op["layer"] ~= nil then chosen = index_of(op["layer"], #layers, "layer") end
+  const index = target_index(doc, op_state(op), op_hidden(op))
+  const cells = ordered_cells(region(op, w, h), w, h)
+  const patches: TilePatches = {}
+  const removed: {integer: {integer: boolean}} = {}
+  local skipped = 0
+  for i = 1, #cells do
+    const x, y = cells[i] % w, cells[i] // w
+    local sup: GroundRef? = nil
+    if chosen > 0 then
+      const refs = index:refs(name, x, y)
+      for k = 1, #refs do
+        if refs[k].li == chosen and refs[k].floor then sup = refs[k] end
+      end
+    else sup = index:support(name, x, y) end
+    if sup == nil or sup.hidden then
+      if not skip then t.invalid("surface", "Paint a floor tile before editing its support") end
+      skipped = skipped + 1
+    elseif v == "." then
+      local at? = removed[sup.li]
+      if at == nil then
+        at = {}
+        removed[sup.li] = at
+      end
+      at[sup.ti] = true
+    else
+      const upd = copy(sup.tile)
+      upd[action] = v
+      put_patch(patches, sup.li, sup.ti, upd)
+    end
+  end
+  apply_patches(doc, patches, removed)
+  add_skipped(report, "no_support", skipped)
+end
+
+-- ------------------------------------------------------------------------------------------------
+-- Layers and decks (§4.1).
+-- ------------------------------------------------------------------------------------------------
+
+local function edit_layers(doc: Obj, action: string, op: Obj)
+  const layers = list(doc, "layers")
+  if action == "delete" then
+    const li = locate(layers, op, "name")
+    const ids: {string} = {}
+    for sid, _ in iter.pairs(layer_parents(t.object(layers[li], "layers"))) do ids[#ids + 1] = sid end
+    delete_selection_ids(doc, ids)
+    const out = clone(list(doc, "layers"))
+    remove_at(out, li)
+    doc["layers"] = out
+    return
+  end
+  if action == "reorder" and op["swap"] ~= nil then
+    const i = locate(layers, op, "name")
+    const j = index_of(op["swap"], #layers, "swap")
+    const out = clone(layers)
+    out[i], out[j] = layers[j], layers[i]
+    doc["layers"] = out
+    return
+  end
+  edit_array(doc, "layers", action, op)
+  if action == "update" then
+    const li = locate(list(doc, "layers"), op, "name")
+    sync_owned(doc, layer_parents(t.object(list(doc, "layers")[li], "layers")), true)
+  end
+end
+
+local function deck_layers(doc: Obj, deck: string): {integer: boolean}
+  const out: {integer: boolean} = {}
+  const layers = list(doc, "layers")
+  for i = 1, #layers do
+    if surface(t.object(layers[i], "layers")) == deck then out[i] = true end
+  end
+  return out
+end
+
+local function link_on(link: Obj, deck: string): boolean
+  for _, key in iter.ipairs({ "from", "to" } as {string}) do
+    const ends = list(link, key)
+    local d = "base"
+    if #ends == 3 then d = t.text(ends[3], key) end
+    if d == deck then return true end
+  end
+  return false
+end
+
+--- Usage of one deck counted by effective deck (§4.1).
+function deck_usage(doc: Obj, id: string): Obj
+  const mine = deck_layers(doc, id)
+  local nlayers, tiles, objects, alien = 0, 0, 0, 0
+  const layers = list(doc, "layers")
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if mine[i] then nlayers = nlayers + 1 end
+    const ps = list(layer, "tiles")
+    if layer["kind"] == "upright" then
+      for k = 1, #ps do
+        if deck_of("upright", layer, t.object(ps[k], "tiles")) == id then
+          objects = objects + 1
+          if not mine[i] then alien = alien + 1 end
+        end
+      end
+    elseif mine[i] then tiles = tiles + #ps end
+  end
+  const out: Obj = { ["id"] = id, ["layers"] = nlayers, ["tiles"] = tiles, ["objects"] = objects,
+                     ["foreign"] = alien }
+  for _, coll in iter.ipairs({ "doors", "walls", "lights", "switches", "cellOverrides" } as {string}) do
+    local n = 0
+    const items = list(doc, coll)
+    local kind = "light"
+    if coll == "walls" then kind = "wall" elseif coll == "doors" then kind = "door" end
+    for k = 1, #items do
+      if deck_of(kind, nil, t.object(items[k], coll)) == id then n = n + 1 end
+    end
+    out[coll] = n
+  end
+  local links = 0
+  const ls = list(doc, "links")
+  for k = 1, #ls do
+    if link_on(t.object(ls[k], "links"), id) then links = links + 1 end
+  end
+  out["links"] = links
+  return out
+end
+
+local function deck_empty(doc: Obj, id: string): boolean
+  const u = deck_usage(doc, id)
+  for _, k in iter.ipairs({ "tiles", "objects", "doors", "walls", "lights", "switches", "cellOverrides", "links" } as {string}) do
+    if t.whole(u[k], k) > 0 then return false end
+  end
+  return true
+end
+
+--- `surfaces delete`: an empty deck goes without `cascade`; `cascade` removes everything on it,
+-- rehoming objects of other decks that are stored in its layers first (§4.1).
+local function delete_deck(doc: Obj, id: string, cascade: boolean)
+  if not deck_empty(doc, id) then
+    if not cascade then
+      raise t.Issue("error", "deck_not_empty", "surfaces", "Deck " .. id .. " still has layers or objects",
+                    { ["deck"] = id } as Obj)
+    end
+    const mine = deck_layers(doc, id)
+    -- (1) rehome foreign uprights stored in this deck's layers.
+    const layers = list(doc, "layers")
+    const stray: {string: {Obj}} = {}
+    for i = 1, #layers do
+      const layer = t.object(layers[i], "layers")
+      if mine[i] and layer["kind"] == "upright" then
+        const ps = list(layer, "tiles")
+        for k = 1, #ps do
+          const p = t.object(ps[k], "tiles")
+          const d = deck_of("upright", layer, p)
+          if d ~= id then
+            const e = effective(layer, p)
+            if e.conflict then
+              raise t.Issue("error", "gate_conflict", "surfaces", "An object's gates cannot be combined",
+                            { ["count"] = 1 } as Obj)
+            end
+            const upd = copy(p)
+            upd["surface"] = nil
+            apply_gate(upd, e.feature, e.invert)
+            upd["elevation"] = e.elevation
+            local at? = stray[d]
+            if at == nil then
+              at = {}
+              stray[d] = at
+            end
+            at[#at + 1] = upd
+          end
+        end
+      end
+    end
+    const out = clone(layers)
+    for d, ps in iter.pairs(stray) do
+      const dest = objects_layer(doc, d)
+      if dest < 0 or mine[dest + 1] then
+        raise t.Issue("error", "no_target_layer", "surfaces", "Deck " .. d .. " has no Objects layer", { ["deck"] = d } as Obj)
+      end
+      const target = copy(t.object(out[dest + 1], "layers"))
+      const tiles = clone(list(target, "tiles"))
+      for k = 1, #ps do
+        const p = ps[k]
+        if same_elev(t.number(p["elevation"], "elevation"), layer_elev(target)) then p["elevation"] = nil end
+        tiles[#tiles + 1] = p
+      end
+      target["tiles"] = tiles
+      out[dest + 1] = target
+    end
+    -- Foreign uprights now live elsewhere: drop them from this deck's layers.
+    for i = 1, #out do
+      const layer = t.object(out[i], "layers")
+      if mine[i] and layer["kind"] == "upright" then
+        const ps = list(layer, "tiles")
+        const kept: List = {}
+        for k = 1, #ps do
+          if deck_of("upright", layer, t.object(ps[k], "tiles")) == id then kept[#kept + 1] = ps[k] end
+        end
+        if #kept ~= #ps then
+          const nl = copy(layer)
+          nl["tiles"] = kept
+          out[i] = nl
+        end
+      end
+    end
+    doc["layers"] = out
+    -- (2) every placement whose effective deck is this one (owned children follow).
+    const ids: {string} = {}
+    const removed: {integer: {integer: boolean}} = {}
+    for i = 1, #out do
+      const layer = t.object(out[i], "layers")
+      if layer["kind"] == "upright" then
+        const ps = list(layer, "tiles")
+        for k = 1, #ps do
+          const p = t.object(ps[k], "tiles")
+          if deck_of("upright", layer, p) == id then
+            const sid = opt_text(p["studioId"], "studioId")
+            if sid ~= "" then ids[#ids + 1] = sid
+            else
+              local at? = removed[i]
+              if at == nil then
+                at = {}
+                removed[i] = at
+              end
+              at[k] = true
+            end
+          end
+        end
+      end
+    end
+    apply_patches(doc, {}, removed)
+    -- (4) doors, switches, lights, walls, cellOverrides on the deck; links touching it.
+    for _, coll in iter.ipairs({ "doors", "switches" } as {string}) do
+      const items = list(doc, coll)
+      for k = 1, #items do
+        const item = t.object(items[k], coll)
+        if deck_of("door", nil, item) == id then ids[#ids + 1] = t.text(item["id"], "id") end
+      end
+    end
+    delete_selection_ids(doc, ids)
+    for _, coll in iter.ipairs({ "walls", "lights", "cellOverrides" } as {string}) do
+      const items = list(doc, coll)
+      const kept: List = {}
+      local kind = "light"
+      if coll == "walls" then kind = "wall" end
+      for k = 1, #items do
+        if deck_of(kind, nil, t.object(items[k], coll)) ~= id then kept[#kept + 1] = items[k] end
+      end
+      if #kept ~= #items then doc[coll] = kept end
+    end
+    const ls = list(doc, "links")
+    const kept_links: List = {}
+    for k = 1, #ls do
+      if not link_on(t.object(ls[k], "links"), id) then kept_links[#kept_links + 1] = ls[k] end
+    end
+    if #kept_links ~= #ls then doc["links"] = kept_links end
+    -- (5) owned / toggle records whose parent is gone.
+    prune_records(doc)
+  end
+  -- (3) the deck's layers.
+  const layers = list(doc, "layers")
+  const out: List = {}
+  for i = 1, #layers do
+    if surface(t.object(layers[i], "layers")) ~= id then out[#out + 1] = layers[i] end
+  end
+  doc["layers"] = out
+end
+
+--- Drop `studio.owned` / `studio.toggles` records whose parent no longer exists.
+local function prune_records(doc: Obj)
+  if doc["studio"] == nil then return end
+  const places = placement_index(doc)
+  const doors = door_index(doc)
+  const studio = copy(field(doc, "studio"))
+  const owned_map = copy(field(studio, "owned"))
+  for pid, raw in iter.pairs(field(studio, "owned")) do
+    const rec = t.object(raw, "studio.owned")
+    const did = opt_text(rec["door"], "door")
+    if (did ~= "" and doors[did] == nil) or (did == "" and places[pid] == nil) then owned_map[pid] = nil end
+  end
+  const toggles = copy(field(studio, "toggles"))
+  for tid, raw in iter.pairs(field(studio, "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    if places[opt_text(rec["offPlacement"], "offPlacement")] == nil
+        and places[opt_text(rec["onPlacement"], "onPlacement")] == nil then toggles[tid] = nil end
+  end
+  studio["owned"], studio["toggles"] = owned_map, toggles
+  doc["studio"] = studio
 end
 
 --- Display facts of one layer (zero-based index): deck, kind (floor | decal | effects | objects),
--- elevation, tile counts, foreign objects, gate, defining flag, dependents. WAVE0-SCAFFOLD
+-- elevation, tile counts, foreign objects, gate, defining flag, dependents (§4.1).
 function layer_info(doc: Obj, index: integer): Obj
   const layers = list(doc, "layers")
   if index < 0 or index >= #layers then t.invalid("index", "Unknown layer") end
   const layer = t.object(layers[index + 1], "layers")
-  return { ["index"] = index, ["name"] = opt_text(layer["name"], "name"), ["deck"] = surface(layer),
-           ["tiles"] = #list(layer, "tiles") }
-end
-
---- Usage of one deck counted by effective deck. WAVE0-SCAFFOLD
-function deck_usage(doc: Obj, id: string): Obj
-  local layers = 0
-  const all = list(doc, "layers")
-  for i = 1, #all do
-    if surface(t.object(all[i], "layers")) == id then layers = layers + 1 end
+  const deck = surface(layer)
+  local kind = "objects"
+  if layer["kind"] == "ground" then
+    if is_additive(layer) then kind = "effects"
+    elseif layer_floor(layer) then kind = "floor"
+    else kind = "decal" end
   end
-  return { ["id"] = id, ["layers"] = layers }
+  const tiles = list(layer, "tiles")
+  local overrides = 0
+  const alien: Obj = {}
+  for i = 1, #tiles do
+    const p = t.object(tiles[i], "tiles")
+    if p["elevation"] ~= nil then overrides = overrides + 1 end
+    if layer["kind"] == "upright" then
+      const d = deck_of("upright", layer, p)
+      if d ~= deck then alien[d] = t.whole(alien[d], "foreign", 0) + 1 end
+    end
+  end
+  const out: Obj = { ["index"] = index, ["name"] = opt_text(layer["name"], "name"), ["deck"] = deck, ["kind"] = kind,
+    ["tilesOverride"] = overrides, ["tiles"] = #tiles, ["foreign"] = alien,
+    ["defining"] = deck ~= "base" and defining_layer(doc, deck) == index, ["orphans"] = layer_orphans(doc, index) }
+  if layer["elevation"] ~= nil then out["elevation"] = layer_elev(layer) end
+  if layer_gated(layer) then
+    out["feature"] = t.text(layer["feature"], "feature")
+    if layer["invertFeature"] == true then out["invertFeature"] = true end
+  end
+  return out
 end
 
---- What a shrink to `cols` x `rows` would remove. WAVE0-SCAFFOLD
-function resize_impact(doc: Obj, cols: integer, rows: integer): Obj
+--- Whether any layer other than `skip` (1-based; 0 = none) could ever give a floor at a deck cell.
+local function possible_floor(doc: Obj, deck: string, x: integer, y: integer, skip: integer): boolean
+  if deck == "base" then
+    const rows = list(doc, "cells")
+    if y >= 0 and y < #rows and strings.sub(t.text(rows[y + 1], "cells"), x + 1, x + 1) ~= "." then
+      -- Base cells are supports on their own unless every floor tile there is skipped; a bare
+      -- non-void Base cell still stands.
+      return true
+    end
+  end
+  const layers = list(doc, "layers")
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    if i ~= skip and layer["kind"] == "ground" and surface(layer) == deck then
+      const tiles = list(layer, "tiles")
+      for k = 1, #tiles do
+        const p = t.object(tiles[k], "tiles")
+        if t.whole(p["x"], "x") == x and t.whole(p["y"], "y") == y and tile_floor(layer, p) then return true end
+      end
+    end
+  end
+  return false
+end
+
+--- Links and deck cellOverrides that have a possible floor now but none without layer `index`.
+local function layer_orphans(doc: Obj, index: integer): integer
+  local n = 0
+  const ls = list(doc, "links")
+  for k = 1, #ls do
+    const link = t.object(ls[k], "links")
+    for _, key in iter.ipairs({ "from", "to" } as {string}) do
+      const ends = list(link, key)
+      local d = "base"
+      if #ends == 3 then d = t.text(ends[3], key) end
+      const x, y = t.whole(ends[1], key), t.whole(ends[2], key)
+      if possible_floor(doc, d, x, y, 0) and not possible_floor(doc, d, x, y, index + 1) then
+        n = n + 1
+        break
+      end
+    end
+  end
+  const cos = list(doc, "cellOverrides")
+  for k = 1, #cos do
+    const co = t.object(cos[k], "cellOverrides")
+    const d = opt_text(co["surface"], "surface", "base")
+    if d ~= "base" then
+      const x, y = t.whole(co["x"], "x"), t.whole(co["y"], "y")
+      if possible_floor(doc, d, x, y, 0) and not possible_floor(doc, d, x, y, index + 1) then n = n + 1 end
+    end
+  end
+  return n
+end
+
+-- ------------------------------------------------------------------------------------------------
+-- Resize (§4.10 R1-R3, R6, R7).
+-- ------------------------------------------------------------------------------------------------
+
+--- Liang-Barsky clip of a segment to the map rectangle; ok=false when nothing (or a degenerate
+-- remainder) is left.
+local function clip_segment(ax: float, ay: float, bx: float, by: float, w: integer, h: integer): (boolean, float, float, float, float)
+  local t0, t1 = 0.0, 1.0
+  const dx, dy = bx - ax, by - ay
+  const ps: {float} = { -dx, dx, -dy, dy }
+  const qs: {float} = { ax + 0.5, (w - 0.5) - ax, ay + 0.5, (h - 0.5) - ay }
+  for i = 1, 4 do
+    const p, q = ps[i], qs[i]
+    if p == 0.0 then
+      if q < 0.0 then return false, 0.0, 0.0, 0.0, 0.0 end
+    else
+      const r = q / p
+      if p < 0.0 then
+        if r > t1 then return false, 0.0, 0.0, 0.0, 0.0 end
+        if r > t0 then t0 = r end
+      else
+        if r < t0 then return false, 0.0, 0.0, 0.0, 0.0 end
+        if r < t1 then t1 = r end
+      end
+    end
+  end
+  const cax, cay, cbx, cby = ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy
+  if geom.is_degenerate(cax, cay, cbx, cby) then return false, 0.0, 0.0, 0.0, 0.0 end
+  return true, cax, cay, cbx, cby
+end
+
+local function crop_needed(path: string)
+  raise t.Issue("error", "resize_crop", path, "Resizing would remove content; pass crop:true to confirm")
+end
+
+--- Shared by `resize` and `resize_impact`: crops `doc` (already a working copy) to w x h and
+-- returns what went away.
+local function crop_to(doc: Obj, w: integer, h: integer, crop: boolean): Obj
+  const stats: Obj = {}
+  -- (R1) ownership groups: the parent's own fit decides for the whole group.
+  const studio = field(doc, "studio")
+  const places = placement_index(doc)
+  const doors = door_index(doc)
+  const groups: {string} = {}
+  local toggles_gone = 0
+  for pid, raw in iter.pairs(field(studio, "owned")) do
+    const rec = t.object(raw, "studio.owned")
+    const did = opt_text(rec["door"], "door")
+    local parent: Obj? = nil
+    if did ~= "" then
+      const d? = doors[did]
+      if d ~= nil then parent = d.item end
+    else
+      const at? = places[pid]
+      if at ~= nil then parent = at.item end
+    end
+    if parent ~= nil and not fits(parent, w, h) then
+      if not crop then crop_needed("studio.owned") end
+      groups[#groups + 1] = pid
+    end
+  end
+  for tid, raw in iter.pairs(field(studio, "toggles")) do
+    const rec = t.object(raw, "studio.toggles")
+    local half? = places[opt_text(rec["offPlacement"], "offPlacement")]
+    if half == nil then half = places[opt_text(rec["onPlacement"], "onPlacement")] end
+    if half ~= nil and not fits(half.item, w, h) then
+      if not crop then crop_needed("studio.toggles") end
+      groups[#groups + 1] = tid
+      toggles_gone = toggles_gone + 1
+    end
+  end
+  const before: Obj = {}
+  for _, coll in iter.ipairs({ "doors", "lights", "links", "switches", "cellOverrides", "walls" } as {string}) do
+    before[coll] = #list(doc, coll)
+  end
+  local tiles_before = 0
+  for _, raw in iter.ipairs(list(doc, "layers")) do tiles_before = tiles_before + #list(t.object(raw, "layers"), "tiles") end
+  delete_selection_ids(doc, groups)
+  -- Everything still owned (children, switches) stays with its surviving parent.
+  const keep = owned_children_set(doc)
+  for pid, _ in iter.pairs(field(field(doc, "studio"), "owned")) do keep[pid] = true end
+  const removed_doors: {string: boolean} = {}
+  -- Tiles without an ownership group.
+  const layers = clone(list(doc, "layers"))
+  for i = 1, #layers do
+    const layer = t.object(layers[i], "layers")
+    const src = list(layer, "tiles")
+    const kept: List = {}
+    for k = 1, #src do
+      const p = t.object(src[k], "tiles")
+      if keep[opt_text(p["studioId"], "studioId")] or fits(p, w, h) then kept[#kept + 1] = p
+      elseif not crop then crop_needed("layers[" .. (i - 1) .. "].tiles")
+      end
+    end
+    if #kept ~= #src then
+      const nl = copy(layer)
+      nl["tiles"] = kept
+      layers[i] = nl
+    end
+  end
+  if doc["layers"] ~= nil then doc["layers"] = layers end
+  -- (R2) free walls are clipped; owned walls stay.
+  local clipped = 0
+  const walls = list(doc, "walls")
+  const out_walls: List = {}
+  for k = 1, #walls do
+    const wl = t.object(walls[k], "walls")
+    if keep[opt_text(wl["studioId"], "studioId")] or fits(wl, w, h) then out_walls[#out_walls + 1] = wl
+    else
+      if not crop then crop_needed("walls[" .. (k - 1) .. "]") end
+      const a, b = list(wl, "a"), list(wl, "b")
+      const ok, ax, ay, bx, by = clip_segment(t.number(a[1], "a"), t.number(a[2], "a"), t.number(b[1], "b"),
+                                              t.number(b[2], "b"), w, h)
+      if ok then
+        const nw = copy(wl)
+        nw["a"], nw["b"] = { ax, ay } as {float}, { bx, by } as {float}
+        out_walls[#out_walls + 1] = nw
+        clipped = clipped + 1
+      end
+    end
+  end
+  if #out_walls ~= #walls or clipped > 0 then doc["walls"] = out_walls end
+  for _, coll in iter.ipairs({ "doors", "lights", "links", "switches", "cellOverrides" } as {string}) do
+    const items = list(doc, coll)
+    const kept: List = {}
+    for k = 1, #items do
+      const item = t.object(items[k], coll)
+      const sid = opt_text(item["studioId"], "studioId")
+      const secret = opt_text(item["secretDoor"], "secretDoor")
+      if (keep[sid] or fits(item, w, h)) and not removed_doors[secret] then kept[#kept + 1] = item
+      else
+        if not crop then crop_needed(coll .. "[" .. (k - 1) .. "]") end
+        if coll == "doors" then removed_doors[t.text(item["id"], "id")] = true end
+      end
+    end
+    if #kept ~= #items then doc[coll] = kept end
+  end
+  prune_records(doc)
+  local tiles_after = 0
+  for _, raw in iter.ipairs(list(doc, "layers")) do tiles_after = tiles_after + #list(t.object(raw, "layers"), "tiles") end
+  stats["tiles"] = tiles_before - tiles_after
+  for _, coll in iter.ipairs({ "doors", "lights", "links", "switches", "cellOverrides", "walls" } as {string}) do
+    stats[coll] = t.whole(before[coll], coll) - #list(doc, coll)
+  end
+  stats["wallsClipped"] = clipped
+  stats["toggles"] = toggles_gone
+  return stats
+end
+
+local function resize_cells(doc: Obj, old_w: integer, old_h: integer, w: integer, h: integer, fill: string,
+                            crop: boolean): integer
+  const rows = list(doc, "cells")
+  const output: List = {}
+  local lost = 0
+  for i = 1, old_h do
+    const row = t.text(rows[i], "cells")
+    for x = 1, old_w do
+      if (i > h or x > w) and strings.sub(row, x, x) ~= "." then lost = lost + 1 end
+    end
+  end
+  if lost > 0 and not crop then crop_needed("cells") end
+  const blank = strings.rep(fill, w)
+  for i = 1, h do
+    if i > old_h then output[i] = blank
+    else
+      const row = t.text(rows[i], "cells")
+      if w <= #row then output[i] = strings.sub(row, 1, w)
+      else output[i] = row .. strings.rep(fill, w - #row) end
+    end
+  end
+  doc["cells"] = output
+  return lost
+end
+
+local function resize(doc: Obj, op: Obj)
+  const old_w, old_h = dimensions(doc)
+  const grid = copy(field(doc, "grid"))
+  grid["cols"], grid["rows"] = op["cols"], op["rows"]
+  doc["grid"] = grid
   const w, h = dimensions(doc)
-  return { ["cols"] = cols, ["rows"] = rows, ["shrinks"] = cols < w or rows < h }
+  const crop = t.flag(op["crop"], "crop", false)
+  const fill = terrain_code(op["fill"] or ".", true)
+  if #fill ~= 1 then t.invalid("fill", "Expected one terrain character") end
+  resize_cells(doc, old_w, old_h, w, h, fill, crop)
+  if w < old_w or h < old_h then crop_to(doc, w, h, crop) end
+end
+
+--- What a resize to `cols` x `rows` would remove (§4.10 R6): the same predicates as the crop.
+function resize_impact(doc: Obj, cols: integer, rows: integer): Obj
+  const old_w, old_h = dimensions(doc)
+  const work = copy(doc)
+  const grid = copy(field(work, "grid"))
+  grid["cols"], grid["rows"] = cols, rows
+  work["grid"] = grid
+  const w, h = dimensions(work)
+  const lost = resize_cells(work, old_w, old_h, w, h, ".", true)
+  local stats: Obj = { ["tiles"] = 0, ["walls"] = 0, ["wallsClipped"] = 0, ["doors"] = 0, ["lights"] = 0,
+                       ["links"] = 0, ["switches"] = 0, ["cellOverrides"] = 0, ["toggles"] = 0 }
+  if w < old_w or h < old_h then stats = crop_to(work, w, h, true) end
+  stats["cols"], stats["rows"], stats["cells"] = cols, rows, lost
+  return stats
 end
