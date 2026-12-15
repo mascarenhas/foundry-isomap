@@ -1,7 +1,10 @@
-// Isometric Maps for Foundry VTT (V14): a Scene whose background is a map bundle (.zip) is
-// drawn isometrically, with WebGL2, by a WebAssembly renderer mounted over Foundry's canvas.
-// Foundry's documents stay the source of truth (scene.mjs, bridge.mjs); the bundle supplies the
-// map (doc/map-format.md).
+// Isometric Maps for Foundry VTT (V14): a Scene whose background is a map bundle (.isomap.webp,
+// or a legacy .zip) is drawn isometrically, with WebGL2, by a WebAssembly renderer mounted over
+// Foundry's canvas. Foundry's documents stay the source of truth (scene.mjs, bridge.mjs); the
+// bundle supplies the map (doc/map-format.md). Gamemasters edit maps, and users who may upload
+// edit spritesheets, in the embedded Studio editors (map-editor-overlay.mjs, token-editor-app.mjs).
+import { provisionAssetFolder, registerAssetSettings } from "./asset-store.mjs";
+import { canEditMaps, mapEditorOverlay, openMapEditor } from "./map-editor-overlay.mjs";
 import {
   hasLiveMapControls, openMapFeaturesDialog, registerMapQueries, registerPolicyInvalidationHooks,
   requestDoor, requestFeature, setLivePolicyListener,
@@ -9,7 +12,9 @@ import {
 import {
   MODULE_ID, bundlePath, enhanceBackgroundField, filterControls, isIsometric, registerCreationGuards, sceneBundle,
 } from "./scene.mjs";
-import { accelerationNotice, currentStage, onMoveKey, probeWebGL2, releaseKeys, showScene } from "./stage.mjs";
+import {
+  accelerationNotice, currentStage, onCanvasReady, onCanvasTearDown, onMoveKey, probeWebGL2, releaseKeys,
+} from "./stage.mjs";
 import { addSpritesheetField, semiGhostOf, spritesheetOf } from "./token-config.mjs";
 import { pullPlayersToView, registerPullView } from "./pull-view.mjs";
 
@@ -59,6 +64,7 @@ Hooks.once("init", () => {
     scope: "client", config: true, type: Boolean, default: true,
     onChange: () => currentStage()?.bridge?.changed("setting"),
   });
+  registerAssetSettings();
   game.settings.register(MODULE_ID, "gmGlobalLight", {
     scope: "client", config: false, type: Boolean, default: false,
     onChange: () => {
@@ -176,6 +182,8 @@ Hooks.once("init", () => {
   game.modules.get(MODULE_ID).api = {
     /** The mounted stage (its `state` is the renderer's last report), or null. */
     get stage() { return currentStage(); },
+    /** The open Map Editor overlay (`finish()` closes it without asking), or null. */
+    get mapEditor() { return mapEditorOverlay(); },
     isIsometric, sceneBundle, bundlePath, spritesheetOf, semiGhostOf, probeWebGL2,
     /** Toggles a v2 map feature on the currently mounted Stage's pinned Level (GM only). */
     setFeature(id, active) {
@@ -200,6 +208,7 @@ Hooks.once("init", () => {
 
 Hooks.once("ready", () => {
   registerPolicyInvalidationHooks();
+  void provisionAssetFolder();
   // Without WebGL Foundry draws no canvas at all, so no canvas hook would say why the Scene is
   // missing.
   const scene = game.scenes.current;
@@ -208,11 +217,8 @@ Hooks.once("ready", () => {
   }
 });
 
-Hooks.on("canvasReady", () => {
-  const scene = canvas.scene;
-  showScene(scene, sceneBundle(scene));
-});
-Hooks.on("canvasTearDown", () => showScene(null, null));
+Hooks.on("canvasReady", () => onCanvasReady(canvas.scene));
+Hooks.on("canvasTearDown", () => onCanvasTearDown());
 
 Hooks.on("getSceneControlButtons", controls => filterControls(controls, {
   fitView: () => currentStage()?.fitView(),
@@ -221,8 +227,13 @@ Hooks.on("getSceneControlButtons", controls => filterControls(controls, {
   clearTemplates: () => currentStage()?.bridge?.clearTemplates(),
   mapFeatures: () => openMapFeaturesDialog(currentStage()),
   hasMapFeatures: () => hasLiveMapControls(),
+  editMap: () => openMapEditor(canvas.level),
+  canEditMap: canEditMaps,
 }));
 
-
-for (const name of ["renderSceneConfig", "renderLevelConfig"]) Hooks.on(name, enhanceBackgroundField);
+for (const name of ["renderSceneConfig", "renderLevelConfig"]) {
+  Hooks.on(name, (app, element) => enhanceBackgroundField(app, element, {
+    editMap: level => openMapEditor(level), canEditMap: canEditMaps,
+  }));
+}
 for (const name of ["renderTokenConfig", "renderPrototypeTokenConfig"]) Hooks.on(name, addSpritesheetField);

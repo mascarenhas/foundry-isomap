@@ -14,7 +14,7 @@ const BLOCKED_DOCUMENTS = ["Wall", "AmbientLight", "Region"];
 /**
  * The path of the map bundle a background source points to, or null.
  * A Level's background accepts texture files and "virtual" sources that start with "#"; a bundle
- * is written as "#path/to/map.zip".
+ * is written as "#path/to/map.isomap.webp" (legacy bundles: "#path/to/map.zip").
  * @param {string|null|undefined} src
  * @returns {string|null}
  */
@@ -52,10 +52,12 @@ export function isIsometric(scene) {
 
 /**
  * Leaves only the controls and tools that work on an isometric Scene, and adds tools for spell
- * area templates, GM v2 map features/secrets, showing the whole map, resetting movement tallies,
- * and (for GMs) resetting Fog of War.
+ * area templates, GM v2 map features/secrets, editing the viewed Level's map, showing the whole
+ * map, resetting movement tallies, and (for GMs) resetting Fog of War.
  */
-export function filterControls(controls, { fitView, pullView, resetMovement, clearTemplates, mapFeatures, hasMapFeatures }) {
+export function filterControls(controls, {
+  fitView, pullView, resetMovement, clearTemplates, mapFeatures, hasMapFeatures, editMap, canEditMap,
+}) {
   if (!isIsometric(canvas.scene)) return;
   const resetFog = controls.lighting?.tools?.reset;
   for (const name of Object.keys(controls)) {
@@ -89,6 +91,12 @@ export function filterControls(controls, { fitView, pullView, resetMovement, cle
         if (game.user.isGM && canvas.scene === scene && canvas.level === level) return pullView();
         return false;
       },
+    };
+  }
+  if (canEditMap?.() && canvas.level) {
+    tools.editMap = {
+      name: "editMap", order: 97, title: "ISOMAP.Editor.EditMap", icon: "fa-solid fa-pen-ruler", button: true,
+      onChange: () => editMap?.(),
     };
   }
   if (game.user?.isGM && hasMapFeatures?.()) {
@@ -132,10 +140,13 @@ export function registerCreationGuards() {
 }
 
 /**
- * In the Scene and Level configuration forms, a background that names a .zip file becomes a
- * bundle source as soon as it is typed or picked, and the field says what a bundle does.
+ * In the Scene and Level configuration forms, a background that names a map bundle
+ * (.isomap.webp or legacy .zip) becomes a bundle source as soon as it is typed or picked, and the
+ * field says what a bundle does. Map editors (`canEditMap`) also get a button that opens the Map
+ * Editor (`editMap(level)`) on the Level the field stores to: the SceneConfig's `defaultLevel`
+ * or the LevelConfig's Level.
  */
-export function enhanceBackgroundField(app, element) {
+export function enhanceBackgroundField(app, element, { editMap, canEditMap } = {}) {
   const pickers = element.querySelectorAll('file-picker[name$="background.src"]');
   for (const picker of pickers) {
     const group = picker.closest(".form-group");
@@ -164,6 +175,18 @@ export function enhanceBackgroundField(app, element) {
       bundlePicker.render();
     });
     picker.after(browse);
+    if (editMap && canEditMap?.()) {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "isomap-edit-map icon fa-solid fa-pen-ruler";
+      edit.dataset.tooltip = game.i18n.localize(bundlePath(picker.value) ? "ISOMAP.Editor.EditMap" : "ISOMAP.Editor.CreateMap");
+      edit.setAttribute("aria-label", edit.dataset.tooltip);
+      edit.addEventListener("click", () => {
+        const level = app.document?.documentName === "Level" ? app.document : app.defaultLevel;
+        if (level) editMap(level);
+      });
+      browse.after(edit);
+    }
   }
   if (element.dataset.isomapBackground) return;
   element.dataset.isomapBackground = "true";

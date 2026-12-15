@@ -48,8 +48,96 @@
 #isomap-stage > .isomap-message[hidden] {
   display: none;
 }
-.isomap-browse {
+.isomap-browse,
+.isomap-edit-map,
+.isomap-edit-sheet {
   flex: 0 0 var(--input-height, 2rem);
+}
+
+/* Embedded Studio editors: the fullscreen Map Editor sits over the canvas and Foundry's
+   interface but under its windows (dialogs stay usable) and notifications. */
+.isomap-editor-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-index-window, 100) - 1);
+  display: flex;
+  flex-direction: column;
+  background: #0b0d10;
+}
+.isomap-editor-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 4px 0 12px;
+  color: #e7e3d8;
+  background: #15181d;
+  border-bottom: 1px solid #2a2f37;
+}
+.isomap-editor-title {
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--font-size-13, 13px);
+}
+.isomap-editor-close {
+  flex: 0 0 28px;
+  height: 26px;
+  margin: 0;
+}
+.isomap-editor-root {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  outline: none;
+  overflow: hidden;
+}
+.isomap-token-editor .window-content {
+  padding: 0;
+  overflow: hidden;
+}
+.isomap-token-editor .isomap-editor-root {
+  height: 100%;
+}
+.isomap-editor-panel {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.isomap-editor-panel > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+}
+.isomap-editor-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  color: #b9b4a8;
+  pointer-events: none;
+}
+.isomap-editor-alert {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  max-width: min(640px, 90%);
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 4px;
+  color: #ffd8d4;
+  background: rgb(60 12 12 / 92%);
+  user-select: text;
+}
+.isomap-editor-alert[hidden] {
+  display: none;
 }
 /* Simplified isometric Token HUD (right-click on token). */
 #isomap-stage > .isomap-token-hud {
