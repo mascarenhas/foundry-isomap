@@ -55,6 +55,34 @@ local function check_nested(data: string)
   if imagefile.sniff(data) == "webp" then imagefile.tags(data) end
 end
 
+-- Index-only role check of a stored nested WebP at data[first .. first + size - 1]: walks the
+-- chunk headers in place, without copying the body or inflating metadata envelopes, so policy
+-- and warm-cache opens stay cheap. Full framing and metadata are validated when the entry is read.
+local function check_nested_roles(data: string, first: integer, size: integer)
+  const last = first + size - 1
+  const riff: integer = strings.unpack("<I4", data, first + 4)
+  if riff + 8 ~= size then raise "isomap.bundle: nested RIFF size does not match its entry" end
+  local at = first + 12
+  local sheet, tileset = false, false
+  while at <= last do
+    if at + 7 > last then raise "isomap.bundle: truncated nested chunk header" end
+    const fourcc = strings.sub(data, at, at + 3)
+    const length: integer = strings.unpack("<I4", data, at + 4)
+    if length > last - at - 7 then raise "isomap.bundle: nested chunk exceeds its entry" end
+    if fourcc == imagefile.ISOM or fourcc == imagefile.ISOF then
+      raise "isomap.bundle: nested images cannot carry map chunks"
+    elseif fourcc == imagefile.ISOS then
+      if sheet then raise "isomap.bundle: duplicate nested ISOS" end
+      sheet = true
+    elseif fourcc == imagefile.ISOT then
+      if tileset then raise "isomap.bundle: duplicate nested ISOT" end
+      tileset = true
+    end
+    at = at + 8 + length + length % 2
+  end
+  if sheet and tileset then raise "isomap.bundle: ambiguous nested image metadata" end
+end
+
 function open(data: string): Bundle
   if #data > MAX_FILE then raise "isomap.bundle: file exceeds 64 MiB" end
   const format = imagefile.sniff(data)
@@ -110,7 +138,7 @@ function open(data: string): Bundle
     const chunk = chunks[names[i]] as webp.Chunk
     const _, size, offset, codec = imagefile.header(data, chunk, MAX_ENTRY)
     if codec == 0 and size >= 12 and imagefile.sniff(strings.sub(data, offset + 1, offset + 12)) == "webp" then
-      check_nested(strings.sub(data, offset + 1, offset + size))
+      check_nested_roles(data, offset + 1, size)
     end
   end
   sort(names)
@@ -131,17 +159,22 @@ function Bundle:has(path: string): boolean
   return self.chunks[path] ~= nil
 end
 
-function Bundle:read(path: string): string
+local function Bundle:raw(path: string): string
   if not self:has(path) then raise "isomap.bundle: no entry " .. path end
   const archive? = self.archive
-  local data: string
-  if archive ~= nil then data = archive:read(path)
-  else data = imagefile.open_envelope(self.data, self.chunks[path] as webp.Chunk, MAX_ENTRY).data end
+  if archive ~= nil then return archive:read(path) end
+  return imagefile.open_envelope(self.data, self.chunks[path] as webp.Chunk, MAX_ENTRY).data
+end
+
+function Bundle:read(path: string): string
+  const data = self:raw(path)
   check_nested(data)
   return data
 end
 
+-- imagefile.decode validates the nested metadata itself; reading through Bundle:read would
+-- parse and inflate it twice.
 function Bundle:image(path: string, yield_ns: integer?): img.Image?
   if not self:has(path) then return nil end
-  return (imagefile.decode(self:read(path), yield_ns))
+  return (imagefile.decode(self:raw(path), yield_ns))
 end
