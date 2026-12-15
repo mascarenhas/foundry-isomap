@@ -1,6 +1,9 @@
 --- GPU Map Editor viewport with Phase A -> titan-cui 0.4.0 touch_region seam,
 -- Foundry V14 pointer grammar (right-drag pan, right-click cancel/context menu,
--- Select click/marquee/move, Paint/Fill/Rect previews, Alt+Click test/eyedrop).
+-- Select click / isometric grid-rect / move, Paint/Fill/Rect previews, Alt+Click test/eyedrop).
+-- Cursor → cell follows plan §4.2: Select clicks pick top-most (All levels) or the focused deck
+-- (Focus); rectangles anchor on the Active Deck and stay on the anchor's lift plane; paint tools
+-- snap to floor tiles or use the Paint Elevation plane and draw the diamond where the tile lands.
 local cui = import "cui"
 local draw = import "cui.draw"
 local gpu = import "gpu"
@@ -32,8 +35,13 @@ end
 --- Completed user gesture returned by Surface:interact for map_app dispatch.
 -- Kinds: right_click, right_cancel, alt_interact, select_click, move_selection, sandbox, paint,
 -- fill, rect, and the selection rectangle. Frozen contract for the UX overhaul:
---   "select_rect" — isometric grid rectangle, cells in x, y, ex, ey (not emitted yet).
---   LEGACY-JOIN: "marquee" (screen-space rectangle in sx0..sy1) is removed at the join.
+--   "select_rect" — isometric grid rectangle on the Active Deck: anchor cell x, y and end cell
+--                   ex, ey (not normalised, clamped into the grid), band = Active Deck band,
+--                   lift = the anchor's lift (iso px).
+--   "select_click" — x, y = the clicked cell; band / lift = where it was picked (top-most in All
+--                   levels, the focused deck in Focus, else the Active Deck's paint plane).
+--   LEGACY-JOIN: "marquee" (screen-space rectangle in sx0..sy1) is no longer emitted.
+-- Paint tools carry the cell resolved by Snap / plane and its lift on the Active Deck band.
 -- `eband` is the band under the pointer at release; it equals `band` except for "sandbox".
 record Gesture
   const kind: string
@@ -77,19 +85,31 @@ local record LeftStroke
   const points: {{integer}}
   ex: integer
   ey: integer
+  eband: integer
   gx: float
   gy: float
   last_x: float
   last_y: float
   dragged: boolean
+  -- Select: the clicked cell (used when the press ends without a drag).
+  click_x: integer
+  click_y: integer
+  click_band: integer
+  click_lift: float
+  click_valid: boolean
+  -- Rect: the summary text of the last rectangle (recomputed only when it changes).
+  rect_key: integer
+  rect_text: string
 end
 
 local function LeftStroke.new(mode: string, x: integer, y: integer, band: integer, lift: float,
                               mx: float, my: float, shift: boolean, alt: boolean): LeftStroke
   return {
-    mode = mode, x = x, y = y, ex = x, ey = y, band = band, lift = lift,
+    mode = mode, x = x, y = y, ex = x, ey = y, eband = band, band = band, lift = lift,
     sx = mx, sy = my, last_x = mx, last_y = my, gx = x * 1.0, gy = y * 1.0,
-    shift = shift, alt = alt, points = { { x, y } }, dragged = false
+    shift = shift, alt = alt, points = { { x, y } }, dragged = false,
+    click_x = x, click_y = y, click_band = band, click_lift = lift, click_valid = true,
+    rect_key = -1, rect_text = ""
   }
 end
 
@@ -109,6 +129,9 @@ record Surface
   hover_y: integer
   hover_band: integer
   local lift: float
+  local hover_bad: boolean
+  local hover_move: boolean
+  local hover_key: string
   local dx: float
   local dy: float
   local left_stroke: LeftStroke?
@@ -142,7 +165,8 @@ function Surface.new(ui: cui.Context): Surface
   const host = gcui.attach(ui)
   return {
     area = Area(0.0, 0.0, 0.0, 0.0), ready = false,
-    hover_x = -1, hover_y = -1, hover_band = 0, lift = 0.0, dx = 0.0, dy = 0.0,
+    hover_x = -1, hover_y = -1, hover_band = 0, lift = 0.0, hover_bad = false, hover_move = false, hover_key = "",
+    dx = 0.0, dy = 0.0,
     left_stroke = nil, panning = false, pan_btn = 0, pan_sx = 0.0, pan_sy = 0.0,
     pan_last_x = 0.0, pan_last_y = 0.0, pan_dragged = false,
     pinch_active = false, pinch_cooldown = false, pinch_zoom = 1.0,
@@ -172,7 +196,7 @@ function Surface:cancel()
   self.panning, self.pan_dragged = false, false
   self.pinch_active, self.pinch_cooldown = false, false
   self.dx, self.dy = 0.0, 0.0
-  self.hover_x, self.hover_y, self.hover_revision = -1, -1, -1
+  self.hover_x, self.hover_y, self.hover_revision, self.hover_key = -1, -1, -1, ""
 end
 
 local function bound(v: float, lo: float, hi: float): float
@@ -215,12 +239,67 @@ local function draw_diamond(d: draw.DrawList, cam: projection.Camera, m: model.M
   d:line(dx, dy, ax, ay, 1.8, color)
 end
 
-local function is_cell_selected(w: chrome.Workspace, cx: integer, cy: integer, surf: string): boolean
+-- Whether pressing on (cx, cy) on deck `surf` starts a move: the cell holds a selected movable
+-- object (placement, door, toggle). Floor cells never move.
+local function moves_selection(w: chrome.Workspace, cx: integer, cy: integer, surf: string): boolean
   for i = 1, #w.selected do
     const it = w.selected[i]
-    if it.x == cx and it.y == cy and (it.surface == surf or surf == "") then return true end
+    if it.x == cx and it.y == cy and it.surface == surf
+       and (it.kind == "placement" or it.kind == "door" or it.kind == "toggle") then
+      return true
+    end
   end
   return false
+end
+
+local function shift_held(ui: cui.Context): boolean
+  return (ui:key_mods() & cui.MOD_SHIFT) ~= 0
+end
+
+local function clamp_cell(m: model.Map, x: integer, y: integer): (integer, integer)
+  return math.imax(0, math.imin(m.cols - 1, x)), math.imax(0, math.imin(m.rows - 1, y))
+end
+
+-- Conservative range of cells on screen, including both lift extremes (same box as guides).
+local function visible_cells(cam: projection.Camera, m: model.Map): (integer, integer, integer, integer)
+  const hw, hh = m.half_w * cam.zoom, m.half_h * cam.zoom
+  const levels = m.lift_levels
+  local lo, hi = -m.half_h * 16.0, m.half_h * 16.0
+  for i = 1, #levels do lo, hi = math.min(lo, levels[i]), math.max(hi, levels[i]) end
+  const left, top = cam:iso(-hw, -hh)
+  const right, bottom = cam:iso(cam.width + hw, cam.height + hh)
+  const x0, _ = m:ground(left, top + lo)
+  const x1, _ = m:ground(right, bottom + hi)
+  const _, y0 = m:ground(right, top + lo)
+  const _, y1 = m:ground(left, bottom + hi)
+  const sx, sy = model.cell_of(x0, y0)
+  const ex, ey = model.cell_of(x1, y1)
+  return math.imax(0, sx), math.imax(0, sy), math.imin(m.cols - 1, ex), math.imin(m.rows - 1, ey)
+end
+
+-- Selected floor cells (one deck): cyan diamonds at each cell's support lift, only for the
+-- on-screen part of the bounding box and at most `limit` cells per frame (then the box outline).
+local function draw_cells(d: draw.DrawList, cam: projection.Camera, m: model.Map, cs: chrome.CellSet, limit: integer)
+  const band = m:band_of(cs.surface)
+  const sx, sy, ex, ey = visible_cells(cam, m)
+  const x0, y0 = math.imax(cs.x0, sx), math.imax(cs.y0, sy)
+  const x1, y1 = math.imin(cs.x1, ex), math.imin(cs.y1, ey)
+  const fill = cui.rgba(0x62e3db30)
+  local drawn = 0
+  for y = y0, y1 do
+    for x = x0, x1 do
+      if cs.mask[y * m.cols + x] == true then
+        if drawn >= limit then
+          draw_diamond(d, cam, m, cs.x0 * 1.0, cs.y0 * 1.0, 0.0, (cs.x1 - cs.x0 + 1) * 1.0, (cs.y1 - cs.y0 + 1) * 1.0,
+                       chrome.FG_CYAN, nil)
+          return
+        end
+        const s? = m:surface_at(x, y, band)
+        draw_diamond(d, cam, m, x * 1.0, y * 1.0, s ~= nil and s.lift or 0.0, 1.0, 1.0, chrome.FG_CYAN, fill)
+        drawn = drawn + 1
+      end
+    end
+  end
 end
 
 local function Surface:paint(d: draw.DrawList, width: float, height: float, s: session.Session, w: chrome.Workspace)
@@ -273,7 +352,8 @@ local function Surface:paint(d: draw.DrawList, width: float, height: float, s: s
     d:text(bx + 12.0, 17.0, chrome.clipped(banner, 52), chrome.FG_AMBER, 12.0, cui.FONT_MONO)
   end
 
-  -- Highlight selected authoring items on canvas.
+  -- Highlight selected floor cells, then selected authoring items.
+  if live.view.mode == "gm" and w.cells.count > 0 then draw_cells(d, cam, m, w.cells, 6000) end
   if live.view.mode == "gm" and #w.selected > 0 then
     const sel_fill = cui.rgba(0x62e3db28)
     for i = 1, math.imin(#w.selected, 256) do
@@ -288,15 +368,14 @@ local function Surface:paint(d: draw.DrawList, width: float, height: float, s: s
     end
   end
 
-  -- Draw active left-button stroke preview (marquee, move ghost, rect fill, paint trail).
+  -- Draw active left-button stroke preview (grid-rect, move ghost, rect fill, paint trail).
   const st? = self.left_stroke
   if st ~= nil then
-    if st.mode == "marquee" and st.dragged then
-      const rx = math.min(st.sx, st.last_x)
-      const ry = math.min(st.sy, st.last_y)
-      const rw = math.abs(st.last_x - st.sx)
-      const rh = math.abs(st.last_y - st.sy)
-      d:rect_border(rx, ry, rw, rh, cui.rgba(0x62e3db22), chrome.FG_CYAN, 1.5, 2.0)
+    if st.mode == "select" and st.dragged then
+      const x0 = math.min(st.x, st.ex) * 1.0
+      const y0 = math.min(st.y, st.ey) * 1.0
+      draw_diamond(d, cam, m, x0, y0, st.lift, (math.abs(st.ex - st.x) + 1) * 1.0, (math.abs(st.ey - st.y) + 1) * 1.0,
+                   chrome.FG_CYAN, cui.rgba(0x62e3db22))
     elseif st.mode == "move" and st.dragged then
       const dx_c = st.ex - st.x
       const dy_c = st.ey - st.y
@@ -326,24 +405,86 @@ local function Surface:paint(d: draw.DrawList, width: float, height: float, s: s
     end
   end
 
-  -- Hover diamond preview (ghost fill in paint/fill/rect, crisp outline in select).
-  if self.hovered and self.hover_x >= 0 and not self.panning and (st == nil or st.mode == "select") then
-    const is_paint = w.tool == "paint" or w.tool == "fill" or w.tool == "rect"
-    const col = is_paint and chrome.FG_AMBER or chrome.FG_CYAN
-    const fill: cui.Color? = is_paint and cui.rgba(0xf5bf6820)
-    draw_diamond(d, cam, m, self.hover_x * 1.0, self.hover_y * 1.0, self.lift, 1.0, 1.0, col, fill)
+  -- Hover diamond: where a paint tile lands (amber; red when it cannot land), amber where a Select
+  -- press would move the selection, cyan where it would start a rectangle. With the flat grid on,
+  -- a 1 px drop-line joins a diamond off the grid plane to the same cell on the plane.
+  if self.hovered and self.hover_x >= 0 and not self.panning and (st == nil or (st.mode == "select" and not st.dragged)) then
+    const is_paint = live.view.mode == "gm" and (w.tool == "paint" or w.tool == "fill" or w.tool == "rect")
+    local col: cui.Color = chrome.FG_CYAN
+    local fill: cui.Color? = nil
+    if self.hover_bad then col, fill = chrome.FG_DANGER, cui.rgba(0xff948222)
+    elseif is_paint or self.hover_move then col, fill = chrome.FG_AMBER, cui.rgba(0xf5bf6820) end
+    const hx, hy = self.hover_x * 1.0, self.hover_y * 1.0
+    draw_diamond(d, cam, m, hx, hy, self.lift, 1.0, 1.0, col, fill)
+    const plane = projection.lift_of(m, live.view.grid_elevation)
+    if live.view.overlays["grid"] == true and self.lift ~= plane then
+      const ax, ay = cam:project(m, hx, hy, self.lift)
+      const bx, by = cam:project(m, hx, hy, plane)
+      d:line(ax, ay, bx, by, 1.0, col)
+    end
   end
 end
 
-local function Surface:update_hover(w: chrome.Workspace, s: session.Session,
-                                    cx: integer, cy: integer, b: integer, lift: float)
-  if self.hover_x == cx and self.hover_y == cy and self.hover_band == b
-     and self.hover_revision == s.live.generation then return end
+-- Hover readout and diamond for the resolved cell. Paint tools ask the landing resolver (the
+-- same answer the commit will give); other tools show the picked cell. Recomputed only when the
+-- cell, the document or the tool state changes.
+local function Surface:update_hover(w: chrome.Workspace, s: session.Session, cx: integer, cy: integer,
+                                    b: integer, lift: float, paint: boolean)
+  const live = s.live
+  const key = str.format("%d|%d|%d|%.3f|%d|%s|%s|%s|%.4f|%s|%d|%s|%s|%d", cx, cy, b, lift, live.generation,
+                         w.tool, w.tile, w.special, w.paint_elev, w.surface, w.layer_pin,
+                         w.snap and "s" or "-", w.flip_x and "f" or "-", 0)
+  if key == self.hover_key then return end
+  self.hover_key = key
   self.hover_x, self.hover_y, self.hover_band, self.lift = cx, cy, b, lift
-  self.hover_revision = s.live.generation
-  const m = s.live.live_model
-  const sname = m:band_name(b)
-  w.hover = str.format("%d, %d  %s  z %+.2f", cx, cy, sname, lift / math.max(1.0, m.half_h * 2.0))
+  self.hover_revision = live.generation
+  self.hover_bad, self.hover_move, w.hover_layer = false, false, -1
+  const m = live.live_model
+  const head = str.format("%d, %d  %s  ", cx, cy, chrome.deck_label(m:band_name(b)))
+  if paint and w.tile ~= "" and w.special == "" then
+    const landing = w:target(s):landing(w:query(), cx, cy)
+    if landing.code == "" then
+      self.lift = projection.lift_of(m, landing.elevation)
+      w.hover_layer = landing.layer
+      const zkey = landing.source == "floor" and "hover.z.floor" or "hover.z.paint"
+      local text = head .. i18n.fmt(zkey, { ["z"] = chrome.z_text(landing.elevation) })
+      const doc? = s.map
+      if landing.layer >= 0 and doc ~= nil then
+        const layers = edits.list(doc.source, "layers")
+        if landing.layer < #layers then
+          text = text .. " → " .. edits.opt_text(t.object(layers[landing.layer + 1], "layers")["name"], "name")
+        end
+      end
+      w.hover = text
+    else
+      self.hover_bad = true
+      w.hover = head .. i18n.issue(t.Issue("error", landing.code, "", landing.code,
+        { ["deck"] = chrome.deck_label(w.surface), ["x"] = cx, ["y"] = cy, ["feature"] = "" }))
+    end
+    return
+  end
+  w.hover = head .. i18n.fmt("hover.z.paint", { ["z"] = chrome.z_text(lift / math.max(1.0, m.half_h * 2.0)) })
+end
+
+-- Live size readout while dragging a rectangle: `6 × 4 · (1, 1) → (6, 4)`; the Rect tool adds the
+-- landing elevation range from the resolver, recomputed only when the rectangle changes.
+local function Surface:rect_readout(w: chrome.Workspace, s: session.Session, st: LeftStroke)
+  const x0, x1 = math.imin(st.x, st.ex), math.imax(st.x, st.ex)
+  const y0, y1 = math.imin(st.y, st.ey), math.imax(st.y, st.ey)
+  const key = ((y0 * 4096 + x0) * 4096 + y1) * 4096 + x1
+  if key ~= st.rect_key then
+    st.rect_key = key
+    local text = i18n.fmt("hover.rect", { ["w"] = x1 - x0 + 1, ["h"] = y1 - y0 + 1, ["x0"] = x0, ["y0"] = y0,
+                                          ["x1"] = x1, ["y1"] = y1 })
+    if st.mode == "rect" and w.tile ~= "" and w.special == "" then
+      const r = w:target(s):rect(w:query(), x0, y0, x1, y1)
+      if r.cells > 0 then
+        text = text .. " · z " .. chrome.z_text(r.lo) .. (r.hi ~= r.lo and (" … " .. chrome.z_text(r.hi)) or "")
+      end
+    end
+    st.rect_text = text
+  end
+  w.hover = st.rect_text
 end
 
 local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Workspace,
@@ -352,7 +493,12 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
   const m = live.live_model
   const mx, my = r.mouse_x, r.mouse_y
   self.hovered = r.hovered
-  if not r.hovered then w.hover, self.hover_x = "", -1 end
+  if not r.hovered then w.hover, self.hover_x, w.hover_layer = "", -1, -1 end
+  -- A dialog owns the input: no gestures, no hover, no camera moves underneath it.
+  if w:modal() then
+    self.left_stroke, self.panning, self.hovered, self.hover_x = nil, false, false, -1
+    return nil
+  end
   if r.clicked then draw.request_component_focus(ui, ui:make_id("studio-view")) end
 
   const left_down = ui:mouse_down(cui.MOUSE_LEFT) or r.pressed
@@ -402,15 +548,40 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
     ui:request_redraw()
   end
 
+  -- Cursor → cell (§4.2): Test Sight and All-levels clicks pick top-most, Focus picks the focused
+  -- deck, paint tools snap to floor tiles (Snap on) or use the Paint Elevation plane; every miss
+  -- lands on the Active Deck's paint plane so empty space stays addressable.
   const cam = projection.camera(live, self.fitter)
-  const gx, gy, raw_b, lift = cam:pick(m, mx, my)
+  const active = math.imax(1, m:band_of(w.surface))
+  const plane_lift = projection.lift_of(m, w.paint_elev)
+  const sight = live.view.mode == "sight"
+  const paint_tool = not sight and (w.tool == "paint" or w.tool == "fill" or w.tool == "rect")
+  local gx, gy, b, lift = 0.0, 0.0, active, plane_lift
+  if sight then
+    gx, gy, b, lift = projection.pick_work(cam, m, mx, my, "top", active, 0.0, nil, nil)
+  elseif paint_tool and w.snap then
+    const idx, deck = w:target(s), w.surface
+    gx, gy, b, lift = projection.pick_work(cam, m, mx, my, "snap", active, plane_lift, idx:levels(deck),
+      function (x: integer, y: integer): (boolean, float) return idx:floor_at(deck, x, y) end)
+  elseif paint_tool then
+    gx, gy, b, lift = projection.pick_work(cam, m, mx, my, "plane", active, plane_lift, nil, nil)
+  else
+    gx, gy, b, lift = projection.pick_work(cam, m, mx, my, w.focus and "deck" or "top", active, plane_lift, nil, nil)
+  end
   const cx, cy = model.cell_of(gx, gy)
   const valid = m:in_bounds(cx, cy)
-  const b = raw_b >= 1 and raw_b or (cam.plane > 0 and cam.plane or 1)
-  if r.hovered and valid then
-    self:update_hover(w, s, cx, cy, b, lift)
+  const stroke? = self.left_stroke
+  if stroke ~= nil and stroke.dragged and (stroke.mode == "select" or stroke.mode == "rect") then
+    self:rect_readout(w, s, stroke)
+  elseif r.hovered and valid then
+    self:update_hover(w, s, cx, cy, b, lift, paint_tool)
   elseif not r.hovered or not valid then
-    self.hover_x, w.hover = -1, ""
+    self.hover_x, w.hover, w.hover_layer = -1, "", -1
+  end
+  self.hover_move = valid and not sight and not paint_tool and w.tool == "select" and not shift_held(ui)
+                    and moves_selection(w, cx, cy, m:band_name(b))
+  if r.hovered and stroke == nil and self.hover_move then
+    ui:set_cursor(cui.CURSOR_MOVE)
   end
 
   const right_down = ui:mouse_down(cui.MOUSE_RIGHT)
@@ -478,19 +649,35 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
     return Gesture("right_cancel", cx, cy, cx, cy, b, lift, gx, gy, {}, shift, alt, r.x + mx, r.y + my, r.x + mx, r.y + my)
   end
 
-  -- 4. Start Left-button stroke (Select/Marquee/Move, Paint, Fill, Rect, Alt+Click, or Sandbox).
+  -- 4. Start Left-button stroke (Select / grid-rect / Move, Paint, Fill, Rect, Alt+Click, Sandbox).
   if self.left_stroke == nil and r.hovered and (ui:mouse_clicked(cui.MOUSE_LEFT) or r.clicked) then
     if alt and valid then
-      self.left_stroke = LeftStroke("alt", cx, cy, b, lift, mx, my, shift, true)
-    elseif live.view.mode == "sight" then
+      -- Alt+Click tests or eyedrops what is under the pointer (click semantics, also in paint tools).
+      local ax, ay, ab, al = gx, gy, b, lift
+      if paint_tool then
+        ax, ay, ab, al = projection.pick_work(cam, m, mx, my, w.focus and "deck" or "top", active, plane_lift, nil, nil)
+      end
+      const acx, acy = model.cell_of(ax, ay)
+      if m:in_bounds(acx, acy) then
+        self.left_stroke = LeftStroke("alt", acx, acy, ab, al, mx, my, shift, true)
+      end
+    elseif sight then
       if valid then
         self.left_stroke = LeftStroke("sandbox", cx, cy, b, lift, mx, my, shift, false)
       end
     elseif w.tool == "select" then
-      const sname = m:band_name(b)
-      const on_selected = valid and not shift and #w.selected > 0 and is_cell_selected(w, cx, cy, sname)
-      const smode = on_selected and "move" or "marquee"
-      self.left_stroke = LeftStroke(smode, cx, cy, b, lift, mx, my, shift, false)
+      if valid and not shift and moves_selection(w, cx, cy, m:band_name(b)) then
+        self.left_stroke = LeftStroke("move", cx, cy, b, lift, mx, my, shift, false)
+      else
+        -- The rectangle anchors on the Active Deck itself, never through another deck, and a
+        -- press outside the grid clamps to the nearest edge cell.
+        const agx, agy, _, alift = projection.pick_work(cam, m, mx, my, "deck", active, plane_lift, nil, nil)
+        const rcx, rcy = model.cell_of(agx, agy)
+        const ax, ay = clamp_cell(m, rcx, rcy)
+        const st = LeftStroke("select", ax, ay, active, alift, mx, my, shift, false)
+        st.click_x, st.click_y, st.click_band, st.click_lift, st.click_valid = cx, cy, b, lift, valid
+        self.left_stroke = st
+      end
     elseif valid then
       self.left_stroke = LeftStroke(w.tool, cx, cy, b, lift, mx, my, shift, false)
     end
@@ -501,32 +688,44 @@ local function Surface:input(ui: cui.Context, r: draw.CanvasResult, w: chrome.Wo
   if st ~= nil then
     const dist = math.sqrt((mx - st.sx) * (mx - st.sx) + (my - st.sy) * (my - st.sy))
     if dist >= DRAG_THRESHOLD then st.dragged = true end
-    if valid then st:sample(cx, cy, gx, gy) end
+    if st.mode == "select" or st.mode == "move" or st.mode == "rect" then
+      -- Rectangles and moves stay on the anchor's lift plane (identical rectangles for Select and Rect).
+      const pgx, pgy = projection.pick_work(cam, m, mx, my, "plane", st.band, st.lift, nil, nil)
+      const pcx, pcy = model.cell_of(pgx, pgy)
+      const ex, ey = clamp_cell(m, pcx, pcy)
+      st:sample(ex, ey, pgx, pgy)
+      if st.mode == "move" and st.dragged then ui:set_cursor(cui.CURSOR_MOVE) end
+    elseif valid then
+      st:sample(cx, cy, gx, gy)
+      if st.mode == "sandbox" then st.eband = b end
+    end
     st.last_x, st.last_y = mx, my
     if not left_down then
       self.left_stroke = nil
+      self.hover_key = ""
       if st.mode == "alt" then
         return Gesture("alt_interact", st.x, st.y, st.x, st.y, st.band, st.lift, st.gx, st.gy, {}, st.shift, true,
                        r.x + st.sx, r.y + st.sy, r.x + st.sx, r.y + st.sy)
-      elseif st.mode == "marquee" then
+      elseif st.mode == "select" then
         if st.dragged then
-          const x0, x1 = math.min(st.sx, st.last_x), math.max(st.sx, st.last_x)
-          const y0, y1 = math.min(st.sy, st.last_y), math.max(st.sy, st.last_y)
-          return Gesture("marquee", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, x0, y0, x1, y1)
-        elseif valid then
-          return Gesture("select_click", st.x, st.y, st.x, st.y, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.sx, st.sy)
+          return Gesture("select_rect", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false,
+                         st.sx, st.sy, st.last_x, st.last_y)
+        elseif st.click_valid then
+          return Gesture("select_click", st.click_x, st.click_y, st.click_x, st.click_y, st.click_band, st.click_lift,
+                         st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.sx, st.sy)
         end
       elseif st.mode == "move" then
         if st.dragged and (st.ex ~= st.x or st.ey ~= st.y) then
           return Gesture("move_selection", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.last_x, st.last_y)
-        elseif valid then
+        else
           return Gesture("select_click", st.x, st.y, st.x, st.y, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.sx, st.sy)
         end
       elseif st.mode == "sandbox" then
         if valid then
-          return Gesture("sandbox", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false, st.sx, st.sy, st.last_x, st.last_y)
+          return Gesture("sandbox", st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, {}, st.shift, false,
+                         st.sx, st.sy, st.last_x, st.last_y, st.eband)
         end
-      elseif valid then
+      else
         return Gesture(st.mode, st.x, st.y, st.ex, st.ey, st.band, st.lift, st.gx, st.gy, st.points, st.shift, false, st.sx, st.sy, st.last_x, st.last_y)
       end
     end
