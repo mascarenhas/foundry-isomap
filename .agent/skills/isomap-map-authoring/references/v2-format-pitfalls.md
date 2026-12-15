@@ -168,7 +168,7 @@ Upright pieces are drawn in a stable sort by `(band, depth)`. Without `depth`, `
 - **`halo`** (bool, default `true`): Set **`false`** on fill lights and strip-light rows.
 - **`haloRadius`** (float `> 0`, default `1.0`): Scales halo billboard size only (auto-scaled by `half_w / 64.0` — never double for `2×`!).
 - **`shape`:** Omitted or `"point"` only (`"segment"` is **rejected** — build laser/neon strips with steady `halo: false` point lights plus `"blend": "additive"` overlays).
-- **Wall clearance (`LIGHT_SIZE = 0.28` cells):** Map lights are disc-sampled with radius `0.28` cells. Keep every map light at least **`>= 0.5` cells** (ideally `>= 0.75` cells) away from sight-blocking walls and closed doors so penumbra disc samples never poke across a wall and leak light into an adjacent closed room!
+- **Wall clearance (`LIGHT_SIZE = 0.28` cells):** Map lights are disc-sampled with radius `0.28` cells. Keep every map light at least **`>= 0.5` cells** (`>= 0.75` ideal where practical; compiler hard error `< 0.30`) away from sight-blocking walls and closed doors so penumbra disc samples never poke across a wall and leak light into an adjacent closed room!
 - **Quality-scaled v2 soft-shadow budgets (`lighting.titan`):** `clamp(budget // max(1, authoredLights), 4, 16)`:
   - **Low (`budget = 256`):** 16 samples up to `16` lights (`8` at `32`).
   - **Medium — default (`budget = 480`):** full **16 samples up to `30` lights** (`12` at `40`).
@@ -236,7 +236,7 @@ Validate all 11 rules in your map compiler before emitting the `.zip`:
 6. **Bands & stacking:** `<= 4` total bands; lower decks authored before higher decks; `floor: true` on decks only inside `passUnder: true` layers; exhaustively across all reachable feature truth combinations per cell, `<= 1` active support per deck band and strict `elev_lower + 1e-4 < elev_upper` across overlapping active bands.
 7. **Segments & footprints:** Every `wall-custom` upright has explicit `span`; every `walls[]`, `doors[]`, `span`, and `sortLine` segment has `len^2 > 1e-12`; `footprint: [w, h]` only on `prop`/`pillar` with `w >= 1, h >= 1, x+w <= cols, y+h <= rows`.
 8. **Materials:** Never both `unlit` and `emissive` on the same JSON object; `blend` in `{"normal", "additive"}`; `alpha`, `emissive`, `tint[i]` in `[0, 1]`.
-9. **Lights:** `radius > 0`, `haloRadius > 0`, `color[i] >= 0`, `shape` omitted or `"point"`, sight-wall clearance `>= 0.5` cells (and `height` scaled `×2` on `256×128` maps while `haloRadius` stays `×1`); `optics` limited to `bright` (`0..radius`), `intensity` (`0..16`), `angle` (`(0, 360]`), `direction` (finite degrees).
+9. **Lights:** `radius > 0`, `haloRadius > 0`, `color[i] >= 0`, `shape` omitted or `"point"`, sight-wall clearance authored `>= 0.5` cells (`>= 0.75` ideal where practical; compiler hard error `< 0.30`, and `height` scaled `×2` on `256×128` maps while `haloRadius` stays `×1`); `optics` limited to `bright` (`0..radius`), `intensity` (`0..16`), `angle` (`(0, 360]`), `direction` (finite degrees).
 10. **Features, overrides, links & switches:**
     - **10a Features:** No `invertFeature` without `feature`; all `feature` and `surface` references declared.
     - **10b `cellOverrides`:** In-bounds cell, declared surface, terrain legal for that surface.
