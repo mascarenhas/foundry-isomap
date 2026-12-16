@@ -626,6 +626,15 @@ local function Renderer:place_figures_band(f: Frame, b: integer, figures: {Figur
   for m = 1, nfigs do drawn[#drawn + 1] = order[m] end
 end
 
+-- Iso-pixels-per-atlas-texel ratio for `fg` (`1.0` for unscaled 1x1 sheets; `2.0` for 2x2
+-- tokens; `> 1.0` for clamped sheets or scaled placeholders).
+local function Renderer:figure_scale(fg: Figure): float
+  const l = self:layout_of(fg.texture)
+  const sp = l.sprites[fg.sprite]
+  if sp.w <= 0.0 or sp.h <= 0.0 or fg.w <= 0.0 or fg.h <= 0.0 then return 1.0 end
+  return math.min(fg.w / sp.w, fg.h / sp.h)
+end
+
 -- A ground-plane decal figure (e.g. a dead bloodsplat), emitted right after `emit_ground_band`,
 -- lit per ground corner in linear light, and excluded from upright silhouette masking.
 local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, vy0: float, vx1: float, vy1: float)
@@ -640,13 +649,14 @@ local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, v
       const bx, by = map:ground(x1, y0 + fg.lift)
       const cx, cy = map:ground(x1, y1 + fg.lift)
       const dx, dy = map:ground(x0, y1 + fg.lift)
+      const fscale = self:figure_scale(fg)
       if self.v2 then
         batch:quad_v2(fg.texture, BLEND_NORMAL, x0, y0, x1, y1, fg.u0, fg.v0, fg.u1, fg.v1, ax, ay, bx, by, cx, cy, dx,
                       dy, ax, ay, bx, by, cx, cy, dx, dy, fg.alpha, fg.unlit and TRUSTED_UNLIT or 0.0, 0.0, 0.0,
-                      fg.lift, 1.0, 1.0, 1.0, 1.0)
+                      fg.lift, 1.0, 1.0, 1.0, 1.0, fscale)
       else
         batch:quad(fg.texture, x0, y0, x1, y1, fg.u0, fg.v0, fg.u1, fg.v1, ax, ay, bx, by, cx, cy, dx, dy, fg.alpha,
-                   fg.unlit and 1.0 or 0.0, 0.0, 0.0)
+                   fg.unlit and 1.0 or 0.0, 0.0, 0.0, fscale)
       end
     end
   end
@@ -659,10 +669,10 @@ local function Renderer:emit_ground_figure(k: integer, fg: Figure, vx0: float, v
       if self.v2 then
         batch:quad_v2(0, BLEND_NORMAL, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x,
                       fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, 1.0,
-                      TRUSTED_UNLIT, 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0)
+                      TRUSTED_UNLIT, 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0, s)
       else
         batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y,
-                   fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+                   fg.x, fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0, s)
       end
       self:item(ITEM_RING, k, first)
     end
@@ -681,10 +691,10 @@ local function Renderer:emit_figure(k: integer, fg: Figure)
     if self.v2 then
       batch:quad_v2(0, BLEND_NORMAL, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y,
                     fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, fg.x, fg.y, 1.0,
-                    TRUSTED_UNLIT, 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0)
+                    TRUSTED_UNLIT, 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0, s)
     else
       batch:quad(0, left, top, left + sp.w * s, top + sp.h * s, sp.u0, sp.v0, sp.u1, sp.v1, fg.x, fg.y, fg.x, fg.y, fg.x,
-                 fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0)
+                 fg.y, fg.x, fg.y, 1.0, 1.0, 0.0, 0.0, s)
     end
     self:item(ITEM_RING, k, first)
   end
@@ -694,12 +704,14 @@ local function Renderer:emit_figure(k: integer, fg: Figure)
   const s = self.fig_span
   s.ax, s.ay, s.bx, s.by = fg.x - 1.0, fg.y + 1.0, fg.x + 1.0, fg.y - 1.0
   s.nx, s.ny, s.alt_nx, s.alt_ny = 0.12, 0.12, 0.12, 0.12
+  const fscale = self:figure_scale(fg)
   if self.v2 then
     batch:columns_v2_seg(fg.texture, BLEND_NORMAL, left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1,
-                         fg.v1, s, fg.alpha, fg.unlit and TRUSTED_UNLIT or 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0)
+                         fg.v1, s, fg.alpha, fg.unlit and TRUSTED_UNLIT or 0.0, 0.0, fg.lift, 1.0, 1.0, 1.0, 1.0,
+                         fscale)
   else
     batch:columns(fg.texture, left, left + fg.w, top, top + fg.h, left, fg.w, fg.u0, fg.v0, fg.u1, fg.v1, s, fg.alpha,
-                  fg.unlit and 1.0 or 0.0, 0.0)
+                  fg.unlit and 1.0 or 0.0, 0.0, fscale)
   end
   self.fig_item[k] = #self.item_kind + 1
   self:item(ITEM_FIGURE, k, first)
@@ -775,8 +787,9 @@ local function Renderer:emit_silhouettes_band(b: integer, figures: {Figure})
     const kind, ref = self.item_kind[n], self.item_ref[n]
     local stencil = -1
     local texture = 0
+    local mscale = 1.0
     if kind == ITEM_FIGURE and not figures[ref].ground and figures[ref].alpha > 0.0 and near_candidate(kind, ref) then
-      stencil, texture = 0, figures[ref].texture
+      stencil, texture, mscale = 0, figures[ref].texture, self:figure_scale(figures[ref])
     elseif kind == ITEM_PIECE then
       const p = pieces[ref]
       if p.active and not p.material.additive and p.material.alpha * p.alpha >= OCCLUDER_ALPHA
@@ -785,7 +798,9 @@ local function Renderer:emit_silhouettes_band(b: integer, figures: {Figure})
       end
     end
     if stencil >= 0 then
-      for q = self.item_first[n], self.item_first[n] + self.item_count[n] - 1 do batch:copy(q, texture, stencil) end
+      for q = self.item_first[n], self.item_first[n] + self.item_count[n] - 1 do
+        batch:copy(q, texture, stencil, mscale)
+      end
     end
   end
   self.band_mask_last[b] = batch.runs
@@ -798,7 +813,7 @@ local function Renderer:emit_silhouettes_band(b: integer, figures: {Figure})
     if candidate[k] then
       const fg = figures[k]
       batch:silhouette_quad(fg.texture, fbox[4 * k - 3], fbox[4 * k - 2], fbox[4 * k - 1], fbox[4 * k], fg.u0, fg.v0,
-                            fg.u1, fg.v1, fg.r, fg.g, fg.b, 0.9)
+                            fg.u1, fg.v1, fg.r, fg.g, fg.b, 0.9, self:figure_scale(fg))
       if self:probe_hidden(k, fg) then st.occluded = st.occluded + 1 end
     end
   end

@@ -39,9 +39,9 @@ Select a tier per character before generating guides or prompts. See [Spriteshee
 
 | Tier | Token Size | Authored Base Facings → Final Rows | Columns & Animations (`2×` HiDPI frame) |
 |---|---|---|---|
-| **Full Hero / PC** | `1×1` | `5` (`sw`, `nw`, `s`, `w`, `n`) → **`8` rows** (`se=flipX(sw)`, `e=flipX(w)`, `ne=flipX(nw)`) | **`22×8`** (`192×224`, `anchor [96, 184]`): `idle` `8f @ 6 fps`, `run` `8f @ 12 fps`, `jump` `4f @ 10 fps (loop: false)`, `prone` `1f`, `unconscious` `1f`. |
-| **Simplified Bipedal NPC** | `1×1` | `2` (`sw`, `nw`) → **`4` rows** (`["sw", "se", "nw", "ne"]`) | **`16×4`** (`192×224`, `anchor [96, 184]`): `idle` `8f @ 6 fps`, `run` `8f @ 12 fps`. |
-| **Quadruped / Large Beast** | `2×2`+ | `2` (`sw`, `nw`) → **`4` rows** (`["sw", "se", "nw", "ne"]`) | **`14×4`** (`224×168`, `anchor [112, 128]`, `tile_size: 256`): `idle` `8f @ 6 fps`, `run` `6f @ 12 fps` bounding gallop. |
+| **Full Hero / PC** | `1×1` | `5` (`sw`, `nw`, `s`, `w`, `n`) → **`8` rows** (`se=flipX(sw)`, `e=flipX(w)`, `ne=flipX(nw)`) | **`22×8`** (`200×236` for 5-ft humans `~192 px` or `192×224` for smaller builds, `tile_size: 256` native): `idle` `8f @ 6 fps`, `run` `8f @ 12 fps`, `jump` `4f @ 10 fps (loop: false)`, `prone` `1f`, `unconscious` `1f`. |
+| **Simplified Bipedal NPC** | `1×1` | `2` (`sw`, `nw`) → **`4` rows** (`["sw", "se", "nw", "ne"]`) | **`16×4`** (`240×288` for 5-ft humans `~172–192 px`, `192×224` for halflings `~128–138 px`, `288×320`–`336×384` for tall 7–8 ft warriors `~256–320 px`, all at `tile_size: 256` native): `idle` `8f @ 6 fps`, `run` `8f @ 12 fps`. |
+| **Quadruped / Large Beast** | `1×1` or `2×2`+ | `2` (`sw`, `nw`) → **`4` rows** (`["sw", "se", "nw", "ne"]`) | **`14×4`** (`256×192` or `224×168`, `tile_size: 256` native): `idle` `8f @ 6 fps`, `run` `6f @ 12 fps` bounding gallop. |
 
 > **Critical rules:**
 > - **Never author a `"dead"` animation** — `foundry-isomap` renders its integrated animated ground bloodsplat for defeated tokens.
@@ -97,9 +97,10 @@ Compile all sheets and enforce WebP framing, `ISOS` metadata, gait-alternation, 
 python3 .agent/skills/isomap-token-spritesheets/scripts/compile_spritesheets.py \
   --roster <project>/design/roster.json \
   --raw-dir <project>/raw \
-  --out-dir <project>/build
+  --out-dir <project>/build \
+  --lossless
 ```
-Requires Python 3.10+, Pillow with WebP support, and `isomap-convert`. Lookup order: `$ISOMAP_CONVERT`, `isomap-convert` on `PATH`, then `<repo>/build/studio/native/isomap-convert`. Run `make studio-native` or `make studio-install` if missing. PNG intermediates live in a private per-run temporary directory, removed even on failure; `--keep-intermediate` keeps it and prints its path. Unrelated output files and any existing `<out>/.intermediate` directory are untouched. The compiler always produces `build/<id>.webp`; `--deploy-dir` only copies those WebPs to another directory. Read their metadata with `scripts/isomap_webp.py meta <sheet>.webp`.
+Pass `--lossless` (or set `"lossless": true` in `roster.json`) for token spritesheets so narrow faces and weapons avoid lossy 4:2:0 chroma softening while still staying ~25–30% smaller than PNG. Compile directly at **`tile_size: 256` native** so raw strips are downscaled cleanly rather than upscaled at runtime. Requires Python 3.10+, Pillow with WebP support, and `isomap-convert`. Lookup order: `$ISOMAP_CONVERT`, `isomap-convert` on `PATH`, then `<repo>/build/studio/native/isomap-convert`. Run `make studio-native` or `make studio-install` if missing. PNG intermediates live in a private per-run temporary directory, removed even on failure; `--keep-intermediate` keeps it and prints its path. Unrelated output files and any existing `<out>/.intermediate` directory are untouched. The compiler always produces `build/<id>.webp`; `--deploy-dir` only copies those WebPs to another directory. Read their metadata with `scripts/isomap_webp.py meta <sheet>.webp`.
 
 Confirm:
 - `0` errors across WebP validation, `ISOS` read-back, hard gait-alternation checks, and `sheetfit.MAX_OUTPUT_PIXELS <= 8,388,608` at the target map's `tileWidth` (for `22×8` PCs on `256×128` maps, keep `tile_size >= 246`).

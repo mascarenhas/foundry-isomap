@@ -499,7 +499,7 @@ local function build(dev: gpu.Device, map: model.Map, layout: atlas.Layout, ring
     quad_indices = quad_indices, sprite_chunks = chunks, sprite_buffers = {},
     batch = Batch { chunks = chunks, half_w = map.half_w, v2 = v2,
                     quad_floats = v2 and QUAD_FLOATS_V2 or QUAD_FLOATS_V1, eyes = {}, quads = 0, run_texture = {},
-                    run_first = {}, run_ref = {}, run_blend = {}, runs = 0, sealed = 0 },
+                    run_first = {}, run_ref = {}, run_blend = {}, run_scale = {}, runs = 0, sealed = 0 },
     light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },
     light_indices = IndexStream { data = gpu.indices(1), buffer = nil, count = 0 },
     token_light_vertices = Stream { data = gpu.floats(1), buffer = nil, count = 0 },

@@ -499,7 +499,7 @@ def verify_spritesheet(path: str, spec: dict[str, Any], expected_facings: list[s
 
     scale_map = float(target_map_tile_w) / float(spec["tile_size"])
     resamp_px = int(round(fw * scale_map)) * int(round(fh * scale_map)) * cols * rows
-    if spec.get("tier") == "pc_full" and cols >= 22 and target_map_tile_w >= 256 and int(spec["tile_size"]) < 246:
+    if spec.get("tier") == "pc_full" and cols >= 22 and fw == 192 and fh == 224 and target_map_tile_w >= 256 and int(spec["tile_size"]) < 246:
         errors.append(f"PC 22x8 tile_size={spec['tile_size']} below safe floor (>= 246) for 256x128 maps")
     if resamp_px > 8_388_608:
         errors.append(f"Exceeds resample.MAX_OUTPUT_PIXELS at {target_map_tile_w}px: {resamp_px:,} > 8,388,608")
@@ -709,6 +709,7 @@ def compile_character(
     run_frames_arg: int | None = None,
     enforce_gait: bool = True,
     target_map_tile_w: int = 256,
+    lossless: bool | None = None,
 ) -> tuple[Image.Image, list[str], dict[str, Any], dict[str, Any]]:
     cid = spec["id"]
     fw, fh = spec["frame"]
@@ -823,8 +824,11 @@ def compile_character(
         run_ms = [m for m in raw_metrics[(facing, "run")] if not m.get("empty")]
         run_scale = scale_for_height(statistics.median(m["norm_h"] for m in run_ms), statistics.median(m["norm_w"] for m in run_ms), eff_spec["target_idle_h"] * (0.98 if quad else 0.96), eff_spec["target_idle_w"] * 1.06) * float(char_ov.get("run_scale", 1.0))
 
+        ov_dx = float(char_ov.get("dx", 0.0))
+        ov_dy = float(char_ov.get("dy", 0.0))
+
         for i in range(idle_frames):
-            fr, log = render_normalized_frame(raw_cells[(facing, "idle")][i], raw_metrics[(facing, "idle")][i], idle_scale, fw, fh, ax, ay, pose_kind="idle", vertical_lift_px=0.0)
+            fr, log = render_normalized_frame(raw_cells[(facing, "idle")][i], raw_metrics[(facing, "idle")][i], idle_scale, fw, fh, ax, ay, pose_kind="idle", vertical_lift_px=0.0, dx_override=ov_dx, dy_override=ov_dy)
             placed_frames.append(fr)
             flogs.append({"col": i, "pose": "idle", **log})
 
@@ -842,7 +846,7 @@ def compile_character(
                 lift_px = min(8.0 * f_scale, max(3.5 * f_scale, raw_lift)) if i in (3, 7) else 0.0
             else:
                 lift_px = min(5.0 * f_scale, raw_lift)
-            fr, log = render_normalized_frame(raw_cells[(facing, "run")][i], m, run_scale, fw, fh, ax, ay, pose_kind="run", vertical_lift_px=lift_px)
+            fr, log = render_normalized_frame(raw_cells[(facing, "run")][i], m, run_scale, fw, fh, ax, ay, pose_kind="run", vertical_lift_px=lift_px, dx_override=ov_dx, dy_override=ov_dy)
             placed_frames.append(fr)
             flogs.append({"col": idle_frames + i, "pose": "run", **log})
 
@@ -871,7 +875,7 @@ def compile_character(
                     p_scale = max(idle_scale * 0.80, min(idle_scale * 1.25, (eff_spec["target_idle_h"] * 1.02) / max(1.0, m["norm_w"]) * float(char_ov.get("prone_scale", 1.0))))
                 else:
                     p_scale = jump_scale
-                fr, log = render_normalized_frame(js_cells[idx], m, p_scale, fw, fh, ax, ay, pose_kind=pkind, vertical_lift_px=lift_px)
+                fr, log = render_normalized_frame(js_cells[idx], m, p_scale, fw, fh, ax, ay, pose_kind=pkind, vertical_lift_px=lift_px, dx_override=ov_dx, dy_override=ov_dy)
                 placed_frames.append(fr)
                 flogs.append({"col": idle_frames + run_frames + idx, "pose": pkind, **log})
 
@@ -894,11 +898,12 @@ def compile_character(
     pnginfo = PngInfo()
     pnginfo.add_text("isomap", json.dumps(meta, separators=(",", ":")))
 
+    use_lossless = bool(spec.get("lossless", False)) if lossless is None else lossless
     out_png = os.path.join(intermediate_dir, f"{cid}.png")
     out_webp = os.path.join(out_dir, f"{cid}.webp")
     sheet = zero_transparent_rgb(sheet)
     sheet.save(out_png, "PNG", optimize=True, pnginfo=pnginfo)
-    isomap_webp.convert(out_png, out_webp)
+    isomap_webp.convert(out_png, out_webp, lossless=use_lossless)
 
     verify = verify_spritesheet(out_webp, eff_spec, facings, enforce_gait=enforce_gait, target_map_tile_w=target_map_tile_w)
     legacy_png = os.path.join(out_dir, f"{cid}.png")
@@ -927,12 +932,14 @@ def main(work_dir: str) -> None:
     ap.add_argument("--partial-fallback", action="store_true", help="Use raw grids where present and placeholders where missing.")
     ap.add_argument("--overrides", default=None, help="Optional JSON file with per-character scale overrides.")
     ap.add_argument("--allow-gait-warnings", action="store_true", help="Report gait failures as warnings instead of hard errors.")
+    ap.add_argument("--lossless", action="store_true", default=None, help="Encode WebP spritesheets as lossless VP8L (recommended for crisp narrow characters; honors roster 'lossless' when omitted).")
     ap.add_argument("--deploy-dir", default=None, help="Optional Foundry Data directory to deploy final <id>.webp files.")
     args = ap.parse_args()
     isomap_webp.converter()
 
     with open(args.roster, "r", encoding="utf-8") as f:
         roster_doc = json.load(f)
+    roster_lossless: bool | None = roster_doc.get("lossless") if isinstance(roster_doc, dict) and isinstance(roster_doc.get("lossless"), bool) else None
     roster: list[dict[str, Any]] = roster_doc["characters"] if isinstance(roster_doc, dict) else roster_doc
 
     overrides: dict[str, Any] = {}
@@ -954,6 +961,7 @@ def main(work_dir: str) -> None:
             pc_8dir=args.pc_8dir, idle_frames_arg=args.idle_frames, run_frames_arg=args.run_frames,
             enforce_gait=(not args.allow_gait_warnings), target_map_tile_w=args.map_tile_width,
             intermediate_dir=work_dir,
+            lossless=(args.lossless if args.lossless is not None else roster_lossless),
         )
         built_sheets[spec["id"]] = (sheet, facings, eff_spec)
         full_report["characters"][spec["id"]] = rep

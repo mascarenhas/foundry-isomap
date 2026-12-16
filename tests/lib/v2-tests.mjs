@@ -2008,14 +2008,14 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       });
     }
 
-    // 4. Five-level deep mips sampling BOTH level 5 (1/16, scale < 0.09375) AND level 4 (1/8, scale < 0.1875)
+    // 4. Five-level deep mips sampling BOTH level 5 (1/16, scale <= 0.0625) AND level 4 (1/8, scale <= 0.125)
     //    on adjacent LAST-SHELF contrasting red/green blocks + context recovery + compact fallback (`16 -> 8`)!
     await withV2Scene({
       name: "Deep Mip Contrast",
       bundle: deepMipContrastFixture(),
       relPath: "isomap-tests/v2-deep-mip.zip",
-      cols: 64,
-      rows: 64,
+      cols: 96,
+      rows: 96,
     }, async () => {
       const deepRep = await mapReport(page);
       assert.equal(deepRep.mipLevels, 5, "v2 contrasting map packs 5 mip levels");
@@ -2023,23 +2023,23 @@ export async function runV2Tests({ run, browser, page, ids, reset, zoomAt }) {
       assert.equal(deepRep.atlasWidth, 2048, "deterministic shelf packer picks 2048px atlas width");
       assert.equal(deepRep.atlasHeight, 1088,
         "swatch_34/swatch_35 (height 96 < pawn 108) land on final non-PoT shelf row (y=976, height=1088)");
-      // At fit zoom on 64x64 256x128 tiles, scale = zoom * dpr (~0.0865) < 0.09375 -> genuinely samples mip level 5 (1/16)!
+      // At fit zoom on 96x96 256x128 tiles, scale = zoom * dpr (~0.058) <= 0.0625 -> genuinely samples mip level 5 (1/16)!
       const z5 = (await stageState(page)).view.zoom;
-      assert.ok(z5 < 0.09375, `fit zoom genuinely exercises level 5 (1/16) threshold < 0.09375 (zoom=${z5.toFixed(4)})`);
-      const redPt5 = await cellPoint(page, 15, 15);
-      const greenPt5 = await cellPoint(page, 31, 15);
+      assert.ok(z5 <= 0.0625, `fit zoom genuinely exercises level 5 (1/16) threshold <= 0.0625 (zoom=${z5.toFixed(4)})`);
+      const redPt5 = await cellPoint(page, 22, 22);
+      const greenPt5 = await cellPoint(page, 46, 22);
       const shotMip5 = await page.screenshot().then(decodeShot);
       const redC5 = mean(shotMip5, redPt5.x, redPt5.y, 8);
       const greenC5 = mean(shotMip5, greenPt5.x, greenPt5.y, 8);
       assert.ok(redC5[0] > 180 && redC5[1] < 35, `mip level 5 (1/16) last-shelf red swatch has zero green bleed (rgb=${redC5.map(Math.round)})`);
       assert.ok(greenC5[1] > 180 && greenC5[0] < 35, `mip level 5 (1/16) last-shelf green swatch has zero red bleed (rgb=${greenC5.map(Math.round)})`);
 
-      // Zoom in 3 notches (~0.15) into [0.09375, 0.1875) -> genuinely samples mip level 4 (1/8)!
-      await zoomPageAt(page, 23, 15, 3);
+      // Zoom in 3 notches (~0.10) into (0.0625, 0.125] -> genuinely samples mip level 4 (1/8)!
+      await zoomPageAt(page, 34, 22, 3);
       const z4 = (await stageState(page)).view.zoom;
-      assert.ok(z4 >= 0.09375 && z4 < 0.1875, `zoomed view genuinely exercises level 4 (1/8) threshold (zoom=${z4.toFixed(4)})`);
-      const redPt4 = await cellPoint(page, 15, 15);
-      const greenPt4 = await cellPoint(page, 31, 15);
+      assert.ok(z4 > 0.0625 && z4 <= 0.125, `zoomed view genuinely exercises level 4 (1/8) threshold (zoom=${z4.toFixed(4)})`);
+      const redPt4 = await cellPoint(page, 22, 22);
+      const greenPt4 = await cellPoint(page, 46, 22);
       const shotMip4 = await page.screenshot().then(decodeShot);
       const redC4 = mean(shotMip4, redPt4.x, redPt4.y, 10);
       const greenC4 = mean(shotMip4, greenPt4.x, greenPt4.y, 10);

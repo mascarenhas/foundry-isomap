@@ -137,4 +137,138 @@ export async function runFrameTests({ run, browser, page, ids, reset }) {
       }
     }
   });
+
+  await run("57b. per-sprite mipmap selection keeps level 1 at Medium tactical zoom and for 2x2 tokens", async () => {
+    await reset({ globalLight: true });
+    // Observe WebGL2 texture allocations and unit-0 bindings during indexed sprite draws.
+    function observeMips() {
+      if (sessionStorage.skipMipProbe) return;
+      const proto = WebGL2RenderingContext.prototype;
+      const { texImage2D, texStorage2D, activeTexture, bindTexture, drawElements } = proto;
+      const texInfo = new WeakMap();
+      const unit0 = new WeakMap();
+      const activeUnit = new WeakMap();
+      const drawn = new Map();
+      const recordAlloc = (gl, tex, w, h) => {
+        if (gl.canvas?.parentElement?.id !== "isomap-stage" || !tex) return;
+        texInfo.set(tex, { w, h });
+      };
+      proto.activeTexture = function (unit) {
+        activeUnit.set(this, unit);
+        return activeTexture.apply(this, arguments);
+      };
+      proto.bindTexture = function (target, tex) {
+        if (target === this.TEXTURE_2D && (activeUnit.get(this) ?? this.TEXTURE0) === this.TEXTURE0) {
+          unit0.set(this, tex);
+        }
+        return bindTexture.apply(this, arguments);
+      };
+      proto.texImage2D = function (target, level, internalformat, w, h) {
+        if (target === this.TEXTURE_2D && level === 0 && typeof w === "number" && typeof h === "number") {
+          recordAlloc(this, unit0.get(this), w, h);
+        }
+        return texImage2D.apply(this, arguments);
+      };
+      proto.texStorage2D = function (target, levels, internalformat, w, h) {
+        if (target === this.TEXTURE_2D && typeof w === "number" && typeof h === "number") {
+          recordAlloc(this, unit0.get(this), w, h);
+        }
+        return texStorage2D.apply(this, arguments);
+      };
+      proto.drawElements = function (mode, count) {
+        if (this.canvas?.parentElement?.id === "isomap-stage" && count > 0) {
+          const tex = unit0.get(this);
+          const info = tex && texInfo.get(tex);
+          if (info && info.w >= 64) {
+            const key = `${info.w}x${info.h}`;
+            drawn.set(key, (drawn.get(key) ?? 0) + count);
+          }
+        }
+        return drawElements.apply(this, arguments);
+      };
+      globalThis.mipProbe = {
+        clear() { drawn.clear(); },
+        snapshot() { return Object.fromEntries(drawn.entries()); },
+        restore() {
+          proto.texImage2D = texImage2D;
+          proto.texStorage2D = texStorage2D;
+          proto.activeTexture = activeTexture;
+          proto.bindTexture = bindTexture;
+          proto.drawElements = drawElements;
+          sessionStorage.skipMipProbe = "1";
+        },
+      };
+    }
+
+    const name = "Mip Observer";
+    const user = await page.evaluate(async name => (await User.create({ name, role: CONST.USER_ROLES.GAMEMASTER })).id, name);
+    let gm;
+    try {
+      gm = await join(browser, name, { init: observeMips });
+      const client = gm.page;
+      await waitStage(client, ids.iso);
+      await client.evaluate(async id => {
+        canvas.tokens.releaseAll();
+        await game.settings.set(id, "graphicsQuality", "medium");
+        await game.settings.set(id, "flicker", false);
+      }, MODULE_ID);
+      await settle(client);
+      const mapInfo = await client.evaluate(id => game.modules.get(id).api.stage.state.map, MODULE_ID);
+      const mapFull = `${mapInfo.atlasWidth}x${mapInfo.atlasHeight}`;
+      const mapHalf = `${mapInfo.atlasWidth >> 1}x${mapInfo.atlasHeight >> 1}`;
+
+      const probeAtZoom = async (targetZoom) => {
+        const home = await cellPoint(client, 5, 5, 36);
+        await moveTo(client, home);
+        for (let step = 0; step < 30; step++) {
+          const cur = (await client.evaluate(id => game.modules.get(id).api.stage.state.view.zoom, MODULE_ID));
+          if (Math.abs(cur - targetZoom) <= 0.04) break;
+          await client.mouse.wheel(0, cur < targetZoom ? -120 : 120);
+          await client.waitForTimeout(60);
+        }
+        await settle(client);
+        await client.evaluate(() => globalThis.mipProbe.clear());
+        // Trigger one fresh frame without changing zoom.
+        await client.mouse.move(home.x + 1, home.y);
+        await client.mouse.move(home.x, home.y);
+        await client.waitForTimeout(140);
+        const view = await client.evaluate(id => game.modules.get(id).api.stage.state.view, MODULE_ID);
+        const drawn = await client.evaluate(() => globalThis.mipProbe.snapshot());
+        return { zoom: view.zoom, drawn };
+      };
+
+      // 1. Medium quality tactical zoom (~0.62, strictly inside (0.5, 0.75)): must stay on level 1!
+      const tac = await probeAtZoom(0.62);
+      assert.ok(tac.zoom > 0.52 && tac.zoom < 0.74, `expected zoom in (0.52, 0.74), got ${tac.zoom}`);
+      assert.ok(tac.drawn[mapFull] > 0, `Medium tactical zoom ${tac.zoom} must draw map at level 1 (${mapFull}), got ${JSON.stringify(tac.drawn)}`);
+      assert.equal(tac.drawn[mapHalf] ?? 0, 0, `Medium tactical zoom ${tac.zoom} must not drop map to level 2 (${mapHalf})`);
+
+      // Capture the 1x1 token's full level-1 atlas key (distinct from mapFull).
+      const sheetFull = Object.keys(tac.drawn).find(k => k !== mapFull && k !== mapHalf);
+      assert.ok(sheetFull, `expected Hero spritesheet texture draw at zoom ${tac.zoom}, got ${JSON.stringify(tac.drawn)}`);
+
+      // 2. Make Hero 2x2 and zoom out to ~0.38: map (scale 0.38 <= 0.5) drops to level 2 (mapHalf),
+      //    while the 2x2 Hero (effective scale 0.76 > 0.5) MUST stay on full-resolution level 1 (sheetFull)!
+      await page.evaluate(tid => canvas.scene.tokens.get(tid).update({ width: 2, height: 2 }), ids.tokens.Hero);
+      await settle(client);
+      const wide = await probeAtZoom(0.38);
+      assert.ok(wide.zoom > 0.28 && wide.zoom < 0.48, `expected zoom in (0.28, 0.48), got ${wide.zoom}`);
+      assert.ok(wide.drawn[mapHalf] > 0, `zoom ${wide.zoom} should draw map at level 2 (${mapHalf}), got ${JSON.stringify(wide.drawn)}`);
+      assert.ok(wide.drawn[sheetFull] > 0, `2x2 token at zoom ${wide.zoom} (eff ${(wide.zoom * 2).toFixed(2)}) must stay on level 1 (${sheetFull}), got ${JSON.stringify(wide.drawn)}`);
+    } finally {
+      try {
+        await page.evaluate(tid => canvas.scene.tokens.get(tid).update({ width: 1, height: 1 }), ids.tokens.Hero);
+        if (gm) {
+          await gm.page.evaluate(() => globalThis.mipProbe.restore());
+          await gm.page.reload();
+          await gm.page.waitForFunction(() => globalThis.game?.ready);
+          await waitStage(gm.page, ids.iso);
+        }
+      } finally {
+        await gm?.context.close();
+        await page.evaluate(id => game.users.get(id).delete(), user);
+        await reset();
+      }
+    }
+  });
 }

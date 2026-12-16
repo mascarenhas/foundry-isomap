@@ -1297,3 +1297,23 @@ function test_webp_corrupt_inputs_and_fallback(context: test.Context)
   const _, one_shot = sheets.decode_pack(big, 128.0, lim, 0)
   assert_layouts_equal(one_shot, yl, "webp-sliced-vs-one-shot")
 end
+
+-- 10. Atlas mipmap selection thresholds ----------------------------------------------------------
+
+function test_atlas_level_for_nyquist_thresholds(_: test.Context)
+  test.assert(atlas.level_for(2.0) == 1, "magnified stays level 1")
+  test.assert(atlas.level_for(1.0) == 1, "1:1 stays level 1")
+  test.assert(atlas.level_for(0.75) == 1, "0.75 stays level 1")
+  test.assert(atlas.level_for(0.55) == 1, "Medium tactical zoom 0.55 stays level 1")
+  test.assert(atlas.level_for(0.5001) == 1, "just above 0.5 stays level 1")
+  test.assert(atlas.level_for(0.5) == 2, "exact 1:2 lands on pre-filtered level 2")
+  test.assert(atlas.level_for(0.375) == 2, "0.375 stays level 2")
+  test.assert(atlas.level_for(0.2501) == 2, "just above 0.25 stays level 2")
+  test.assert(atlas.level_for(0.25) == 3, "exact 1:4 lands on level 3")
+  test.assert(atlas.level_for(0.1251) == 3, "just above 0.125 stays level 3")
+  test.assert(atlas.level_for(0.125) == 4, "exact 1:8 lands on level 4")
+  test.assert(atlas.level_for(0.06251) == 4, "just above 0.0625 stays level 4")
+  test.assert(atlas.level_for(0.0625) == 5, "exact 1:16 lands on level 5")
+  test.assert(atlas.level_for(0.0) == 5, "zero clamps to level 5")
+  test.assert(atlas.level_for(0.0 / 0.0) == 1, "NaN falls back safely to level 1")
+end

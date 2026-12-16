@@ -303,6 +303,7 @@ local record Batch
   const run_first: {integer}
   const run_ref: {integer}
   const run_blend: {integer}
+  const run_scale: {float}
   runs: integer
   -- Runs up to this one belong to an earlier section.
   local sealed: integer
@@ -330,16 +331,17 @@ local function Batch:chunk_of(q: integer): (integer, integer)
   return q // MAX_QUADS + 1, (q % MAX_QUADS) * self.quad_floats
 end
 
-local function Batch:use(texture: integer, ref: integer, blend: integer)
+local function Batch:use(texture: integer, ref: integer, blend: integer, scale: float)
   const r = self.runs
   if r > self.sealed and self.run_texture[r] == texture and self.run_ref[r] == ref and self.run_blend[r] == blend
-     and self.quads % MAX_QUADS ~= 0 then
+     and math.abs(self.run_scale[r] - scale) <= 1.0e-3 and self.quads % MAX_QUADS ~= 0 then
     return
   end
   self.runs = r + 1
   self.run_texture[r + 1] = texture
   self.run_ref[r + 1] = ref
   self.run_blend[r + 1] = blend
+  self.run_scale[r + 1] = scale
   self.run_first[r + 1] = self.quads
 end
 
@@ -357,7 +359,7 @@ end
 -- Solid unlit overlay: all vertices sample the same texel, with no cutaway modulation.
 local function Batch:poly_quad(texture: integer, ax: float, ay: float, bx: float, by: float,
                                cx: float, cy: float, dx: float, dy: float, lift: float, alpha: float)
-  self:use(texture, 0, BLEND_NORMAL)
+  self:use(texture, 0, BLEND_NORMAL, 1.0)
   const d, i = self:slot()
   const stride = self.quad_floats // 4
   d:set4(i, ax, ay, 0.5, 0.5)
@@ -379,8 +381,9 @@ end
 -- One v1 axis-aligned quad of texture `texture` (9 floats/vertex).
 local function Batch:quad(texture: integer, x0: float, y0: float, x1: float, y1: float, u0: float, v0: float,
                           u1: float, v1: float, g1x: float, g1y: float, g2x: float, g2y: float, g3x: float,
-                          g3y: float, g4x: float, g4y: float, a: float, e: float, c_left: float, c_right: float)
-  self:use(texture, 0, BLEND_NORMAL)
+                          g3y: float, g4x: float, g4y: float, a: float, e: float, c_left: float, c_right: float,
+                          scale: float?)
+  self:use(texture, 0, BLEND_NORMAL, scale or 1.0)
   const d, i = self:slot()
   d:set4(i, x0, y0, u0, v0)
   d:set4(i + 4, g1x, g1y, a, e)
@@ -403,8 +406,8 @@ local function Batch:quad_v2(texture: integer, blend: integer, x0: float, y0: fl
                              p3x: float, p3y: float, p4x: float, p4y: float, q1x: float, q1y: float, q2x: float,
                              q2y: float, q3x: float, q3y: float, q4x: float, q4y: float, anim_a: float,
                              emission: float, c_left: float, c_right: float, lift: float, tr: float, tg: float,
-                             tb: float, auth_a: float)
-  self:use(texture, 0, blend)
+                             tb: float, auth_a: float, scale: float?)
+  self:use(texture, 0, blend, scale or 1.0)
   const d, i = self:slot()
   d:set4(i, x0, y0, u0, v0)
   d:set4(i + 4, p1x, p1y, anim_a, emission)
@@ -427,12 +430,12 @@ end
 
 -- Silhouette quad matching the active stride (`a_color` at float offsets 4..7 in both v1 and v2).
 local function Batch:silhouette_quad(texture: integer, x0: float, y0: float, x1: float, y1: float, u0: float, v0: float,
-                                     u1: float, v1: float, r: float, g: float, b: float, a: float)
+                                     u1: float, v1: float, r: float, g: float, b: float, a: float, scale: float?)
   if not self.v2 then
-    self:quad(texture, x0, y0, x1, y1, u0, v0, u1, v1, r, g, r, g, r, g, r, g, b, a, 0.0, 0.0)
+    self:quad(texture, x0, y0, x1, y1, u0, v0, u1, v1, r, g, r, g, r, g, r, g, b, a, 0.0, 0.0, scale)
     return
   end
-  self:use(texture, 0, BLEND_NORMAL)
+  self:use(texture, 0, BLEND_NORMAL, scale or 1.0)
   const d, i = self:slot()
   d:set4(i, x0, y0, u0, v0)
   d:set4(i + 4, r, g, b, a)
@@ -454,8 +457,8 @@ local function Batch:silhouette_quad(texture: integer, x0: float, y0: float, x1:
 end
 
 -- Appends a copy of quad `q` (of texture `texture`) with stencil reference `ref`.
-local function Batch:copy(q: integer, texture: integer, ref: integer)
-  self:use(texture, ref, BLEND_NORMAL)
+local function Batch:copy(q: integer, texture: integer, ref: integer, scale: float?)
+  self:use(texture, ref, BLEND_NORMAL, scale or 1.0)
   const d, i = self:slot()
   const sc, si = self:chunk_of(q)
   const s = self.chunks[sc]
@@ -478,7 +481,7 @@ end
 -- The columns x0 .. x1 of a v1 upright sprite, lit along `s`; `cut` is its cutaway share.
 local function Batch:columns(texture: integer, x0: float, x1: float, top: float, bottom: float, left: float,
                              width: float, u0: float, v0: float, u1: float, v1: float, s: Span, a: float, unlit: float,
-                             cut: float)
+                             cut: float, scale: float?)
   if x1 <= x0 then return end
   const ua = u0 + (u1 - u0) * ((x0 - left) / width)
   const ub = u0 + (u1 - u0) * ((x1 - left) / width)
@@ -486,14 +489,15 @@ local function Batch:columns(texture: integer, x0: float, x1: float, top: float,
   const gbx, gby = s:at(x1, self.half_w)
   local ca, cb = 0.0, 0.0
   if cut > 0.0 and #self.eyes > 0 then ca, cb = cut * self:near(gax, gay), cut * self:near(gbx, gby) end
-  self:quad(texture, x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, ca, cb)
+  self:quad(texture, x0, top, x1, bottom, ua, v0, ub, v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a, unlit, ca, cb,
+            scale)
 end
 
 -- One contiguous v2 column interval x0 .. x1 lit linearly along `s`.
 local function Batch:columns_v2_seg(texture: integer, blend: integer, x0: float, x1: float, top: float, bottom: float,
                                     left: float, width: float, u0: float, v0: float, u1: float, v1: float, s: Span,
                                     anim_a: float, emission: float, cut: float, lift: float, tr: float, tg: float,
-                                    tb: float, auth_a: float)
+                                    tb: float, auth_a: float, scale: float?)
   if x1 <= x0 then return end
   const ua = u0 + (u1 - u0) * ((x0 - left) / width)
   const ub = u0 + (u1 - u0) * ((x1 - left) / width)
@@ -505,7 +509,7 @@ local function Batch:columns_v2_seg(texture: integer, blend: integer, x0: float,
     cb = cut * math.max(self:near(pbx, pby), self:near(qbx, qby))
   end
   self:quad_v2(texture, blend, x0, top, x1, bottom, ua, v0, ub, v1, pax, pay, pbx, pby, pbx, pby, pax, pay, qax, qay,
-               qbx, qby, qbx, qby, qax, qay, anim_a, emission, ca, cb, lift, tr, tg, tb, auth_a)
+               qbx, qby, qbx, qby, qax, qay, anim_a, emission, ca, cb, lift, tr, tg, tb, auth_a, scale)
 end
 
 -- The columns x0 .. x1 of a v2 upright sprite, splitting at the projected endpoints of `s` when

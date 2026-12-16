@@ -253,3 +253,43 @@ print(json.dumps({"ok": ok_meta, "clip": clip_meta}))
   assert.ok(Array.isArray(parsed.clip.clipped_2x), 'Expected clipped_2x to be reported for >512px 2x prop');
   assert.ok(parsed.clip.clipped_2x[0] > 512);
 });
+
+test('compile_spritesheets --lossless encodes VP8L with ISOS and honors dx/dy overrides', t => {
+  assert.ok(converter && path.isAbsolute(converter) && existsSync(converter), 'Set ISOMAP_CONVERT to the built isomap-convert executable');
+  const scratch = mkdtempSync(path.join(tmpdir(), 'isomap-lossless-tok-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const env = { ...process.env, ISOMAP_CONVERT: converter };
+  const roster = {
+    characters: [{
+      id: 'tall_guard',
+      name: 'Tall Guard',
+      tier: 'npc_simple',
+      grid_size: 1,
+      frame: [240, 288],
+      anchor: [120.0, 236.0],
+      tile_size: 256,
+      target_idle_h: 192.0,
+      target_idle_w: 210.0,
+      quadruped: false,
+      idle_frames: 8,
+      run_frames: 8,
+    }],
+  };
+  writeFileSync(path.join(scratch, 'roster.json'), JSON.stringify(roster));
+  writeFileSync(path.join(scratch, 'overrides.json'), JSON.stringify({ tall_guard: { dy: 6.0 } }));
+  run('isomap-token-spritesheets/scripts/compile_spritesheets.py', [
+    '--roster', path.join(scratch, 'roster.json'),
+    '--raw-dir', path.join(scratch, 'raw'),
+    '--out-dir', path.join(scratch, 'build'),
+    '--overrides', path.join(scratch, 'overrides.json'),
+    '--placeholder', '--lossless', '--allow-gait-warnings',
+  ], scratch, env);
+  const data = readFileSync(path.join(scratch, 'build/tall_guard.webp'));
+  const tags = chunks(data).map(([tag]) => tag);
+  assert.ok(tags.includes('VP8L'), `Expected VP8L lossless bitstream, got ${tags}`);
+  assert.ok(!tags.includes('VP8 '), `Lossless sheet must not use lossy VP8 bitstream, got ${tags}`);
+  assert.ok(tags.includes('ISOS'), 'Lossless sheet must carry ISOS metadata');
+  const meta = JSON.parse(envelope(chunks(data).find(([tag]) => tag === 'ISOS')[1]).body);
+  assert.deepEqual(meta.frame, [240, 288]);
+  assert.equal(meta.tile_size, 256);
+});

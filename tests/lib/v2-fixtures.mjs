@@ -986,8 +986,8 @@ export function deepMipContrastFixture({ compactFallback = false } = {}) {
     });
   }
 
-  // 64x64 map with 256x128 grid (`min_zoom ≈ 0.0865 < 0.09375` at 1440x900) so fit view genuinely
-  // samples mip level 5 (1/16) and +3 notches (~0.15 < 0.1875) samples mip level 4 (1/8)!
+  // 96x96 map with 256x128 grid (`min_zoom ≈ 0.058 <= 0.0625` at 1440x900) so fit view genuinely
+  // samples mip level 5 (1/16) and +3 notches (~0.10 in (0.0625, 0.125]) samples mip level 4 (1/8)!
   // Zero-padded names (`swatch_00..swatch_35`) keep `model.titan`'s lexicographic sort deterministic:
   // - `swatch_00..swatch_31` (32 × 256x128) + `ring` (256x128) sort first (height 128).
   // - 32 built-in pawns (104x108) sort second (height 108), ending on Row 6 at x = 1408 on width 2048.
@@ -995,8 +995,8 @@ export function deepMipContrastFixture({ compactFallback = false } = {}) {
   // - `swatch_34` (pure red, 256x96) and `swatch_35` (pure green, 256x96) are shorter than pawns (96 < 108)
   //   and lexicographically last, so they land deterministically as the SOLE TWO SLOTS on the VERY LAST
   //   shelf row (y = 976, x = 0 & 272) against the bottom edge of the 2048 x 1088 (non-PoT) atlas!
-  const deepCols = 64;
-  const deepRows = 64;
+  const deepCols = 96;
+  const deepRows = 96;
   const deepCells = makeCells(deepCols, deepRows, (x, y) =>
     (x === 0 || y === 0 || x === deepCols - 1 || y === deepRows - 1 ? "." : "#"));
   const swatchPngs = palette.map(c => diamondSized(256, 128, c, c));
@@ -1011,11 +1011,11 @@ export function deepMipContrastFixture({ compactFallback = false } = {}) {
   for (let y = 1; y < deepRows - 1; y++) {
     for (let x = 1; x < deepCols - 1; x++) {
       let tile;
-      if (x >= 10 && x <= 21 && y >= 10 && y <= 21) tile = "swatch_34";
-      else if (x >= 26 && x <= 37 && y >= 10 && y <= 21) tile = "swatch_35";
+      if (x >= 14 && x <= 31 && y >= 14 && y <= 31) tile = "swatch_34";
+      else if (x >= 38 && x <= 55 && y >= 14 && y <= 31) tile = "swatch_35";
       else if (x === 2 && y === 2) tile = "swatch_32";
       else if (x === 3 && y === 2) tile = "swatch_33";
-      else tile = `swatch_${pad2(((y - 1) * 62 + (x - 1)) % 32)}`;
+      else tile = `swatch_${pad2(((y - 1) * (deepCols - 2) + (x - 1)) % 32)}`;
       floor.push({ x, y, tile });
     }
   }
