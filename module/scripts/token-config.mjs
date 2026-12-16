@@ -1,6 +1,8 @@
 // Token isometric flags on TokenDocument and Actor#prototypeToken: spritesheet and semi-ghost,
-// injected into the Appearance tab of both TokenConfig and PrototypeTokenConfig.
+// injected into the Appearance tab of both TokenConfig and PrototypeTokenConfig, with a button
+// that opens the embedded Token Editor for users who may upload files.
 import { MODULE_ID } from "./scene.mjs";
+import { openTokenEditor } from "./token-editor-app.mjs";
 
 export const SPRITESHEET_FLAG = "spritesheet";
 export const SEMI_GHOST_FLAG = "semiGhost";
@@ -37,14 +39,23 @@ export function addSpritesheetField(app, element) {
       hint: game.i18n.localize("ISOMAP.Spritesheet.Hint"),
     });
     sheetGroup.classList.add("isomap-spritesheet");
-    // A spritesheet is a PNG (its frame layout is a PNG text chunk).
+    if (game.user.can("FILES_UPLOAD")) {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "isomap-edit-sheet icon fa-solid fa-pen-ruler";
+      edit.dataset.tooltip = game.i18n.localize("ISOMAP.Editor.Edit");
+      edit.setAttribute("aria-label", edit.dataset.tooltip);
+      edit.addEventListener("click", () => openTokenEditor(app));
+      (sheetGroup.querySelector(".form-fields") ?? sheetGroup).append(edit);
+    }
+    // A spritesheet is a WebP or legacy PNG with embedded frame metadata.
     let accepted = input.value;
     input.addEventListener("change", () => {
-      if (!input.value || /\.png(\?.*)?$/i.test(input.value)) {
+      if (!input.value || /\.(?:webp|png)(\?.*)?$/i.test(input.value)) {
         accepted = input.value;
         return;
       }
-      ui.notifications.warn(game.i18n.localize("ISOMAP.Spritesheet.NotPng"));
+      ui.notifications.warn(game.i18n.localize("ISOMAP.Spritesheet.NotSheet"));
       input.value = accepted;
     });
     const after = tab.querySelector(".token-image-group") ?? tab.firstElementChild;

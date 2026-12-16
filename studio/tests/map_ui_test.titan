@@ -7,6 +7,10 @@ local gpu = import "gpu"
 local image = import "image"
 local png_writer = import "image.png_writer"
 local zw = import "archive.zip_writer"
+local archive_bytes = import "archive.bytes"
+local bundle_writer = import "isomap.bundle_writer"
+local imagefile_writer = import "isomap.imagefile_writer"
+local iter = import "iteration"
 local math = import "math"
 local str = import "string"
 local t = import "studio.core"
@@ -21,14 +25,21 @@ local inspector_mod = import "studio.map_inspector"
 local pcui = import "studio.platform_cui"
 local projection = import "studio.projection"
 local session = import "studio.session"
+local tilesets = import "studio.tilesets"
 local type Obj = t.Obj
+
+--- Fixtures are authored as legacy ZIPs and converted once, like isomap-convert, so the Map Editor
+-- opens them clean (a legacy ZIP itself opens dirty: it still has to be saved as WebP).
+local function webp_of(zip: string): string
+  return bundle_writer.from_zip(zip, nil, tilesets.normalize_embedded).data
+end
 
 local function solid_png(r: integer, g: integer, b: integer): string
   const px = str.char(r, g, b, 255)
   return png_writer.encode(image.from_rgba(8, 4, str.rep(px, 32)))
 end
 
-local function make_semantic_v2_zip(): string
+local function make_semantic_v2_map(): string
   const w = zw.Writer()
   const manifest = [[{"format":"foundry-isomap","version":2,"name":"private-map",
     "grid":{"cols":10,"rows":10},"projection":{"tileWidth":128,"tileHeight":64},
@@ -67,7 +78,7 @@ local function make_semantic_v2_zip(): string
   w:add("c.png", solid_png(240, 190, 80), 0)
   w:add("lo.png", solid_png(180, 60, 60), 0)
   w:add("ln.png", solid_png(60, 210, 120), 0)
-  return w:finish()
+  return webp_of(w:finish())
 end
 
 local function make_legacy_v1_zip(): string
@@ -93,6 +104,11 @@ record Harness
   error_count: integer
   fallback_probes: integer
   fail_egl: boolean
+  asynchronous: boolean
+  outcome: t.SaveOutcome?
+  ticket: string
+  facts: Obj
+  events: string
 end
 
 local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
@@ -103,15 +119,30 @@ local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
     attach = function (_: cui_app.App) end,
     choose = function (_: string) end,
     take = function (): t.Batch? return nil end,
-    save = function (file: t.File, mime: string): boolean
-      test.assert(mime == "application/zip" or mime == "image/png")
+    take_saved = function (): t.SaveOutcome?
+      if #ref == 0 then return nil end
+      const result? = ref[1].outcome
+      ref[1].outcome = nil
+      return result
+    end,
+    save = function (file: t.File, mime: string, facts: Obj): t.SaveResult
+      test.assert(mime == "image/webp", "Studio saves WebP only")
       if #ref > 0 then
         ref[1].saves = ref[1].saves + 1
         ref[1].last_saved = file.name
+        ref[1].facts = facts
+        ref[1].ticket = t.text(facts["kind"], "kind") .. "-" .. ref[1].saves
+        if ref[1].asynchronous then return t.SaveResult.pending(ref[1].ticket) end
       end
-      return true
+      return t.SaveResult.saved(file.name)
     end,
     status = function (topic: string, data: Obj)
+      if #ref > 0 and (topic == "dirty" or topic == "saved" or topic == "tileset-saved") then
+        ref[1].events = ref[1].events .. topic .. ";"
+      end
+      if #ref > 0 and topic == "preload-failed" then
+        ref[1].events = ref[1].events .. topic .. ":" .. t.text(data["code"], "code", "") .. ";"
+      end
       if #ref > 0 and topic == "error" then
         const msg = t.text(data["message"], "message", "")
         if msg ~= "" then
@@ -138,7 +169,8 @@ local function make_harness(w: integer, h: integer, fail_egl: boolean?): Harness
   const hr: Harness = {
     ui = ui, session = sess, app = app,
     saves = 0, last_saved = "", last_locale = "", last_error = "",
-    error_count = 0, fallback_probes = 0, fail_egl = fail_egl == true
+    error_count = 0, fallback_probes = 0, fail_egl = fail_egl == true,
+    asynchronous = false, outcome = nil, ticket = "", facts = {}, events = ""
   }
   ref[1] = hr
   return hr
@@ -181,7 +213,7 @@ function test_topbar_responsive_locale_and_shortcuts(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("map", { t.File("private-map.zip", make_semantic_v2_zip()) }), hr.ui)
+  hr.app:receive_batch(t.Batch("map", { t.File("private-map.isomap.webp", make_semantic_v2_map()) }), hr.ui)
   step(hr, 4)
   test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "v2 map opened cleanly")
   test.assert(not hr.session:dirty(), "opening a v2 map must remain clean across idle frames")
@@ -189,9 +221,9 @@ function test_topbar_responsive_locale_and_shortcuts(_: test.Context)
   test.assert(area.x == 268.0 and area.y == 82.0 and area.w == 892.0 and area.h == 792.0,
               str.format("idle desktop map viewport must match 268,82 892x792: %.1f %.1f %.1f %.1f", area.x, area.y, area.w, area.h))
 
-  -- Desktop 1440x900 top-right Export ZIP hit box at (w - 55, 24).
+  -- Desktop 1440x900 top-right Export WebP hit box at (w - 55, 24).
   click_btn(hr, cui.MOUSE_LEFT, 1440.0 - 55.0, 24.0)
-  test.assert(hr.saves == 1 and str.sub(hr.last_saved, -4) == ".zip", "1440x900 Export ZIP clickable")
+  test.assert(hr.saves == 1 and str.sub(hr.last_saved, -12) == ".isomap.webp", "1440x900 Export WebP clickable")
 
   -- 4 universal tool shortcuts: V/B/G/R.
   hr.ui:input_key(cui.KEY_B, true); hr.ui:input_key(cui.KEY_B, false); step(hr, 2)
@@ -221,7 +253,7 @@ function test_topbar_responsive_locale_and_shortcuts(_: test.Context)
   test.assert(hr.app.surface.area.w == 692.0 and hr.app.surface.area.h == 492.0,
               str.format("960x600 untouched: sidebar closed, canvas 692x492: %.1f x %.1f", hr.app.surface.area.w, hr.app.surface.area.h))
   click_btn(hr, cui.MOUSE_LEFT, 960.0 - 55.0, 24.0)
-  test.assert(hr.saves == 2, "960x600 pt-BR Exportar ZIP clickable at w-55,24")
+  test.assert(hr.saves == 2, "960x600 pt-BR Exportar WebP clickable at w-55,24")
 
   -- Neutral telemetry matches boot.mjs allowlist and never leaks filenames or tile names.
   const facts = map_app.selection_facts(hr.session, hr.app.w, hr.app.surface.area, projection.Fitter())
@@ -239,7 +271,7 @@ function test_foundry_pointer_pan_marquee_and_delete(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", make_semantic_v2_zip()) }), hr.ui)
+  hr.app:receive_batch(t.Batch("map", { t.File("m.isomap.webp", make_semantic_v2_map()) }), hr.ui)
   step(hr, 4)
 
   -- 1. Right-drag pans camera smoothly (Foundry V14 grammar); F restores Fit.
@@ -320,7 +352,7 @@ function test_semantic_toggle_light_guard_v1_reject_and_gl_latch(_: test.Context
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", make_semantic_v2_zip()) }), hr.ui)
+  hr.app:receive_batch(t.Batch("map", { t.File("m.isomap.webp", make_semantic_v2_map()) }), hr.ui)
   step(hr, 5)
   -- Missing GL must latch per gl_epoch and probe/alert only ONCE across 5 frames.
   test.assert(hr.fallback_probes == 1 and hr.error_count == 1, "missing GL latched once per epoch")
@@ -428,6 +460,142 @@ function test_untagged_png_classify_and_import_flows(_: test.Context)
   test.assert(hr2.session.map ~= nil and hr2.app.palette.selected == "brick", "rect tileset created map with brick first")
 end
 
+--- `png` with an uncompressed iTXt chunk `key` inserted before IEND.
+local function png_itxt(png: string, key: string, text: string): string
+  const data = key .. "\0\0\0\0\0" .. text
+  const body = "iTXt" .. data
+  const chunk = str.pack(">I4", #data) .. body .. str.pack(">I4", archive_bytes.crc32_string(body))
+  return str.sub(png, 1, #png - 12) .. chunk .. str.sub(png, #png - 11)
+end
+
+local function paint_dirty(hr: Harness, x: integer, y: integer)
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "floor_N", ["at"] = {x, y} as {integer} } as Obj
+  } }, {})):ok())
+  step(hr, 2)
+  test.assert(hr.session:dirty())
+end
+
+function test_local_v1_keeps_dirty_map_and_only_the_preload_may_fail(_: test.Context)
+  i18n.set_lang("en")
+  const v1_zip = make_legacy_v1_zip()
+  const v1_webp = webp_of(v1_zip)
+
+  -- 1. A rejected host preload is the one failure the embedding host may treat as fatal.
+  const hp = make_harness(1440, 900)
+  defer hp.ui:close()
+  defer hp.app:close(hp.ui)
+  hp.app:receive_batch(t.Batch("map", { t.File("scene.isomap.webp", v1_webp) }, true), hp.ui)
+  step(hp, 2)
+  test.assert(hp.session.map == nil and hp.events == "preload-failed:v1_unsupported;", hp.events)
+
+  -- 2. Local v1 files over a dirty v2 map keep its document, revision, dirty state and saves.
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_map(hr, make_empty_map())
+  paint_dirty(hr, 1, 1)
+  const doc, revision = hr.session.map, hr.session:revision("map")
+  hr.events = ""
+  const locals: {t.File} = { t.File("old.zip", v1_zip), t.File("old.isomap.webp", v1_webp) }
+  for i = 1, #locals do
+    hr.app:receive_batch(t.Batch("auto", { locals[i] }), hr.ui)
+    step(hr, 2)
+    test.assert(hr.session.map == doc and hr.session:revision("map") == revision and hr.session:dirty(),
+                "local v1 open keeps the dirty map: " .. locals[i].name)
+    test.assert(hr.app.w.v1_notice and hr.events == "", "v1 guidance only, never preload-failed")
+    hr.app.w.v1_notice = false
+  end
+  hr.app:handle_action(hr.ui, "export")
+  step(hr, 2)
+  test.assert(hr.saves == 1 and str.sub(hr.last_saved, -12) == ".isomap.webp" and not hr.session:dirty(),
+              hr.last_saved)
+
+  -- 3. A late preload never replaces the user's document, and stays silent.
+  hr.events = ""
+  hr.app:receive_batch(t.Batch("map", { t.File("scene.isomap.webp", make_semantic_v2_map()) }, true), hr.ui)
+  step(hr, 2)
+  test.assert(hr.session.map == doc and hr.events == "" and not hr.session:dirty())
+
+  -- 4. Nor after a local file failed to open: the user chose to work on something else.
+  const hq = make_harness(1440, 900)
+  defer hq.ui:close()
+  defer hq.app:close(hq.ui)
+  hq.app:receive_batch(t.Batch("auto", { t.File("old.zip", v1_zip) }), hq.ui)
+  step(hq, 2)
+  hq.app.w.v1_notice = false
+  hq.app:receive_batch(t.Batch("map", { t.File("scene.isomap.webp", make_semantic_v2_map()) }, true), hq.ui)
+  step(hq, 2)
+  test.assert(hq.session.map == nil and hq.events == "", hq.events)
+end
+
+--- Accept the open tileset import review as a new map (its Create button) and return the tile names.
+local function accept_tileset(hr: Harness): {string}
+  test.assert(hr.app.importer.active and hr.app.importer.action == "tileset", "tileset import review")
+  click_btn(hr, cui.MOUSE_LEFT, 1440.0 - 160.0, 122.0)
+  step(hr, 2)
+  test.assert(not hr.app.w.failed, hr.app.importer.problem .. " " .. hr.app.w.notice)
+  for i = 1, #hr.app.w.issues do
+    test.assert(hr.app.w.issues[i].code ~= "metadata_precedence", "embedded metadata is the image's own")
+  end
+  const doc? = hr.session.map
+  test.assert(not hr.app.importer.active and doc ~= nil)
+  const names: {string} = {}
+  for name, _ in iter.pairs(t.object(doc.source["tiles"], "tiles")) do names[#names + 1] = name end
+  return names
+end
+
+function test_tileset_import_panel_normalizes_embedded_and_sliced_catalogs(_: test.Context)
+  i18n.set_lang("en")
+  const art = image.from_rgba(16, 4, str.rep("\90\120\200\255", 64))
+  const two_tiles = [[{"format":"foundry-isomap-tileset","version":2,"image":"old.png",
+    "tileWidth":128,"tileHeight":64,"tiles":[
+      {"name":"left","image":"old.png","category":"floor","terrain":"#","rect":[0,0,8,4]},
+      {"name":"right","category":"floor","terrain":"~","rect":[8,0,8,4]}]}]]
+
+  -- 1. Renamed WebP whose embedded catalog still names "old.png": the image's own metadata wins.
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  hr.app:receive_batch(t.Batch("auto", { t.File("renamed.webp", imagefile_writer.write(art, nil, two_tiles)) }), hr.ui)
+  step(hr, 2)
+  test.assert(#accept_tileset(hr) == 2)
+
+  -- 2. Legacy PNG whose catalog sits only in iTXt (no tEXt for the panel to read directly).
+  const legacy = png_writer.encode(image.Image(art.width, art.height, art.pixels, {}))
+  const itxt_only = png_itxt(legacy, "isomap.tileset", two_tiles)
+  const h2 = make_harness(1440, 900)
+  defer h2.ui:close()
+  defer h2.app:close(h2.ui)
+  h2.app:receive_batch(t.Batch("auto", { t.File("sheet.png", itxt_only) }), h2.ui)
+  step(h2, 2)
+  test.assert(h2.app.importer.metadata ~= nil, "iTXt-only catalog read through compile")
+  test.assert(#accept_tileset(h2) == 2)
+
+  -- 3. Untagged sheet sliced on the panel's frame grid.
+  const h3 = make_harness(1440, 900)
+  defer h3.ui:close()
+  defer h3.app:close(h3.ui)
+  h3.app:receive_batch(t.Batch("auto", { t.File("grid.png", legacy) }), h3.ui)
+  step(h3, 2)
+  test.assert(h3.app.importer.metadata == nil)
+  h3.app.importer.fw, h3.app.importer.fh = 8, 4
+  test.assert(h3.app.importer:build_grid_slice() == nil and #h3.app.importer.names == 2, "grid slice lists both tiles")
+  test.assert(#accept_tileset(h3) == 2)
+end
+
+function test_auto_classify_by_magic(_: test.Context)
+  const auto = function (name: string, bytes: string): string
+    return map_import.classify(t.Batch("auto", { t.File(name, bytes) }))
+  end
+  const art = image.from_rgba(8, 4, str.rep("\90\120\200\255", 32))
+  test.assert(auto("map.bin", make_semantic_v2_map()) == "map", ".isomap.webp is a map whatever its name")
+  test.assert(auto("legacy.zip", make_legacy_v1_zip()) == "map", "a legacy ZIP is a map")
+  test.assert(auto("hero.webp", imagefile_writer.write(art, '{"frame":[8,4]}', nil)) == "tokens")
+  test.assert(auto("set.webp", imagefile_writer.write(art, nil,
+    '{"format":"foundry-isomap-tileset","version":2,"tiles":[{"name":"a","rect":[0,0,8,4]}]}')) == "tileset")
+end
+
 function test_touch_pinch_zoom_pan_and_staggered_lift_guard(_: test.Context)
   defer pcui.reset_pinch()
   i18n.set_lang("en")
@@ -435,7 +603,7 @@ function test_touch_pinch_zoom_pan_and_staggered_lift_guard(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
 
-  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", make_semantic_v2_zip()) }), hr.ui)
+  hr.app:receive_batch(t.Batch("map", { t.File("m.isomap.webp", make_semantic_v2_map()) }), hr.ui)
   step(hr, 4)
   hr.app.palette.selected = "wall_N"
   hr.app.w.tile = "wall_N"
@@ -494,7 +662,7 @@ local function rows_of(row: string, n: integer): string
 end
 
 --- Base floor at z +0.25 under a stairs decal at (2, 2), a catwalk deck tile at (5, 5), Objects layers.
-local function make_stacked_zip(cells: string?): string
+local function make_stacked_map(cells: string?): string
   const w = zw.Writer()
   const rows = cells or rows_of("########", 8)
   w:add("map.json", [[{"format":"foundry-isomap","version":2,"name":"stacked",
@@ -525,11 +693,11 @@ local function make_stacked_zip(cells: string?): string
   w:add("s.png", solid_png(90, 90, 90), 0)
   w:add("g.png", solid_png(70, 140, 150), 0)
   w:add("c.png", solid_png(160, 110, 60), 0)
-  return w:finish()
+  return webp_of(w:finish())
 end
 
 --- Nothing to stand on: every cell void, one empty floor layer.
-local function make_empty_zip(): string
+local function make_empty_map(): string
   const w = zw.Writer()
   w:add("map.json", [[{"format":"foundry-isomap","version":2,"name":"empty",
     "grid":{"cols":8,"rows":8},"projection":{"tileWidth":128,"tileHeight":64},
@@ -540,13 +708,63 @@ local function make_empty_zip(): string
     "studio":{"version":2,"nextId":1,"tileDefaults":{
       "floor_N":{"category":"floor","terrain":"#","floor":true}},"owned":{},"toggles":{}}}]], 8)
   w:add("f.png", solid_png(120, 125, 130), 0)
-  return w:finish()
+  return webp_of(w:finish())
 end
 
-local function open_zip(hr: Harness, bytes: string)
-  hr.app:receive_batch(t.Batch("map", { t.File("m.zip", bytes) }), hr.ui)
+local function open_map(hr: Harness, bytes: string)
+  hr.app:receive_batch(t.Batch("map", { t.File("m.isomap.webp", bytes) }), hr.ui)
   step(hr, 4)
   test.assert(hr.session.map ~= nil and hr.session.live ~= nil, "fixture opened")
+end
+
+function test_host_save_outcomes_are_modal(_: test.Context)
+  const hr = make_harness(1440, 900)
+  defer hr.ui:close()
+  defer hr.app:close(hr.ui)
+  open_map(hr, make_empty_map())
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "floor_N", ["at"] = {1, 1} as {integer} } as Obj
+  } }, {})):ok())
+  step(hr, 2)
+  test.assert(hr.session:dirty())
+  hr.asynchronous = true
+  hr.app:handle_action(hr.ui, "export")
+  step(hr, 1)
+  const revision, doc = hr.session:revision("map"), hr.session.map
+  const first = hr.ticket
+  test.assert(hr.facts["kind"] == "map" and hr.facts["revision"] == revision)
+  test.assert(hr.facts["version"] == 2 and hr.facts["cols"] == 8 and hr.facts["rows"] == 8)
+  const bands = t.array(t.object(t.decode(t.encode(hr.facts)), "facts")["bands"], "bands")
+  test.assert(bands[1] == "base")
+  hr.app:handle_action(hr.ui, "undo")
+  hr.app:handle_action(hr.ui, "new_map")
+  hr.app:handle_action(hr.ui, "export")
+  hr.app:receive_batch(t.Batch("map", {t.File("other.isomap.webp", make_semantic_v2_map())}), hr.ui)
+  hr.outcome = t.SaveOutcome("unknown", t.SaveResult.saved("wrong.isomap.webp"))
+  step(hr, 1)
+  test.assert(hr.saves == 1 and hr.session.map == doc and hr.session:revision("map") == revision)
+  test.assert(hr.session:dirty() and hr.app.w.popover ~= "new_map")
+  hr.outcome = t.SaveOutcome(first, t.SaveResult.failed("Upload failed"))
+  step(hr, 1)
+  test.assert(hr.session:dirty() and hr.app.w.failed)
+  hr.app:handle_action(hr.ui, "export")
+  step(hr, 1)
+  test.assert(hr.saves == 2 and hr.ticket ~= first)
+  hr.events = ""
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("stored.isomap.webp"))
+  step(hr, 1)
+  test.assert(not hr.session:dirty() and hr.events == "dirty;saved;", "clean status precedes saved")
+
+  test.assert(hr.session:perform(t.Op("map_edit", { ["ops"] = {
+    { ["op"] = "paint_semantic", ["tile"] = "floor_N", ["at"] = {2, 2} as {integer} } as Obj
+  } }, {})):ok())
+  step(hr, 1)
+  hr.app:handle_action(hr.ui, "export_tileset")
+  test.assert(hr.facts["kind"] == "tileset" and hr.facts["sheet"] == "f.webp" and hr.last_saved == "f.webp")
+  hr.events = ""
+  hr.outcome = t.SaveOutcome(hr.ticket, t.SaveResult.saved("f.webp"))
+  step(hr, 1)
+  test.assert(hr.session:dirty() and hr.events == "tileset-saved;", "tilesets never commit the map")
 end
 
 local function press(hr: Harness, key: integer, mods: integer?)
@@ -585,7 +803,7 @@ function test_zero_layout_jump_breakpoints_and_camera_anchoring(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
 
   -- 1440 x 900: the sidebar is part of the layout whatever is selected.
   test.assert(area_is(hr, 268.0, 82.0, 892.0, 792.0), "1440 idle: " .. area_text(hr))
@@ -643,7 +861,7 @@ function test_modal_confirm_blocks_shortcuts_and_drops_when_stale(_: test.Contex
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   hr.app:handle_gesture(gesture("select_click", 3, 2, 3, 2, 1), hr.ui)
   step(hr, 2)
   const rev = hr.session:revision("map")
@@ -683,7 +901,7 @@ function test_window_title_has_one_owner(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_semantic_v2_zip())
+  open_map(hr, make_semantic_v2_map())
   const clean = hr.app:window_title()
   test.assert(str.find(clean, i18n.t("app.map.title"), 1, true) ~= nil and str.find(clean, "private-map", 1, true) ~= nil
               and str.sub(clean, 1, 2) ~= "* ", "title = app title + map name: " .. clean)
@@ -705,7 +923,7 @@ function test_cell_stack_click_cycle_and_identity(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
 
   -- Clicking the stairs cell cycles decal -> floor -> decal.
@@ -747,7 +965,7 @@ function test_selection_model_shift_cells_and_one_deck(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
 
   hr.app:handle_gesture(gesture("select_click", 3, 2, 3, 2, 1), hr.ui)
@@ -779,7 +997,7 @@ function test_bulk_delete_hidden_layer_and_undo(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
   const added = hr.session:perform(t.Op("map_edit", { ["ops"] = {
     { ["op"] = "add", ["collection"] = "lights", ["value"] = {
@@ -810,7 +1028,7 @@ function test_paint_lands_at_paint_elevation_on_the_active_deck(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
   hr.app.palette.selected, w.tile = "floor_N", "floor_N"
   w:use_tool("paint")
@@ -833,7 +1051,7 @@ function test_sight_one_click_spawn_pending_and_restore(_: test.Context)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
   -- (5, 5) is void; the only standable cells are the floors at (2, 2) / (3, 2) and the deck.
-  open_zip(hr, make_stacked_zip(rows_of("........", 2) .. ',"..##....",' .. rows_of("........", 5)))
+  open_map(hr, make_stacked_map(rows_of("........", 2) .. ',"..##....",' .. rows_of("........", 5)))
   const w = hr.app.w
   const errors = hr.error_count
   hr.app:handle_action(hr.ui, "toggle_sight")
@@ -849,7 +1067,7 @@ function test_sight_one_click_spawn_pending_and_restore(_: test.Context)
   const hr2 = make_harness(1440, 900)
   defer hr2.ui:close()
   defer hr2.app:close(hr2.ui)
-  open_zip(hr2, make_empty_zip())
+  open_map(hr2, make_empty_map())
   hr2.app:handle_action(hr2.ui, "toggle_sight")
   step(hr2, 2)
   test.assert(hr2.app.w.sight_pending and hr2.session.live.view.mode == "gm", "pending, not Sight")
@@ -878,7 +1096,7 @@ function test_hidden_masks_follow_the_selection(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
 
   -- Hiding a deck after selecting its cells drops the cells.
@@ -909,7 +1127,7 @@ function test_mixed_selection_delete_and_move_with_switches(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
   test.assert(w:commit(hr.session, {
     { ["op"] = "feature_crud", ["action"] = "create", ["id"] = "gate", ["label"] = "Gate", ["active"] = false } as Obj,
@@ -944,7 +1162,7 @@ function test_pin_and_deck_follow_edits_and_history(_: test.Context)
   const hr = make_harness(1440, 900)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   const w = hr.app.w
   w:set_pin(hr.session, 3)
   test.assert(w:commit(hr.session, { { ["op"] = "add", ["collection"] = "layers", ["index"] = 0,
@@ -967,7 +1185,7 @@ function test_sight_panels_and_cap_follow_the_viewer(_: test.Context)
   const hr = make_harness(768, 500)
   defer hr.ui:close()
   defer hr.app:close(hr.ui)
-  open_zip(hr, make_stacked_zip())
+  open_map(hr, make_stacked_map())
   press(hr, cui.KEY_L)
   test.assert(area_is(hr, 268.0, 82.0, 500.0, 392.0), "768 L: left panel")
   hr.app:handle_action(hr.ui, "toggle_sight")

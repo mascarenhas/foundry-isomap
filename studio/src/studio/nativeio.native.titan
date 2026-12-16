@@ -1,6 +1,7 @@
 --- Desktop picker/drop adapter and native filesystem capability. MCP gets only
 -- a Root, never the unrestricted desktop path functions.
 foreign import "safeio.h"
+foreign import "errno.h"
 local app = import "cui.app"
 local inputs = import "cui.inputs"
 local fs = import "fs"
@@ -14,7 +15,11 @@ local headless = import "studio.headless"
 local types = import "studio.core"
 
 local function checked(status: foreign int): integer
-  if status < 0 then
+  if status == ffi.STUDIO_PUBLISHED_UNSYNCED then
+    raise types.Issue("error", "published_unsynced", "path", ffi.studio_error(status) as string)
+  elseif status == -ffi.EEXIST then
+    raise types.Issue("error", "exists", "path", ffi.studio_error(status) as string)
+  elseif status < 0 then
     raise types.Issue("error", "file_error", "path", ffi.studio_error(status) as string)
   end
   return status as integer
@@ -69,6 +74,53 @@ function Root:write(name: string, data: string, overwrite: boolean?)
   checked(ffi.studio_atomic(self.fd, name, data, (#data) as foreign int, replace as foreign int))
 end
 
+record Staged
+  const size: integer
+  local dir: foreign int
+  local fd: foreign int
+  local const tmp: string
+  local const leaf: string
+end
+
+function Staged:discard()
+  if self.fd < 0 then return end
+  const dir, fd = self.dir, self.fd
+  self.dir, self.fd = -1, -1
+  checked(ffi.studio_discard(dir, fd, self.tmp))
+end
+
+local function release_staged(s: Staged)
+  s:discard()
+end
+
+function Root:stage(rel: string, data: string): Staged
+  check_path(rel)
+  types.check_size(1, 0, #data)
+  local dir: foreign int = -1
+  local tmp = foreign char.new_array(40)
+  const fd = ffi.studio_stage(self.fd, rel, data, (#data) as foreign int, dir, tmp)
+  checked(fd)
+  const tmp_ptr: foreign *char = tmp
+  const staged: Staged = { size = #data, dir = dir, fd = fd,
+                            tmp = tmp_ptr as string, leaf = path.basename(rel) }
+  gc.finalizable(staged, release_staged)
+  return staged
+end
+
+function Staged:read(): string
+  const data: buf.Bytes = foreign unsigned char.new_array(self.size)
+  checked(ffi.studio_pread_all(self.fd, data, self.size as foreign int))
+  return buf.text_of(data, 0, self.size)
+end
+
+function Staged:publish(overwrite: boolean)
+  if self.fd < 0 then types.invalid("path", "Staged file already consumed") end
+  const dir, fd = self.dir, self.fd
+  self.dir, self.fd = -1, -1
+  const status = ffi.studio_publish(dir, fd, self.tmp, self.leaf, (overwrite and 1 or 0) as foreign int)
+  checked(status)
+end
+
 --- Read one local file via the same pinned-parent safeio descriptor as Root:read.
 function read_path(source: string): string
   check_path(source)
@@ -79,12 +131,24 @@ end
 
 --- A text-path fallback for the desktop Save dialog. The normal picker asks
 -- for overwrite confirmation itself; typed paths default to no replacement.
+-- `.isomap.webp` is one compound suffix: a map bundle, never a standalone sheet or tileset.
+local function suffix(name: string): string
+  const lower = str.lower(name)
+  if str.sub(lower, -12) == ".isomap.webp" then return ".isomap.webp" end
+  return str.lower(path.extension(name))
+end
+
 function save_path(destination: string, file: types.File, overwrite: boolean?)
   check_path(destination)
-  const ext = str.lower(path.extension(file.name))
+  const ext = suffix(file.name)
   local out = destination
   if path.extension(out) == "" then out = out .. ext end
-  if str.lower(path.extension(out)) ~= ext then types.invalid("path", "Expected a " .. ext .. " filename") end
+  const got = suffix(out)
+  if got ~= ext then
+    if ext == ".isomap.webp" and got == ".webp" then types.invalid("path", "Map bundles end in .isomap.webp") end
+    if ext == ".webp" and got == ".isomap.webp" then types.invalid("path", ".isomap.webp is reserved for map bundles") end
+    types.invalid("path", "Expected a " .. ext .. " filename")
+  end
   const root = Root(path.dirname(out))
   defer root:close()
   root:write(path.basename(out), file.bytes, overwrite)
@@ -113,7 +177,7 @@ local function read_paths(action: string, names: {string}): types.Batch
       for j = 1, #entries do
         const f = entries[j]
         const ext = str.lower(path.extension(f))
-        if str.sub(f, 1, 1) ~= "." and (ext == ".png" or (action ~= "tokens" and ext == ".json")) then
+        if str.sub(f, 1, 1) ~= "." and (ext == ".png" or ext == ".webp" or (action ~= "tokens" and ext == ".json")) then
           types.check_size(#files + #selected + 1, total, 0)
           local k = #selected + 1
           while k > 1 and selected[k - 1] > f do selected[k] = selected[k - 1]; k = k - 1 end
@@ -125,7 +189,7 @@ local function read_paths(action: string, names: {string}): types.Batch
       total = append_file(files, name, total)
     end
   end
-  if #files == 0 then types.invalid("files", "No PNG or metadata files in that selection") end
+  if #files == 0 then types.invalid("files", "No WebP, PNG or metadata files in that selection") end
   return types.Batch(action, files)
 end
 
@@ -149,9 +213,9 @@ function port(initial_path: string?, token_path: string?): types.Port
       else
         action = what
         if what == "tiles" or what == "tokens" then
-          pending = window:file_dialog(app.FILE_FOLDER, "Choose a folder of PNG files")
+          pending = window:file_dialog(app.FILE_FOLDER, "Choose a folder of WebP or PNG files")
         else
-          const ext = what == "map" and "zip" or "png"
+          const ext = what == "map" and "webp;zip" or "webp;png"
           pending = window:file_dialog(app.FILE_OPEN, "Open in Isometric Studio", "Studio asset", ext)
         end
       end
@@ -181,15 +245,27 @@ function port(initial_path: string?, token_path: string?): types.Port
       end
       return read_paths("auto", names)
     end,
-    save = function (file: types.File, _: string): boolean
+    take_saved = function (): types.SaveOutcome? return nil end,
+    save = function (file: types.File, _: string, _: types.Obj): types.SaveResult
       const typed? = destination
       destination = nil
-      if typed ~= nil then save_path(typed, file, false); return true end
-      const name? = window:file_dialog(app.FILE_SAVE, "Save export", "Studio asset",
-                                       str.sub(path.extension(file.name), 2), path.basename(file.name))
-      if name == nil then return false end
-      save_path(name, file, true)
-      return true
+      do
+        if typed ~= nil then
+          save_path(typed, file, false)
+          return types.SaveResult.saved(path.extension(typed) == "" and (typed .. suffix(file.name)) or typed)
+        end
+        const name? = window:file_dialog(app.FILE_SAVE, "Save export", "Studio asset",
+                                         str.sub(path.extension(file.name), 2), path.basename(file.name))
+        if name == nil then return types.SaveResult.cancelled() end
+        save_path(name, file, true)
+        return types.SaveResult.saved(path.extension(name) == "" and (name .. suffix(file.name)) or name)
+      catch
+        if error is types.Issue then
+          const issue: types.Issue = error
+          return types.SaveResult.failed(issue.message)
+        end
+        raise
+      end
     end,
     status = function (topic: string, data: types.Obj)
       if topic == "mode" or topic == "ready" then

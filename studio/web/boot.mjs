@@ -5,23 +5,23 @@ const runtimes = JSON.parse("__STUDIO_RUNTIMES__");
 const titles = JSON.parse("__STUDIO_TITLES__");
 const samples = Object.freeze({
   map: Object.freeze({
-    scifi: { url: "/samples/scifi-dungeon.zip", name: "scifi-dungeon.zip", action: "map" },
-    library: { url: "/samples/arcane-library.zip", name: "arcane-library.zip", action: "map" },
+    scifi: { url: "/samples/scifi-dungeon.isomap.webp", name: "scifi-dungeon.isomap.webp", action: "map" },
+    library: { url: "/samples/arcane-library.isomap.webp", name: "arcane-library.isomap.webp", action: "map" },
   }),
   token: Object.freeze({
-    kenney: { url: "/samples/kenney-adventurer.png", name: "kenney-adventurer.png", action: "sheet" },
-    duster: { url: "/samples/duster.png", name: "duster.png", action: "sheet" },
-    doc: { url: "/samples/doc.png", name: "doc.png", action: "sheet" },
-    wraith: { url: "/samples/wraith.png", name: "wraith.png", action: "sheet" },
-    sparky: { url: "/samples/sparky.png", name: "sparky.png", action: "sheet" },
-    smoca: { url: "/samples/smoca.png", name: "smoca.png", action: "sheet" },
-    preserved: { url: "/samples/preserved.png", name: "preserved.png", action: "sheet" },
-    preserved_mercenary: { url: "/samples/preserved_mercenary.png", name: "preserved_mercenary.png", action: "sheet" },
+    kenney: { url: "/samples/kenney-adventurer.webp", name: "kenney-adventurer.webp", action: "sheet" },
+    duster: { url: "/samples/duster.webp", name: "duster.webp", action: "sheet" },
+    doc: { url: "/samples/doc.webp", name: "doc.webp", action: "sheet" },
+    wraith: { url: "/samples/wraith.webp", name: "wraith.webp", action: "sheet" },
+    sparky: { url: "/samples/sparky.webp", name: "sparky.webp", action: "sheet" },
+    smoca: { url: "/samples/smoca.webp", name: "smoca.webp", action: "sheet" },
+    preserved: { url: "/samples/preserved.webp", name: "preserved.webp", action: "sheet" },
+    preserved_mercenary: { url: "/samples/preserved_mercenary.webp", name: "preserved_mercenary.webp", action: "sheet" },
   }),
 });
 const accepts = Object.freeze({
-  map: Object.freeze({ map: ".zip", tileset: ".png,.json", tiles: ".png,.json", tokens: ".png" }),
-  token: Object.freeze({ sheet: ".png" }),
+  map: Object.freeze({ map: ".isomap.webp,.zip", tileset: ".webp,.png,.json", tiles: ".webp,.png,.json", tokens: ".webp,.png" }),
+  token: Object.freeze({ sheet: ".webp,.png" }),
 });
 const maxFile = 64 * 1024 * 1024;
 const maxBatch = 128 * 1024 * 1024;
@@ -252,11 +252,33 @@ function chooseFiles(action) {
   input.click();
 }
 
-function saveFile(name, mime, bytes) {
+// This always runs outside a binding. A live reentry reports failure and delivers
+// a terminal error on a later event-loop turn instead of stranding the save modal.
+async function saveOutcome(ticket, action, text) {
+  while (!signal.aborted) {
+    try {
+      if (!await receive.call(action, ticket, text, empty, true)) {
+        throw Error("The editor rejected the save outcome");
+      }
+      return;
+    } catch (error) {
+      if (signal.aborted && error?.code === "TITAN_BROWSER_DISPOSED") return;
+      showError(error);
+      if (error?.code !== "TITAN_BROWSER_REENTRY" && action === "save:error") throw error;
+      action = "save:error";
+      text = error?.message || String(error);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+}
+
+function saveFile(ticket, name, mime, bytes, json) {
   if (signal.aborted) return;
-  const ext = mime === "image/png" ? ".png" : mime === "application/zip" ? ".zip" : null;
-  if (!ext) throw Error("Unsupported export type");
-  const stem = name.split(/[\\/]/).at(-1).replace(/\.(png|zip)$/i, "")
+  const facts = JSON.parse(json);
+  // Studio saves WebP only: maps as .isomap.webp, token sheets and tilesets as .webp.
+  if (mime !== "image/webp") throw Error("Unsupported export type");
+  const ext = facts.kind === "map" ? ".isomap.webp" : ".webp";
+  const stem = name.split(/[\\/]/).at(-1).replace(/(?:\.(?:isomap\.webp|webp|png|zip))+$/i, "")
     .replace(/[^\p{L}\p{N} _.-]/gu, "_").replace(/^\.+/, "").trim().slice(0, 120);
   if (lastUrl) URL.revokeObjectURL(lastUrl);
   lastUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
@@ -271,6 +293,8 @@ function saveFile(name, mime, bytes) {
   // then auto-dismiss so it never lingers after the download completes.
   save.click();
   saveTimer = setTimeout(hideSave, 4500);
+  const filename = save.download;
+  queueMicrotask(() => { void saveOutcome(ticket, "save:ok", filename).catch(showError); });
 }
 
 async function get(url) {

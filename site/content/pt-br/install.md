@@ -4,7 +4,7 @@
 
 ## Instalação no Foundry VTT V14
 
-O **Isometric Maps** tem como alvo o **Foundry VTT V14** (`minimum: 14`, `verified: 14`). Cada versão já inclui o renderizador WebAssembly compilado junto com o mapa de exemplo CC0 (`modules/foundry-isomap/maps/arcane-library.zip`) e a spritesheet de exemplo (`modules/foundry-isomap/tokens/kenney-adventurer.png`).
+O **Isometric Maps** (`v0.6.0`) tem como alvo o **Foundry VTT V14** (`minimum: 14`, `verified: 14`). Cada versão já inclui o renderizador WebAssembly compilado, os editores de Mapas e Tokens embutidos carregados sob demanda (`0 B` transferidos durante a partida), o mapa de exemplo CC0 (`modules/foundry-isomap/maps/arcane-library.isomap.webp`) e a spritesheet de exemplo (`modules/foundry-isomap/tokens/kenney-adventurer.webp`).
 
 1. Abra o Foundry VTT e acesse **Add-on Modules → Install Module**.
 2. Cole a URL oficial do manifesto da [última versão](https://github.com/mascarenhas/foundry-isomap/releases):
@@ -15,20 +15,20 @@ https://github.com/mascarenhas/foundry-isomap/releases/latest/download/module.js
 
 3. Clique em **Install**. Se preferir instalação manual, baixe `foundry-isomap.zip` na página de releases e extraia em `Data/modules/foundry-isomap/`.
 
-> **Nota de compatibilidade (`v0.4.0+`):** o módulo **v0.4.0+** suporta pacotes v1 e v2 no Foundry VTT, `lights[].optics` opcional em mapas v2 (cones direcionais e atenuação de luz brilhante/penumbra), spritesheets compactas e `frameGrid` opcional (margens externas e espaçamentos entre quadros). Clientes **v0.3.4** antigos ignoram `lights[].optics` e exigem spritesheets sem `frameGrid`. O **Editor de Mapas** edita exclusivamente pacotes `version: 2`; converta pacotes v1 antigos com `isomap-editor --upgrade-v1`.
+> **Versão `v0.6.0` e compatibilidade retroativa:** a versão **v0.6.0** adota contêineres **WebP RFC 9649** (mapas `.isomap.webp` e tilesets/spritesheets `.webp`, ~70–79% menores com canal alpha sem perda e envio nativo no Foundry V14) e adiciona **editores de Mapas e Tokens embutidos** diretamente no Foundry VTT. Pacotes `.zip` legados (v1 e v2) e spritesheets/tilesets `.png` continuam legíveis em todo o stack. O Editor de Mapas (embutido ou independente) edita exclusivamente mapas `version: 2`; atualize mapas v1 antigos explicitamente com `isomap-editor --upgrade-v1`. O módulo **v0.4.0+** também suporta `lights[].optics` em v2 e `frameGrid` em spritesheets.
 
 ---
 
 ## Início rápido
 
-1. Ative **Isometric Maps** em **Manage Modules** no seu mundo.
+1. Ative **Isometric Maps** em **Manage Modules** no seu mundo. Se for usar os editores embutidos de Mapas ou Tokens, você pode personalizar **Configure Settings → Isometric Maps → Editor asset folder** (padrão `worlds/<world-id>/isomap`; o Mestre ativo cria automaticamente as subpastas `maps/` e `tokens/`).
 2. Crie uma Cena com grade **Quadrada** (*Square*) e configure tamanho de célula, distância e unidade (por exemplo, `100` px e `5 ft` ou `1,5 m`). A movimentação diagonal segue a configuração **Grid Diagonals** do mundo (`core.gridDiagonals`, que exige recarregar a página após alterar).
-3. No campo **Background Image** da Cena (ou do Nível), clique no botão do cubo (**Browse for an isometric map bundle (.zip)**) e escolha um pacote — por exemplo, `modules/foundry-isomap/maps/arcane-library.zip`. O módulo adiciona automaticamente o prefixo virtual `#` do Foundry (`#modules/foundry-isomap/maps/arcane-library.zip`) para que o arquivo `.zip` seja aceito sem ser tratado como imagem plana.
+3. No campo **Background Image** da Cena (ou do Nível), clique no botão do cubo (**Browse for an isometric map bundle (.isomap.webp or legacy .zip)**) e escolha um pacote — por exemplo, `modules/foundry-isomap/maps/arcane-library.isomap.webp` — ou clique em **Create map** / **Edit map** como Mestre para abrir diretamente o Editor de Mapas em tela cheia. O módulo adiciona automaticamente o prefixo virtual `#` do Foundry (`#modules/foundry-isomap/maps/arcane-library.isomap.webp`) para distinguir pacotes isométricos de imagens planas.
 
-![Campo de plano de fundo da Cena mostrando o caminho virtual # do arquivo zip e o botão do cubo](/shots/13-scene-config-bundle.png)
+![Campo de plano de fundo da Cena mostrando o caminho virtual # do pacote e o botão do cubo](/shots/13-scene-config-bundle.png)
 
-4. Salve e visualize a Cena. O cliente do Mestre ajusta automaticamente as dimensões da Cena para corresponder à grade de células do mapa (uma célula de grade por célula isométrica).
-5. Arraste Atores da barra lateral para posicionar Tokens. Para vincular uma spritesheet isométrica ou ativar o movimento Semi-Fantasma (*Semi-Ghost*), abra a configuração do Token ou Prototype Token, vá na aba **Appearance** e preencha **Isometric Spritesheet** (por exemplo, `modules/foundry-isomap/tokens/kenney-adventurer.png`) ou marque **Semi-Ghost Movement**.
+4. Salve e visualize a Cena. O cliente do Mestre ajusta automaticamente as dimensões da Cena para corresponder à grade de células do mapa (uma célula de grade por célula isométrica). Mestres também podem reabrir o Editor de Mapas a qualquer momento pela ferramenta **Edit map** no grupo **Tokens**.
+5. Arraste Atores da barra lateral para posicionar Tokens. Para vincular ou ajustar uma spritesheet isométrica ou ativar o movimento Semi-Fantasma (*Semi-Ghost*), abra a configuração do Token ou Prototype Token, vá na aba **Appearance** e preencha **Isometric Spritesheet** (por exemplo, `modules/foundry-isomap/tokens/kenney-adventurer.webp`, ou clique em **Edit spritesheet** para abrir o diálogo embutido do Editor de Tokens) ou marque **Semi-Ghost Movement**.
 
 ![Campo Isometric Spritesheet na aba Appearance da configuração de Token](/shots/03-token-config-field.png)
 
@@ -59,6 +59,7 @@ Abra **Configure Settings → Isometric Maps** para ajustar a qualidade gráfica
 
 | Configuração | Padrão | Comportamento |
 |---|---|---|
+| **Editor asset folder** *(mundo, Mestre)* | Em branco (`worlds/<world-id>/isomap`) | Pasta relativa ao diretório de dados do Foundry onde os editores embutidos enviam mapas `.isomap.webp` (`maps/`) e folhas de token `.webp` (`tokens/`) endereçados por hash. O Mestre ativo cria as subpastas automaticamente. |
 | **Graphics quality** | **Medium** | Ajusta o teto de DPR da viewport 3D (`0.85` / `1.0` / `2.0`), resolução dos mapas de luz e visão no chão (`1.024` / `1.280` / `2.048` px), orçamento de sombras suaves v2 (`256` / `480` / `640` amostras) e amostras de visão (`6` / `8` / `12` em v2; `6` / `12` / `12` em v1). Pausa cintilação durante arraste/zoom em **Low** e **Medium**, mantendo textos e HUD nítidos em HiDPI. |
 | **Performance metrics** | Desligado | Exibe FPS, tempo de quadro, resolução e contagem de quads (o Mestre também pode alternar direto na barra superior). Clique em **Copy** para copiar um resumo diagnóstico local, incluindo contadores de reaproveitamento de sprites (`spriteEmits`, `spriteUploads`, `spriteHits`). |
 | **Flickering lights** | Ligado | Anima luzes de mapa e de token com efeitos de tocha, chama ou pulso. Tem efeito imediato. |
@@ -66,7 +67,7 @@ Abra **Configure Settings → Isometric Maps** para ajustar a qualidade gráfica
 
 ### Cache persistente de atlas em OPFS
 
-A renderização no Foundry mantém um cache local no Origin Private File System (OPFS) de `124 MiB` dividido em três partições LRU (`96 MiB` para até 256 spritesheets, `24 MiB` para até 32 atlas de mapa e `4 MiB` para bloodsplats). Os arquivos são revalidados com `no-cache` e indexados pelos bytes exatos baixados, reconstruindo automaticamente após qualquer edição sem limpeza manual. Spritesheets iniciais pré-aquecem em paralelo antes do primeiro quadro para evitar flashes de peões provisórios. Se o OPFS não estiver disponível ou estiver bloqueado, o módulo usa memória volátil de forma transparente.
+A renderização no Foundry mantém um cache local no Origin Private File System (OPFS) de `124 MiB` dividido em três partições LRU (`96 MiB` para até 256 spritesheets, `24 MiB` para até 32 atlas de mapa e `4 MiB` para bloodsplats). Os arquivos são revalidados com `no-cache` e indexados pelos bytes exatos baixados, reconstruindo automaticamente após qualquer edição em `.isomap.webp`/`.webp` (ou `.zip`/`.png` legados) sem limpeza manual. Spritesheets iniciais pré-aquecem em paralelo antes do primeiro quadro para evitar flashes de peões provisórios. Se o OPFS não estiver disponível ou estiver bloqueado, o módulo usa memória volátil de forma transparente.
 
 ---
 

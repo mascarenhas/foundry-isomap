@@ -18,13 +18,13 @@ Built as a complete CC0 1.0 reference project: a `76 × 54` HiDPI map with stack
 
 ## Arcane Library & core rendering
 
-The bundled CC0 v2 sample map built from [Kenney](https://www.kenney.nl) Isometric Dungeon and Library packs with an embedded self-describing `sheets/kenney.png` tileset. [Open Arcane Library in the Map Editor](/editor/?sample=library).
+The bundled CC0 v2 `.isomap.webp` sample map built from [Kenney](https://www.kenney.nl) Isometric Dungeon and Library packs with an embedded self-describing `sheets/kenney.webp` tileset. [Open Arcane Library in the Map Editor](/editor/?sample=library).
 
 ![Gamemaster overview of the full Arcane Library isometric map with warm candlelight and stone walls](/shots/01-gm-full-map.png)
 
 ![Hero token using the isometric spritesheet standing beside a hostile red directional placeholder pawn](/shots/03-placeholder-and-sprite.png)
 
-![Goblin token updated live after assigning an isometric PNG spritesheet](/shots/03-goblin-with-spritesheet.png)
+![Goblin token updated live after assigning an isometric spritesheet](/shots/03-goblin-with-spritesheet.png)
 
 ![Ruler tool measuring 15 ft across three square grid cells with only the Tokens control group active](/shots/05-measure-15ft.png)
 

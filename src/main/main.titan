@@ -7,7 +7,7 @@
 -- (selecting, moving, opening doors and sheets) is a request to Foundry, whose answer comes back
 -- as the next snapshot. Nothing about the Scene is kept here.
 --
---   --map=URL   the map bundle (.zip)
+--   --map=URL   the map bundle (.isomap.webp or legacy .zip)
 --   --still     no animated light flicker, whatever the user's setting (for tests)
 --   --view=X,Y,ZOOM  start with iso-plane point (X, Y) at the center, at ZOOM (else the whole map)
 --
@@ -49,7 +49,7 @@ local renderer = import "isomap.renderer"
 local sheets = import "isomap.sheet"
 local state = import "isomap.state"
 local tilesheet = import "isomap.tilesheet"
-local zip = import "archive.zip"
+local bundle = import "isomap.bundle"
 
 local const CANVAS_ID: string = "isomap"
 local const WHEEL_ID: string = "isomap#wheel"
@@ -74,7 +74,7 @@ local const ICON_SIZE: integer = 32
 local const PRELOAD_BUDGET_MS: integer = 2250
 --- Concurrent cooperative preload worker Tasks for initial unique token spritesheets.
 local const PRELOAD_WORKERS: integer = 4
---- Cooperative yield tranche (ns) during cold spritesheet PNG decode/resample.
+--- Cooperative yield tranche (ns) during cold spritesheet decode (WebP slices or PNG)/resample.
 local const SHEET_YIELD_NS: integer = 8000000
 
 -- Pointer gestures (mirrored in module/scripts/stage.mjs).
@@ -505,7 +505,13 @@ local function fetch(url: string): string
   defer res:close()
   if res.status ~= 200 then raise "the server answered " .. res.status .. " for " .. url end
   const out = strings.writer()
-  for chunk in res:read do out:write(chunk) end
+  defer out:close()
+  local size = 0
+  for chunk in res:read do
+    if #chunk > bundle.MAX_FILE - size then raise "the download exceeds 64 MiB: " .. url end
+    size = size + #chunk
+    out:write(chunk)
+  end
   return out:drain()
 end
 
@@ -542,8 +548,7 @@ end
 -- Only the headless GM owner is allowed to fetch a policy. The host calls this through
 -- callTask, which can cancel the request without closing the reusable instance.
 local function load_policy(url: string): model.Map
-  const archive = zip.open(fetch(url))
-  return model.parse(archive:read("map.json"))
+  return model.parse(bundle.open(fetch(url)).manifest)
 end
 
 local function run(args: {string}): integer

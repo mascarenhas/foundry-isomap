@@ -49,6 +49,14 @@ export function suspendForNavigation(event, restore) {
   }
 }
 
+/**
+ * While a navigation prompt is pending, makes `restore` the recovery that the next intentional
+ * input runs (in place of any earlier one). Without a pending prompt it does nothing.
+ */
+export function setNavigationRestore(restore) {
+  if (navigation) navigation.restore = restore;
+}
+
 /** Per page, share only immutable code and trace data, never VM state, mounts or bindings. */
 function compiledImage() {
   return compiled ??= load("isomap.mjs").then(async image => ({

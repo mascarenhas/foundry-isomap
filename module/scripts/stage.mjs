@@ -6,8 +6,8 @@ import {
   SURFACE_FLAG, closeMapFeaturesDialog, registerLiveAuthority, receiveLiveStagePolicy,
   registerLiveStagePolicy, registerMountedStage, releaseLiveStagePolicy, releaseMountedStage,
 } from "./map-actions.mjs";
-import { MODULE_ID, bundlePath } from "./scene.mjs";
-import { createWasmInstance, navigationPending, suspendForNavigation } from "./wasm-runtime.mjs";
+import { MODULE_ID, bundlePath, sceneBundle } from "./scene.mjs";
+import { createWasmInstance, navigationPending, setNavigationRestore, suspendForNavigation } from "./wasm-runtime.mjs";
 
 const decoder = new TextDecoder();
 const DROP_EXPIRE_MS = 5000;
@@ -57,6 +57,21 @@ let current = null;
 let queue = Promise.resolve();
 let sceneGeneration = 0;
 
+/**
+ * The first deliberate interaction after a navigation prompt brings the overlay back. Input aimed
+ * at the board (Foundry's canvas, or a key with no control focused) is spent on that, so no click
+ * or key reaches the board below; input for a window, editor or field still reaches it whole.
+ * Native keys such as F5 keep working either way.
+ */
+function consumeRestoringInput(input) {
+  const target = input.target;
+  const board = !(target instanceof Element) || target.closest("#board") !== null
+    || (input.type === "keydown" && target === document.body);
+  if (!board) return;
+  input.stopImmediatePropagation();
+  if (input.type === "pointerdown") input.preventDefault();
+}
+
 // Capture only the pin, never a retired Stage, VM, or DOM tree.
 function recoveryFor(generation, sceneId, levelId, source, bundle) {
   return input => {
@@ -64,10 +79,7 @@ function recoveryFor(generation, sceneId, levelId, source, bundle) {
     if (sceneGeneration !== generation || current || !canvas.ready || scene?.id !== sceneId
         || (canvas.level?.id ?? null) !== levelId
         || (canvas.level ?? scene).background?.src !== source) return;
-    // The first deliberate interaction brings the overlay back, not a gesture on the board below.
-    input.stopImmediatePropagation();
-    // Suppress a click through to the board, but preserve native keys such as F5 and chat input.
-    if (input.type === "pointerdown") input.preventDefault();
+    consumeRestoringInput(input);
     showScene(scene, bundle);
   };
 }
@@ -76,8 +88,12 @@ export function currentStage() {
   return current;
 }
 
-/** Replaces the stage: unmounts the current one, then mounts `scene` (null: none). */
+/**
+ * Replaces the stage: unmounts the current one, then mounts `scene` (null: none). While an editor
+ * holds the Stage (`holdStage`) nothing mounts.
+ */
 export function showScene(scene, bundle) {
+  if (scene && held) return queue;
   const generation = ++sceneGeneration;
   queue = queue.then(async () => {
     if (current) {
@@ -91,6 +107,87 @@ export function showScene(scene, bundle) {
     }
   }).catch(error => console.error(`${MODULE_ID} |`, error));
   return queue;
+}
+
+/** The single editor hold on the Stage, or null. */
+let held = null;
+
+/**
+ * Takes the Stage for an editor, synchronously; throws if another editor holds it. Until
+ * `releaseStage`, no Scene mounts, and Foundry's canvas cycles are counted on the returned gate.
+ */
+export function holdStage() {
+  if (held) throw new Error("The isometric stage is held by another editor");
+  held = { ready: 0, teardowns: 0, readyAtCommit: 0, teardownsAtCommit: 0, releasing: false };
+  return held;
+}
+
+/** Whether an editor holds the Stage. */
+export function stageHeld() {
+  return held !== null;
+}
+
+/** Samples the canvas counters immediately before a write that may redraw the canvas. */
+export function markStageCommit(gate) {
+  gate.readyAtCommit = gate.ready;
+  gate.teardownsAtCommit = gate.teardowns;
+}
+
+/** Foundry's `canvasReady`: mounts the viewed Scene, or only counts it while an editor holds the Stage. */
+export function onCanvasReady(scene) {
+  if (held) held.ready++;
+  else showScene(scene, sceneBundle(scene));
+}
+
+/** Foundry's `canvasTearDown`. */
+export function onCanvasTearDown() {
+  if (held) held.teardowns++;
+  showScene(null, null);
+}
+
+/** Resolves once the redraw that a commit started has finished (or failed), or after `timeoutMs`. */
+function redrawn(gate, timeoutMs) {
+  return new Promise(resolve => {
+    let frame = 0;
+    const timer = setTimeout(() => {
+      cancelAnimationFrame(frame);
+      console.warn(`${MODULE_ID} | the canvas did not redraw within ${timeoutMs} ms`);
+      resolve(false);
+    }, timeoutMs);
+    const check = () => {
+      // canvasReady may have fired before this wait began; a failed draw tears down without it.
+      if (gate.ready > gate.readyAtCommit
+          || (gate.teardowns > gate.teardownsAtCommit && !canvas.loading && !canvas.ready)) {
+        clearTimeout(timer);
+        resolve(true);
+      } else {
+        frame = requestAnimationFrame(check);
+      }
+    };
+    check();
+  });
+}
+
+/** Mounts the viewed Scene if the canvas is ready; as a navigation restore, spends board input on it. */
+function remount(input) {
+  if (!canvas.ready) return;
+  if (input) consumeRestoringInput(input);
+  showScene(canvas.scene, sceneBundle(canvas.scene));
+}
+
+/**
+ * Returns the Stage that `gate` holds. With `expectRedraw`, the gate stays held until the canvas
+ * redraw a commit started has finished; then, in one synchronous step, the gate is cleared and
+ * the viewed Scene mounts if the canvas is ready (an unready canvas mounts on its own canvasReady).
+ * After a navigation prompt the remount waits for the next intentional input instead.
+ */
+export async function releaseStage(gate, { expectRedraw = false, timeoutMs = 30000 } = {}) {
+  if (held !== gate || gate.releasing) return;
+  gate.releasing = true;
+  if (expectRedraw) await redrawn(gate, timeoutMs);
+  held = null;
+  if (navigationPending()) setNavigationRestore(remount);
+  else remount();
 }
 
 export class Stage {

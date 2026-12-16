@@ -1,11 +1,12 @@
 --- Import and export self-describing tilesets (foundry-isomap-tileset v1 and v2).
 -- Keeps runtime tile fields separate from palette hints and studio.tileDefaults.
--- Loose PNGs bake into deterministic sheets; shared PNGs retain exact source bytes.
+-- Loose images bake into deterministic WebP sheets; a shared sheet keeps its exact source bytes
+-- (legacy PNG sources are converted to WebP once, when they enter a map document).
 local types = import "studio.core"
 local mt = import "studio.types"
 local image = import "image"
-local png = import "image.png"
-local writer = import "image.png_writer"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
 local model = import "isomap.model"
 local atlas = import "isomap.atlas"
 local terrain = import "isomap.terrain"
@@ -36,6 +37,7 @@ local record Inputs
   const images: {string: image.Image}
   const metadata: Obj
   const bake: boolean
+  const embedded: boolean
 end
 
 local function relative(name: string)
@@ -80,8 +82,7 @@ end
 
 --- Quick probe for whether a PNG carries an embedded `isomap.tileset` metadata chunk.
 function has_metadata(bytes: string): boolean
-  const im = png.decode(bytes)
-  return im.text[KEY] ~= nil
+  return imagefile.tags(bytes).tileset ~= nil
 catch
   return false
 end
@@ -92,8 +93,14 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
   const images: {string: image.Image} = {}
   const seen: {string: boolean} = {}
   local total = 0
+  local embedded = false
   local metadata: Obj? = nil
-  if options["metadata"] ~= nil then metadata = types.object(options["metadata"], "metadata") end
+  if options["metadata"] ~= nil then
+    metadata = types.object(options["metadata"], "metadata")
+    -- The single image's own (possibly edited) embedded catalog: every tile lies in that image,
+    -- whatever file name its `image` fields recorded. Companion catalogs keep exact-name lookups.
+    embedded = types.flag(options["embedded"], "embedded", false)
+  end
   for i = 1, #files do
     const f = files[i]
     types.check_size(i, total, #f.bytes)
@@ -112,28 +119,35 @@ local function read_inputs(files: const? {types.File}, options: Obj): Inputs
       sources[f.name] = f.bytes
     end
   end
-  if #names == 0 then types.invalid("files", "Select a tilesheet or individual PNGs") end
+  if #names == 0 then types.invalid("files", "Select a tilesheet or individual tile images") end
   const bake = types.flag(options["bake"], "bake", #names > 1)
-  if not bake and #names ~= 1 then types.invalid("files", "A shared tileset needs exactly one PNG") end
+  if not bake and #names ~= 1 then types.invalid("files", "A shared tileset needs exactly one image") end
+  if embedded and #names ~= 1 then types.invalid("files", "Embedded metadata describes exactly one image") end
   if metadata == nil and #names == 1 then
     const name = names[1]
-    const im = png.decode(sources[name])
+    const im, tagged = imagefile.decode(sources[name])
     images[name] = im
-    const text? = im.text[KEY]
-    if text ~= nil then metadata = types.object(types.decode(text), KEY) end
+    const text? = tagged.tileset
+    if text ~= nil then
+      metadata = types.object(types.decode(text), KEY)
+      embedded = true
+    end
   end
   if metadata == nil then
-    if not bake then types.invalid("metadata", "Select a companion JSON or embed isomap.tileset in the PNG") end
+    if not bake then types.invalid("metadata", "Select a companion JSON or embed isomap.tileset metadata in the image") end
     const defaults: List = {}
     for i = 1, #names do
       const leaf = basename(names[i])
-      const stem = strings.lower(strings.sub(leaf, -4)) == ".png" and strings.sub(leaf, 1, -5) or leaf
+      local stem = leaf
+      const lower = strings.lower(leaf)
+      if strings.sub(lower, -4) == ".png" then stem = strings.sub(leaf, 1, -5)
+      elseif strings.sub(lower, -5) == ".webp" then stem = strings.sub(leaf, 1, -6) end
       defaults[i] = { ["name"] = stem, ["category"] = "floor", ["floor"] = true, ["terrain"] = "#",
                       ["image"] = names[i] } as Obj
     end
     metadata = { ["format"] = "foundry-isomap-tileset", ["version"] = 2, ["tiles"] = defaults }
   end
-  return Inputs(names, sources, images, metadata, bake)
+  return Inputs(names, sources, images, metadata, bake, embedded)
 end
 
 local function pair(v: value, label: string, min: integer): (integer, integer)
@@ -363,7 +377,7 @@ local function region(item: Obj, path: string, g: Grid?, im: image.Image): image
     w, h = types.whole(rect[3], path), types.whole(rect[4], path)
   end
   if x < 0 or y < 0 or w < 1 or h < 1 or x > im.width or y > im.height
-     or w > im.width - x or h > im.height - y then types.invalid(path, "Tile lies outside its source PNG") end
+     or w > im.width - x or h > im.height - y then types.invalid(path, "Tile lies outside its source image") end
   return image.Rect(x, y, w, h)
 end
 
@@ -526,7 +540,7 @@ local function set_rect(tile: Obj, name: string, x: integer, y: integer, w: inte
   tile["rect"] = { x, y, w, h } as {integer}
 end
 
-local function bake(crops: {Crop}, assets: {string: string}, prefix: string)
+local function bake(crops: {Crop}, assets: {string: string}, prefix: string, options: imagefile_writer.Options?)
   sort_crops(crops)
   local start, page = 1, 0
   while start <= #crops do
@@ -546,7 +560,7 @@ local function bake(crops: {Crop}, assets: {string: string}, prefix: string)
       stop = stop + 1
     end
     page = page + 1
-    const path = prefix .. strings.format("-%04d.png", page)
+    const path = prefix .. strings.format("-%04d.webp", page)
     const canvas = image.Canvas(w, h)
     for i = start, stop - 1 do
       const c = crops[i]
@@ -554,8 +568,8 @@ local function bake(crops: {Crop}, assets: {string: string}, prefix: string)
       canvas:blit(image.crop(c.source, r.x, r.y, r.w, r.h), c.x, c.y)
       for j = 1, #c.tiles do set_rect(c.tiles[j], path, c.x, c.y, r.w, r.h) end
     end
-    const bytes = writer.encode(canvas:finish())
-    if #bytes > types.MAX_FILE_BYTES then types.invalid(path, "Baked PNG exceeds the ZIP entry limit") end
+    const bytes = imagefile_writer.write(canvas:finish(), nil, nil, options)
+    if #bytes > types.MAX_FILE_BYTES then types.invalid(path, "Baked sheet exceeds the bundle entry limit") end
     assets[path] = bytes
     start = stop
   end
@@ -607,7 +621,7 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
   const tiles = types.array(meta["tiles"], "tiles")
   if #tiles == 0 then types.invalid("tiles", "Expected at least one tile") end
   const fallback = #input.names == 1 and input.names[1] or ""
-  const common = types.text(meta["image"], "image", fallback)
+  const common = input.embedded and fallback or types.text(meta["image"], "image", fallback)
   const unique: {string: Crop} = {}
   const crops: {Crop} = {}
   local pixels, decoded = 0, 0
@@ -616,14 +630,15 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
     const item = types.object(tiles[i], path)
     const name = types.text(item["name"], path .. ".name")
     if #name == 0 or catalog.tiles[name] ~= nil then types.invalid(path, "Missing or duplicate tile name: " .. name) end
-    const file = types.text(item["image"], path .. ".image", common)
+    const file = input.embedded and fallback or types.text(item["image"], path .. ".image", common)
     const raw? = input.sources[file]
-    if raw == nil then types.invalid(path, "Missing source PNG: " .. file) end
+    if raw == nil then types.invalid(path, "Missing source image: " .. file) end
     local im? = input.images[file]
     if im == nil then
-      im = png.decode(raw)
-      input.images[file] = im
-      if im.text[KEY] ~= nil then
+      const decoded_im, tagged = imagefile.decode(raw)
+      im = decoded_im
+      input.images[file] = decoded_im
+      if tagged.tileset ~= nil and not input.embedded then
         catalog.issues[#catalog.issues + 1] = types.Issue("warning", "metadata_precedence", path,
           "Using the companion catalog instead of embedded metadata in " .. file)
       end
@@ -662,13 +677,14 @@ function compile(files: const? {types.File}, options: Obj?): mt.Catalog
     end
     c.tiles[#c.tiles + 1] = tile
     if not input.bake then
-      const dest = prefix .. "-0001.png"
+      -- Legacy PNG bytes stay as they are here; maps.Document encodes them once on entry.
+      const dest = prefix .. "-0001.webp"
       catalog.assets[dest] = raw
       set_rect(tile, dest, r.x, r.y, r.w, r.h)
     end
   end
   check_cross_refs(catalog)
-  if input.bake then bake(crops, catalog.assets, prefix) end
+  if input.bake then bake(crops, catalog.assets, prefix, types.encode_options(opts, true)) end
   return catalog
 end
 
@@ -721,7 +737,7 @@ function slice_grid(file: types.File, frame_w: integer, frame_h: integer, option
   const skip_empty = types.flag(opts["skipEmpty"], "skipEmpty", true)
   const category = types.text(opts["category"], "category", "floor")
   if not CATEGORIES[category] then types.invalid("category", "Unknown category: " .. category) end
-  const im = png.decode(file.bytes)
+  const im = (imagefile.decode(file.bytes))
   const tiles: List = {}
   local row = 0
   while my + row * (frame_h + gy) + frame_h <= im.height do
@@ -831,25 +847,132 @@ function build_manifest(tiles: Obj, palette: Obj, defaults: Obj, projection: Obj
   }
 end
 
---- Losslessly embed `isomap.tileset` v2 `tEXt` metadata into a single tilesheet PNG without re-encoding pixels.
-function export_tileset_png(catalog: mt.Catalog, source_png: string?, asset_path: string?): string
-  local target: string? = asset_path
-  local raw: string? = source_png
-  if target == nil then
-    const keys: {string} = {}
-    for k, _ in iter.pairs(catalog.assets) do keys[#keys + 1] = k end
-    sort_strings(keys)
-    if #keys == 0 and raw == nil then types.invalid("assets", "No PNG asset available to export") end
-    if #keys > 1 and raw == nil then types.invalid("assets", "Specify asset_path when a catalog spans multiple PNGs") end
-    if #keys > 0 then target = keys[1] end
+--- Normalize metadata for its containing image, retaining untouched v2 JSON byte-for-byte.
+function normalize_embedded(json: string, im: image.Image): string
+  const meta = types.object(types.decode(json), "metadata")
+  const ver = meta["version"]
+  if meta["format"] ~= "foundry-isomap-tileset" or (ver ~= 1 and ver ~= 2) then
+    types.invalid("metadata", "Expected foundry-isomap-tileset version 1 or 2")
   end
-  if raw == nil and target ~= nil then raw = catalog.assets[target] end
-  if raw == nil then types.invalid("assets", "Missing source PNG bytes for tileset export") end
-  const manifest = build_manifest(catalog.tiles, catalog.palette, catalog.defaults, catalog.projection, target)
-  return writer.replace_text(raw, KEY, types.encode(manifest))
+  const tw = types.number(meta["tileWidth"], "tileWidth", 128.0)
+  const th = types.number(meta["tileHeight"], "tileHeight", 64.0)
+  if tw < 8.0 or th < 4.0 or tw > model.MAX_TILE_SIDE or th > model.MAX_TILE_SIDE or tw * th > model.MAX_TILE_AREA then
+    types.invalid("projection", "Unsupported tile projection dimensions")
+  end
+  const catalog = mt.Catalog({}, {}, {}, { ["tileWidth"] = tw, ["tileHeight"] = th }, {})
+  const grid? = grid_of(meta)
+  const tiles = types.array(meta["tiles"], "tiles")
+  if #tiles == 0 then types.invalid("tiles", "Expected at least one tile") end
+  local changed = meta["image"] ~= nil
+  meta["image"] = nil
+  for i = 1, #tiles do
+    const path = "tiles[" .. (i - 1) .. "]"
+    const item = types.object(tiles[i], path)
+    const name = types.text(item["name"], path .. ".name")
+    if #name == 0 or catalog.tiles[name] ~= nil then types.invalid(path, "Missing or duplicate tile name: " .. name) end
+    const r = region(item, path, grid, im)
+    local hint: Obj
+    local def: Obj
+    if ver == 1 then hint, def = parse_v1_item(item, i - 1, path)
+    else hint, def = parse_v2_item(item, i - 1, path) end
+    local ax, ay = 0.5 * r.w, 1.0 * r.h
+    if hint["kind"] == "ground" then ay = ay * 0.5 end
+    if item["anchor"] ~= nil then ax, ay = point(item["anchor"], path .. ".anchor") end
+    const tile: Obj = {
+      ["rect"] = { r.x, r.y, r.w, r.h } as {integer},
+      ["anchor"] = { ax, ay } as {float}
+    }
+    if types.flag(item["flipX"], path .. ".flipX", false) then tile["flipX"] = true end
+    catalog.tiles[name], catalog.palette[name], catalog.defaults[name] = tile, hint, def
+    if item["image"] ~= nil then item["image"] = nil; changed = true end
+  end
+  check_cross_refs(catalog)
+  if ver == 1 then
+    return types.encode(build_manifest(catalog.tiles, catalog.palette, catalog.defaults, catalog.projection, nil))
+  end
+  if not changed then return json end
+  return types.encode(meta)
 end
 
---- Export a reusable self-describing tileset PNG directly from an open map's source and assets.
+--- Losslessly embed `isomap.tileset` v2 `tEXt` metadata into a single tilesheet PNG without re-encoding pixels.
+-- Whether embedded tileset JSON already means `text` (Studio's canonical encoding of the same value;
+-- e.g. `\u00E1` escapes written by older tools decode to the same string).
+local function same_json(embedded: string?, text: string): boolean
+  if embedded == nil then return false end
+  return embedded == text or types.encode(types.decode(embedded)) == text
+catch
+  if error is types.Issue then return false end
+  raise
+end
+
+-- The tileset metadata for one sheet: spliced into a copy of its WebP bytes without touching any
+-- pixel chunk; the input is returned unchanged when its `ISOT` already says the same thing.
+local function with_metadata(raw: string, manifest: Obj, path: string): string
+  const text = types.encode(manifest)
+  const kind = imagefile.sniff(raw)
+  if kind == "png" then return imagefile_writer.write((imagefile.decode(raw)), nil, text) end
+  if kind ~= "webp" then types.invalid(path, "Tileset sheets must be WebP or PNG images") end
+  if same_json(imagefile.tags(raw).tileset, text) then return raw end
+  return imagefile_writer.set_meta(raw, nil, text)
+end
+
+local function joined(items: {string}): string
+  local out = ""
+  for i = 1, #items do out = out .. (i > 1 and ", " or "") .. items[i] end
+  return out
+end
+
+local function sheet_name(path: string): string
+  const leaf = basename(path)
+  const lower = strings.lower(leaf)
+  if strings.sub(lower, -5) == ".webp" then return leaf end
+  if strings.sub(lower, -4) == ".png" then return strings.sub(leaf, 1, -5) .. ".webp" end
+  return leaf .. ".webp"
+end
+
+--- The image entries (WebP sheets) a catalog or map references, sorted bytewise.
+function sheets_of(assets: {string: string}): {string}
+  const keys: {string} = {}
+  for k, data in iter.pairs(assets) do
+    const kind = imagefile.sniff(data)
+    if kind == "webp" or kind == "png" then keys[#keys + 1] = k end
+  end
+  sort_strings(keys)
+  return keys
+end
+
+--- A self-describing standalone tileset WebP (`ISOT` v2) for one catalog sheet. `asset_path`
+-- selects the sheet when the catalog spans several.
+function export_tileset(catalog: mt.Catalog, asset_path: string?): types.File
+  local target: string? = asset_path
+  if target == nil then
+    const keys = sheets_of(catalog.assets)
+    if #keys == 0 then types.invalid("assets", "No sheet available to export") end
+    if #keys > 1 then types.invalid("sheet", "Choose one of: " .. joined(keys)) end
+    target = keys[1]
+  end
+  const path = target as string
+  const raw? = catalog.assets[path]
+  if raw == nil then types.invalid("sheet", "No such sheet: " .. path) end
+  const manifest = build_manifest(catalog.tiles, catalog.palette, catalog.defaults, catalog.projection, path)
+  return types.File(sheet_name(path), with_metadata(raw as string, manifest, path))
+end
+
+--- The sheets an open map's tiles use, sorted bytewise.
+function map_sheets(source: Obj): {string}
+  const tiles = types.object(source["tiles"], "tiles")
+  const used: {string: boolean} = {}
+  const list: {string} = {}
+  for _, v in iter.pairs(tiles) do
+    const img_path = types.text(types.object(v, "tiles")["image"], "image")
+    if not used[img_path] then used[img_path] = true; list[#list + 1] = img_path end
+  end
+  sort_strings(list)
+  return list
+end
+
+--- Export a reusable self-describing tileset WebP directly from an open map's source and assets:
+-- the nested sheet bytes verbatim, with `ISOT` spliced when the map's tile defaults differ.
 function export_from_map(source: Obj, assets: {string: string}, asset_path: string?): types.File
   const tiles = types.object(source["tiles"], "tiles")
   const studio = source["studio"] ~= nil and types.object(source["studio"], "studio") or {} as Obj
@@ -860,21 +983,14 @@ function export_from_map(source: Obj, assets: {string: string}, asset_path: stri
   if asset_path ~= nil then
     resolved = asset_path
   else
-    const used: {string: boolean} = {}
-    const list: {string} = {}
-    for _, v in iter.pairs(tiles) do
-      const img_path = types.text(types.object(v, "tiles")["image"], "image")
-      if not used[img_path] then used[img_path] = true; list[#list + 1] = img_path end
-    end
-    sort_strings(list)
+    const list = map_sheets(source)
     if #list == 0 then types.invalid("tiles", "Map has no tile images to export") end
-    if #list > 1 then types.invalid("asset", "Specify asset path when the map uses multiple tilesheet PNGs") end
+    if #list > 1 then types.invalid("sheet", "Choose one of: " .. joined(list)) end
     resolved = list[1]
   end
   const target = resolved
   const raw? = assets[target]
-  if raw == nil then types.invalid("asset", "No such asset in map: " .. target) end
+  if raw == nil then types.invalid("sheet", "No such sheet in map: " .. target) end
   const manifest = build_manifest(tiles, palette, defaults, proj, target)
-  const out_bytes = writer.replace_text(raw, KEY, types.encode(manifest))
-  return types.File(basename(target), out_bytes)
+  return types.File(sheet_name(target), with_metadata(raw as string, manifest, target))
 end

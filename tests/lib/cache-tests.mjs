@@ -213,9 +213,15 @@ export async function runCacheTests({ run, browser, ids }) {
     try {
       const bin = path.join(tmp, "cache_unit_test");
       const jobs = String(Math.max(1, os.cpus().length));
+      const webp = ["libwebpenc.a", "libwebpdec.a"].map(name => path.join("build/webp/native", name));
+      for (const archive of webp) {
+        assert.ok(fs.existsSync(path.join(repo, archive)), `${archive} is missing: run make (make test builds it)`);
+      }
+      // -X consumes the rest of the command line, so the libwebp archives come last.
       execFileSync("titanc", [
         "-q", "-j", jobs, "--test", "-t", "src", "-t", "packages/titan-archive/src", "-t", "packages/titan-image/src",
-        "-t", "packages/titan-visibility/src", "-t", "tests", "-o", tmp, "--exe", bin, "cache_unit_test",
+        "-t", "packages/titan-visibility/src", "-t", "tests", "-I", "packages/titan-image/vendor/libwebp/src",
+        "-o", tmp, "--exe", bin, "cache_unit_test", "-X", ...webp,
       ], { cwd: repo, env, stdio: "pipe" });
       const out = execFileSync(bin, [], {
         cwd: repo,
@@ -223,7 +229,7 @@ export async function runCacheTests({ run, browser, ids }) {
         encoding: "utf8",
       });
       const match = out.match(/\[==========\]\s+(\d+)\s+tests?\s+ran\./);
-      assert.ok(match && Number(match[1]) >= 7, `expected >= 7 native unit tests to run:\n${out}`);
+      assert.ok(match && Number(match[1]) >= 9, `expected >= 9 native unit tests to run:\n${out}`);
       assert.ok(!/\[  FAILED  \]/.test(out), `native unit tests reported failure:\n${out}`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -1269,7 +1275,7 @@ export async function runCacheTests({ run, browser, ids }) {
         const leaked = GM_ONLY_CACHE_KEYS.filter(k => k in pState.stats);
         assert.deepEqual(leaked, [], `Player One must NOT receive any GM-only cache counters (leaked=${leaked.join(",")})`);
         const serialized = JSON.stringify({ stats: pState.stats, map: pState.map });
-        assert.ok(!/kenney-adventurer|\.png|\.zip|\bHero\b|\bGoblin\b|\bScout\b|\bClampedNpc\b/.test(serialized),
+        assert.ok(!/kenney-adventurer|\.png|\.webp|\.zip|\bHero\b|\bGoblin\b|\bScout\b|\bClampedNpc\b/.test(serialized),
           `Player One stats/map leak zero URLs, filenames, or actor names: ${serialized}`);
 
         // Finding #1 negative: hidden NPC sheet is NEVER fetched, and hidden + unseen 404/clamped NPCs emit 0 notices!

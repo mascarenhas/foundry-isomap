@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Standalone gait alternation, foot-drift, and cross-cell bleed auditor for foundry-isomap
-character token spritesheets (supports BOTH compiled tEXt-embedded PNGs AND raw 4x2/3x2 strips).
+character token spritesheets (compiled ISOS WebPs, legacy tEXt PNGs, and raw 4x2/3x2 strips).
 
 Measures half-cycle lower-half leg IoU (F0vF4..F3vF7 for 8-frame runs; F0vF3..F2vF5 for 6-frame),
 lower-34% shin/boot IoU (immune to trench coats/cloaks), lower-half RGB difference, foot-baseline
 drift (dy1), and outer cell-border bleed pixels.
 
 Usage:
-  python3 check_gait.py build/duster.png build/wraith.png
+  python3 check_gait.py build/duster.webp build/wraith.webp
   python3 check_gait.py build/                          # audits all compiled sheets in directory
   python3 check_gait.py raw/duster/nw_run.png           # auto-detects raw 4x2/3x2 strip!
   python3 check_gait.py raw/duster/sw_idle.png --idle   # audits idle foot stability & bleed
@@ -24,13 +24,17 @@ from typing import Any
 
 from PIL import Image
 
+import isomap_webp
+
 BASE_FACINGS_8 = ("s", "sw", "w", "nw", "n")
 BASE_FACINGS_4 = ("sw", "nw")
 
 
 def read_isomap_text_chunk(path: str) -> dict[str, Any] | None:
-    """Return parsed JSON from uncompressed PNG tEXt 'isomap' chunk, or None if not a compiled sheet."""
+    """Read ISOS metadata, with legacy PNG tEXt support for raw authoring workflows."""
     data = open(path, "rb").read()
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return isomap_webp.load(path)["metadata"].get("ISOS")
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         return None
     pos = 8
@@ -273,7 +277,7 @@ def collect_targets(paths: list[str]) -> list[str]:
     out: list[str] = []
     for p in paths:
         if os.path.isdir(p):
-            for png in sorted(glob.glob(os.path.join(p, "*.png"))):
+            for png in sorted(glob.glob(os.path.join(p, "*.webp")) + glob.glob(os.path.join(p, "*.png"))):
                 bn = os.path.basename(png)
                 if bn.endswith("_qc.png") or "lineup" in bn or "contact" in bn:
                     continue
@@ -286,8 +290,8 @@ def collect_targets(paths: list[str]) -> list[str]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Audit compiled foundry-isomap token PNGs or raw 4x2/3x2 strips for gait alternation, foot drift, and cell bleed.")
-    ap.add_argument("paths", nargs="+", help="PNG file(s) or build directory to audit.")
+    ap = argparse.ArgumentParser(description="Audit compiled foundry-isomap WebP/PNG tokens or raw 4x2/3x2 strips for gait alternation, foot drift, and cell bleed.")
+    ap.add_argument("paths", nargs="+", help="WebP/PNG file(s) or build directory to audit.")
     ap.add_argument("--grid", default=None, help="Override raw strip grid (e.g. 4x2, 3x2, 2x2).")
     ap.add_argument("--facing", default=None, choices=("sw", "nw", "w", "s", "n"), help="Override raw strip facing.")
     ap.add_argument("--idle", action="store_true", help="Treat raw strip(s) as idle (skip run half-cycle gate, report foot drift & bleed).")
@@ -297,7 +301,7 @@ def main() -> None:
 
     targets = collect_targets(args.paths)
     if not targets:
-        sys.exit("No PNG files found to audit.")
+        sys.exit("No WebP or PNG files found to audit.")
 
     reports: list[dict[str, Any]] = []
     all_ok = True

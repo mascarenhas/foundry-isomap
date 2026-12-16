@@ -31,18 +31,45 @@ async function settledLibrary(page, ids) {
   }
 }
 
+/**
+ * Live HTML documents in the renderer, from a heap snapshot. The renderer-wide document counter
+ * (`Memory.getDOMCounters`) also counts the isolated SVG document Chrome builds for every SVG
+ * image, and a heap snapshot shows Foundry's 49 control and status icons kept alive only by
+ * Blink's MemoryCache, which held them or not from one reload to the next (10 vs 53 documents).
+ * A retained page, frame or Stage document is an HTMLDocument; an SVG image never is.
+ */
+async function htmlDocuments(cdp) {
+  const chunks = [];
+  const collect = ({ chunk }) => chunks.push(chunk);
+  cdp.on("HeapProfiler.addHeapSnapshotChunk", collect);
+  try {
+    await cdp.send("HeapProfiler.takeHeapSnapshot", { reportProgress: false });
+  } finally {
+    cdp.off("HeapProfiler.addHeapSnapshotChunk", collect);
+  }
+  const { snapshot: { meta }, nodes, strings } = JSON.parse(chunks.join(""));
+  const stride = meta.node_fields.length;
+  const typeAt = meta.node_fields.indexOf("type"), nameAt = meta.node_fields.indexOf("name");
+  const native = meta.node_types[typeAt].indexOf("native"), name = strings.indexOf("HTMLDocument");
+  let count = 0;
+  for (let i = 0; i < nodes.length; i += stride) {
+    if (nodes[i + nameAt] === name && nodes[i + typeAt] === native) count++;
+  }
+  return count;
+}
+
 async function measure(page, cdp) {
   await cdp.send("HeapProfiler.collectGarbage");
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await cdp.send("HeapProfiler.collectGarbage");
-  const { documents, nodes, jsEventListeners } = await cdp.send("Memory.getDOMCounters");
+  const { documents: allDocuments, nodes, jsEventListeners } = await cdp.send("Memory.getDOMCounters");
   const { usedSize } = await cdp.send("Runtime.getHeapUsage");
-  return { documents, nodes, jsEventListeners, usedSize };
+  return { documents: await htmlDocuments(cdp), allDocuments, nodes, jsEventListeners, usedSize };
 }
 
 function checkResources(baseline, now, label) {
-  console.log(`     ${label}: ${now.documents} docs, ${now.nodes} nodes, ${now.jsEventListeners} listeners, `
-    + `${(now.usedSize / 1048576).toFixed(1)} MiB used`);
+  console.log(`     ${label}: ${now.documents} HTML docs (${now.allDocuments} with SVG images), `
+    + `${now.nodes} nodes, ${now.jsEventListeners} listeners, ${(now.usedSize / 1048576).toFixed(1)} MiB used`);
   const context = `${label}: ${JSON.stringify(baseline)} → ${JSON.stringify(now)}`;
   assert.ok(now.nodes <= baseline.nodes + 1200, context);
   assert.ok(now.usedSize <= baseline.usedSize + 15 * 1048576, context);
@@ -72,10 +99,9 @@ async function freshSession(browser, ids, body, { visitPlain = false } = {}) {
   try {
     const cdp = await context.newCDPSession(page);
     await settledLibrary(page, ids);
-    // Foundry can retain a burst of transient documents (10 vs 53 total, e.g. SVG
-    // control icons painted on Plain) even after GC. Establish the document envelope
-    // before measurement, on the same tab and with the same interactions. Guard *all*
-    // warm-ups against the cold nodes/heap, so a leaked Stage can't slip into baseline.
+    // Establish the HTML document envelope before measurement, on the same tab and with
+    // the same interactions (SVG image documents are left out: see htmlDocuments). Guard
+    // *all* warm-ups against the cold nodes/heap, so a leaked Stage can't slip into baseline.
     const cold = await measure(page, cdp);
     const baseline = { ...cold };
     if (visitPlain) {

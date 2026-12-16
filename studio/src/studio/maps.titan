@@ -1,6 +1,8 @@
 --- Authoring source is the lossless v2 manifest and immutable file bytes. A commit
 -- publishes one freshly parsed projection to the session, never an independent
--- second simulation; the preview can mutate its overrides without changing ZIPs.
+-- second simulation; the preview can mutate its overrides without changing bundles.
+-- Pixels are encoded to WebP exactly once, when they enter a document (legacy ZIP open, PNG
+-- tileset import or bake); every later save splices RIFF chunks without re-encoding.
 local t = import "studio.core"
 local mt = import "studio.types"
 local edits = import "studio.edits"
@@ -12,8 +14,10 @@ local model = import "isomap.model"
 local tilesheet = import "isomap.tilesheet"
 local pawn = import "isomap.pawn"
 local ring = import "isomap.ring"
-local zip = import "archive.zip"
-local writer = import "archive.zip_writer"
+local bundle = import "isomap.bundle"
+local bundle_writer = import "isomap.bundle_writer"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
 local iter = import "iteration"
 local strings = import "string"
 local math = import "math"
@@ -24,9 +28,12 @@ local const EXPANDED = 256 * 1024 * 1024
 local const MANIFEST = "map.json"
 local const ADOPT_EPS: float = 1.0e-4
 
+--- A raw bundle read (v1 or v2, WebP or legacy ZIP); `bytes` are the original container bytes.
 record Draft
   const source: Obj
   const assets: Assets
+  const format: string
+  const bytes: string
 end
 
 record Document
@@ -39,11 +46,17 @@ record Document
   art_revision: integer
   dirty: boolean
   issues: {t.Issue}
+  -- Whether the last `export` only rewrote the `ISOM` chunk of the donor bundle.
+  spliced: boolean
   local const limit: integer
   local const journal: history.Journal
   local state: history.State
   local map: model.Map
   local saved: integer
+  -- The last saved (or opened) .isomap.webp: the byte donor that makes saves splice, not rebuild.
+  local source_bytes: string?
+  local export_revision: integer
+  local export_bytes: string?
 end
 
 function Document:projection(): model.Map return self.map end
@@ -473,7 +486,7 @@ local function clone_list(src: List): List
 end
 
 local function checked_size(size: integer, total: integer): integer
-  if size > zip.MAX_ENTRY or size > EXPANDED - total then
+  if size > bundle.MAX_ENTRY or size > EXPANDED - total then
     raise t.Issue("error", "archive_limit", "assets", "A file exceeds 64 MiB or the expanded bundle exceeds 256 MiB")
   end
   return total + size
@@ -482,31 +495,67 @@ end
 local function require_v2(src: Obj)
   if src["version"] == 1 then
     raise t.Issue("error", "v1_unsupported", "version",
-      "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.zip first.")
+      "Legacy v1 maps are not editable here. Run isomap-editor --upgrade-v1 input.zip output.isomap.webp first.")
   end
 end
 
---- Keep a failed import separate from the open document. Also used by studio.upgrade
--- to read raw v1 archives before converting them to v2.
+local function opened(bytes: string): bundle.Bundle
+  return bundle.open(bytes)
+catch
+  if error is string then t.invalid("files", "Not a valid map bundle: " .. (error as string)) end
+  raise
+end
+
+--- Keep a failed import separate from the open document. Reads `.isomap.webp` and legacy `.zip`
+-- bundles of either schema version without converting anything; also used by studio.upgrade to
+-- read raw v1 bundles before converting them to v2.
 function draft(bytes: string): Draft
   if #bytes > t.MAX_FILE_BYTES then t.invalid("files", "Bundle exceeds 64 MiB") end
-  const archive = zip.open(bytes)
-  if archive:entry(MANIFEST) == nil then t.invalid(MANIFEST, "No map.json at the archive root") end
-  local total = 0
-  for i = 1, #archive.names do
-    const name = archive.names[i]
-    checks.path(name)
-    const entry = archive:entry(name)
-    total = checked_size(entry.size, total)
-    if name == MANIFEST and entry.size > 16 * 1024 * 1024 then t.invalid(MANIFEST, "Manifest exceeds 16 MiB") end
-  end
-  const source = t.object(t.decode(archive:read(MANIFEST)), MANIFEST)
+  const b = opened(bytes)
+  const names = b:paths()
+  const source = t.object(t.decode(b.manifest), MANIFEST)
   const assets: Assets = {}
-  for i = 1, #archive.names do
-    const name = archive.names[i]
-    if name ~= MANIFEST then assets[name] = archive:read(name) end
+  local total = checked_size(#b.manifest, 0)
+  for i = 1, #names do
+    const name = names[i]
+    checks.path(name)
+    const data = b:read(name)
+    total = checked_size(#data, total)
+    assets[name] = data
   end
-  return Draft(source, assets)
+  return Draft(source, assets, b.format, bytes)
+end
+
+--- Converts a legacy ZIP draft to WebP once (v1 stays v1). WebP drafts are returned as they are.
+local function webp_draft(input: Draft, spec: Obj?): (Draft, boolean)
+  if input.format ~= "zip" then
+    t.encode_options(spec, false)
+    return input, false
+  end
+  const converted = bundle_writer.from_zip(input.bytes, t.encode_options(spec, true), tilesets.normalize_embedded)
+  return draft(converted.data), true
+catch
+  if error is string then t.invalid("files", "Could not convert the legacy bundle: " .. (error as string)) end
+  raise
+end
+
+--- WebP bytes for every asset of a tileset catalog: PNG pixels are encoded once, WebP is kept as is.
+local function webp_assets(assets: Assets, spec: Obj?): Assets
+  local needed = false
+  for _, data in iter.pairs(assets) do
+    if imagefile.sniff(data) == "png" then needed = true; break end
+  end
+  const options = t.encode_options(spec, needed or (spec ~= nil and spec["bake"] == true))
+  if not needed then return assets end
+  const out: Assets = {}
+  for name, data in iter.pairs(assets) do
+    if imagefile.sniff(data) == "png" then
+      out[name] = imagefile_writer.from_png(data, options, tilesets.normalize_embedded)
+    else
+      out[name] = data
+    end
+  end
+  return out
 end
 
 local record WallCand
@@ -999,7 +1048,13 @@ local function create(source: Obj, assets: Assets, limit: integer?, dirty: boole
   const state = history.State(source, assets, 1, p.size)
   return Document { source = source, assets = assets, layout = p.layout, pawns = p.pawns, ring = p.ring,
     revision = 1, art_revision = 1, dirty = dirty, issues = all_issues, limit = cap,
-    journal = history.Journal(), state = state, map = p.map, saved = dirty and 0 or 1 }
+    journal = history.Journal(), state = state, map = p.map, saved = dirty and 0 or 1,
+    spliced = false, source_bytes = nil, export_revision = 0, export_bytes = nil }
+end
+
+local function legacy_notice(issues: {t.Issue})
+  issues[#issues + 1] = t.Issue("info", "legacy_converted", "files",
+    "Converted a legacy .zip bundle to WebP; save to keep the .isomap.webp version.")
 end
 
 local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Assets, {Obj})
@@ -1026,20 +1081,31 @@ local function stage(source: Obj, assets: Assets, ops: const? {Obj}): (Obj, Asse
   return staged, remaining, reports
 end
 
-function Draft:build(ops: const? {Obj}, limit: integer?): Document
+--- Repair-on-open: one atomic transaction over a (converted) bundle. Always dirty.
+function Draft:build(ops: const? {Obj}, limit: integer?, spec: Obj?): Document
   require_v2(self.source)
-  const source, assets, _ = stage(self.source, self.assets, ops)
+  const input, converted = webp_draft(self, spec)
+  const source, assets, _ = stage(input.source, input.assets, ops)
   const extra: {t.Issue} = {}
+  if converted then legacy_notice(extra) end
   const reconciled = reconcile(source, assets, extra)
-  return create(reconciled, assets, limit, true, extra)
+  const doc = create(reconciled, assets, limit, true, extra)
+  doc.source_bytes = input.bytes
+  return doc
 end
 
-function open(bytes: string, limit: integer?): Document
-  const input = draft(bytes)
-  require_v2(input.source)
+--- Editor open: v2 only. A legacy v2 ZIP is converted to WebP once and opens dirty with empty
+-- history; an `.isomap.webp` opens clean and later saves splice its chunks.
+function open(bytes: string, limit: integer?, spec: Obj?): Document
+  const raw = draft(bytes)
+  require_v2(raw.source)
+  const input, converted = webp_draft(raw, spec)
   const extra: {t.Issue} = {}
+  if converted then legacy_notice(extra) end
   const reconciled = reconcile(input.source, input.assets, extra)
-  return create(reconciled, input.assets, limit, false, extra)
+  const doc = create(reconciled, input.assets, limit, converted, extra)
+  doc.source_bytes = input.bytes
+  return doc
 end
 
 local function initial(options: Obj, catalog: mt.Catalog?, limit: integer?): Document
@@ -1070,7 +1136,8 @@ local function initial(options: Obj, catalog: mt.Catalog?, limit: integer?): Doc
   local assets: Assets = {}
   if catalog ~= nil then
     out["tiles"], out["projection"] = catalog.tiles, catalog.projection
-    studio["palette"], studio["tileDefaults"], assets = catalog.palette, catalog.defaults, catalog.assets
+    studio["palette"], studio["tileDefaults"] = catalog.palette, catalog.defaults
+    assets = webp_assets(catalog.assets, options)
   else
     out["projection"] = { ["tileWidth"] = t.number(options["tileWidth"], "tileWidth", 128.0),
                            ["tileHeight"] = t.number(options["tileHeight"], "tileHeight", 64.0) } as Obj
@@ -1123,7 +1190,9 @@ end
 
 --- Append a new tileset or re-import an updated version of an existing tileset.
 -- Re-importing updates matching studio.tileDefaults while preserving all existing instance overrides.
-function Document:append(catalog: mt.Catalog)
+-- PNG pixels are encoded to WebP here, once (`spec` may set quality/lossless).
+function Document:append(catalog: mt.Catalog, spec: Obj?)
+  const incoming = webp_assets(catalog.assets, spec)
   const source = edits.copy(self.source)
   const defs = edits.copy(edits.field(source, "tiles"))
   const studio = edits.copy(edits.field(source, "studio"))
@@ -1134,11 +1203,11 @@ function Document:append(catalog: mt.Catalog)
   for key, data in iter.pairs(self.assets) do assets[key] = data end
   const aliases: {string: string} = {}
   local next_slot = 1
-  for _, key in iter.ipairs(names_of(catalog.assets)) do
+  for _, key in iter.ipairs(names_of(incoming)) do
     local path = key
-    const data = catalog.assets[key]
+    const data = incoming[key]
     while assets[path] ~= nil and assets[path] ~= data do
-      path = "sheets/import-" .. next_slot .. ".png"
+      path = "sheets/import-" .. next_slot .. ".webp"
       next_slot = next_slot + 1
     end
     assets[path], aliases[key] = data, path
@@ -1193,8 +1262,13 @@ end
 function Document:undo(count: integer?) self:travel(count, -1) end
 function Document:redo(count: integer?) self:travel(count, 1) end
 
+--- A confirmed save: the exported bytes of that revision become the splice donor.
 function Document:mark_saved(revision: integer)
-  if self.revision == revision then self.saved, self.dirty = self.state.serial, false end
+  if self.revision ~= revision then return end
+  self.saved, self.dirty = self.state.serial, false
+  if self.export_revision == revision and self.export_bytes ~= nil then
+    self.source_bytes, self.export_bytes = self.export_bytes, nil
+  end
 end
 
 function Document:validate(query: Obj?): {t.Issue}
@@ -1204,27 +1278,57 @@ function Document:validate(query: Obj?): {t.Issue}
   return issues
 end
 
---- Reports no save acknowledgement: only the caller knows if the destination accepted the bytes.
+local function entries_of(assets: Assets, names: {string}): {bundle_writer.Entry}
+  const out: {bundle_writer.Entry} = {}
+  for i = 1, #names do out[i] = bundle_writer.Entry(names[i], assets[names[i]]) end
+  return out
+end
+
+-- The `.isomap.webp` bytes of the current state. With a donor bundle, unchanged entries and the
+-- cover are copied byte for byte; when no asset changed only `ISOM` is rewritten (`spliced`).
+local function Document:assemble(json: string, keys: {string}): (string, boolean)
+  const donor? = self.source_bytes
+  if donor == nil then return bundle_writer.assemble(json, entries_of(self.assets, keys)), false end
+  const prior = bundle.open(donor)
+  const put: {bundle_writer.Entry} = {}
+  const remove: {string} = {}
+  for _, name in iter.ipairs(keys) do
+    if not prior:has(name) or prior:read(name) ~= self.assets[name] then
+      put[#put + 1] = bundle_writer.Entry(name, self.assets[name])
+    end
+  end
+  const before = prior:paths()
+  for i = 1, #before do
+    if self.assets[before[i]] == nil then remove[#remove + 1] = before[i] end
+  end
+  if #put == 0 and #remove == 0 then return bundle_writer.update(donor, json), true end
+  return bundle_writer.update(donor, json, put, remove), false
+end
+
+--- Validates, then builds and reads back the `.isomap.webp` for the current revision (`spliced`
+-- tells whether only `ISOM` changed). Reports no save acknowledgement: only the caller knows if
+-- the destination accepted the bytes (see `mark_saved`).
 function Document:export(): string
   require_valid(self:validate({}))
-  const out = writer.Writer()
   const json = t.encode(self.source)
-  out:add(MANIFEST, json, 8)
   const keys = names_of(self.assets)
+  const out, spliced = self:assemble(json, keys)
+  if #out > t.MAX_FILE_BYTES then t.invalid("files", "Exported bundle exceeds the 64 MiB import limit") end
+  const reopened = bundle.open(out)
+  if reopened.manifest ~= json then t.invalid(MANIFEST, "Bundle verification failed") end
+  model.parse(reopened.manifest)
+  const paths = reopened:paths()
+  if #paths ~= #keys then t.invalid("assets", "Bundle verification failed") end
   for _, name in iter.ipairs(keys) do
-    const stored = strings.lower(strings.sub(name, -4)) == ".png"
-    out:add(name, self.assets[name], stored and 0 or 8)
+    if not reopened:has(name) or reopened:read(name) ~= self.assets[name] then
+      t.invalid(name, "Bundle verification failed")
+    end
   end
-  const archive = out:finish()
-  if #archive > t.MAX_FILE_BYTES then t.invalid("files", "Exported ZIP exceeds the 64 MiB import limit") end
-  const reopened = zip.open(archive)
-  const readback = reopened:read(MANIFEST)
-  if readback ~= json then t.invalid(MANIFEST, "Archive verification failed") end
-  model.parse(readback)
-  for _, name in iter.ipairs(keys) do
-    if reopened:read(name) ~= self.assets[name] then t.invalid(name, "Archive verification failed") end
-  end
-  return archive
+  self.export_revision, self.export_bytes, self.spliced = self.revision, out, spliced
+  return out
+catch
+  if error is string then t.invalid("files", "Could not build the map bundle: " .. (error as string)) end
+  raise
 end
 
 local const CELLS: const {string} = { ".", "#", "x", "~", "_" }

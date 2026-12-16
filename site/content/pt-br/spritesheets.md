@@ -1,12 +1,24 @@
 ---
-{"title":"Formato de Spritesheets de Token","description":"Referência completa dos metadados PNG tEXt isomap para spritesheets de tokens isométricos no Foundry VTT V14: quadros, frameGrid, âncora, tile_size, direções e prioridade de animações."}
+{"title":"Formato de Spritesheets de Token","description":"Referência completa do contêiner WebP ISOS e metadados PNG isomap legados para spritesheets de tokens isométricos no Foundry VTT V14: quadros, frameGrid, âncora, tile_size, direções e prioridade de animações."}
 ---
 
-## Visão geral
+## Visão geral e contêiner WebP (`ISOS`)
 
-A **Isometric Spritesheet** de um token (`flags.foundry-isomap.spritesheet`, na aba **Appearance** da configuração de Token ou Prototype Token) é um único **PNG 8-bit não entrelaçado** sujeito aos mesmos limites de imagem dos [mapas](/pt-br/docs/maps/) (`8.192 × 8.192` px por lado, `16.777.216` px totais), mais um limite rígido de **4.096 quadros** (`colunas × linhas <= 4096`).
+A **Isometric Spritesheet** de um token (`flags.foundry-isomap.spritesheet`, na aba **Appearance** da configuração de Token ou Prototype Token) é uma imagem **WebP (`.webp`)** — ou um **PNG 8-bit não entrelaçado** legado (suportado para leitura e importação). Ambos seguem os mesmos limites de imagem dos [mapas](/pt-br/docs/maps/) (`8.192 × 8.192` px por lado, `16.777.216` px totais, `64 MiB` no arquivo), mais o limite rígido de **4.096 quadros** (`colunas × linhas <= 4096`).
 
-A grade de quadros, âncora dos pés, linhas direcionais, animações e reamostragem automática ficam em JSON dentro de um chunk PNG `tEXt` (ou `iTXt` UTF-8 na leitura) com palavra-chave `isomap`. O **[Editor de Tokens](/pt-br/tokens/)** (e o nativo `isomap-token-editor`) reescreve apenas o chunk `tEXt` `isomap` via `image.png_writer.replace_text` com escape ASCII `\uXXXX` — copiando `IDAT`, paleta, alpha, perfil de cor e demais chunks byte a byte. Para o passo a passo visual, veja o [Guia de Ajuste de Tokens](/pt-br/docs/tuning/).
+Spritesheets gravadas pelo **[Editor de Tokens](/pt-br/tokens/)** (embutido no Foundry, navegador ou `isomap-token-editor`), pelo MCP (`sheet_export`) e pelo `isomap-convert` são arquivos **WebP Estendido RFC 9649 (`.webp`)** contendo o JSON de metadados em um chunk **`ISOS`** (envelope binário de 8 bytes, limite descomprimido **4 MiB**, ~69% menores que PNG com alpha sem perda):
+
+```text
+RIFF/WEBP
+├── VP8X                 flags: ALPHA (+ICC/EXIF/XMP se presentes), tamanho da folha
+├── ALPH + VP8  | VP8L   lossy q90 + alpha sem perda (padrão) ou bitstream VP8L sem perda
+├── [EXIF] [XMP ]        preservados se presentes
+├── ISOS                 envelope(JSON UTF-8, <= 4 MiB)
+└── [chunks desconhecidos, preservados na ordem original]
+```
+
+- **Zero recodificação em edições de metadados:** salvar um `.webp` existente emenda apenas `ISOS` no fim do fluxo RIFF, preservando bitstreams de pixels, alpha, `EXIF`, `XMP `, chunks desconhecidos e campos JSON extras byte a byte.
+- **Compatibilidade PNG legada:** PNGs 8-bit com chunk `tEXt`/`iTXt` `isomap` continuam legíveis em todo o stack; ao abrir um PNG legado no Editor de Tokens, os pixels são codificados uma única vez para WebP e todas as edições seguintes emendam apenas `ISOS`. Um `.webp` com `ISOS` e `ISOT` juntos é rejeitado como ambíguo. Para o passo a passo visual, veja o [Guia de Ajuste de Tokens](/pt-br/docs/tuning/).
 
 ```json
 {
@@ -56,7 +68,7 @@ A grade de quadros, âncora dos pés, linhas direcionais, animações e reamostr
 
 - `cols` e `rows` são inteiros positivos obrigatórios (`cols × rows <= 4.096`).
 - `margin: [esq, topo]` e `gap: [horiz, vert]` são pares de inteiros não negativos até `8.192` (padrão `[0, 0]`).
-- O quadro `(col, lin)` (base 0) começa em `esq + col × (w + horiz)` e `topo + lin × (h + vert)`, devendo caber integralmente dentro do PNG. `anchor` é sempre relativo ao quadro, nunca à origem do PNG.
+- O quadro `(col, lin)` (base 0) começa em `esq + col × (w + horiz)` e `topo + lin × (h + vert)`, devendo caber integralmente dentro da imagem. `anchor` é sempre relativo ao quadro, nunca à origem da imagem.
 - Folhas sem margens/espaçamentos omitem `frameGrid` automaticamente e permanecem compatíveis com versões anteriores do módulo.
 
 ---
@@ -65,7 +77,7 @@ A grade de quadros, âncora dos pés, linhas direcionais, animações e reamostr
 
 Mover a arte para a direita em `dx` e para baixo em `dy` pixels originais subtrai `(dx, dy)` de `anchor` (por exemplo, baixar um personagem flutuando 3 px muda `[16, 44]` para `[16, 41]`).
 
-No **Editor de Tokens**, o slider **Escala** adota uma referência física absoluta: **`1.00×`** equivale à altura opaca medida do sprite (`H` pixels no `idle` padrão) igual a `1.00` largura de tile (`tile_size = H / scale`). Um multiplicador relativo `k` equivale a `tile_size_anterior / k` (usando `128` quando omitido). **Restaurar do arquivo** devolve os metadados originais do PNG em uma etapa desfazível.
+No **Editor de Tokens**, o slider **Escala** adota uma referência física absoluta: **`1.00×`** equivale à altura opaca medida do sprite (`H` pixels no `idle` padrão) igual a `1.00` largura de tile (`tile_size = H / scale`). Um multiplicador relativo `k` equivale a `tile_size_anterior / k` (usando `128` quando omitido). **Restaurar do arquivo** devolve os metadados originais do arquivo aberto em uma etapa desfazível.
 
 ---
 
@@ -111,4 +123,4 @@ Com `tile_size` válido, o carregador calcula `ratio = map.tileWidth / tile_size
 | Lado máximo do atlas na GPU | `min(max_texture_size, 8.192)` px | Alinhamento de 4 px e folga mínima de 4 px entre quadros |
 | Escala residual máxima na GPU | `10.000` | Rejeita razões extremas (`ratio >= 1e6`) |
 
-Se o tamanho desejado ultrapassar algum limite, o carregador aplica clamp uniforme, compensa com escala residual na GPU e exibe um aviso. Imagens sem chunk `isomap` válido recaem para um único quadro estático ancorado em `[largura / 2, altura]`.
+Se o tamanho desejado ultrapassar algum limite, o carregador aplica clamp uniforme, compensa com escala residual na GPU e exibe um aviso. Imagens sem chunk `ISOS` (ou `isomap` legado) válido recaem para um único quadro estático ancorado em `[largura / 2, altura]`.

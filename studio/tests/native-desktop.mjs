@@ -48,12 +48,12 @@ function screen(bin, root, name, args, box) {
 
 async function headless(root) {
   // Confirm --tuner exits non-zero on isomap-editor and points users to isomap-token-editor.
-  const tunerFlag = spawnSync(mapBin, ["--tuner", "hero.png"], { cwd: root, timeout: 10000, encoding: "utf8" });
+  const tunerFlag = spawnSync(mapBin, ["--tuner", "hero.webp"], { cwd: root, timeout: 10000, encoding: "utf8" });
   assert.notEqual(tunerFlag.status, 0, "isomap-editor --tuner must exit non-zero");
   assert.match(tunerFlag.stderr, /isomap-token-editor/, "isomap-editor --tuner must point to isomap-token-editor");
 
-  const mapFull = screen(mapBin, root, "editor", ["--editor", "--lang", "en", "library.zip", "--token", "hero.png"]);
-  const tokenFull = screen(tokenBin, root, "token", ["--lang", "en", "hero.png"]);
+  const mapFull = screen(mapBin, root, "editor", ["--editor", "--lang", "en", "library.isomap.webp", "--token", "hero.webp"]);
+  const tokenFull = screen(tokenBin, root, "token", ["--lang", "en", "hero.webp"]);
   const map = crop(mapFull, mapFrame);
   const token = crop(tokenFull, tokenFrame);
   const c = await connect(root);
@@ -63,9 +63,9 @@ async function headless(root) {
       assert(!response.isError, response.content[0].text);
       return decode(Buffer.from(response.content[1].data, "base64"));
     };
-    const opened = await c.call("map_open", { path: "library.zip" });
+    const opened = await c.call("map_open", { path: "library.isomap.webp" });
     const empty = await grab("map_capture", { width: mapFrame.width, height: mapFrame.height });
-    await c.call("token_import", { files: ["hero.png"] });
+    await c.call("token_import", { files: ["hero.webp"] });
     // Same placement as the app's Fit-mode `--token` launch: nearest standable cell to the map centre.
     const { cols, rows } = opened;
     const state = await c.call("token_edit", { ops: [
@@ -135,7 +135,7 @@ async function runUntil(app, desc, check, timeout = 8000) {
 }
 
 async function interactiveMap(root) {
-  const app = spawn(mapBin, ["--editor", "--lang", "en", "brush.zip"], { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
+  const app = spawn(mapBin, ["--editor", "--lang", "en", "brush.isomap.webp"], { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
   const done = once(app, "close");
   let id;
   try {
@@ -196,13 +196,13 @@ async function interactiveMap(root) {
     assert(difference(side(unselected), side(selected)) < 1, "selecting a tile must not change the map layout");
     assert(stone(center(selected)), "the selected tile stays under the cursor");
     await sendKey("Escape");
-    // Native path export and reopen round-trip.
-    await pick("ctrl+shift+s", "painted.zip");
-    await runUntil(app, "new ZIP export", () => fs.existsSync(path.join(root, "painted.zip")));
-    await pick("ctrl+shift+o", "brush.zip");
+    // Native path export (WebP only) and reopen round-trip.
+    await pick("ctrl+shift+s", "painted.isomap.webp");
+    await runUntil(app, "new .isomap.webp export", () => fs.existsSync(path.join(root, "painted.isomap.webp")));
+    await pick("ctrl+shift+o", "brush.isomap.webp");
     await runUntil(app, "original open", () => !stone(center(viewport())));
-    await pick("ctrl+shift+o", "painted.zip");
-    await runUntil(app, "painted ZIP re-opened", () => stone(center(viewport())));
+    await pick("ctrl+shift+o", "painted.isomap.webp");
+    await runUntil(app, "painted .isomap.webp re-opened", () => stone(center(viewport())));
     // Resize to 960x600 minimum desktop floor and clean Ctrl+Q exit.
     xd("windowsize", "--sync", id, 960, 600);
     await runUntil(app, "Map Editor resize 960x600", () => {
@@ -227,7 +227,7 @@ async function interactiveMap(root) {
 }
 
 async function interactiveToken(root) {
-  const app = spawn(tokenBin, ["--lang", "en", "hero.png"], { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
+  const app = spawn(tokenBin, ["--lang", "en", "hero.webp"], { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
   const done = once(app, "close");
   let id;
   try {
@@ -287,8 +287,8 @@ async function interactive(root) {
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-x11-"));
   try {
-    fs.copyFileSync("module/maps/arcane-library.zip", path.join(root, "library.zip"));
-    fs.copyFileSync("module/tokens/kenney-adventurer.png", path.join(root, "hero.png"));
+    fs.copyFileSync("module/maps/arcane-library.isomap.webp", path.join(root, "library.isomap.webp"));
+    fs.copyFileSync("module/tokens/kenney-adventurer.webp", path.join(root, "hero.webp"));
     const tiles = Array.from({ length: 81 }, (_, i) => ({ tile: "cyan", x: i % 9, y: Math.floor(i / 9) })).filter(p => p.x !== 4 || p.y !== 4);
     fs.writeFileSync(path.join(root, "brush.zip"), v2Bundle({
       name: "Brush smoke", cols: 9, rows: 9,
@@ -296,13 +296,19 @@ async function main() {
       layers: [{ kind: "ground", name: "Floor", tiles }],
       extra: { studio: { version: 2, preview: { globalLight: true } } }
     }));
+    // Studio converts the legacy ZIP once; the saved .isomap.webp then opens clean in the GUI.
+    const convert = await connect(root);
+    try {
+      assert.equal((await convert.call("map_open", { path: "brush.zip" })).dirty, true);
+      await convert.call("map_export", { out: "brush.isomap.webp" });
+    } finally { await convert.close(); }
     await headless(root);
     const p = spawnSync("xvfb-run", ["-a", "-s", "-screen 0 1680x1080x24 -noreset", "env", "CUI_BACKEND=x11", "CUI_RENDERER=opengl",
       process.execPath, import.meta.filename, "--x11", root], { timeout: 90000, stdio: "inherit" });
     assert.equal(p.status, 0, `private X11 test exited ${p.error ?? p.signal ?? p.status}`);
     const c = await connect(root);
     try {
-      await c.call("map_open", { path: "painted.zip" });
+      await c.call("map_open", { path: "painted.isomap.webp" });
       const picked = await c.call("map_pick", { x: 4, y: 4, layer: 0 });
       assert.equal(picked.placements[0].value.tile, "cyan");
     } finally { await c.close(); }

@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { SITE_ORIGIN, renderPages } from "./pages.mjs";
 import { scanAsset } from "./privacy.mjs";
+import { wasmBin } from "../../studio/scripts/wasm-bin.mjs";
 
 const studio = "build/studio/browser";
 const output = "build/site";
@@ -45,20 +46,20 @@ export function redirects() {
     "/tuner/* /tokens/ 301",
     "/pt-br/tuner /pt-br/tokens/ 301",
     "/pt-br/tuner/* /pt-br/tokens/ 301",
+    "/samples/arcane-library.zip /samples/arcane-library.isomap.webp 301",
+    "/samples/scifi-dungeon.zip /samples/scifi-dungeon.isomap.webp 301",
+    ...["kenney-adventurer", "duster", "wraith", "doc", "preserved", "preserved_mercenary", "smoca", "sparky"]
+      .map(name => `/samples/${name}.png /samples/${name}.webp 301`),
     "",
   ].join("\n");
 }
 
 function browserRuntime(stage, sdk, stem) {
   if (existsSync(`${studio}/${stem}.worker.mjs`)) throw Error(`Unexpected worker in static Studio: ${stem}`);
-  const stripped = join(stage, `${stem}.wasm`);
-  execFileSync("build/native/strip_source_map/strip_source_map", [`${studio}/${stem}.wasm`, stripped]);
-  const wasmBin = gzipSync(readFileSync(stripped), { level: 9 });
-  rmSync(stripped);
   const traceBin = gzipSync(readFileSync(`${studio}/${stem}.wasm.trace`), { level: 9 });
   const runtime = new Map([
     [`${stem}.mjs`, readFileSync(`${studio}/${stem}.mjs`)],
-    [`${stem}.wasm.bin`, wasmBin],
+    [`${stem}.wasm.bin`, wasmBin(`${studio}/${stem}.wasm`, stage)],
     [`${stem}.wasm.trace.bin`, traceBin],
   ]);
   for (const key of ["cui/cui", "cui/cui-page", "cui/cui-webgl", "gpu/webgl"]) {
@@ -94,6 +95,9 @@ export function notices(sdk, add) {
   add("THIRD_PARTY_NOTICES.md", readFileSync(join(cui, "THIRD_PARTY_NOTICES.md")));
   add("licenses/titan-cui.txt", readFileSync(join(cui, "LICENSE")));
   add("licenses/titan-gpu.txt", readFileSync(join(sdk, "gpu/LICENSE")));
+  for (const name of ["COPYING", "PATENTS"]) {
+    add(`licenses/libwebp-${name}.txt`, readFileSync(`packages/titan-image/vendor/libwebp/${name}`));
+  }
   const dir = join(cui, "licenses");
   const licenses = readdirSync(dir);
   if (!licenses.includes("LICENSE-Inter.txt")) throw Error("Missing CUI font license");
@@ -182,11 +186,11 @@ function build() {
     add("_headers", headers(hashes, pages.keys()));
     add("_redirects", redirects());
     publicFiles("site/public", add);
-    add("samples/arcane-library.zip", readFileSync("module/maps/arcane-library.zip"));
-    add("samples/kenney-adventurer.png", readFileSync("module/tokens/kenney-adventurer.png"));
-    add("samples/scifi-dungeon.zip", readFileSync("examples/scifi-dungeon/map/build/scifi-dungeon.zip"));
+    add("samples/arcane-library.isomap.webp", readFileSync("module/maps/arcane-library.isomap.webp"));
+    add("samples/kenney-adventurer.webp", readFileSync("module/tokens/kenney-adventurer.webp"));
+    add("samples/scifi-dungeon.isomap.webp", readFileSync("examples/scifi-dungeon/map/build/scifi-dungeon.isomap.webp"));
     for (const name of ["duster", "wraith", "doc", "preserved", "preserved_mercenary", "smoca", "sparky"]) {
-      add(`samples/${name}.png`, readFileSync(`examples/scifi-dungeon/tokens/build/${name}.png`));
+      add(`samples/${name}.webp`, readFileSync(`examples/scifi-dungeon/tokens/build/${name}.webp`));
     }
     for (const [url, html] of pages) {
       add(pageFile(url), html);

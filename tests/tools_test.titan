@@ -11,6 +11,8 @@ local png = import "image.png"
 local writer = import "image.png_writer"
 local zip = import "archive.zip"
 local zw = import "archive.zip_writer"
+local bundle = import "isomap.bundle"
+local imagefile = import "isomap.imagefile"
 local model = import "isomap.model"
 local art = import "sample_art"
 local map = import "make_sample_map.titan"
@@ -127,17 +129,23 @@ local function assert_studio_ownership(parsed: {string: value})
   test.assert(candle_owners == 7 and door_owners == 4 and owned_entries >= 28)
 end
 
-local function assert_tileset_v2(raw_text: string)
-  -- Must be pure ASCII in tEXt (UTF-8 Portuguese accents escaped to \uXXXX).
-  for i = 1, #raw_text do test.assert(strings.byte(raw_text, i) < 128, "non-ASCII byte in isomap.tileset tEXt") end
+-- `embedded`: metadata from a WebP ISOT chunk (raw UTF-8, never an `image` self-reference) rather
+-- than a PNG tEXt chunk (pure ASCII).
+local function assert_tileset_v2(raw_text: string, embedded: boolean)
+  if not embedded then
+    -- Must be pure ASCII in tEXt (UTF-8 Portuguese accents escaped to \uXXXX).
+    for i = 1, #raw_text do test.assert(strings.byte(raw_text, i) < 128, "non-ASCII byte in isomap.tileset tEXt") end
+  end
   const ts: {string: value} = json.decode(raw_text)
   test.assert(ts["format"] == "foundry-isomap-tileset" and ts["version"] == 2)
   test.assert(ts["tileWidth"] == 128 and ts["tileHeight"] == 64)
+  if embedded then test.assert(ts["image"] == nil) end
   const items: {value} = ts["tiles"]
   test.assert(#items == 63)
   const by_name: {string: {string: value}} = {}
   for i = 1, #items do
     const item: {string: value} = items[i]
+    if embedded then test.assert(item["image"] == nil) end
     const name: string = item["name"]
     const label: {string: value} = item["label"]
     test.assert(label["en"] is string and label["pt-BR"] is string)
@@ -292,14 +300,14 @@ function test_bundle_roundtrip(_: test.Context)
   test.assert(m.version == 2 and m.band_count == 1 and #m.tiles == 63 and #m.flats == 298
               and #m.pieces == 206 and #m.doors == 4 and #m.lights == 8)
   const sheet = png.decode(opened:read("sheets/kenney.png"))
-  assert_tileset_v2(sheet.text["isomap.tileset"])
+  assert_tileset_v2(sheet.text["isomap.tileset"], false)
   test.assert(map.document(p, map.build(p), tiles) == doc)
 end
 
 function test_checked_in_arcane_library_v2(_: test.Context)
-  const raw = fs.read_file("module/maps/arcane-library.zip")
-  const opened = zip.open(raw)
-  const manifest_raw = opened:read("map.json")
+  const opened = bundle.open(fs.read_file("module/maps/arcane-library.isomap.webp"))
+  test.assert(opened.format == "webp")
+  const manifest_raw = opened.manifest
   const parsed: {string: value} = json.decode(manifest_raw)
   test.assert(parsed["version"] == 2)
   const layers: {value} = parsed["layers"]
@@ -314,11 +322,15 @@ function test_checked_in_arcane_library_v2(_: test.Context)
   test.assert(m.version == 2 and m.cols == 24 and m.rows == 24 and m.band_count == 1)
   test.assert(#m.tiles == 63 and #m.flats == 298 and #m.pieces == 206 and #m.doors == 4 and #m.lights == 8)
   for i = 1, #m.tiles do
-    test.assert(m.tiles[i].image == "sheets/kenney.png" and m.tiles[i].rect ~= nil)
+    test.assert(m.tiles[i].image == "sheets/kenney.webp" and m.tiles[i].rect ~= nil)
   end
-  const sheet = png.decode(opened:read("sheets/kenney.png"))
+  const paths = opened:paths()
+  test.assert(#paths == 2 and paths[1] == "LICENSE.txt" and paths[2] == "sheets/kenney.webp")
+  test.assert(strings.find(opened:read("LICENSE.txt"), "CC0") ~= nil)
+  const sheet, tagged = imagefile.decode(opened:read("sheets/kenney.webp"))
+  test.assert(tagged.format == "webp" and tagged.sheet == nil)
   test.assert(sheet.width <= 1024 and sheet.height <= 2048)
-  assert_tileset_v2(sheet.text["isomap.tileset"])
+  assert_tileset_v2(tagged.tileset as string, true)
 end
 
 function test_even_alpha_union_and_token_metadata(_: test.Context)

@@ -1,8 +1,9 @@
-// Map bundles made by the tests: PNG images and a stored (uncompressed) .zip, written with
-// Node's zlib only.
+// Map bundles made by the tests: PNG images and a stored (uncompressed) .zip, or the same files in
+// an RFC 9649 `.isomap.webp` container (doc/map-format.md), written with Node's zlib only.
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 
 /**
  * A PNG of `width` x `height` RGBA pixels: `pixel(x, y)` returns [r, g, b, a] (straight alpha).
@@ -14,26 +15,67 @@ export function png(width, height, pixel, text = null) {
     const row = y * (width * 4 + 1);
     for (let x = 0; x < width; x++) raw.set(pixel(x, y), row + 1 + x * 4);
   }
-  const chunk = (type, data) => {
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(data.length);
-    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(zlib.crc32(body));
-    return Buffer.concat([length, body, crc]);
-  };
+  const textChunks = [];
+  if (text) {
+    for (const [key, value] of Object.entries(text)) textChunks.push(textChunk(key, value));
+  }
+  return Buffer.concat([PNG_SIGNATURE, pngChunk("IHDR", pngHeader(width, height)),
+    ...textChunks, pngChunk("IDAT", zlib.deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(zlib.crc32(body));
+  return Buffer.concat([length, body, crc]);
+}
+
+function pngHeader(width, height) {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
   header.set([8, 6, 0, 0, 0], 8);
-  const textChunks = [];
-  if (text) {
-    for (const [key, value] of Object.entries(text)) {
-      textChunks.push(chunk("tEXt", Buffer.concat([Buffer.from(key, "latin1"), Buffer.from([0]), Buffer.from(String(value), "utf8")])));
-    }
+  return header;
+}
+
+function textChunk(key, value) {
+  return pngChunk("tEXt", Buffer.concat([Buffer.from(key, "latin1"), Buffer.from([0]), Buffer.from(String(value), "utf8")]));
+}
+
+/** The `{ type, data }` chunks of a PNG file. */
+function pngChunks(bytes) {
+  if (!bytes.subarray(0, 8).equals(PNG_SIGNATURE)) throw new Error("not a PNG file");
+  const chunks = [];
+  for (let at = 8; at < bytes.length;) {
+    const size = bytes.readUInt32BE(at);
+    chunks.push({ type: bytes.toString("latin1", at + 4, at + 8), data: bytes.subarray(at + 8, at + 8 + size) });
+    at += 12 + size;
   }
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header),
-    ...textChunks, chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+  return chunks;
+}
+
+/** The UTF-8 text of a PNG's `tEXt` chunk named `key`, or null. */
+export function pngText(bytes, key) {
+  const prefix = Buffer.from(`${key}\0`, "latin1");
+  const chunk = pngChunks(bytes).find(c => c.type === "tEXt" && c.data.subarray(0, prefix.length).equals(prefix));
+  return chunk ? chunk.data.subarray(prefix.length).toString("utf8") : null;
+}
+
+/** `bytes` with its `tEXt` chunk `key` replaced by `value`; every other chunk is kept as is. */
+export function withPngText(bytes, key, value) {
+  const prefix = Buffer.from(`${key}\0`, "latin1");
+  return Buffer.concat([PNG_SIGNATURE, ...pngChunks(bytes).map(c =>
+    c.type === "tEXt" && c.data.subarray(0, prefix.length).equals(prefix) ? textChunk(key, value) : pngChunk(c.type, c.data))]);
+}
+
+/** A PNG whose header is valid but whose `IDAT` is not a zlib stream: framing passes, decoding fails. */
+export function brokenPng(width, height) {
+  return Buffer.concat([PNG_SIGNATURE, pngChunk("IHDR", pngHeader(width, height)),
+    pngChunk("IDAT", Buffer.from([0, 0, 0xde, 0xad, 0xbe, 0xef])), pngChunk("IEND", Buffer.alloc(0))]);
 }
 
 /**
@@ -206,6 +248,122 @@ export function v2Bundle({
   if (cellOverrides !== undefined) map.cellOverrides = cellOverrides;
   if (links !== undefined) map.links = links;
   return zip({ "map.json": JSON.stringify(map), ...files });
+}
+
+/** The `name -> Buffer` entries of a .zip (stored or deflated), the inverse of `zip`. */
+export function unzip(bytes) {
+  const end = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end < 0) throw new Error("not a ZIP archive");
+  const count = bytes.readUInt16LE(end + 10);
+  let at = bytes.readUInt32LE(end + 16);
+  const files = {};
+  for (let i = 0; i < count; i++) {
+    if (bytes.readUInt32LE(at) !== 0x02014b50) throw new Error("bad ZIP central directory");
+    const method = bytes.readUInt16LE(at + 10);
+    const size = bytes.readUInt32LE(at + 20);
+    const nameLength = bytes.readUInt16LE(at + 28);
+    const extra = bytes.readUInt16LE(at + 30) + bytes.readUInt16LE(at + 32);
+    const local = bytes.readUInt32LE(at + 42);
+    const name = bytes.toString("utf8", at + 46, at + 46 + nameLength);
+    const body = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+    const data = bytes.subarray(body, body + size);
+    files[name] = method === 8 ? zlib.inflateRawSync(data) : Buffer.from(data);
+    at += 46 + nameLength + extra;
+  }
+  return files;
+}
+
+/** The top-level chunks of a RIFF/WEBP file as `{ fourcc, payload }` (pad bytes dropped). */
+export function webpChunks(bytes) {
+  if (bytes.toString("latin1", 0, 4) !== "RIFF" || bytes.toString("latin1", 8, 12) !== "WEBP") {
+    throw new Error("not a RIFF/WEBP file");
+  }
+  if (bytes.readUInt32LE(4) + 8 !== bytes.length) throw new Error("RIFF size does not match the file");
+  const chunks = [];
+  for (let at = 12; at < bytes.length;) {
+    const size = bytes.readUInt32LE(at + 4);
+    chunks.push({ fourcc: bytes.toString("latin1", at, at + 4), payload: bytes.subarray(at + 8, at + 8 + size) });
+    at += 8 + size + (size & 1);
+  }
+  return chunks;
+}
+
+/** A RIFF/WEBP file holding `chunks` (`{ fourcc, payload }`) in order, odd payloads padded. */
+export function webpFile(chunks) {
+  const parts = [];
+  for (const { fourcc, payload } of chunks) {
+    const head = Buffer.alloc(8);
+    head.write(fourcc, 0, "latin1");
+    head.writeUInt32LE(payload.length, 4);
+    parts.push(head, payload);
+    if (payload.length & 1) parts.push(Buffer.alloc(1));
+  }
+  const body = Buffer.concat(parts);
+  const head = Buffer.alloc(12);
+  head.write("RIFF", 0, "latin1");
+  head.writeUInt32LE(body.length + 4, 4);
+  head.write("WEBP", 8, "latin1");
+  return Buffer.concat([head, body]);
+}
+
+/** An isomap chunk envelope (format 1): `body` stored (codec 0) or zlib (codec 1), `name` for ISOF. */
+export function envelope(body, name = "", { zlib: compress = false } = {}) {
+  const data = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  const nameBytes = Buffer.from(name, "utf8");
+  const head = Buffer.alloc(8);
+  head.writeUInt8(1, 0);
+  head.writeUInt8(compress ? 1 : 0, 1);
+  head.writeUInt16LE(nameBytes.length, 2);
+  head.writeUInt32LE(data.length, 4);
+  return Buffer.concat([head, nameBytes, compress ? zlib.deflateSync(data) : data]);
+}
+
+/** Decodes an isomap chunk envelope into `{ name, body }`. */
+export function openEnvelope(payload) {
+  const nameLength = payload.readUInt16LE(2);
+  const name = payload.toString("utf8", 8, 8 + nameLength);
+  const raw = payload.subarray(8 + nameLength);
+  const body = payload.readUInt8(1) === 1 ? zlib.inflateSync(raw) : Buffer.from(raw);
+  if (body.length !== payload.readUInt32LE(4)) throw new Error("envelope size mismatch");
+  return { name, body };
+}
+
+/** The decoded payload of the first `fourcc` envelope in a WebP file (`ISOM`, `ISOS`, `ISOT`), or null. */
+export function webpMeta(bytes, fourcc) {
+  const chunk = webpChunks(bytes).find(c => c.fourcc === fourcc);
+  return chunk ? openEnvelope(chunk.payload).body : null;
+}
+
+/** `bytes` with the first `fourcc` chunk's payload replaced by `payload`, every other chunk kept as is. */
+export function replaceChunk(bytes, fourcc, payload) {
+  const chunks = webpChunks(bytes);
+  const at = chunks.findIndex(c => c.fourcc === fourcc);
+  if (at < 0) throw new Error(`no ${fourcc} chunk`);
+  chunks[at] = { fourcc, payload };
+  return webpFile(chunks);
+}
+
+/** The `{ fourcc, payload }` image chunks (`VP8X`, `ALPH`, `VP8 `/`VP8L`) of a committed fixture's cover. */
+function fixtureCover() {
+  const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "legacy",
+    "v1-synthetic.isomap.webp");
+  return webpChunks(fs.readFileSync(fixture)).filter(c => !c.fourcc.startsWith("ISO"));
+}
+
+/**
+ * The `.isomap.webp` form of a bundle's files (`map.json` plus entries, as for `zip`): a cover image,
+ * the manifest in `ISOM` and one `ISOF` per entry, sorted by path. Entries are stored byte for byte,
+ * so nested PNG images stay PNG (readers accept both).
+ */
+export function isomapWebp(files) {
+  const manifest = files["map.json"];
+  if (manifest === undefined) throw new Error("a bundle needs map.json");
+  const entries = Object.keys(files).filter(name => name !== "map.json").sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return webpFile([
+    ...fixtureCover(),
+    { fourcc: "ISOM", payload: envelope(manifest) },
+    ...entries.map(name => ({ fourcc: "ISOF", payload: envelope(files[name], name) })),
+  ]);
 }
 
 /** Writes `bytes` under the Foundry user data directory `dataPath`, at Data/`relative`. */

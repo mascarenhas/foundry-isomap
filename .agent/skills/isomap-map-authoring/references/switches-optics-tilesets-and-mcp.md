@@ -1,4 +1,4 @@
-# Switches, Light Optics, Self-Describing Tilesets & MCP Verification (`v0.3.4`–`v0.5.0`)
+# Switches, Light Optics, Self-Describing Tilesets & MCP Verification (`v0.3.4`–`v0.6.0`)
 
 What changed for map authors after `v0.3.3`, how `scripts/compile_isomap_v2.py` supports each addition, and how to verify a bundle headlessly with the real editor. Schema authority: [`doc/map-format.md`](../../../../doc/map-format.md), [`doc/tileset-format.md`](../../../../doc/tileset-format.md), [`doc/studio.md`](../../../../doc/studio.md), [`doc/mcp.md`](../../../../doc/mcp.md).
 
@@ -7,6 +7,7 @@ What changed for map authors after `v0.3.3`, how `scripts/compile_isomap_v2.py` 
 | `0.3.4` | In-world GM `switches[]`; `Alt` + click on doors and switches | `grid-plan.json` → `switches` |
 | `0.4.0` | `lights[].optics` (bright radius, intensity, cone); Map Editor + MCP server | `grid-plan.json` → `lights[].optics` |
 | `0.5.0` | Self-describing tileset PNGs (`tEXt` `isomap.tileset` v2), `studio.tileDefaults`, ground painter's order | `tile-manifest.json` → `tileset` blocks; emitted by the compiler |
+| `0.6.0` | WebP bundles (`ISOM` + `ISOF`), standalone WebP sheets (`ISOT`), unchanged exports without pixel re-encoding | Compiler + `isomap-convert`; legacy ZIP/PNG imports remain supported |
 
 ---
 
@@ -90,12 +91,12 @@ Design notes:
 
 ---
 
-## 3. Self-describing tilesets (`studio.tileDefaults` + `tEXt` `isomap.tileset` v2)
+## 3. Self-describing tilesets (`studio.tileDefaults` + `ISOT` v2)
 
 Every compiled bundle now carries its tile semantics twice, both ignored by the Foundry renderer:
 
 - **`map.json` → `studio`**: `tileDefaults` (semantic defaults per tile) and `palette` (display hints), with `version: 2`, `elevationStep`, `gridDistance`, `gridUnits`, `nextId`. The Map Editor uses them for semantic painting and **Reset to tileset default**.
-- **Each `sheets/*.png`** has one uncompressed ASCII `tEXt` chunk with keyword `isomap.tileset`: a `foundry-isomap-tileset` v2 manifest listing that sheet's tiles with `rect`, `anchor`, `flipX`, and the same semantics. The file in `build/sheets/` is byte-identical to the one in the `.zip`, so dropping `build/sheets/terrain.png` into the Map Editor populates the palette with no dialog.
+- **Each `sheets/*.webp`** has one `ISOT` chunk: a UTF-8 `foundry-isomap-tileset` v2 manifest listing that sheet's tiles with `rect`, `anchor`, `flipX`, and the same semantics, without self-`image` fields. The file in `build/sheets/` is byte-identical to its nested `ISOF` body in the `.isomap.webp`, so dropping `build/sheets/terrain.webp` into the Map Editor populates the palette with no dialog.
 
 Pass `--no-tileset-metadata` to skip both.
 
@@ -151,7 +152,7 @@ Add a `tileset` object to a base tile (inherited by all its runtime aliases) or 
 - **Three things that look alike are different categories:** a flat decal is a `floor` tile with `floor: false` (ground layer, no support); a corner or column is a `prop` with `piece: "corner-s" | "corner-n" | "column-*"` (not a `wall` with a `side`); a walkable cover over a hole (slats, a hatch) is a `floor` with `terrain: "#"`, while the hole itself is `terrain: "_"`.
 - Tileset `category` is one of `floor`, `wall`, `door`, `prop`, `light`; `wall.side` and `door.side` are `n e s w nw ne sw se custom` (`custom` needs a cell-relative `span`); `prop.piece` is `prop`, `pillar`, `corner-s`, `corner-n`, `column-top`, `column-left`, `column-right`; `footprint` is `1..16` per side.
 
-`--validate-only` checks `studio` and every embedded chunk: vocabulary, ranges, door and toggle cross-references, each `rect` inside its PNG, and agreement with `map.json` tiles. `studio.palette` keys must name defined tiles (the editor rejects unknown ones).
+`--validate-only` checks `studio` and every embedded chunk: vocabulary, ranges, door and toggle cross-references, each `rect` inside its sheet, and agreement with `map.json` tiles. `studio.palette` keys must name defined tiles (the editor rejects unknown ones).
 
 The Map Editor may warn `anchor_outside` when importing a sheet whose alias anchors sit outside the crop (`anchorShift` linkers, `_halfB` floors). That is expected and non-blocking.
 
@@ -169,35 +170,35 @@ The runtime draws ground tiles sorted stably by `(band, floor-before-decal, lift
 
 ## 5. Headless verification with `isomap-editor --mcp`
 
-`~/.local/titan/bin/isomap-editor --mcp --root <dir>` is a Model Context Protocol server over stdio: 23 tools, no window, no network port, no Foundry. It loads the bundle with the same codecs, validator, lighting, and GPU renderer as the module, so it is the authoritative check after the offline compiler. `scripts/verify_mcp.py` drives it.
+`~/.local/titan/bin/isomap-editor --mcp --root <dir>` is a Model Context Protocol server over stdio: 24 tools, no window, no network port, no Foundry. It loads the bundle with the same codecs, validator, lighting, and GPU renderer as the module, so it is the authoritative check after the offline compiler. `scripts/verify_mcp.py` drives it.
 
 ```bash
 # Open + validate (fail on any warning) + whole-map capture + two region captures
-python3 scripts/verify_mcp.py map build/<slug>.zip --strict \
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp --strict \
   --capture build/qc/full.png \
   --region 4,4,14,10:build/qc/gatehouse.png \
   --region 20,6,10,10:build/qc/hall_lit.png --overlays switches,doors,lights
 
 # Judge authored lighting instead of full illumination
-python3 scripts/verify_mcp.py map build/<slug>.zip --no-global-light --darkness 0.8 --capture build/qc/night.png
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp --no-global-light --darkness 0.8 --capture build/qc/night.png
 
 # Preview a feature and a door state without changing the file; view the lower plane
-python3 scripts/verify_mcp.py map build/<slug>.zip --feature bridge_north=true --door gate=open \
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp --feature bridge_north=true --door gate=open \
   --plane base --capture build/qc/bridge_base.png
 
 # Link reachability from a start cell (map_validate checks links only)
-python3 scripts/verify_mcp.py map build/<slug>.zip --reach-from 12,8,base
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp --reach-from 12,8,base
 
 # Real routes: place a test token and let the engine path it (walls, doors, steps, links, footprint)
-python3 scripts/verify_mcp.py map build/<slug>.zip \
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp \
   --walk '2,8>20,9' --walk '!2,8>31,5' --walk '6,14>12,18@swim' --walk '12,18>15,18#2'
-python3 scripts/verify_mcp.py map build/<slug>.zip --feature bridge_w_cut=true --walk '!12,18>15,18'
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp --feature bridge_w_cut=true --walk '!12,18>15,18'
 
 # What a token really sees
-python3 scripts/verify_mcp.py map build/<slug>.zip --viewer 9,8 --mode sight --no-global-light --region 1,1,19,13:build/qc/r1_sight.png
+python3 scripts/verify_mcp.py map build/<slug>.isomap.webp --viewer 9,8 --mode sight --no-global-light --region 1,1,19,13:build/qc/r1_sight.png
 
 # A self-describing sheet on its own
-python3 scripts/verify_mcp.py tileset build/sheets/terrain.png
+python3 scripts/verify_mcp.py tileset build/sheets/terrain.webp
 ```
 
 | Step | Tool | Pass criteria |
@@ -209,12 +210,16 @@ python3 scripts/verify_mcp.py tileset build/sheets/terrain.png
 | Look | `map_capture` | Whole map with `fit`, then one region per keyed area. Check wall joins, door leaves, deck skirts over water, light colour and reach, and switch markers (`overlays: ["switches"]`). |
 | Probe | `map_preview` | Toggle each feature and door once and capture again. Nothing is written unless `applyInitial` is set. |
 | Tileset | `map_tileset` | Categories and door pairs match the manifest; only `anchor_outside` warnings. |
+| Export | `map_export` | Two unchanged exports are byte-identical `.isomap.webp` files. The helper checks this before route probes or viewer edits. |
+| Extract | `tileset_export` | Export `.webp`; pass the entry path in `sheet` when several sheets exist. The helper exports each sheet with the selector. |
+
+`map_export`, `tileset_export`, and `sheet_export` never re-encode pixels or accept quality options. `map_capture` and `sheet_capture` remain PNG. The helper stages exports in a private temporary directory under the MCP root and removes it on completion.
 
 Server rules that bite:
 
 - Paths are relative to `--root`. Absolute paths, `..`, dot-directories, and **all symlinks** are refused. `verify_mcp.py` roots the server at the input file's folder and moves captures out afterwards.
 - Captures are `64..4096` px per side and at most `8,388,608` px; above `2,097,152` px they must go to a file.
-- `map_open` accepts `version: 2` only. Convert v1 with `isomap-editor --upgrade-v1 in.zip out.zip`.
+- `map_open` accepts `version: 2` only. Convert v1 with `isomap-editor --upgrade-v1 in.zip out.isomap.webp`.
 - Linux 5.6+ only. The browser editor and `isomap-token-editor` have no MCP server.
 
 Run it after every compile. Deploy to Foundry only when the compiler reports `0` errors and `0` warnings **and** `map_validate` reports no issues.

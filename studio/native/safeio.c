@@ -18,6 +18,7 @@ void studio_close(int fd) {
 }
 
 const char *studio_error(int status) {
+    if (status == STUDIO_PUBLISHED_UNSYNCED) return "File published, but directory sync failed";
     return strerror(-status);
 }
 
@@ -114,46 +115,98 @@ int studio_read_file(int fd, void *out, int size) {
     return n > 0 ? -EFBIG : n;
 }
 
-static int atomic_at(int parent, const char *name, const void *data, int size, int overwrite) {
+int studio_pread_all(int fd, void *out, int size) {
+    if (size < 0) return -EINVAL;
+    unsigned char *p = out;
+    int offset = 0;
+    while (offset < size) {
+        ssize_t n = pread(fd, p + offset, (size_t)(size - offset), offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n < 0 ? -errno : -EIO;
+        offset += (int)n;
+    }
+    unsigned char extra;
+    ssize_t n;
+    do n = pread(fd, &extra, 1, offset); while (n < 0 && errno == EINTR);
+    return n < 0 ? -errno : n ? -EFBIG : 0;
+}
+
+int studio_stage(int root, const char *relative, const void *data, int size, int *dir, char tmp[40]) {
+    *dir = -1;
+    tmp[0] = '\0';
+    if (!valid_relative(relative) || size < 0) return -EINVAL;
+    const char *ext = strrchr(relative, '.');
+    if (!ext || (strcasecmp(ext, ".png") && strcasecmp(ext, ".webp"))) return -EINVAL;
+    const char *slash = strrchr(relative, '/');
+    char path[PATH_MAX];
+    const char *leaf = relative;
+    if (slash) {
+        size_t length = (size_t)(slash - relative);
+        memcpy(path, relative, length);
+        path[length] = '\0';
+        leaf = slash + 1;
+    } else {
+        strcpy(path, ".");
+    }
+    int parent = beneath(root, path, O_RDONLY | O_DIRECTORY);
+    if (parent < 0) return parent;
     struct stat st;
-    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!S_ISREG(st.st_mode)) return -EINVAL;
-        if (!overwrite) return -EEXIST;
-    } else if (errno != ENOENT) return -errno;
+    int rc = 0;
+    if (fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode)) rc = -EINVAL;
+    } else if (errno != ENOENT) rc = -errno;
+    if (rc) { close(parent); return rc; }
 
     unsigned long long nonce;
     ssize_t n;
     do n = getrandom(&nonce, sizeof(nonce), 0); while (n < 0 && errno == EINTR);
-    if (n != sizeof(nonce)) return n < 0 ? -errno : -EIO;
-    char tmp[40];
-    snprintf(tmp, sizeof(tmp), ".isostudio-%016llx.tmp", nonce);
-    int fd = openat(parent, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return -errno;
-    int rc = studio_write_all(fd, data, size);
+    if (n != sizeof(nonce)) { rc = n < 0 ? -errno : -EIO; close(parent); return rc; }
+    snprintf(tmp, 40, ".isostudio-%016llx.tmp", nonce);
+    int fd = openat(parent, tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { rc = -errno; close(parent); return rc; }
+    rc = studio_write_all(fd, data, size);
     /* Studio is single-threaded. Never temporarily relax the process umask. */
     mode_t mask = umask(0777);
     umask(mask);
     if (!rc && fchmod(fd, 0666 & ~mask)) rc = -errno;
     if (!rc && fsync(fd)) rc = -errno;
+    if (rc) { studio_discard(parent, fd, tmp); return rc; }
+    *dir = parent;
+    return fd;
+}
+
+int studio_discard(int dir, int fd, const char *tmp) {
+    int rc = unlinkat(dir, tmp, 0) < 0 && errno != ENOENT ? -errno : 0;
     if (close(fd) && !rc) rc = -errno;
-    if (!rc && renameat2(parent, tmp, parent, name, overwrite ? 0 : RENAME_NOREPLACE)) rc = -errno;
-    if (rc) unlinkat(parent, tmp, 0);
+    if (close(dir) && !rc) rc = -errno;
+    return rc;
+}
+
+int studio_publish(int dir, int fd, const char *tmp, const char *leaf, int overwrite) {
+    int rc = 0;
+    struct stat st;
+    if (!valid_relative(leaf) || strchr(leaf, '/')) rc = -EINVAL;
+    else if (fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode)) rc = -EINVAL;
+        else if (!overwrite) rc = -EEXIST;
+    } else if (errno != ENOENT) rc = -errno;
+    if (!rc && renameat2(dir, tmp, dir, leaf, overwrite ? 0 : RENAME_NOREPLACE)) rc = -errno;
+    if (rc) {
+        studio_discard(dir, fd, tmp);
+        return rc;
+    }
+    /* The rename committed. Never unlink the target on a durability error. */
+    if (fsync(dir)) rc = STUDIO_PUBLISHED_UNSYNCED;
+    if (close(fd) && !rc) rc = -errno;
+    if (close(dir) && !rc) rc = -errno;
     return rc;
 }
 
 int studio_atomic(int root, const char *relative, const void *data, int size, int overwrite) {
-    if (!valid_relative(relative) || size < 0) return -EINVAL;
-    const char *ext = strrchr(relative, '.');
-    if (!ext || (strcasecmp(ext, ".png") && strcasecmp(ext, ".zip"))) return -EINVAL;
+    int dir;
+    char tmp[40];
+    int fd = studio_stage(root, relative, data, size, &dir, tmp);
+    if (fd < 0) return fd;
     const char *slash = strrchr(relative, '/');
-    if (!slash) return atomic_at(root, relative, data, size, overwrite);
-    char path[PATH_MAX];
-    size_t length = (size_t)(slash - relative);
-    memcpy(path, relative, length);
-    path[length] = '\0';
-    int parent = beneath(root, path, O_PATH | O_DIRECTORY);
-    if (parent < 0) return parent;
-    int rc = atomic_at(parent, slash + 1, data, size, overwrite);
-    close(parent);
-    return rc;
+    return studio_publish(dir, fd, tmp, slash ? slash + 1 : relative, overwrite);
 }

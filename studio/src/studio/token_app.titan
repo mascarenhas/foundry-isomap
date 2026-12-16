@@ -2,6 +2,7 @@
 -- Uses studio.platform_cui exclusively for icons and 0.3.3 -> 0.4.0 touch/lifecycle hooks.
 -- Strictly free of cui.icons, map-model, visibility, zip, MCP and Foundry imports.
 local cui = import "cui"
+local bytes = import "archive.bytes"
 local cui_app = import "cui.app"
 local controls = import "cui.controls"
 local draw = import "cui.draw"
@@ -412,6 +413,10 @@ record AppState
   -- Modals & popovers.
   local confirm_kind: string
   local pending_batch: t.Batch?
+  local save_ticket: string
+  -- Whether a local file batch has arrived; the host's preload never follows one.
+  local local_batch: boolean
+  local save_revision: integer
   local pending_sample: string
   local path_mode: string
   local path_focus: boolean
@@ -453,7 +458,7 @@ function AppState.new(ui: cui.Context, s: sv.SheetSession, port: t.Port, native:
     f_astart = 0, f_acount = 1, f_afps = 6.0, f_aloop = true,
     new_anim_buf = cui.TextBuffer("", 64, 128),
     json_buf = cui.TextBuffer("", 256, 262144),
-    confirm_kind = "", pending_batch = nil, pending_sample = "",
+    confirm_kind = "", pending_batch = nil, pending_sample = "", save_ticket = "", save_revision = 0, local_batch = false,
     path_mode = "", path_focus = false, path_buf = cui.TextBuffer("", 256, 4096),
     ready = false, rendered = false, last_dirty = false,
     last_selection = "", last_notice = "", last_failed = false
@@ -590,6 +595,7 @@ local function AppState:sync_anim_fields(name: string)
 end
 
 local function AppState:perform(op: t.Op, ok_msg: string?): t.Reply
+  if self.save_ticket ~= "" then return t.failure("busy", "", i18n.t("app.status.exporting")) end
   const r = self.session:perform(op)
   self:feedback(r, ok_msg)
   return r
@@ -599,6 +605,11 @@ local function AppState:open_batch_now(batch: t.Batch, discard: boolean)
   const args: Obj = {}
   if discard then args["discardDirty"] = true end
   const r = self:perform(t.Op("sheet_open", args, batch.files), "")
+  -- A failed local file keeps the current sheet; only the host's preload reports preload-failed.
+  if batch.preload and not r:ok() and #r.issues > 0 then
+    const issue = r.issues[1]
+    self.port.status("preload-failed", { ["code"] = issue.code, ["message"] = issue.message })
+  end
   if r:ok() then
     self:cancel_drag()
     self:release_clip_strip()
@@ -613,6 +624,10 @@ local function AppState:open_batch_now(batch: t.Batch, discard: boolean)
 end
 
 function AppState:receive_batch(batch: t.Batch)
+  if self.save_ticket ~= "" then return end
+  -- The host's initial sheet never replaces one the user already opened or dropped.
+  if batch.preload and (self.local_batch or self.session.sheet ~= nil) then return end
+  if not batch.preload then self.local_batch = true end
   if self.session:dirty() then
     self.confirm_kind = "batch"
     self.pending_batch = batch
@@ -632,20 +647,38 @@ local function AppState:request_sample(id: string)
   loader(id)
 end
 
-function AppState:export_png(ui: cui.Context)
+local function AppState:save_result(result: t.SaveResult, ticket: string, revision: integer)
+  case result
+  when pending(key) then
+    self.save_ticket, self.save_revision = key, revision
+    self:cancel_drag()
+    self.port.status("busy", { ["busy"] = true, ["message"] = i18n.t("app.status.exporting") })
+    return
+  when saved(name) then
+    self.session:mark_saved(revision)
+    self.last_dirty = self.session:dirty()
+    self.port.status("dirty", { ["dirty"] = self.last_dirty })
+    self.port.status("saved", { ["ticket"] = ticket, ["name"] = name })
+    self.notice, self.failed = i18n.t("token.saved_notice"), false
+  when cancelled() then
+    self:feedback(t.failure("cancelled", "", "Export cancelled"), "")
+  when failed(message) then
+    self:feedback(t.failure("save_failed", "", message), "")
+  end
+  self.port.status("busy", { ["busy"] = false })
+end
+
+function AppState:export_sheet(ui: cui.Context)
+  if self.save_ticket ~= "" then return end
   const doc? = self.session.sheet
   if doc == nil or doc.raw then return end
   const r = self:perform(t.Op("sheet_export", {}, {}), nil)
   if not r:ok() or #r.files == 0 then return end
   const file = r.files[1]
   const rev = t.whole(r.data["revision"], "revision", doc.revision)
-  const saved = self.port.save(file, "image/png")
-  if saved then
-    self.session:mark_saved(rev)
-    self.notice = self.native and i18n.t("token.saved_notice") or ""
-    self.failed = false
-    ui:request_redraw()
-  end
+  const facts: Obj = { ["kind"] = "sheet", ["revision"] = rev, ["sha256"] = bytes.sha256_hex(file.bytes) }
+  self:save_result(self.port.save(file, "image/webp", facts), "", rev)
+  ui:request_redraw()
 end
 
 local function AppState:request_quit()
@@ -789,6 +822,7 @@ function AppState:open_clip_editor(ui: cui.Context)
 end
 
 function AppState:commit_clip_editor(ui: cui.Context)
+  if self.save_ticket ~= "" then return end
   const doc? = self.session.sheet
   if doc == nil then self:discard_clip_editor(ui); return end
   const anims: Obj = {}
@@ -843,6 +877,7 @@ function AppState:commit_clip_editor(ui: cui.Context)
 end
 
 function AppState:handle_action(ui: cui.Context, action: string)
+  if self.save_ticket ~= "" then return end
   const s = self.session
   if action == "cancel" then
     if self.clip_editor_open then self:discard_clip_editor(ui)
@@ -862,7 +897,7 @@ function AppState:handle_action(ui: cui.Context, action: string)
   elseif action == "open" then
     self.port.choose("sheet")
   elseif action == "export" then
-    self:export_png(ui)
+    self:export_sheet(ui)
   elseif action == "quit" then
     self:request_quit()
   elseif action == "path_open" and self.native then
@@ -1128,7 +1163,7 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
 
   if not narrow then
     ui:push_id("bar.open")
-    if controls.button { ui = ui, label = i18n.t("token.open_png"), variant = cui.BUTTON_SECONDARY,
+    if controls.button { ui = ui, label = i18n.t("token.open"), variant = cui.BUTTON_SECONDARY,
                          size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.FIT } then
       self.port.choose("sheet")
     end
@@ -1177,16 +1212,16 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
     end
 
     ui:push_id("bar.export")
-    const exp_lbl = (s:dirty() and "* " or "") .. i18n.t("token.export_png")
+    const exp_lbl = (s:dirty() and "* " or "") .. i18n.t("token.export")
     if controls.button { ui = ui, label = exp_lbl, variant = cui.BUTTON_PRIMARY,
                          size = touch and cui.SIZE_LG or cui.SIZE_SM, width = cui.px(140.0),
                          disabled = doc == nil or doc.raw } then
-      self:export_png(ui)
+      self:export_sheet(ui)
     end
     ui:pop_id()
   else
     -- Compact phone bar: Title + 44x44 Open + 44x44 More + rightmost primary 78x44 Export.
-    if pcui.icon_button(ui, "bar.open", "action.open", i18n.t("token.open_png"), false, false, 44.0, 44.0) then
+    if pcui.icon_button(ui, "bar.open", "action.open", i18n.t("token.open"), false, false, 44.0, 44.0) then
       self.port.choose("sheet")
     end
     if pcui.icon_button(ui, "bar.more", "action.more", i18n.t("app.action.more"), false, false, 44.0, 44.0) then
@@ -1233,8 +1268,8 @@ local function AppState:draw_top_bar(ui: cui.Context, _: float, compact: boolean
       overlay.end_popover(ui)
     end
     const exp_short = (s:dirty() and "* " or "") .. i18n.t("map.export_short")
-    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw and s:dirty(), doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export_png")) then
-      if doc ~= nil and not doc.raw then self:export_png(ui) end
+    if tactile_button(ui, "bar.export", exp_short, doc ~= nil and not doc.raw and s:dirty(), doc == nil or doc.raw, 0.0, 44.0, i18n.t("token.export")) then
+      if doc ~= nil and not doc.raw then self:export_sheet(ui) end
     end
   end
 end
@@ -2021,7 +2056,7 @@ local function AppState:draw_controls_panel(ui: cui.Context, compact: boolean, t
     controls.text { ui = ui, text = i18n.t("token.empty.title"), size = 14.0, color = FG_CYAN, width = cui.FILL }
     controls.text { ui = ui, text = i18n.t("token.empty.body"), size = 12.5, color = FG_MUTED, width = cui.FILL }
     ui:push_id("empty.open")
-    if controls.button { ui = ui, label = i18n.t("token.open_png"), variant = cui.BUTTON_PRIMARY,
+    if controls.button { ui = ui, label = i18n.t("token.open"), variant = cui.BUTTON_PRIMARY,
                          full_width = true, size = touch and cui.SIZE_LG or cui.SIZE_MD } then
       self.port.choose("sheet")
     end
@@ -2135,7 +2170,7 @@ local function AppState:draw_modals(ui: cui.Context, touch: boolean)
         ui:focus_id(ui:make_id("token.path.input"))
       end
       const flags = inputs.input { ui = ui, id = "token.path.input", buffer = self.path_buf,
-                                   placeholder = "/path/to/token.png", width = cui.FILL }
+                                   placeholder = "/path/to/token.webp", width = cui.FILL }
       overlay.begin_dialog_footer(ui)
       ui:push_id("path.cancel")
       if controls.button { ui = ui, label = i18n.t("app.action.cancel"), variant = cui.BUTTON_SECONDARY } then
@@ -2152,7 +2187,7 @@ local function AppState:draw_modals(ui: cui.Context, touch: boolean)
         self.path_mode = ""
         if saving then
           self.port.choose("save:" .. p)
-          self:export_png(ui)
+          self:export_sheet(ui)
         else
           self.port.choose("path:" .. p)
         end
@@ -2625,6 +2660,18 @@ end
 
 --- Build one complete frame (callable from both live App loop and offscreen CUI tests).
 function AppState:frame(ui: cui.Context, dt: float)
+  const outcome? = self.port.take_saved()
+  if outcome ~= nil and self.save_ticket ~= "" and outcome.ticket == self.save_ticket then
+    const ticket, revision = self.save_ticket, self.save_revision
+    self.save_ticket = ""
+    self:save_result(outcome.result, ticket, revision)
+    ui:request_redraw()
+  end
+  if self.save_ticket ~= "" then
+    self.keys.count, self.keys.modal = 0, true
+    controls.text { ui = ui, text = i18n.t("app.status.exporting") }
+    return
+  end
   const batch? = self.port.take()
   if batch ~= nil then self:receive_batch(batch) end
 
@@ -2635,6 +2682,11 @@ function AppState:frame(ui: cui.Context, dt: float)
   const count = self.keys.count
   self.keys.count = 0
   for i = 1, count do self:handle_action(ui, self.keys.items[i]) end
+  if self.save_ticket ~= "" then
+    self.keys.modal = true
+    controls.text { ui = ui, text = i18n.t("app.status.exporting") }
+    return
+  end
 
   if not self.clip_editor_open and self.unavailable_epoch ~= ui:gl_epoch() then
     if s:advance(dt) then ui:request_redraw() end
@@ -2664,6 +2716,12 @@ function AppState:frame(ui: cui.Context, dt: float)
   end
 
   self:draw_top_bar(ui, vw, compact, touch)
+  if self.save_ticket ~= "" then
+    controls.text { ui = ui, text = i18n.t("app.status.exporting") }
+    layout.end_column(ui)
+    self.keys.modal = true
+    return
+  end
 
   const landscape_compact = compact and vh <= LANDSCAPE_MAX_H and vw > vh
   if not compact then

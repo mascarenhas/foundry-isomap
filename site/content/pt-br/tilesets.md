@@ -1,19 +1,32 @@
 ---
-{"title":"Formato de Metadados de Tileset","description":"Especificação do formato foundry-isomap-tileset v2 para PNGs autodescritivos (tEXt isomap.tileset), leitura compatível v1, paredes semânticas, portas, luzes acopladas e objetos Liga/Desliga."}
+{"title":"Formato de Metadados de Tileset","description":"Especificação do contêiner WebP ISOT e do formato foundry-isomap-tileset v2 para tilesets autodescritivos, importação de PNGs legados, paredes semânticas, portas, luzes acopladas e objetos Liga/Desliga."}
 ---
 
 ## O que é um tileset autodescritivo
 
-Um tileset descreve arte reutilizável de mapa para o **Editor de Mapas Isomap** (não é um mapa nem um token). Ao importar um tileset, o editor preenche a paleta semântica de um [mapa `version: 2`](/pt-br/docs/maps/) e grava seus padrões em `studio.tileDefaults`. O pacote `.zip` exportado carrega suas próprias folhas PNG e definições de tiles; o Foundry VTT nunca precisa do manifesto original em tempo de execução.
+Um tileset descreve arte reutilizável de mapa para o **Editor de Mapas Isomap** (não é um mapa nem um token). Ao importar um tileset, o editor preenche a paleta semântica de um [mapa `version: 2`](/pt-br/docs/maps/) e grava seus padrões em `studio.tileDefaults`. O pacote `.isomap.webp` exportado carrega suas próprias folhas WebP aninhadas e definições de tiles; o Foundry VTT nunca precisa do manifesto original em tempo de execução.
 
-### Fontes aceitas e chunks de texto PNG
+### Contêiner WebP (`ISOT`) e fontes aceitas
 
-- **PNG autodescritivo (`isomap.tileset`):** embuta o JSON diretamente no tilesheet PNG usando um chunk `tEXt` (ou `iTXt` UTF-8 na leitura) com a palavra-chave `isomap.tileset`. Soltar um único PNG autodescritivo no Editor de Mapas preenche imediatamente a paleta semântica (`Todos`, `Pisos`, `Paredes`, `Portas`, `Objetos` — com tiles luminosos agrupados em `Objetos` com distintivos de luz) sem diálogos extras. Abrir um pacote de mapa v2 cujas folhas PNG embutem `isomap.tileset` (como `sheets/kenney.png` em `arcane-library.zip` ou `sheets/terrain.png` e `sheets/props.png` em `scifi-dungeon.zip`, gerados com `make scifi-studio` / `tools/attach_tile_defaults.titan`) também preenche entradas ausentes de `studio.tileDefaults` e `studio.palette` antes de qualquer heurística. Ao exportar um tileset reutilizável, o editor reescreve apenas o chunk `isomap.tileset` como `tEXt` com escape ASCII `\uXXXX` via `image.png_writer.replace_text`, mantendo `IDAT`, alpha e demais chunks intactos byte a byte. (A palavra-chave de [spritesheets de token](/pt-br/docs/spritesheets/) é `isomap`.)
-- **PNG compartilhado + JSON complementar:** forneça um arquivo `.json` UTF-8 ao lado do PNG. Se houver tanto JSON complementar quanto chunk embutido, o JSON complementar prevalece com um aviso `metadata_precedence`.
-- **PNGs soltos individuais:** selecione ou arraste múltiplos PNGs (com ou sem manifesto JSON) para empacotá-los deterministicamente em folhas v2 compartilhadas com espaçamento transparente de 2 px. Sem manifesto, cada PNG vira um piso caminhável usando o nome-base sem `.png` e âncora centralizada.
-- **Fallback para PNG sem chunk `tEXt`:** se um otimizador removeu os metadados de um tilesheet, o Editor de Mapas abre o corte assistido por grade (`frame`, `margin`, `gap`, pulando células transparentes vazias) para classificar e reexportar um PNG v2 autodescritivo.
+Tilesets independentes gravados pelo Studio, pelo MCP (`tileset_export`) e pelo `isomap-convert` são arquivos **WebP Estendido RFC 9649 (`.webp`)** contendo um chunk **`ISOT`** ao final do fluxo RIFF (usando o [envelope binário de 8 bytes](/pt-br/docs/maps/#envelope-binário-de-8-bytes-e-fourccs), limite descomprimido de **4 MiB**, canal alpha sempre sem perda):
 
-Todos os PNGs seguem os limites de imagem de mapa: 8 bits por canal, não entrelaçados, no máximo `8.192` px por lado e `16.777.216` px no total. Um lote aceita no máximo `256` arquivos, `64 MiB` por arquivo e `128 MiB` no total. Nomes de arquivo são relativos, diferenciam maiúsculas/minúsculas e rejeitam nomes-base duplicados.
+```text
+RIFF/WEBP
+├── VP8X                 flags: ALPHA (+ICC/EXIF/XMP se presentes), tamanho da folha
+├── ALPH + VP8  | VP8L   lossy q90 + alpha sem perda (padrão) ou bitstream VP8L sem perda
+├── [EXIF] [XMP ]        preservados se presentes
+├── ISOT                 envelope(JSON foundry-isomap-tileset v2, <= 4 MiB)
+└── [chunks desconhecidos, preservados na ordem original]
+```
+
+- **Normalização autossuficiente (`ISOT` v2):** todo chunk `ISOT` gravado pelo Studio, MCP ou `isomap-convert` é normalizado para **`version: 2`** e **não contém campo `image`** (nem no topo nem por tile). Como o metadado embutido descreve a própria imagem, renomear o arquivo ou adicionar `--hash` nunca quebra referências. Leitores toleram metadados legados com `image`, resolvendo-os para a própria imagem.
+- **Zero recodificação:** edições de metadados emendam apenas `ISOT`, preservando bitstreams de imagem byte a byte. Importar um tileset `.webp` em um mapa grava seus bytes verbatim como `ISOF`; exportar um tileset de um mapa extrai o corpo `ISOF` verbatim (emendando `ISOT` apenas se `tileDefaults` diferirem). Um `.webp` com `ISOT` e `ISOS` juntos é rejeitado como ambíguo.
+- **WebP autodescritivo (`ISOT`) ou PNG legado (`isomap.tileset`):** soltar um tileset `.webp` — ou um `.png` legado com chunk `tEXt`/`iTXt` `isomap.tileset` — no Editor de Mapas preenche imediatamente a paleta semântica (`Todos`, `Pisos`, `Paredes`, `Portas`, `Objetos`, com tiles luminosos em `Objetos` com distintivos de luz). Abrir pacotes v2 com folhas autodescritivas (`sheets/kenney.webp` em `arcane-library.isomap.webp` ou `sheets/terrain.webp` e `sheets/props.webp` em `scifi-dungeon.isomap.webp`, via `make scifi-studio` / `tools/attach_tile_defaults.titan`) também preenche `studio.tileDefaults` e `studio.palette` antes de qualquer heurística.
+- **Folha compartilhada + JSON complementar:** forneça um `.json` UTF-8 ao lado da imagem `.webp` ou `.png`. Havendo ambos, o JSON complementar prevalece com aviso `metadata_precedence`.
+- **Imagens soltas individuais (`.webp` ou `.png`):** selecione ou arraste múltiplos arquivos (com ou sem manifesto JSON) para empacotá-los uma única vez em folhas WebP v2 (`prefix-%04d.webp`, até `4.096` px por lado) com espaçamento transparente de 2 px.
+- **Fallback para folha sem metadados:** se um otimizador removeu `ISOT` ou `isomap.tileset`, o Editor de Mapas abre o corte assistido por grade (`frame`, `margin`, `gap`, pulando células vazias) para classificar e reexportar um `.webp` v2 autodescritivo.
+
+Todas as imagens seguem os limites de mapa: WebP ou PNG 8-bit não entrelaçado, até `8.192` px por lado e `16.777.216` px no total. Um lote aceita até `256` arquivos, `64 MiB` por arquivo e `128 MiB` no total. Nomes em manifestos complementares são relativos, diferenciam maiúsculas/minúsculas e rejeitam nomes-base duplicados.
 
 ---
 
@@ -145,7 +158,7 @@ Todos os PNGs seguem os limites de imagem de mapa: 8 bits por canal, não entrel
 | `version` | Obrigatório | `2` (recomendado) ou `1` (convertido automaticamente na leitura para o modelo v2). |
 | `name` | Opcional | Nome legível do tileset. |
 | `tileWidth`, `tileHeight` | `128`, `64` | Dimensões em pixels do losango isométrico de chão (mesmos limites de `map.json`). |
-| `image` | Único PNG fornecido, se inequívoco | Nome relativo padrão do PNG para itens que omitem `image`. |
+| `image` | Omitido em `ISOT` embutido; única imagem fornecida em JSON complementar | Nome relativo padrão da imagem em manifestos complementares (removido automaticamente ao gravar `ISOT` embutido). |
 | `grid` | Obrigatório quando algum item usa `cell` | `{ "frame": [w, h], "margin": [esq, topo], "gap": [horiz, vert] }`. `margin` e `gap` têm padrão `[0, 0]`. |
 | `tiles` | Obrigatório | Array ordenado não vazio. A ordem na paleta segue exatamente este array. |
 
@@ -156,7 +169,7 @@ Todos os PNGs seguem os limites de imagem de mapa: 8 bits por canal, não entrel
 | Campo | Obrigatório / padrão | Significado |
 |---|---|---|
 | `name` | Obrigatório | Identificador lógico único usado em `map.json`. |
-| `image` | Padrão do manifesto | Nome relativo do PNG de origem. |
+| `image` | Padrão do manifesto | Nome relativo da imagem de origem (apenas JSON complementar; removido ao embutir em `ISOT`). |
 | `cell` | Opcional | `[coluna, linha]` inteiros (base 0). Exige `grid`; não pode coexistir com `rect`. |
 | `rect` | Opcional | `[x, y, w, h]` em pixels de origem (`w, h >= 1`). Sem `cell` nem `rect`, usa a imagem inteira. |
 | `anchor` | Piso: `[w/2, h/2]`; parede/objeto: `[w/2, h]` | `[ax, ay]` em pixels relativos ao recorte. Valores fora do recorte geram aviso `anchor_outside`. |
@@ -190,4 +203,4 @@ Manifestos `foundry-isomap-tileset` versão `1` continuam legíveis com mapeamen
 | `kind: "wall"` + `side` (`n..sw` ou `custom` + `span`) + `twoSided` | `category: "wall"`, `wall: { side, span?, twoSided, move: true, sight: true, cutaway: true }`. |
 | `kind: "upright"` + `piece` (todos os 7 valores) | `category: "prop"`, `prop: { piece, footprint: [1, 1], cutaway: false, move: false, sight: false }`. |
 
-Exportar um tileset PNG reutilizável sempre grava um chunk `tEXt` `version: 2`. Todas as folhas de um mapa ainda precisam caber no único atlas de textura em tempo de execução da GPU (junto com peões, anel de seleção e bordas de mipmap).
+Exportar um tileset reutilizável sempre grava um arquivo `.webp` com chunk `ISOT` `version: 2` normalizado sem campo `image` (tilesets `.png` legados podem ser convertidos em lote via `isomap-convert`). Todas as folhas de um mapa ainda precisam caber no único atlas de textura em tempo de execução da GPU (junto com peões, anel de seleção e bordas de mipmap).

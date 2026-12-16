@@ -17,6 +17,7 @@ local maps = import "studio.maps"
 local chrome = import "studio.map_chrome"
 local pcui = import "studio.platform_cui"
 local session = import "studio.session"
+local tilesets = import "studio.tilesets"
 local type Obj = t.Obj
 
 local const ALL_OVERLAYS: const {string} = {
@@ -405,6 +406,31 @@ function draw(ui: cui.Context, ps: PopoverState, s: session.Session, w: chrome.W
       end
       overlay.begin_dialog_footer(ui)
       if chrome.button(ui, "file.cancel", i18n.t("app.action.close")) then w.popover = "" end
+      overlay.end_dialog_footer(ui)
+      overlay.end_dialog(ui)
+    end
+    if not still_open then w.popover = "" end
+    return action
+  end
+
+  -- 4b. Sheet chooser for exporting one tileset of a multi-sheet map.
+  if w.popover == "export_sheets" then
+    const open, still_open = overlay.begin_dialog {
+      ui = ui, title = i18n.t("map.export_sheet.title"), open = true, width = 360.0, persistent = false
+    }
+    if open then
+      chrome.muted(ui, i18n.t("map.export_sheet.body"))
+      if s.map ~= nil then
+        const sheets = tilesets.map_sheets(s.map.source)
+        for i = 1, #sheets do
+          if chrome.button(ui, "file.export_sheet." .. i, chrome.clipped(sheets[i], 44)) then
+            w.popover = ""
+            action = "export_tileset:" .. sheets[i]
+          end
+        end
+      end
+      overlay.begin_dialog_footer(ui)
+      if chrome.button(ui, "file.export_sheet.cancel", i18n.t("app.action.cancel")) then w.popover = "" end
       overlay.end_dialog_footer(ui)
       overlay.end_dialog(ui)
     end

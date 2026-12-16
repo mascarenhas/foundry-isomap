@@ -82,10 +82,9 @@ end
 -- non-blocking cache write). Never publishes door/secret catalogs to public `map` state.
 local function load(url: string, limit: integer, store: cache.Store): (model.Map, atlas.Layout, integer, integer)
   const t0 = timer.monotonic_ns()
-  const raw_zip = fetch(url)
-  const archive = zip.open(raw_zip)
-  if archive:entry("map.json") == nil then fail("the bundle has no map.json") end
-  const map = model.parse(archive:read("map.json"))
+  const raw = fetch(url)
+  const archive = bundle.open(raw)
+  const map = model.parse(archive.manifest)
   -- Bound tile/ring dimensions and pixel area against GPU device and atlas gutter limits BEFORE
   -- any cache lookup or procedural selection-ring allocation.
   const max_side = math.min(limit, atlas.MAX_MAP_SIDE)
@@ -119,7 +118,7 @@ local function load(url: string, limit: integer, store: cache.Store): (model.Map
   local pawns, ring, unique_images, unique_rects = 0, 0, 0, 0
 
   if store:is_persistent() then
-    const k = cache.key(cache.KIND_MAP, raw_zip, 0.0, limit, 0)
+    const k = cache.key(cache.KIND_MAP, raw, 0.0, limit, 0)
     map_key = k
     const cached? = store:get(cache.KIND_MAP, k, limit)
     if cached ~= nil then

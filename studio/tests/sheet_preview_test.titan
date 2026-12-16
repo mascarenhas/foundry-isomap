@@ -7,6 +7,8 @@ local png = import "image.png"
 local writer = import "image.png_writer"
 local bloodsplat = import "isomap.bloodsplat"
 local sheets = import "isomap.sheet"
+local imagefile = import "isomap.imagefile"
+local imagefile_writer = import "isomap.imagefile_writer"
 local t = import "studio.core"
 local i18n = import "studio.i18n"
 local sv = import "studio.sheet_view"
@@ -30,7 +32,7 @@ local function ok(s: sv.SheetSession, name: string, args: string?, files: {t.Fil
   return r
 end
 
-local function hero_png(): t.File
+local function hero_sheet(): t.File
   -- 4x2 grid of 4x6 frames (16x12) with idle(0..1), run(1..2), stun(2..1), prone(3..1), plus custom "dance".
   const c = image.Canvas(16, 12)
   const body = image.Image(2, 4, str.rep(RED, 8))
@@ -44,8 +46,8 @@ local function hero_png(): t.File
     "stun":{"start":2,"count":1,"fps":4,"loop":false},"prone":{"start":3,"count":1,"fps":1},
     "dance":{"start":0,"count":2,"fps":8}}}]]
   const img = c:finish()
-  return t.File("hero.png", writer.encode(image.Image(img.width, img.height, img.pixels,
-      { ["isomap"] = meta, ["credit"] = "keep-me" })))
+  const legacy = writer.encode(image.Image(img.width, img.height, img.pixels, { ["isomap"] = meta }))
+  return t.File("hero.webp", imagefile_writer.from_png(legacy, imagefile_writer.Options(100, true)))
 end
 
 local function raw_png(): t.File
@@ -59,8 +61,8 @@ end
 
 function test_sheet_session_round_trip(_: test.Context)
   const s = sv.SheetSession()
-  const f = hero_png()
-  const orig_pixels = png.decode(f.bytes).pixels
+  const f = hero_sheet()
+  const orig_pixels = (imagefile.decode(f.bytes)).pixels
 
   -- Guard when no sheet is open.
   test.assert(not run(s, "sheet_inspect"):ok() and not run(s, "sheet_export"):ok())
@@ -115,8 +117,8 @@ function test_sheet_session_round_trip(_: test.Context)
   const val = ok(s, "sheet_validate", '{"tileWidth":128,"footprint":1}')
   test.assert(#val.issues == 0)
   const exp = ok(s, "sheet_export", '{"registerAs":"hero_tok"}')
-  test.assert(#exp.files == 1 and png.decode(exp.files[1].bytes).pixels == orig_pixels)
-  test.assert(png.decode(exp.files[1].bytes).text["credit"] == "keep-me")
+  test.assert(#exp.files == 1 and exp.files[1].name == "hero.webp")
+  test.assert((imagefile.decode(exp.files[1].bytes)).pixels == orig_pixels and imagefile.tags(exp.files[1].bytes).sheet ~= nil)
   test.assert(s:dirty(), "export alone never clears dirty before save receipt")
   const bad_save, _, _ = s:mark_saved(s:revision() - 1)
   test.assert(not bad_save and s:dirty())
@@ -128,7 +130,7 @@ function test_sheet_session_round_trip(_: test.Context)
     if id == "raw_id" then return raw_png() end
     return nil
   end)
-  const raw_open = ok(s, "sheet_open", '{"id":"raw_id"}')
+  const raw_open = ok(s, "sheet_open", '{"id":"raw_id","lossless":true}')
   test.assert(raw_open.data["raw"] == true and #raw_open.issues > 0 and raw_open.issues[1].severity == "warning")
   test.assert(not run(s, "sheet_export"):ok(), "unconfirmed raw sheet cannot export")
   const det = ok(s, "sheet_detect", "{}")
@@ -136,7 +138,7 @@ function test_sheet_session_round_trip(_: test.Context)
   ok(s, "sheet_edit", '{"candidate":0}')
   test.assert(not s.sheet.raw and s:dirty())
   const raw_exp = ok(s, "sheet_export", "{}")
-  test.assert(png.decode(raw_exp.files[1].bytes).pixels == png.decode(raw_png().bytes).pixels)
+  test.assert((imagefile.decode(raw_exp.files[1].bytes)).pixels == png.decode(raw_png().bytes).pixels)
 
   -- Session reset with discardDirty.
   test.assert(not run(s, "session", '{"reset":"sheet"}'):ok())
@@ -146,7 +148,7 @@ end
 
 function test_animations_conditions_fallback_and_bloodsplat(_: test.Context)
   const s = sv.SheetSession()
-  ok(s, "sheet_open", "{}", { hero_png() })
+  ok(s, "sheet_open", "{}", { hero_sheet() })
   const sheet = s:packed().sheet
 
   -- Available animations include authored standard + teleport fallback + custom non-condition "dance",

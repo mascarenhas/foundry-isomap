@@ -1,5 +1,5 @@
 --- Standalone native Map Editor executable (`isomap-editor`).
--- Hosts the desktop Map Editor GUI, headless 23-tool MCP server (`--mcp`),
+-- Hosts the desktop Map Editor GUI, headless 24-tool MCP server (`--mcp`),
 -- and v1 -> v2 map bundle converter (`--upgrade-v1`).
 local cui_app = import "cui.app"
 local gpu = import "gpu"
@@ -17,9 +17,9 @@ local map_app = import "studio.map_app"
 
 local const USAGE =
   "Usage:\n" ..
-  "  isomap-editor [--lang <en|pt-BR>] [--editor] [map.zip [--token sheet.png]]\n" ..
+  "  isomap-editor [--lang <en|pt-BR>] [--editor] [map.isomap.webp [--token sheet.webp]]\n" ..
   "  isomap-editor --mcp [--root DIR]   (alias: isomap-editor mcp [--root DIR])\n" ..
-  "  isomap-editor --upgrade-v1 [--rename old=new]... [--overwrite] <in.zip> <out.zip>\n" ..
+  "  isomap-editor --upgrade-v1 [--rename old=new]... [--overwrite] <in.zip|in.isomap.webp> <out.isomap.webp>\n" ..
   "  (Token spritesheets moved to the standalone isomap-token-editor executable.)\n"
 
 local function parse_rename(spec: string, renames: {string: string}): boolean
@@ -65,20 +65,26 @@ local function run_upgrade(args: {string}): integer
     end
   end
   if #pos ~= 2 then
-    os.stderr:write("error: --upgrade-v1 requires <in.zip> and <out.zip>\n" .. USAGE)
+    os.stderr:write("error: --upgrade-v1 requires <in.zip|in.isomap.webp> and <out.isomap.webp>\n" .. USAGE)
     return 2
   end
   const in_path, out_path = pos[1], pos[2]
+  if not upgrade.valid_output(out_path) then
+    os.stderr:write("error: the upgraded map must be written to a .isomap.webp file\n")
+    return 2
+  end
   do
     const raw = nativeio.read_path(in_path)
     const converted?, issues = upgrade.convert(raw, renames)
     for k = 1, #issues do
       const iss = issues[k]
-      os.stderr:write(iss.severity .. " [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n")
+      if iss.code == "renamed_door" then os.stdout:write(iss.message .. "\n")
+      else os.stderr:write(iss.severity .. " [" .. iss.code .. "] " .. iss.path .. ": " .. iss.message .. "\n") end
     end
     if converted == nil then return 1 end
-    nativeio.save_path(out_path, t.File("map.zip", converted), overwrite)
+    nativeio.save_path(out_path, t.File("map.isomap.webp", converted), overwrite)
     os.stdout:write("upgraded v1 -> v2: " .. out_path .. " (" .. #converted .. " bytes)\n")
+    os.stdout:write(upgrade.DOOR_STATE_NOTICE .. "\n")
     return 0
   catch
     if error is t.Issue then
@@ -130,6 +136,7 @@ local function map_port(initial_path: string?, token_path: string?): t.Port
     choose = base.choose,
     take = base.take,
     save = base.save,
+    take_saved = base.take_saved,
     status = function (_: string, _: t.Obj) end,
     fallback = function (): gpu.Device? return base.fallback() end,
     close = base.close,
@@ -143,7 +150,7 @@ function main(args: {string}): integer
   if #args >= 1 and args[1] == "mcp" then return run_mcp(args) end
   for i = 1, #args do
     if args[i] == "--tuner" then
-      os.stderr:write("error: --tuner has moved to the standalone isomap-token-editor executable. Run: isomap-token-editor [sheet.png]\n")
+      os.stderr:write("error: --tuner has moved to the standalone isomap-token-editor executable. Run: isomap-token-editor [sheet.webp]\n")
       return 2
     end
     if args[i] == "--mcp" then return run_mcp(args) end

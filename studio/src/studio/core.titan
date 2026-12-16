@@ -1,11 +1,12 @@
 --- Shared portable core types for Map Editor, Token Editor and native MCP.
 -- Strictly free of map-model, visibility, zip and Foundry imports so the
--- Token Editor links only PNG/sheet/atlas/CUI/GPU code.
+-- Token Editor links only image/sheet/atlas/CUI/GPU code.
 local app = import "cui.app"
 local gpu = import "gpu"
 local json = import "json"
 local atlas = import "isomap.atlas"
 local sheets = import "isomap.sheet"
+local imagefile_writer = import "isomap.imagefile_writer"
 
 type Obj = {string: value}
 local record Null end
@@ -13,6 +14,8 @@ const NULL: value = Null()
 const MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_BATCH_BYTES = 128 * 1024 * 1024
 const MAX_BATCH_FILES = 256
+--- Batch key of the embedding host's initial document (webio `receive`); every other batch is local.
+const PRELOAD = "preload"
 const FACINGS: const {string} = { "nw", "w", "sw", "s", "se", "e", "ne", "n" }
 
 record File
@@ -111,6 +114,21 @@ function whole(v: value, path: string, fallback: integer?): integer
   raise Issue("error", "invalid_argument", path, "Expected a whole number")
 end
 
+--- One-time WebP encoding settings `{quality 1..100, lossless}` from command arguments; the
+-- defaults are q90 lossy with lossless alpha, exactly what isomap-convert writes. Pixels are
+-- encoded only when they enter Studio, so explicit settings are refused when `encodes` is false:
+-- the caller must never believe a WebP input was re-encoded.
+function encode_options(args: Obj?, encodes: boolean): imagefile_writer.Options
+  const q: Obj = args or {}
+  if q["quality"] == nil and q["lossless"] == nil then return imagefile_writer.Options(90, false) end
+  if not encodes then
+    invalid("quality", "quality/lossless apply only when PNG pixels are converted; this input is already WebP")
+  end
+  const quality = whole(q["quality"], "quality", 90)
+  if quality < 1 or quality > 100 then invalid("quality", "Expected a quality from 1 to 100") end
+  return imagefile_writer.Options(quality, flag(q["lossless"], "lossless", false))
+end
+
 function facing(name: string): integer
   for i = 1, #FACINGS do if name == FACINGS[i] then return i end end
   invalid("view.facing", "Unknown facing: " .. name)
@@ -130,9 +148,12 @@ record Handler
   const perform: function (Op): Reply
 end
 
+--- One delivery of local files. `preload` marks the embedding host's initial document: only it may
+-- publish `preload-failed`, and it never replaces a document the user already opened.
 record Batch
   const action: string
   const files: {File}
+  const preload: boolean?
 end
 
 --- Validate both incremental browser deliveries and the assembled command.
@@ -142,14 +163,26 @@ function check_size(count: integer, previous_bytes: integer, bytes: integer)
   end
 end
 
---- GUI transport, not the native MCP filesystem. Attach once after app.create;
--- choose starts a picker and take returns each finished batch once. Save returns
--- false on cancel. A missing fallback device in a browser means wait for restore.
+union SaveResult
+  saved(name: string)
+  pending(ticket: string)
+  cancelled()
+  failed(message: string)
+end
+
+record SaveOutcome
+  const ticket: string
+  const result: SaveResult
+end
+
+--- GUI transport, not the native MCP filesystem. Saves may await a host outcome.
+-- A missing fallback device in a browser means wait for restore.
 record Port
   const attach: function (app.App)
   const choose: function (string)
   const take: function (): Batch?
-  const save: function (File, string): boolean
+  const save: function (File, string, Obj): SaveResult
+  const take_saved: function (): SaveOutcome?
   const status: function (string, Obj)
   const fallback: function (): gpu.Device?
   const close: function ()

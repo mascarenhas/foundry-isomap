@@ -1,7 +1,8 @@
---- Standalone CLI that makes a v2 map bundle self-describing: it writes curated tileset-v2
--- semantics into `studio.palette` / `studio.tileDefaults` of map.json AND embeds the matching
--- `isomap.tileset` tEXt chunk into every tilesheet PNG the map uses (pixels and IDAT untouched).
--- Usage: attach_tile_defaults <input.zip> <defaults.json> <output.zip>
+--- Standalone CLI that makes a v2 `.isomap.webp` self-describing: it writes curated tileset-v2
+-- semantics into `studio.palette` / `studio.tileDefaults` of the `ISOM` manifest AND splices the
+-- matching `ISOT` chunk into every nested tilesheet WebP the map uses. Pixels are never re-encoded:
+-- only `ISOT` and `ISOM` chunks change, the cover and every other entry are copied byte for byte.
+-- Usage: attach_tile_defaults <input.isomap.webp> <defaults.json> <output.isomap.webp>
 -- The output is deterministic, so running it on its own output reproduces the same bytes.
 local fs = import "fs"
 local os = import "os"
@@ -12,14 +13,14 @@ local checks = import "studio.diagnostics"
 local maps = import "studio.maps"
 local tilesets = import "studio.tilesets"
 local model = import "isomap.model"
-local zip = import "archive.zip"
-local writer = import "archive.zip_writer"
+local bundle_writer = import "isomap.bundle_writer"
+local bundle = import "isomap.bundle"
 local type Obj = t.Obj
 
 local const MANIFEST = "map.json"
 
 local function usage()
-  os.stderr:write("usage: attach_tile_defaults <input.zip> <defaults.json> <output.zip>\n")
+  os.stderr:write("usage: attach_tile_defaults <input.isomap.webp> <defaults.json> <output.isomap.webp>\n")
 end
 
 local function sorted(items: {string})
@@ -47,8 +48,9 @@ local function report(issues: {t.Issue}): boolean
 end
 
 --- The enriched bundle bytes, or nil after printing why it cannot be built.
-local function attach(bundle: string, curated: string): string?
-  const draft = maps.draft(bundle)
+local function attach(data: string, curated: string): string?
+  const draft = maps.draft(data)
+  if draft.format ~= "webp" then t.invalid("files", "Convert the bundle with isomap-convert first (.isomap.webp)") end
   const source, assets = draft.source, draft.assets
   if source["version"] ~= 2 then t.invalid("version", "Only v2 maps can carry tile defaults") end
   const spec = t.object(t.decode(curated), "defaults")
@@ -77,36 +79,29 @@ local function attach(bundle: string, curated: string): string?
   if studio["elevationStep"] == nil then studio["elevationStep"] = 0.25 end
   studio["palette"], studio["tileDefaults"] = palette, defaults
   source["studio"] = studio
+  const put: {bundle_writer.Entry} = {}
   for i = 1, #images do
-    if assets[images[i]] == nil then t.invalid("tiles", "Tile image missing from the bundle: " .. images[i]) end
-    assets[images[i]] = tilesets.export_from_map(source, assets, images[i]).bytes
+    const original? = assets[images[i]]
+    if original == nil then t.invalid("tiles", "Tile image missing from the bundle: " .. images[i]) end
+    const tagged = tilesets.export_from_map(source, assets, images[i]).bytes
+    if tagged ~= original then put[#put + 1] = bundle_writer.Entry(images[i], tagged) end
+    assets[images[i]] = tagged
   end
-
   const json = t.encode(source)
   const m = model.parse(json)
   const issues: {t.Issue} = {}
   checks.source(source, assets, m, issues)
   checks.inspect(source, m, issues, {})
   if report(issues) then return nil end
-
-  const names: {string} = {}
-  for name, _ in iter.pairs(assets) do names[#names + 1] = name end
-  sorted(names)
-  const out = writer.Writer()
-  out:add(MANIFEST, json, 8)
-  for i = 1, #names do
-    const stored = strings.lower(strings.sub(names[i], -4)) == ".png"
-    out:add(names[i], assets[names[i]], stored and 0 or 8)
+  const out = bundle_writer.update(data, json, put, nil)
+  const reopened = bundle.open(out)
+  if reopened.manifest ~= json then t.invalid(MANIFEST, "Bundle verification failed") end
+  for name, bytes in iter.pairs(assets) do
+    if reopened:read(name) ~= bytes then t.invalid(name, "Bundle verification failed") end
   end
-  const archive = out:finish()
-  const reopened = zip.open(archive)
-  if reopened:read(MANIFEST) ~= json then t.invalid(MANIFEST, "Archive verification failed") end
-  for i = 1, #names do
-    if reopened:read(names[i]) ~= assets[names[i]] then t.invalid(names[i], "Archive verification failed") end
-  end
-  os.stdout:write("attached " .. #items .. " tile defaults; embedded isomap.tileset in "
+  os.stdout:write("attached " .. #items .. " tile defaults; spliced ISOT into " .. #put .. " of "
                   .. #images .. " sheets\n")
-  return archive
+  return out
 end
 
 --- `attach` for two files; validation issues are printed and give nil.

@@ -16,10 +16,10 @@ const evidence = "build/verify/site";
 mkdirSync(evidence, { recursive: true });
 
 async function crawl({ origin, assets }) {
-  const types = { png: /image\/png/, zip: /(?:zip|octet-stream)/, mjs: /javascript/, css: /text\/css/, html: /text\/html/ };
+  const types = { png: /image\/png/, webp: /image\/webp/, mjs: /javascript/, css: /text\/css/, html: /text\/html/ };
   const samples = [...assets].filter(f => f.startsWith("samples/") && f !== "samples/index.html");
-  assert.deepEqual(samples, ["arcane-library.zip", "doc.png", "duster.png", "kenney-adventurer.png",
-    "preserved.png", "preserved_mercenary.png", "scifi-dungeon.zip", "smoca.png", "sparky.png", "wraith.png"].map(f => `samples/${f}`));
+  assert.deepEqual(samples, ["arcane-library.isomap.webp", "doc.webp", "duster.webp", "kenney-adventurer.webp",
+    "preserved.webp", "preserved_mercenary.webp", "scifi-dungeon.isomap.webp", "smoca.webp", "sparky.webp", "wraith.webp"].map(f => `samples/${f}`));
   assert.ok(![...assets].some(name => /(?:\.worker\.mjs|\.wasm$|\.wasm\.map|\.rockspec|\.titan(?:-|$)|capture\.bindings|^(?:module|examples|tests|build|packages|\.agent)\/)/.test(name)));
   // Verify app shells share identical minimal full-viewport structure (zero <header>, empty #studio-panel).
   for (const rel of ["editor/index.html", "pt-br/editor/index.html", "tokens/index.html", "pt-br/tokens/index.html"]) {
@@ -41,6 +41,60 @@ async function crawl({ origin, assets }) {
     assert.equal(hash(actual), hash(expected), `Public bytes changed at ${path}`);
   }
   console.log(`Verified all ${assets.size - 2} public responses against staged bytes; two-app shells & bilingual parity OK`);
+}
+
+async function sampleImages(browser, site) {
+  const { page, close } = await client(browser, site);
+  try {
+    await page.goto("/samples/");
+    const samples = [...site.assets].filter(name => name.startsWith("samples/") && name.endsWith(".webp"));
+    const decoded = await page.evaluate(async names => {
+      const results = [];
+      const text = new TextDecoder();
+      const decodeImage = async (bytes, name) => {
+        const blob = new Blob([bytes], { type: "image/webp" });
+        const bitmap = await createImageBitmap(blob);
+        const url = URL.createObjectURL(blob);
+        try {
+          const image = new Image();
+          image.src = url;
+          await image.decode();
+          if (image.naturalWidth !== bitmap.width || image.naturalHeight !== bitmap.height) {
+            throw Error(`Standard readers disagree on ${name}`);
+          }
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          if (text.decode(bytes.subarray(12, 16)) === "VP8X") {
+            const side = at => 1 + bytes[at] + (bytes[at + 1] << 8) + (bytes[at + 2] << 16);
+            if (bitmap.width !== side(24) || bitmap.height !== side(27)) throw Error(`Wrong WebP canvas in ${name}`);
+          }
+          results.push({ name, width: bitmap.width, height: bitmap.height });
+          for (let at = 12; at < bytes.length;) {
+            const size = view.getUint32(at + 4, true), start = at + 8;
+            if (text.decode(bytes.subarray(at, at + 4)) === "ISOF") {
+              const len = view.getUint16(start + 2, true);
+              const file = text.decode(bytes.subarray(start + 8, start + 8 + len));
+              if (file.endsWith(".webp")) {
+                if (bytes[start + 1] !== 0) throw Error(`Compressed nested image in ${name}/${file}`);
+                await decodeImage(bytes.subarray(start + 8 + len, start + size), `${name}/${file}`);
+              }
+            }
+            at = start + size + (size & 1);
+          }
+        } finally {
+          URL.revokeObjectURL(url);
+          bitmap.close();
+        }
+      };
+      for (const name of names) {
+        const response = await fetch(`/${name}`);
+        if (!response.ok) throw Error(`Missing sample ${name}: ${response.status}`);
+        await decodeImage(new Uint8Array(await response.arrayBuffer()), name);
+      }
+      return results;
+    }, samples);
+    for (const name of samples) assert.ok(decoded.some(image => image.name === name), `Undecoded sample ${name}`);
+    console.log(`Chromium <img> and createImageBitmap decoded ${decoded.length} published WebP images, including nested sheets`);
+  } finally { await close(); }
 }
 
 async function screenshot(page, label) {
@@ -217,6 +271,7 @@ function dryRuns(assets) {
 
 await withSite(async (browser, site) => {
   await crawl(site);
+  await sampleImages(browser, site);
   await viewports(browser, site);
   await localeSwitching(browser, site);
   if (!site.live) dryRuns(site.assets);

@@ -1,0 +1,234 @@
+--- WebP still images (RFC 9649): strict container parsing and decoding to premultiplied RGBA8.
+-- Links only libwebp's decoder (`-X …/libwebpdec.a`), never its encoder.
+-- @module image.webp
+foreign import "webp/decode.h"
+local async = import "async"
+local strings = import "string"
+local timer = import "timer"
+local buf = import "archive.bytes"
+local image = import "image"
+
+--- One top-level RIFF chunk.
+record Chunk
+  const fourcc: string   -- 4 bytes
+  const offset: integer  -- zero-based offset of the payload in the file
+  const size: integer    -- payload bytes, excluding the pad byte
+end
+
+--- A validated still-image container.
+record Container
+  const width: integer
+  const height: integer
+  const has_alpha: boolean
+  const lossless: boolean    -- VP8L bitstream
+  const extended: boolean    -- VP8X present
+  const chunks: {Chunk}      -- every top-level chunk, in file order
+end
+
+local const SLICE: integer = 32768
+local const VP8X_ICC: integer = 0x20
+local const VP8X_ANIMATION: integer = 0x02
+
+local function fail(message: string)
+  raise "image.webp: " .. message
+end
+
+--- True when `data` starts with the RIFF/WEBP magic (no other validation).
+function is_webp(data: string): boolean
+  return #data >= 12 and strings.sub(data, 1, 4) == "RIFF" and strings.sub(data, 9, 12) == "WEBP"
+end
+
+local function u24(data: string, at: integer): integer
+  const a, b, c = strings.byte(data, at, at + 2)
+  return (a or 0) | ((b or 0) << 8) | ((c or 0) << 16)
+end
+
+local function features(data: string): (integer, integer, boolean, boolean)
+  local feat = foreign WebPBitstreamFeatures {}
+  const p: foreign const *char = data
+  const status: foreign VP8StatusCode = ffi.WebPGetFeatures(p as foreign const *unsigned char, #data as foreign size_t, feat)
+  if status ~= ffi.VP8_STATUS_OK then fail("invalid bitstream header") end
+  if feat.has_animation ~= 0 then fail("unsupported feature (animation)") end
+  return feat.width as integer, feat.height as integer, feat.has_alpha ~= 0, feat.format == 2
+end
+
+--- Walks and validates the container (RFC 9649 strict reader rules); raises `image.webp: …`.
+-- Never decodes pixels. Dimensions are checked against `image` limits before any allocation.
+function parse(data: string): Container
+  if not is_webp(data) then fail("not a RIFF/WEBP file") end
+  const riff: integer = strings.unpack("<I4", data, 5)
+  if riff % 2 ~= 0 or riff + 8 ~= #data then fail("RIFF size does not match the file") end
+  const chunks: {Chunk} = {}
+  local at = 13
+  while at <= #data do
+    if at + 7 > #data then fail("truncated chunk header") end
+    const fourcc = strings.sub(data, at, at + 3)
+    const size: integer = strings.unpack("<I4", data, at + 4)
+    const stop = at + 8 + size
+    if stop - 1 > #data then fail("chunk " .. fourcc .. " exceeds the file") end
+    local next_at = stop
+    if size % 2 == 1 then
+      if stop > #data then fail("missing pad byte after " .. fourcc) end
+      if strings.byte(data, stop) ~= 0 then fail("non-zero pad byte after " .. fourcc) end
+      next_at = stop + 1
+    end
+    chunks[#chunks + 1] = Chunk(fourcc, at + 7, size)
+    at = next_at
+  end
+  if #chunks == 0 then fail("no chunks") end
+  const first = chunks[1]
+  local bitstream: Chunk? = nil
+  local extended = false
+  local canvas_w, canvas_h = 0, 0
+  if first.fourcc == "VP8 " or first.fourcc == "VP8L" then
+    if #chunks ~= 1 then fail("simple format must hold exactly one bitstream chunk") end
+    bitstream = first
+  elseif first.fourcc == "VP8X" then
+    extended = true
+    if first.size ~= 10 then fail("VP8X payload must be 10 bytes") end
+    const flags = strings.byte(data, first.offset + 1) or 0
+    if flags & VP8X_ANIMATION ~= 0 then fail("unsupported feature (animation)") end
+    canvas_w = u24(data, first.offset + 5) + 1
+    canvas_h = u24(data, first.offset + 8) + 1
+    local seen_alpha = false
+    local seen_icc = false
+    for i = 2, #chunks do
+      const c = chunks[i]
+      const k = c.fourcc
+      if k == "VP8X" then fail("duplicate VP8X")
+      elseif k == "ANIM" or k == "ANMF" then fail("unsupported feature (animation)")
+      elseif k == "ICCP" then
+        if seen_icc or seen_alpha or bitstream ~= nil then fail("ICCP must precede the image data once") end
+        seen_icc = true
+      elseif k == "ALPH" then
+        if seen_alpha or bitstream ~= nil then fail("ALPH must appear once, before VP8") end
+        if i == #chunks or chunks[i + 1].fourcc ~= "VP8 " then fail("ALPH must immediately precede VP8") end
+        seen_alpha = true
+      elseif k == "VP8 " or k == "VP8L" then
+        if bitstream ~= nil then fail("more than one image bitstream") end
+        if k == "VP8L" and seen_alpha then fail("ALPH cannot accompany VP8L") end
+        bitstream = c
+      elseif bitstream == nil then
+        fail("chunk " .. k .. " before the image data")
+      end
+    end
+    if bitstream == nil then fail("no image bitstream") end
+  else
+    fail("unexpected first chunk " .. first.fourcc)
+  end
+  const w, h, alpha, lossless = features(data)
+  image.pixel_count(w, h)
+  if extended and (canvas_w ~= w or canvas_h ~= h) then fail("VP8X canvas does not match the bitstream") end
+  return Container(w, h, alpha, lossless, extended, chunks)
+end
+
+--- The first chunk with this FourCC, or nil.
+function Container:find(fourcc: string): Chunk?
+  for i = 1, #self.chunks do
+    if self.chunks[i].fourcc == fourcc then return self.chunks[i] end
+  end
+  return nil
+end
+
+--- Every chunk with this FourCC, in file order.
+function Container:all(fourcc: string): {Chunk}
+  const out: {Chunk} = {}
+  for i = 1, #self.chunks do
+    if self.chunks[i].fourcc == fourcc then out[#out + 1] = self.chunks[i] end
+  end
+  return out
+end
+
+--- The payload bytes of `chunk` (a chunk of a container parsed from `data`).
+function payload(data: string, chunk: Chunk): string
+  return strings.sub(data, chunk.offset + 1, chunk.offset + chunk.size)
+end
+
+local function status_text(status: integer): string
+  if status == ffi.VP8_STATUS_OUT_OF_MEMORY then return "out of memory" end
+  if status == ffi.VP8_STATUS_UNSUPPORTED_FEATURE then return "unsupported feature" end
+  if status == ffi.VP8_STATUS_NOT_ENOUGH_DATA or status == ffi.VP8_STATUS_SUSPENDED then return "truncated" end
+  return "invalid bitstream"
+end
+
+-- Premultiplies rows `y0 .. y1` in place with exactly `(c * a + 127) // 255`.
+local function premultiply_rows(out: buf.Bytes, width: integer, y0: integer, y1: integer)
+  for i = y0 * width * 4, (y1 + 1) * width * 4 - 1, 4 do
+    const a = out[i + 3] as integer
+    if a ~= 255 then
+      for k = i, i + 2 do out[k] = (((out[k] as integer) * a + 127) // 255) as foreign unsigned char end
+    end
+  end
+end
+
+-- Owns the libwebp incremental decoder for the duration of one decode.
+local record Incremental
+  local idec: foreign *WebPIDecoder
+end
+
+local function Incremental:close()
+  if self.idec ~= nil then
+    ffi.WebPIDelete(self.idec)
+    self.idec = nil
+  end
+end
+
+-- Feeds `data[from .. from+len)` to the incremental decoder; returns the libwebp status.
+local function append(holder: Incremental, data: string, from: integer, len: integer): integer
+  const p: foreign const *char = data
+  const q = (p + from) as foreign const *unsigned char
+  const status: foreign VP8StatusCode = ffi.WebPIAppend(holder.idec, q, len as foreign size_t)
+  return status as integer
+end
+
+--- Strictly parses and decodes a still WebP into a premultiplied `image.Image` (`text` is empty).
+-- With `yield_ns`, decodes incrementally in 32 KiB slices and yields between slices and pixel
+-- stripes whenever that much time passed, like `image.png.decode`.
+function decode(data: string, yield_ns: integer?): image.Image
+  const c = parse(data)
+  const n = image.pixel_count(c.width, c.height) * 4
+  const stride = c.width * 4
+  const out = buf.bytes(n)
+  const budget = yield_ns or 0
+  if budget <= 0 then
+    const p: foreign const *char = data
+    const r = ffi.WebPDecodeRGBAInto(p as foreign const *unsigned char, #data as foreign size_t, out,
+                                     n as foreign size_t, stride as foreign int)
+    if r == nil then fail("invalid bitstream") end
+    premultiply_rows(out, c.width, 0, c.height - 1)
+    return image.Image(c.width, c.height, out as string)
+  end
+  const holder = Incremental { idec = ffi.WebPINewRGB(ffi.MODE_RGBA, out, n as foreign size_t, stride as foreign int) }
+  if holder.idec == nil then fail("out of memory") end
+  defer holder:close()
+  local last = timer.monotonic_ns()
+  local at = 0
+  local status = ffi.VP8_STATUS_SUSPENDED as integer
+  while at < #data do
+    local len = SLICE
+    if len > #data - at then len = #data - at end
+    status = append(holder, data, at, len)
+    at = at + len
+    if status == ffi.VP8_STATUS_OK then break end
+    if status ~= ffi.VP8_STATUS_SUSPENDED then fail(status_text(status)) end
+    if timer.monotonic_ns() - last >= budget then
+      async.yield()
+      last = timer.monotonic_ns()
+    end
+  end
+  if status ~= ffi.VP8_STATUS_OK then fail("truncated") end
+  holder:close()
+  const rows = 65536 // stride + 1
+  local y = 0
+  while y < c.height do
+    local y1 = y + rows - 1
+    if y1 >= c.height then y1 = c.height - 1 end
+    premultiply_rows(out, c.width, y, y1)
+    y = y1 + 1
+    if y < c.height and timer.monotonic_ns() - last >= budget then
+      async.yield()
+      last = timer.monotonic_ns()
+    end
+  end
+  return image.Image(c.width, c.height, out as string)
+end

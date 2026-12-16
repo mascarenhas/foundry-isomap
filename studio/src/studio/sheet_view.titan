@@ -659,7 +659,7 @@ local function SheetSession:dispatch(op: t.Op): t.Reply
       if #op.files ~= 1 then t.invalid("files", "Supply a single input file") end
       file = op.files[1]
     end
-    const d = tuner.open(file)
+    const d = tuner.open(file, q)
     self.sheet, self.view = d, t.SheetView()
     self.baseline, self.prior, self.clock = nil, nil, Clock()
     self.pending_rev, self.pending_register, self.pending_bytes = -1, nil, nil
@@ -751,6 +751,8 @@ function SheetSession:perform(op: t.Op): t.Reply
   return self:dispatch(op)
 catch
   if error is t.Issue then return t.Reply({}, {}, { error as t.Issue }) end
+  -- Decoder errors from a corrupt file are input problems, as in the map session.
+  if error is string then return t.failure("invalid_input", "", error as string) end
   raise
 end
 

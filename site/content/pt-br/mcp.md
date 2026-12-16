@@ -1,10 +1,10 @@
 ---
-{"title":"Servidor MCP Headless","description":"Automatize criação e edição semântica de mapas v2, empacotamento de tilesets, ajuste de spritesheets, validação e capturas GPU offscreen por agentes de IA usando isomap-editor --mcp."}
+{"title":"Servidor MCP Headless","description":"Automatize criação e edição semântica de mapas .isomap.webp v2, exportação de tilesets .webp, ajuste de spritesheets, validação e capturas PNG offscreen em GPU por agentes de IA usando isomap-editor --mcp (v0.6.0, 24 ferramentas)."}
 ---
 
 ## Visão geral e configuração rápida
 
-O executável nativo Linux `isomap-editor` incorpora um servidor **Model Context Protocol (MCP)** via stdio JSON-RPC 2.0 (`isomap-editor --mcp` ou `isomap-editor mcp`) com **23 ferramentas** cobrindo tanto mapas isométricos v2 (`Session`) quanto spritesheets de token (`SheetSession`). Ele não abre janela gráfica, não abre porta de rede e não se conecta ao Foundry. Capturas PNG offscreen inicializam um dispositivo Mesa EGL surfaceless sob demanda na primeira chamada. As versões web (`map-editor.wasm.bin`, `token-editor.wasm.bin`) e o binário `isomap-token-editor` não incluem o servidor MCP.
+O executável nativo Linux `isomap-editor` incorpora um servidor **Model Context Protocol (MCP)** (`serverInfo.version = "0.6.0"`) via stdio JSON-RPC 2.0 (`isomap-editor --mcp` ou `isomap-editor mcp`) com **24 ferramentas** cobrindo mapas isométricos v2 (`Session`), tilesets independentes e spritesheets de token (`SheetSession`). Ele não abre janela gráfica, não abre porta de rede e não se conecta ao Foundry. Capturas PNG offscreen inicializam um dispositivo Mesa EGL surfaceless sob demanda na primeira chamada. As versões web (`map-editor.wasm.bin`, `token-editor.wasm.bin`) e o binário `isomap-token-editor` não incluem o servidor MCP.
 
 Requer Linux 5.6+ (`openat2` + `RESOLVE_BENEATH` confina todo acesso a arquivos estritamente dentro de `--root`). Exemplo de configuração de cliente:
 
@@ -22,29 +22,30 @@ Requer Linux 5.6+ (`openat2` + `RESOLVE_BENEATH` confina todo acesso a arquivos 
 ### Fronteira de arquivos e transporte
 
 - **Sandbox rígido em `--root`:** caminhos das ferramentas são sempre relativos a `--root` (padrão: diretório atual). Caminhos absolutos, `..`, diretórios ocultos iniciados por `.`, URLs, pipes e **todos os links simbólicos** (mesmo apontando para dentro de `--root`) são recusados.
-- **Saídas seguras:** exportações gravam apenas `.zip` (mapas) ou `.png` (spritesheets e capturas) por arquivo temporário no mesmo diretório seguido de renomeação atômica (`overwrite: true` obrigatório para substituir arquivo existente).
-- **Mapas v1 legados:** `map_open` edita exclusivamente pacotes `version: 2` e retorna o erro estruturado `v1_unsupported` para mapas v1. Converta antes pela CLI com `isomap-editor --upgrade-v1 [--rename antigo=novo] entrada.zip saida.zip` (ou `tools/upgrade_v1_map.titan`).
+- **Saídas seguras (WebP exclusivo + capturas PNG):** exportações de mapa gravam apenas **`.isomap.webp`**; tilesets e spritesheets gravam apenas **`.webp`** (recusando `.isomap.webp`); capturas offscreen permanecem **`.png`**. Gravações usam arquivo temporário no mesmo diretório com renomeação atômica (`overwrite: true` obrigatório para substituir arquivo existente).
+- **Mapas v1 legados:** `map_open` edita exclusivamente pacotes `version: 2` e retorna o erro estruturado `v1_unsupported` para mapas v1 (seja `.zip` ou `.isomap.webp`). Atualize antes pela CLI com `isomap-editor --upgrade-v1 [--rename antigo=novo] <entrada.zip|entrada.isomap.webp> <saida.isomap.webp>` (ou `tools/upgrade_v1_map.titan`).
 - **JSON-RPC 2.0 por linha:** um objeto UTF-8 por linha em stdin/stdout (máximo `4 MiB` entrada, `16 MiB` resposta); diagnósticos vão para `stderr`. Aceita `protocolVersion` `2025-11-25`, `2025-06-18` e `2025-03-26`, além de `ping` e `notifications/cancelled`. Inspecione `result.isError` e o array `issues` (`severity`, `code`, `path`, `message`, `params?`).
 - **Limites de lote:** até `256` arquivos, `64 MiB` por arquivo e `128 MiB` por lote. Coordenadas, índices de camada, linhas, colunas e quadros começam em `0`. Passe `ifRevision` para evitar edições sobre revisões obsoletas.
 
 ---
 
-## Ferramentas de mapa e sandbox (13 ferramentas)
+## Ferramentas de mapa e sandbox (14 ferramentas)
 
-Argumentos com `?` são opcionais.
+Argumentos com `?` são opcionais. Opções de codificação (`quality` `1..100`, padrão `90` com alpha sem perda; `lossless` booleano) são aceitas em `map_bake` (que sempre empacota e codifica novas folhas WebP, inclusive a partir de entradas `.webp` soltas) e em importações não-WebP (`map_open` em `.zip` legado, `map_tileset` em `.png` legado e `sheet_open` em `.png` legado); passá-las a `map_open`, `map_tileset` ou `sheet_open` para uma entrada que já é WebP retorna `invalid_argument`, pois pixels WebP importados entram verbatim e nunca são recodificados na exportação.
 
 | Ferramenta | Argumentos e efeito |
 |---|---|
-| `map_open` | `path`, `discardDirty?`, `repair?` — abre um pacote `version: 2` (executando reconciliação determinística, adoção de paredes livres e preenchimento de `studio.tileDefaults` na precedência `map.json` > PNG `tEXt` `isomap.tileset` > inferência). Rejeita v1 com `v1_unsupported`. |
+| `map_open` | `path`, `discardDirty?`, `repair?`, `quality?`, `lossless?` — abre um pacote `version: 2` (`.isomap.webp` ou `.zip` legado; `.zip` codifica para WebP uma vez e abre alterado). Executa reconciliação determinística, adoção de paredes livres e preenchimento de `studio.tileDefaults` (`map.json` > `ISOT` / `tEXt` `isomap.tileset` > inferência). Rejeita v1 com `v1_unsupported`. |
 | `map_new` | `cols`, `rows`, `name?`, `tileWidth?`, `tileHeight?`, `terrain?`, `discardDirty?` — cria um mapa `version: 2` vazio. |
-| `map_tileset` | `png`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?` — importa PNG compartilhado (lendo `isomap.tileset` v1/v2 embutido ou JSON complementar). `target`: `new` ou `append`. |
-| `map_bake` | `files`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?` — empacota PNGs soltos em folhas compartilhadas v2. |
+| `map_tileset` | `png`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?`, `quality?`, `lossless?` — importa folha compartilhada `.webp` ou `.png` legado (lendo `ISOT` / `isomap.tileset` v1/v2 ou JSON complementar). Tilesets `.webp` entram verbatim sem recodificar. `target`: `new` ou `append`. |
+| `map_bake` | `files`, `metadata?`, `target?`, `grid?`, `name?`, `terrain?`, `tileWidth?`, `tileHeight?`, `prefix?`, `discardDirty?`, `quality?`, `lossless?` — empacota imagens soltas (`.webp` ou `.png`) uma vez em folhas WebP v2 (`prefix-%04d.webp`). |
 | `map_inspect` | `section?`, `id?`, `index?`, `layer?`, `rect?`, `offset?`, `limit?`, `summary?`, `cols?`, `rows?`, `tile?`, `surface?`, `x?`, `y?`, `elevation?`, `snap?`, `state?`, `hiddenLayers?`, `hiddenDecks?`, `flipX?`, `replace?`, `feature?`, `invertFeature?` — inspeciona `summary` (incluindo `owned`, `toggles`, `placements` e `decks`), `source`, `cells`, `tiles`, `palette`, `tileDefaults`, `owned`, `toggles`, `layers` (`summary: true` retorna linhas de tipo/deck/elevação/condição), `placements`, `surfaces` (com `foreignStored` separado de `objects`/`foreign`, contagens de itens livres em `walls`/`lights`/`switches`, `elevation` e `definingLayer`), `walls`, `doors`, `lights`, `features`, `switches`, `cellOverrides`, `links`, `tokens`, `preview`, `assets`, `history`, `resizeImpact` (impacto de corte em `cols`, `rows`) ou `landing` (prévia do pouso de `paint_semantic`). Padrão `100`, máximo `1.000`. |
 | `map_edit` | `ops`, `ifRevision?` — executa uma transação atômica v2 (operações de documento, pincel, elevação de célula, semânticas, seleção e coleções abaixo). |
 | `map_pick` | `x`, `y`, `surface?`, `layer?`, `hiddenLayers?`, `hiddenDecks?` — retorna terreno, elevação, índices de colocação, pilha `stack` de cima para baixo na célula, contagens de outros `decks` ocupados, geometria próxima e controles na célula. |
 | `map_validate` | `from?` — valida esquema, ativos, ordem de pintor (`painter_order`), toggles sem vínculo (`unlinked_toggle`), orçamento `> 64` luzes ativas, ligações, overrides e interruptores. |
-| `map_export` | `out`, `overwrite?` — exporta o pacote `.zip` v2 validado e determinístico. |
-| `token_import` | `files`, `names?`, `replace?` — registra PNGs de token na biblioteca do sandbox (PNGs brutos precisam primeiro ser confirmados via `sheet_edit`). |
+| `map_export` | `out`, `overwrite?` — exporta o pacote `.isomap.webp` v2 validado e determinístico (emendando apenas `ISOM` quando as folhas não mudaram). Retorna `{out, revision, bytes, sha256, spliced}`. Sem opções de qualidade. |
+| `tileset_export` | `out`, `overwrite?`, `sheet?` — extrai um tileset `.webp` reutilizável (chunk `ISOT` v2 normalizado sem `image`, zero recodificação) do mapa aberto. `out` termina em `.webp` (nunca `.isomap.webp`). `sheet` escolhe o caminho da folha aninhada e é obrigatório quando o mapa tem mais de uma imagem (erros listam as candidatas). Nunca marca o mapa como salvo. |
+| `token_import` | `files`, `names?`, `replace?` — registra folhas de token (`.webp` ou `.png` legado) na biblioteca do sandbox (imagens brutas precisam primeiro ser confirmadas via `sheet_edit`). |
 | `token_edit` | `ops`, `ifRevision?` — `add`, `spawn` (`id`, opcionais `near: [x, y]`, `surface`, `value` — posiciona ou realoca na célula caminhável mais próxima, retornando `no_spawn` se não houver piso caminhável), `update`, `remove`, `move`, `step`, `traverse` ou `turn` tokens de teste (`walk`, `fly`, `swim`, `jump`, `blink`, `semi-ghost`). |
 | `map_preview` | `view?`, `doors?`, `features?`, `switch?`, `reset?`, `applyInitial?`, `advanceSeconds?`, `explore?` — testa portas, features, interruptores, visão e movimento; apenas `applyInitial: true` grava overrides no mapa. |
 | `map_capture` | `view?`, `region?`, `out?`, `inline?`, `overwrite?` — renderiza captura PNG offscreen em GPU do sandbox do mapa. |
@@ -72,31 +73,32 @@ Argumentos com `?` são opcionais.
 
 | Ferramenta | Argumentos e efeito |
 |---|---|
-| `sheet_open` | `path` ou `id` da biblioteca, `discardDirty?` — abre um PNG 8-bit (PNGs brutos abrem com proposta automática não confirmada). |
+| `sheet_open` | `path` ou `id` da biblioteca, `discardDirty?`, `quality?`, `lossless?` — abre uma folha `.webp` ou `.png` 8-bit legado (PNGs legados codificam uma vez para WebP na abertura e ficam alterados; folhas brutas sem `ISOS`/`isomap` abrem com proposta automática não confirmada). |
 | `sheet_detect` | `threshold?`, `candidateCount?` — retorna até três candidatos de grade ranqueados com confiança sem modificar o documento. |
 | `sheet_inspect` | `section?` (`summary`, `metadata`, `grid`, `bounds`, `animations`, `history`), `row?`, `column?`, `offset?`, `limit?`, `tileWidth?`, `footprint?` — inspeciona layout, `scaleFactor`, `opaqueHeight`, limites e variação de linha de base. |
-| `sheet_edit` | `patch?`, `remove?`, `offset?`, `scale?`, `heightTiles?`, `autoFeet?`, `centerFeet?`, `resetScaleToFile?`, `resetToFile?`, `row?`, `column?`, `candidate?`, `ifRevision?` — aplica metadados; confirme PNG bruto com `candidate: 0` ou `patch.frame`. `resetToFile: true` restaura os metadados originais do arquivo. |
+| `sheet_edit` | `patch?`, `remove?`, `offset?`, `scale?`, `heightTiles?`, `autoFeet?`, `centerFeet?`, `resetScaleToFile?`, `resetToFile?`, `row?`, `column?`, `candidate?`, `ifRevision?` — aplica metadados; confirme folha bruta com `candidate: 0` ou `patch.frame`. `resetToFile: true` restaura os metadados originais do arquivo. |
 | `sheet_validate` | `tileWidth?`, `footprint?` — verifica limites de quadros, âncora e empacotamento `sheetfit`. |
 | `sheet_preview` | `view?`, `advanceSeconds?` — seleciona animação, condição (`normal`, `prone`, `unconscious`, `stunned`, `splat` ou customizada), direção ou avança o relógio de reprodução. |
 | `sheet_capture` | `view?`, `out?`, `inline?`, `overwrite?` — renderiza uma pose, prévia de bloodsplat ou tira de contato das direções. |
-| `sheet_export` | `out`, `overwrite?`, `registerAs?` — grava o chunk `tEXt` `isomap` sem recodificar pixels (e opcionalmente registra o PNG salvo na biblioteca de tokens do sandbox). |
+| `sheet_export` | `out`, `overwrite?`, `registerAs?` — grava a folha `.webp` (emendando apenas `ISOS` em arquivos `.webp` existentes com zero recodificação; sem opções de qualidade) e opcionalmente registra o `.webp` salvo na biblioteca de tokens do sandbox. |
 
 ## Ferramentas de sessão (2 ferramentas) e limites de captura
 
 | Ferramenta | Argumentos e efeito |
 |---|---|
 | `history` | `target` (`map`, `sandbox` ou `sheet`), `op` (`undo` ou `redo`), `count?` (padrão `1`). |
-| `session` | `mode?` (`editor` ou `tuner`), `reset?` (`map`, `sandbox`, `sheet` ou `all`), `discardDirty?` — inspeciona o estado ou reinicia um documento. |
+| `session` | `mode?` (`editor`, `tokens` ou `tuner`), `reset?` (`map`, `sandbox`, `sheet` ou `all`), `discardDirty?` — inspeciona o estado ou reinicia um documento. |
 
 Capturas usam `1280 × 800` por padrão (`64`–`4096` px por lado, máximo `8.388.608` pixels totais; acima de `2.097.152` pixels, informe `out` com `inline: false`).
 
 ```jsonl
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"map_open","arguments":{"path":"ruinas.zip"}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sheet_open","arguments":{"path":"batedor.png"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"map_open","arguments":{"path":"ruinas.isomap.webp"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sheet_open","arguments":{"path":"batedor.webp"}}}
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sheet_edit","arguments":{"offset":[0,3]}}}
-{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sheet_export","arguments":{"out":"ajustado.png","registerAs":"batedor"}}}
-{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"token_edit","arguments":{"ops":[{"op":"add","id":"guia","value":{"x":3,"y":3,"sheet":"batedor","sight":{"range":6,"angle":90}}}]}}}
-{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"map_capture","arguments":{"view":{"mode":"sight","viewer":"guia","width":2048,"height":1536,"overlays":["sight"]},"out":"visao.png","inline":false}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sheet_export","arguments":{"out":"ajustado.webp","registerAs":"batedor"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"tileset_export","arguments":{"out":"terreno.webp","sheet":"sheets/terreno.webp"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"token_edit","arguments":{"ops":[{"op":"add","id":"guia","value":{"x":3,"y":3,"sheet":"batedor","sight":{"range":6,"angle":90}}}]}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"map_capture","arguments":{"view":{"mode":"sight","viewer":"guia","width":2048,"height":1536,"overlays":["sight"]},"out":"visao.png","inline":false}}}
 ```
 
 Veja também as referências completas de [Mapas](/pt-br/docs/maps/), [Tilesets](/pt-br/docs/tilesets/), [Spritesheets](/pt-br/docs/spritesheets/) e [Editores e CLI](/pt-br/docs/studio/).

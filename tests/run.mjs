@@ -6,6 +6,7 @@
 //
 // Screenshots go to shots/. ISOMAP_TEST_WEBGL=software runs the main suite on the CPU rasterizer.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { join, launch, withoutWebGL2 } from "./lib/browser.mjs";
 import {
   altClick, cellPoint, click, controlled, drag, moveTo, notifications, settle, shot, stageState, summary, test, tokenData, withAlt,
@@ -255,7 +256,7 @@ try {
     assert.equal((await stageState(page)).phase.state, "ready");
   });
 
-  await run("2. reads the map from the Scene background's .zip bundle", async () => {
+  await run("2. reads the map from the Scene background's .isomap.webp bundle", async () => {
     await reset();
     const state = await stageState(page);
     assert.equal(state.map.name, "The Arcane Library");
@@ -857,9 +858,9 @@ try {
       const group = document.querySelector(sel).closest(".form-group");
       return { hint: group.querySelector(".isomap-hint")?.textContent ?? "", browse: !!group.querySelector(".isomap-browse") };
     }, picker);
-    assert.match(form.hint, /map bundle \(\.zip\)/);
+    assert.match(form.hint, /\.isomap\.webp map bundle/);
     assert.equal(form.browse, true);
-    // A typed .zip path becomes a bundle source.
+    // A typed .isomap.webp path becomes a bundle source.
     await page.evaluate(([sel, path]) => {
       const el = document.querySelector(sel);
       el.value = path;
@@ -3604,6 +3605,13 @@ try {
   await runTrackerTests(liveSuite);
   await runPoseTests(liveSuite);
   await runStudioTests(liveSuite);
+  for (const name of ["webp", "editor"]) {
+    const url = new URL(`./lib/${name}-tests.mjs`, import.meta.url);
+    if (fs.existsSync(url)) {
+      const mod = await import(url);
+      await mod.run(liveSuite);
+    }
+  }
   await reset();
   await gm.context.close();
 

@@ -1,20 +1,20 @@
 ---
-{"title":"Guia de Ajuste de Tokens","description":"Como alinhar PNGs de personagens brutos ou desalinhados no Editor de Tokens Isomap: assistente em 3 passos, chips de animação e condição por ícones, alça âmbar dos pés, escala absoluta 1.00× e exportação sem perda."}
+{"title":"Guia de Ajuste de Tokens","description":"Como alinhar spritesheets de personagens brutas ou desalinhadas no Editor de Tokens Isomap (embutido no Foundry, navegador ou Linux nativo): assistente em 3 passos, prévias de animação e condição, alça âmbar dos pés, escala 1.00× e exportação WebP sem recodificar pixels."}
 ---
 
-Este guia explica como transformar uma spritesheet PNG bruta ou desalinhada em um token isométrico pronto para o Foundry VTT usando o [Editor de Tokens](/pt-br/tokens/) no navegador ou o aplicativo nativo `isomap-token-editor` (desktop `>= 860 pt` e compacto/mobile `< 860 pt`) sem recodificar um único pixel da arte.
+Este guia explica como transformar uma spritesheet bruta ou desalinhada (`.webp` ou `.png` 8-bit legado) em um token isométrico pronto para o Foundry VTT usando o **Editor de Tokens embutido** no Foundry VTT (**Edit spritesheet** na configuração de Token ou Prototype Token), o [Editor de Tokens](/pt-br/tokens/) no navegador ou o aplicativo nativo `isomap-token-editor` (desktop `>= 860 pt` e compacto/mobile `< 860 pt`). Folhas `.webp` existentes salvam com zero recodificação de pixels via emenda do chunk RIFF `ISOS`; folhas `.png` legadas são codificadas uma única vez para WebP (q90 + canal alpha sem perda, ~69% menores) e emendadas sem perdas nas edições seguintes.
 
 ---
 
-## 1. Abra um PNG bruto ou já configurado
+## 1. Abra uma spritesheet bruta ou já configurada
 
-Abra o [Editor de Tokens](/pt-br/tokens/) e clique em **Abrir PNG** — ou arraste o arquivo diretamente sobre a janela no desktop. Para praticar primeiro em exemplos prontos, abra [Aventureiro Kenney](/pt-br/tokens/?sample=kenney) ou [Duster (8 direções)](/pt-br/tokens/?sample=duster).
+Abra o [Editor de Tokens](/pt-br/tokens/) (ou clique em **Edit spritesheet** na configuração de Token no Foundry) e clique em **Abrir Folha** — ou arraste um arquivo `.webp` ou `.png` diretamente sobre a janela no desktop. Para praticar primeiro em exemplos prontos, abra [Aventureiro Kenney](/pt-br/tokens/?sample=kenney) ou [Duster (8 direções)](/pt-br/tokens/?sample=duster).
 
-- **Folhas com metadados** (com chunk `tEXt` ou `iTXt` UTF-8 `isomap`) abrem direto no palco preservando `frame`, `frameGrid`, `anchor`, `tile_size`, `facings`, `animations` e chaves desconhecidas.
-- **Folhas brutas** (sem chunk `isomap`) executam uma análise não destrutiva do canal alpha e exibem um **assistente guiado em 3 passos**:
+- **Folhas com metadados** (com chunk WebP `ISOS` ou chunk PNG legado `tEXt`/`iTXt` `isomap`) abrem direto no palco preservando `frame`, `frameGrid`, `anchor`, `tile_size`, `facings`, `animations` e chaves desconhecidas.
+- **Folhas brutas** (sem metadados `ISOS` / `isomap`) executam uma análise não destrutiva do canal alpha e exibem um **assistente guiado em 3 passos**:
   1. **Confirmar grade detectada:** compare até três candidatos ranqueados com pontuações de confiança sobrepostos ao vivo na folha (ou informe dimensões manuais no desktop).
   2. **Rotular direções e animações:** escolha um preset de linhas (`4 direções diagonais` ou `8 direções horárias`) e revise as faixas detectadas de `idle`, `run` e condições.
-  3. **Confirmar e abrir palco:** destrava imediatamente o palco isométrico completo para escala, pés, prévia de condições e exportação PNG sem perda.
+  3. **Confirmar e abrir palco:** destrava imediatamente o palco isométrico completo para escala, pés, prévia de condições e exportação WebP.
 
 ---
 
@@ -42,7 +42,7 @@ O controle deslizante **Escala** ao vivo ajusta `tile_size` com referência fís
 | Controle / Fórmula | Comportamento |
 |---|---|
 | Slider de **Escala** e presets (`0.75×`, `1.00×`, `1.25×`, `1.50×`) | Atualiza `tile_size = H / scale` em tempo real. Um `tile_size` maior torna o token menor no mapa; um `tile_size` menor torna o token maior. |
-| **Restaurar do arquivo** | Restaura a linha de base original dos metadados do PNG aberto em um único passo desfazível. |
+| **Restaurar do arquivo** | Restaura a linha de base original dos metadados do arquivo aberto em um único passo desfazível. |
 | Criaturas multicélula (`2 × 2`, `3 × 3`) | Defina `tile_size` para a base `1 × 1`; o Foundry multiplica automaticamente tokens maiores por `max(width, height) * draw_scale`. |
 
 ---
@@ -58,10 +58,10 @@ No desktop (`>= 860 pt`), expanda **Avançado** na base do painel direito (omiti
 
 ---
 
-## 6. Exporte sem perdas e teste em um mapa
+## 6. Salve em WebP e teste em um mapa
 
-1. Clique em **Exportar PNG** para reescrever **apenas** o chunk `tEXt` `isomap` (`image.png_writer.replace_text` com escape ASCII `\uXXXX`), copiando `IHDR`, `PLTE`, `tRNS`, `IDAT`, perfil de cor e demais chunks byte a byte.
-2. Preserve o PNG exportado intacto — otimizadores que removem chunks de texto apagam os metadados de alinhamento.
-3. Para testar caminhada, sombras e recorte de paredes em uma masmorra real, arraste o PNG exportado direto sobre o canvas do [Editor de Mapas](/pt-br/editor/?sample=scifi) no modo **Testar Visão**.
+1. Clique em **Exportar WebP** para gravar um arquivo `.webp` com o chunk `ISOS` atualizado. Em folhas `.webp` existentes, apenas o chunk `ISOS` é emendado — fluxos de pixels, canal alpha sem perda, `EXIF`, `XMP ` e chunks desconhecidos são copiados byte a byte. Dentro do Editor de Tokens embutido no Foundry, salvar envia `<slug>-<sha8>.webp` para a pasta **Editor asset folder** do mundo e atualiza o campo de spritesheet automaticamente.
+2. Preserve o `.webp` salvo intacto — recompressores de imagem que removem chunks RIFF desconhecidos apagam os metadados `ISOS` de alinhamento.
+3. Para testar caminhada, sombras e recorte de paredes em uma masmorra real, arraste o `.webp` exportado direto sobre o canvas do [Editor de Mapas](/pt-br/editor/?sample=scifi) no modo **Testar Visão**.
 
 Para a tabela completa do esquema e a ordem de prioridade de reprodução no Foundry, consulte a [Referência de Formato de Spritesheets](/pt-br/docs/spritesheets/).

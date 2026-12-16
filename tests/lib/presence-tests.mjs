@@ -23,6 +23,19 @@ const latest = async (page, test) => {
   // Capture the next rendered CUI overlay, not just a socket receipt.
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 };
+/**
+ * Captures `page` until `ok(screenshot)` holds, or for at most `ms`, and returns the last capture.
+ * Two animation frames after a socket receipt are not always enough for the overlay to reach a
+ * screenshot when the whole suite loads the GPU, so pixel checks wait for the rendered result.
+ */
+const rendered = async (page, ok, ms = 3000) => {
+  const end = performance.now() + ms;
+  for (;;) {
+    const shot = await snapshot(page);
+    if (ok(shot) || performance.now() > end) return shot;
+    await page.waitForTimeout(50);
+  }
+};
 const rights = async (page, p, id, name, yes) => {
   await page.evaluate(({ id, name, yes }) => game.users.get(id).update({ [`permissions.${name}`]: yes }), { id, name, yes });
   await p.waitForFunction(({ name, yes }) => game.user.hasPermission(name) === yes, { name, yes });
@@ -85,26 +98,29 @@ export async function runPresenceTests(suite) {
       const camera = (await stageState(page)).view;
       await moveTo(p, local);
       await latest(page, near);
-      const small = await snapshot(page);
+      const dot = shot => delta(plain, shot, remote) > 6 && delta(plain, shot, { x: remote.x, y: remote.y - 22 }, 12) > 8;
+      const small = await rendered(page, dot);
       assert.ok(delta(plain, small, remote) > 6, "remote passive dot");
       assert.ok(delta(plain, small, { x: remote.x, y: remote.y - 22 }, 12) > 8, "remote name pill");
       const start = await snapshot(p);
       await p.keyboard.down("x");
       await latest(page, "f => f.big && !!f.cursor");
-      const hand = await snapshot(page);
-      assert.ok(delta(hand, small, { x: remote.x, y: remote.y + 18 }, 15) > 5, "hand replaces passive dot");
-      assert.ok(delta(await snapshot(p), start, { x: local.x, y: local.y + 18 }, 15) > 5, "local hand");
+      const handAt = (from, at) => shot => delta(shot, from, { x: at.x, y: at.y + 18 }, 15) > 5;
+      assert.ok(handAt(small, remote)(await rendered(page, handAt(small, remote))), "hand replaces passive dot");
+      assert.ok(handAt(start, local)(await rendered(p, handAt(start, local))), "local hand");
       await click(p, local);
       await latest(page, "f => f.big && Math.abs(f.halo?.[0]-6) < .05");
       await p.keyboard.up("x");
       await moveTo(p, await cellPoint(p, 9, 8));
       await latest(page, "f => !f.big && Math.abs(f.halo?.[0]-6) < .05 && Math.abs(f.cursor?.[0]-9) < .05");
-      assert.ok(delta(plain, await snapshot(page), remote, 34) > 3, "first marker persists after key release");
+      const marker = shot => delta(plain, shot, remote, 34) > 3;
+      assert.ok(marker(await rendered(page, marker)), "first marker persists after key release");
       await p.keyboard.down("x");
       await click(p, await cellPoint(p, 9, 8));
       await p.keyboard.up("x");
       await latest(page, "f => Math.abs(f.halo?.[0]-9) < .05 && !f.big");
-      assert.equal(delta(plain, await snapshot(page), remote, 30), 0, "marker replaced, not accumulated");
+      const replaced = shot => delta(plain, shot, remote, 30) === 0;
+      assert.equal(delta(plain, await rendered(page, replaced), remote, 30), 0, "marker replaced, not accumulated");
       await p.keyboard.press("Escape");
       await latest(page, "f => !f.halo && !f.big");
       assert.deepEqual(await tokenData(p, tokens.Hero), before, "X and Escape neither move nor deselect Hero");

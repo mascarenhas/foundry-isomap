@@ -1,20 +1,20 @@
 ---
-{"title":"Token Tuning Guide","description":"How to align raw or misaligned token PNGs in the Isomap Token Editor: 3-step raw PNG onboarding, icon-based animation and condition previews, amber foot handle grounding, live 1.00× scale, and lossless export."}
+{"title":"Token Tuning Guide","description":"How to align raw or misaligned token spritesheets in the Isomap Token Editor (embedded in Foundry, browser, or native Linux): 3-step onboarding, animation and condition previews, amber foot handle grounding, live 1.00× scale, and zero-reencode WebP export."}
 ---
 
-This guide walks through turning a raw or misaligned character PNG into a grounded, properly scaled Foundry VTT isometric token using the browser [Token Editor](/tokens/) or native `isomap-token-editor` (desktop `>= 860 pt` and compact/mobile `< 860 pt`) without re-encoding a single pixel of artwork.
+This guide walks through turning a raw or misaligned character spritesheet (`.webp` or legacy 8-bit `.png`) into a grounded, properly scaled Foundry VTT isometric token using the **embedded Token Editor** inside Foundry VTT (**Edit spritesheet** in Token / Prototype Token Configuration), the browser [Token Editor](/tokens/), or native `isomap-token-editor` (desktop `>= 860 pt` and compact/mobile `< 860 pt`). Existing `.webp` sheets save with zero pixel re-encoding via `ISOS` RIFF chunk splicing; legacy `.png` sheets encode once to WebP (q90 + lossless alpha, ~69% smaller) and splice cleanly on every subsequent edit.
 
 ---
 
-## 1. Open a raw or tagged PNG
+## 1. Open a raw or tagged spritesheet
 
-Open the [Token Editor](/tokens/) and click **Open PNG**—or drop a PNG file directly onto the window on desktop. To practice on working examples first, launch [Kenney Adventurer](/tokens/?sample=kenney) or [Duster (8-dir)](/tokens/?sample=duster).
+Open the [Token Editor](/tokens/) (or click **Edit spritesheet** in Foundry's Token Configuration) and click **Open Sheet**—or drop a `.webp` or `.png` file directly onto the window on desktop. To practice on working examples first, launch [Kenney Adventurer](/tokens/?sample=kenney) or [Duster (8-dir)](/tokens/?sample=duster).
 
-- **Tagged sheets** (carrying an existing `tEXt` or UTF-8 `iTXt` `isomap` chunk) load straight onto the stage with their authored `frame`, `frameGrid`, `anchor`, `tile_size`, `facings`, and `animations` intact. Unknown keys and custom status animations are preserved.
-- **Raw sheets** (no `isomap` chunk) run a non-destructive alpha scan and present a **3-step onboarding card**:
+- **Tagged sheets** (carrying an `ISOS` WebP chunk or legacy `tEXt`/`iTXt` `isomap` PNG chunk) load straight onto the stage with their authored `frame`, `frameGrid`, `anchor`, `tile_size`, `facings`, and `animations` intact. Unknown keys and custom status animations are preserved.
+- **Raw sheets** (no `ISOS` / `isomap` metadata) run a non-destructive alpha scan and present a **3-step onboarding card**:
   1. **Confirm detected grid:** compare up to three ranked grid candidates with confidence scores overlaid live on the sheet (or switch to manual frame dimensions on desktop).
   2. **Label facings and animations:** choose a facing-row preset (`4-dir diagonal` or `8-dir clockwise`) and verify detected `idle`, `run`, and condition ranges.
-  3. **Confirm & Open Stage:** unlock the live isometric stage for scale, grounding, condition previews, and lossless PNG export.
+  3. **Confirm & Open Stage:** unlock the live isometric stage for scale, grounding, condition previews, and WebP export.
 
 ---
 
@@ -42,7 +42,7 @@ The live **Scale** slider adjusts `tile_size` immediately with a physical refere
 | Control / Formula | Behavior |
 |---|---|
 | Live **Scale** slider & numeric presets (`0.75×`, `1.00×`, `1.25×`, `1.50×`) | Continuously updates `tile_size = H / scale` in real time. Larger `tile_size` makes a token smaller on a given map; smaller `tile_size` makes it larger. |
-| **Reset to file** | Restores the opened PNG's original metadata baseline in one undoable step. |
+| **Reset to file** | Restores the opened file's original metadata baseline in one undoable step. |
 | Multi-cell creatures (`2 × 2`, `3 × 3`) | Author `tile_size` for a `1 × 1` baseline; Foundry automatically multiplies multi-cell tokens by `max(width, height) * draw_scale`. |
 
 ---
@@ -58,10 +58,10 @@ On desktop (`>= 860 pt`), expand **Advanced** at the bottom of the right rail (o
 
 ---
 
-## 6. Export losslessly and test on a map
+## 6. Save to WebP and test on a map
 
-1. Click **Export PNG** to write **only** the updated `tEXt` `isomap` chunk (`image.png_writer.replace_text` with ASCII `\uXXXX` escaping), copying `IHDR`, `PLTE`, `tRNS`, `IDAT`, color profile, and unrelated chunks byte for byte.
-2. Keep the exported PNG intact—image optimizers that strip text chunks will remove your alignment metadata.
-3. To see the token walk, cast shadows, and trigger wall cutaway on a real dungeon, drop the exported PNG straight onto the [Map Editor](/editor/?sample=scifi) canvas in **Test Sight** mode.
+1. Click **Export WebP** to write a `.webp` file carrying the updated `ISOS` chunk. On existing `.webp` sheets, only `ISOS` is spliced—pixel bitstreams, lossless alpha, `EXIF`, `XMP `, and unknown chunks are copied byte for byte. Inside Foundry's embedded Token Editor, saving uploads `<slug>-<sha8>.webp` to your world's **Editor asset folder** and updates the spritesheet field automatically.
+2. Keep the saved `.webp` intact—image re-compressors that strip unknown RIFF chunks will remove your `ISOS` alignment metadata.
+3. To see the token walk, cast shadows, and trigger wall cutaway on a real dungeon, drop the exported `.webp` straight onto the [Map Editor](/editor/?sample=scifi) canvas in **Test Sight** mode.
 
 For the complete schema table and runtime playback priority order, see the [Token Spritesheet Format Reference](/docs/spritesheets/).

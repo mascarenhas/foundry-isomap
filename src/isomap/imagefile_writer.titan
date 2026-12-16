@@ -1,0 +1,59 @@
+--- Encoding on import; subsequent metadata edits only splice RIFF chunks.
+local strings = import "string"
+local img = import "image"
+local webp_writer = import "image.webp_writer"
+local deflate_writer = import "archive.deflate_writer"
+local imagefile = import "isomap.imagefile"
+
+record Options
+  const quality: integer
+  const lossless: boolean
+end
+
+type Retag = function(string, img.Image): string
+
+function envelope(data: string, name: string?): string
+  const path = name or ""
+  if #path > 1024 then raise "isomap.imagefile_writer: entry name exceeds limit" end
+  local codec = 0
+  local body = data
+  const format = imagefile.sniff(data)
+  if name == nil or format ~= "webp" and format ~= "png" then
+    const packed = deflate_writer.zlib(data)
+    if #packed < #data then codec, body = 1, packed end
+  end
+  return strings.pack("<I1I1I2I4", 1, codec, #path, #data) .. path .. body
+end
+
+function set_meta(data: string, sheet: string?, tileset: string?): string
+  imagefile.tags(data)
+  if sheet ~= nil and tileset ~= nil then raise "isomap.imagefile_writer: ambiguous image metadata" end
+  const sheets: {string} = {}
+  const tilesets: {string} = {}
+  if sheet ~= nil then
+    if #sheet > imagefile.MAX_META then raise "isomap.imagefile_writer: sheet metadata exceeds limit" end
+    sheets[1] = envelope(sheet)
+  end
+  if tileset ~= nil then
+    if #tileset > imagefile.MAX_META then raise "isomap.imagefile_writer: tileset metadata exceeds limit" end
+    tilesets[1] = envelope(tileset)
+  end
+  const out = webp_writer.splice(data, {
+    webp_writer.Edit(imagefile.ISOS, sheets), webp_writer.Edit(imagefile.ISOT, tilesets),
+  })
+  imagefile.tags(out)
+  return out
+end
+
+function write(im: img.Image, sheet: string?, tileset: string?, options: Options?): string
+  const opts = options or Options(90, false)
+  return set_meta(webp_writer.encode(im, webp_writer.Options(opts.quality, opts.lossless)), sheet, tileset)
+end
+
+function from_png(data: string, options: Options?, retag: Retag?): string
+  if imagefile.sniff(data) ~= "png" then raise "isomap.imagefile_writer: expected PNG" end
+  const im, tagged = imagefile.decode(data)
+  local tileset? = tagged.tileset
+  if retag ~= nil and tileset ~= nil then tileset = retag(tileset, im) end
+  return write(im, tagged.sheet, tileset, options)
+end
