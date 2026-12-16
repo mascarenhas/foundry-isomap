@@ -43,6 +43,8 @@ Authoring at **`256×128`** natively matches `2×` (`tile_size: 256`) token spri
 
 All v2 runtime interactions (v2 door hover sampling, secret-door markers, deck occlusion bins, `EDGE = 0.1` cell wall light probes, token/bloodsplat scaling) adapt automatically to `half_w` and `half_h`.
 
+> **Do not confuse `2×` HiDPI (`256×128`) with `2×` grid subdivision (`10 ft/sq → 5 ft/cell`).** `2×` HiDPI raises pixel density per cell without changing `cols`/`rows`, so `lights[].radius` stays `×1`. By contrast, converting a `10 ft/sq` overhead map or `.dd2vtt` to `5 ft/cell` combat scale (`extract_dd2vtt.py --subdivide 2`) **doubles `cols` and `rows`**, so `lights[].radius` and `optics.bright` MUST also scale `×2` (both are measured in cells), while vertical `elevation`, wall heights, and single-cell human props stay `1×`.
+
 ---
 
 ## 3. The Post-`flipX` `anchor` Trap & Placement Transforms

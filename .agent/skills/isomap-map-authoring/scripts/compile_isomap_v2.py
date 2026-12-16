@@ -872,6 +872,7 @@ def calibrate_base_tile(
         s_clamped = s_fit * float(ov["scale"])
 
     nw, nh = max(2, int(round(bw * s_clamped))), max(2, int(round(bh * s_clamped)))
+    clipped_2x = [nw, nh] if (nw > CANVAS_W or nh > CANVAS_H) else None
     piece = raw_im.crop(bb_raw).resize((nw, nh), Image.LANCZOS)
     px = int(round(GROUND_X - nw * 0.5 + float(ov.get("dx", 0.0))))
     if is_flat_overlay:
@@ -901,13 +902,16 @@ def calibrate_base_tile(
         im_out = Image.frombytes("RGBA", (tw, th), bytes(raw))
         ax, ay = hw, hh
 
-    return im_out, ax, ay, {
+    meta = {
         "mode": f"{'overlay' if is_flat_overlay else 'prop'}_fit_{scale_factor}x",
         "raw_bbox_512": [round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1)],
         "scale_applied": round(s_clamped, 4),
         "out_size": [im_out.width, im_out.height],
         "out_anchor": [ax, ay],
     }
+    if clipped_2x:
+        meta["clipped_2x"] = clipped_2x
+    return im_out, ax, ay, meta
 
 
 def make_placeholder_tile(base_id: str, spec: dict[str, Any]) -> Image.Image:
@@ -3568,6 +3572,15 @@ def main(work_dir: str) -> None:
     isomap_webp.extract(bundle_path, sheets_dir)
     converted_doc = isomap_webp.validate(bundle_path, sheets_dir)["metadata"]["ISOM"]
     report = validate_v2_bundle(converted_doc, bundle_path=bundle_path, qa_routes=gp.get("qaRoutes"))
+    active_sources = {spec["source"] for spec in runtime_index.values()}
+    for base_id, meta in calibration_report["tiles"].items():
+        if base_id in active_sources and meta.get("clipped_2x"):
+            cw, ch = meta["clipped_2x"]
+            report["warnings"].append(
+                f"Calibration: base tile '{base_id}' scaled to {cw}x{ch} at 2x and was clipped to the "
+                f"{CANVAS_W}x{CANVAS_H} canvas; use tile-manifest 'derivedScaledProps' (upright props) "
+                f"or split into <=256px-1x quadrant decals (flat overlays)"
+            )
     with open(os.path.join(out_dir, "map.json"), "w", encoding="utf-8") as f:
         json.dump(converted_doc, f, indent=2)
     with open(os.path.join(out_dir, "validation_report.json"), "w", encoding="utf-8") as f:

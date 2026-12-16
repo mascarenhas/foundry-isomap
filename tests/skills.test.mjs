@@ -190,3 +190,66 @@ test('skills reproduce WebP assets without touching unrelated files', t => {
   }
   t.diagnostic(`validate-only ${run('isomap-map-authoring/scripts/compile_isomap_v2.py', ['--validate-only', 'map/build/scifi-dungeon.isomap.webp', '--plan', 'map/design/grid-plan.json'], scratch, env)}s`);
 });
+
+test('extract_dd2vtt --subdivide 2 converts 10-ft half-grid geometry onto exact 5-ft cell edges', t => {
+  const scratch = mkdtempSync(path.join(tmpdir(), 'isomap-dd2vtt-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const sample = {
+    format: 0.3,
+    resolution: { map_origin: { x: 0, y: 0 }, map_size: { x: 10, y: 6 }, pixels_per_grid: 100 },
+    line_of_sight: [
+      [
+        { x: 2.0, y: 1.5 }, { x: 4.5, y: 1.5 }, { x: 4.5, y: 3.5 },
+        { x: 2.0, y: 3.5 }, { x: 2.0, y: 1.5 },
+      ],
+    ],
+    portals: [
+      { position: { x: 3.0, y: 3.5 }, bounds: [{ x: 2.5, y: 3.5 }, { x: 3.5, y: 3.5 }], rotation: 0, closed: true, freestanding: false },
+    ],
+    lights: [
+      { position: { x: 3.25, y: 2.5 }, range: 2.5, intensity: 1.2, color: 'ffffaa58', shadows: true },
+    ],
+    environment: { baked_lighting: false, ambient_light: 'ffffffff' },
+  };
+  const ddPath = path.join(scratch, 'hut10ft.dd2vtt');
+  writeFileSync(ddPath, JSON.stringify(sample));
+  const out1 = path.join(scratch, 'out1');
+  const out2 = path.join(scratch, 'out2');
+  run('isomap-map-authoring/scripts/extract_dd2vtt.py', [ddPath, '--out-dir', out1], scratch, process.env);
+  run('isomap-map-authoring/scripts/extract_dd2vtt.py', [ddPath, '--subdivide', '2', '--out-dir', out2], scratch, process.env);
+  const c1 = JSON.parse(readFileSync(path.join(out1, 'hut10ft.cells.json'), 'utf8'));
+  const c2 = JSON.parse(readFileSync(path.join(out2, 'hut10ft.cells.json'), 'utf8'));
+  assert.equal(c1.isomap.subdivide, 1);
+  assert.equal(c2.isomap.subdivide, 2);
+  assert.deepEqual([c2.isomap.cols, c2.isomap.rows], [22, 14]);
+  assert.deepEqual(c2.isomap.shift, [0, 0]);
+  assert.equal(c2.alignment.onCellEdgeFraction, 1.0);
+  assert.deepEqual(c2.alignment.offEdgeWalls, []);
+  assert.equal(c2.portals[0].width, 2.0);
+  assert.equal(c2.portals[0].onCellEdge, true);
+  assert.equal(c2.lights[0].radius, 5.0);
+  assert.deepEqual([c2.lights[0].x, c2.lights[0].y], [7.0, 5.5]);
+});
+
+test('compile_isomap_v2 flags oversized props clipped by the 512px 2x calibration canvas', () => {
+  const probe = `
+import json, sys
+from PIL import Image
+sys.path.insert(0, ${JSON.stringify(path.join(skills, 'isomap-map-authoring/scripts'))})
+import compile_isomap_v2 as c
+im = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+for y in range(350, 670):
+    for x in range(100, 924):
+        im.putpixel((x, y), (160, 140, 120, 255))
+_, _, _, ok_meta = c.calibrate_base_tile(im, "crate", {"expected1xSize": [128, 128], "expected1xAnchor": [64, 96]}, {}, scale_factor=2)
+_, _, _, clip_meta = c.calibrate_base_tile(im, "glider", {"expected1xSize": [360, 190], "expected1xAnchor": [180, 120]}, {"scale": 1.0}, scale_factor=2)
+print(json.dumps({"ok": ok_meta, "clip": clip_meta}))
+`;
+  const result = spawnSync('python3', ['-B', '-c', probe], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 0, result.stderr);
+  const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.ok.clipped_2x, undefined);
+  assert.ok(Array.isArray(parsed.clip.clipped_2x), 'Expected clipped_2x to be reported for >512px 2x prop');
+  assert.ok(parsed.clip.clipped_2x[0] > 512);
+});
