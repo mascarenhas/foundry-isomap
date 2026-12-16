@@ -312,7 +312,7 @@ end
 
 -- Draws runs `from .. to` of the batch. `setup(ref, blend)` binds a pipeline and its resources
 -- (other than vertices and texture 0) for `(ref, blend)`; called again when either changes.
-local function Renderer:draw_runs(pass: gpu.Pass, from: integer, to: integer, level: integer,
+local function Renderer:draw_runs(pass: gpu.Pass, from: integer, to: integer, base_scale: float,
                                   setup: function (integer, integer))
   const batch = self.batch
   local bound = 0
@@ -334,7 +334,8 @@ local function Renderer:draw_runs(pass: gpu.Pass, from: integer, to: integer, le
         pass:set_vertices(self.sprite_buffers[chunk])
         bound = chunk
       end
-      pass:set_texture(0, self:texture(batch.run_texture[r], level), self.linear)
+      const tex_level = atlas.level_for(base_scale * batch.run_scale[r])
+      pass:set_texture(0, self:texture(batch.run_texture[r], tex_level), self.linear)
       pass:draw_indexed((first - (chunk - 1) * MAX_QUADS) * 6, (finish - first) * 6)
     end
   end
@@ -369,7 +370,8 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
   const blank = f.mode == MODE_BLANK
   const sighted = f.mode == MODE_SIGHT
   const max_band = max_band_of(map, f.plane)
-  const level = atlas.level_for(f.zoom * math.min(target.width / f.width, target.height / f.height))
+  const base_scale = f.zoom * math.min(target.width / f.width, target.height / f.height)
+  const level = atlas.level_for(base_scale)
   local start = 0
   if f.perf then start = timer.monotonic_ns() end
   const hit = self:reuse_sprites(f, figures, level, target)
@@ -420,7 +422,7 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
     if b == 1 or has_work then
       const draw_band = function (pass: gpu.Pass)
         if m_last >= m_first then
-          self:draw_runs(pass, m_first, m_last, level, function (_: integer, blend: integer)
+          self:draw_runs(pass, m_first, m_last, base_scale, function (_: integer, blend: integer)
             if v2 and blend == BLEND_ADD and add_pipe ~= nil then
               pass:set_pipeline(add_pipe)
             else
@@ -442,14 +444,14 @@ function Renderer:render(target: gpu.Target, f: Frame, figures: {Figure}, light:
           pass:draw(g_first, g_count)
         end
         if has_mask then
-          self:draw_runs(pass, k_first, k_last, level, function (ref: integer, _: integer)
+          self:draw_runs(pass, k_first, k_last, base_scale, function (ref: integer, _: integer)
             pass:set_pipeline(ref == 0 and self.mask_figure or self.mask_piece)
             pass:set_uniforms(0, self.view)
             pass:set_indices(self.quad_indices)
             if ref ~= 0 then pass:set_texture(1, gmaps[3], self.linear) end
             pass:set_stencil_reference(ref)
           end)
-          self:draw_runs(pass, s_first, s_last, level, function (_: integer, _: integer)
+          self:draw_runs(pass, s_first, s_last, base_scale, function (_: integer, _: integer)
             pass:set_pipeline(self.silhouette)
             pass:set_uniforms(0, self.view)
             pass:set_indices(self.quad_indices)

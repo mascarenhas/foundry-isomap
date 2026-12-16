@@ -73,10 +73,12 @@ A token spritesheet is a **single WebP** with one **`ISOS` chunk** containing UT
 Setting `"tile_size"` tells `foundry-isomap` the map `tileWidth` (in pixels) for which the spritesheet was painted:
 - On a `256×128` (`2×` HiDPI) map, a sheet authored at `tile_size ≈ 256` renders at **`1:1` native texels** (zero CPU resampling when `tile_size == 256`, or minimal gentle Lanczos-3 / Mitchell-Netravali scaling in linear premultiplied RGBA when tuning relative character heights).
 - On a `128×64` (`1×`) map, the exact same `tile_size: 256` sheet automatically downscales `0.5×` with Lanczos-3 filtering and proportional anchor scaling — **one HiDPI spritesheet works cleanly on both `1×` and `2×` maps!**
-- **Proportional height tuning:** If all humanoids share a `192 × 224` frame with ~145 px tall standing figure at `2×`:
-  - Average human (`~1.75 m`): `tile_size ≈ 256`
-  - Taller / bulkier character (`~1.90 m`): slightly smaller `tile_size` (e.g. `246–249`, scales up `+3–4%`)
-  - Shorter / hunched character (`~1.60 m`): slightly larger `tile_size` (e.g. `267–278`, scales down `-4–8%`)
+- **Downscale at compile time, never upscale at runtime (`tile_size: 256` native, `--lossless`):** On `5 ft/cell` (`256×128`) isometric maps where walls stand ~`260 px` and furniture stands `110–165 px`, compile every character directly at its target pixel height inside a frame sized for **`tile_size: 256`** (zero runtime resampling, zero `sheetfit` clamping) and prefer **`--lossless` (`VP8L`)** to avoid 4:2:0 chroma blur on narrow characters:
+  - Adult human (`~5'8"–6'0"`): **`172–192 px`** (`0.67–0.75×` of `256 px`; `240×288` for `16×4` NPCs, `200×236` for `22×8` PCs)
+  - Dwarf / compact stocky build (`~4'8"`): **`150–156 px`** (`0.60×`; `224×256` for `16×4`)
+  - Halfling / Small ancestry (`~3'6"–4'0"`): **`128–138 px`** (`0.50–0.54×`; `192×224` for `16×4` or `22×8`)
+  - Tall 7–8 ft humanoid / mantis warrior (e.g. Thri-kreen): **`256–320 px`** (`1.00–1.25×`; `288×320`–`336×384` for `16×4`)
+  - Only use minor `tile_size` tweaks (`±5%`) for last-mile tuning in the Token Editor — never shrink `tile_size` down to `125–200` on a `150 px` sprite, which forces blurry upscaling and can trigger `MAX_OUTPUT_PIXELS` clamping.
 
 ### CRITICAL Resampling Preflight Limits (`src/isomap/sheetfit.titan`)
 

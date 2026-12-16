@@ -532,12 +532,15 @@ function Textures:at(level: integer): gpu.Texture
 end
 
 --- The level (1 .. 5) to sample when one atlas pixel covers `scale` device pixels.
+-- Uses exact power-of-two bilinear Nyquist thresholds (`<= 0.5`, `<= 0.25`, `<= 0.125`, `<= 0.0625`)
+-- so `scale > 0.5` stays on full-resolution level 1 without upscaling blur, while exact `0.5`
+-- (`1:2` zoom) still uses the linear-light pre-filtered half-resolution level.
 -- Callers clamp to `1 .. #textures.levels` (or call `Textures:at`).
 function level_for(scale: float): integer
-  if scale < 0.09375 then return 5 end
-  if scale < 0.1875 then return 4 end
-  if scale < 0.375 then return 3 end
-  if scale < 0.75 then return 2 end
+  if scale <= 0.0625 then return 5 end
+  if scale <= 0.125 then return 4 end
+  if scale <= 0.25 then return 3 end
+  if scale <= 0.5 then return 2 end
   return 1
 end
 

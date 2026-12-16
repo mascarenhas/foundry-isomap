@@ -31,8 +31,12 @@ def converter() -> str:
     raise RuntimeError("isomap-convert not found; run make studio-native / make studio-install, or set ISOMAP_CONVERT")
 
 
-def convert(source: str, dest: str) -> None:
-    subprocess.run([converter(), "--verify", "--json", "--overwrite", source, "-o", dest], check=True)
+def convert(source: str, dest: str, lossless: bool = False) -> None:
+    cmd = [converter(), "--verify", "--json", "--overwrite"]
+    if lossless:
+        cmd.append("--lossless")
+    cmd.extend([source, "-o", dest])
+    subprocess.run(cmd, check=True)
 
 
 @contextlib.contextmanager
