@@ -17,18 +17,21 @@ then writes under --out-dir:
 Coordinate contract
   Universal VTT measures in grid squares from the top-left corner of the image; square (i, j) spans
   [i, i + 1] x [j, j + 1]. An isomap cell (x, y) is centred on integer (x, y) and spans +-0.5, so
+  with `--subdivide s` (default 1; use 2 when 1 source square = 10 ft / 3-4 m so each isomap cell
+  matches 5 ft / 1.5-2 m combat scale):
 
-      iso = dd + margin - 0.5 + shift        cell = floor(dd + shift) + margin
+      iso = (dd - origin) * s + margin - 0.5 + shift
+      cell = floor((dd - origin) * s + shift) + margin
 
-  `--margin` (default 1) reserves the mandatory void ring around the map. `--shift` moves the
-  cell lattice by a fraction of a cell per axis: Dungeondraft authors often snap walls to half-grid,
-  which puts them through cell centres instead of on cell edges. `--shift auto` (default) picks 0 or
-  0.5 per axis by length-weighted vote so that most axis-aligned walls land on cell edges; the JSON
-  reports the vote and every segment that is still off-edge (keep those as exact float `walls[]`
-  segments, or snap them deliberately in the blueprint).
+  `--margin` (default 1) reserves the mandatory void ring around the map. `--subdivide 2` doubles
+  cols, rows, walls, portals, light positions, and light radii, and turns Dungeondraft 0.5-square
+  walls into exact integer cell edges with zero snapping. `--shift` moves the cell lattice by a
+  fraction of a cell per axis; `--shift auto` (default) picks 0 or 0.5 per axis by length-weighted
+  vote so that most axis-aligned walls land on cell edges.
 
 Usage:
   python3 extract_dd2vtt.py maps/keep.dd2vtt --out-dir design/dd2vtt --overlay
+  python3 extract_dd2vtt.py maps/keep_10ft.dd2vtt --subdivide 2 --out-dir design/dd2vtt --overlay
   python3 extract_dd2vtt.py maps/keep.dd2vtt --shift 0,0.5 --margin 1 --stdout
 """
 from __future__ import annotations
@@ -143,18 +146,19 @@ def r3(v: float) -> float:
     return round(v, 3) + 0.0
 
 
-def extract(doc: dict[str, Any], margin: int, shift_arg: str, source: str) -> dict[str, Any]:
+def extract(doc: dict[str, Any], margin: int, shift_arg: str, source: str, subdivide: int = 1) -> dict[str, Any]:
     res = doc.get("resolution", {})
     size = res.get("map_size", {})
     origin = res.get("map_origin", {"x": 0, "y": 0})
     dd_cols, dd_rows = float(size.get("x", 0)), float(size.get("y", 0))
     ox, oy = float(origin.get("x", 0)), float(origin.get("y", 0))
+    s = int(subdivide)
 
-    wall_src = [("line_of_sight", s) for s in polyline_segments(doc.get("line_of_sight", []))]
-    wall_src += [("objects_line_of_sight", s) for s in polyline_segments(doc.get("objects_line_of_sight", []))]
+    wall_src = [("line_of_sight", seg) for seg in polyline_segments(doc.get("line_of_sight", []))]
+    wall_src += [("objects_line_of_sight", seg) for seg in polyline_segments(doc.get("objects_line_of_sight", []))]
     dd_walls = [seg for _src, (_pi, seg) in wall_src]
 
-    auto_shift, vote = vote_shift([(a - ox, b - oy, c - ox, d - oy) for a, b, c, d in dd_walls])
+    auto_shift, vote = vote_shift([((a - ox) * s, (b - oy) * s, (c - ox) * s, (d - oy) * s) for a, b, c, d in dd_walls])
     if shift_arg == "auto":
         shift = auto_shift
     else:
@@ -162,13 +166,13 @@ def extract(doc: dict[str, Any], margin: int, shift_arg: str, source: str) -> di
         if len(parts) != 2 or any(not 0.0 <= p < 1.0 for p in parts):
             sys.exit("--shift must be 'auto' or 'sx,sy' with 0 <= s < 1")
         shift = parts
-    tx, ty = margin - 0.5 + shift[0] - ox, margin - 0.5 + shift[1] - oy
+    tx, ty = margin - 0.5 + shift[0], margin - 0.5 + shift[1]
 
     def iso(x: float, y: float) -> tuple[float, float]:
-        return x + tx, y + ty
+        return (x - ox) * s + tx, (y - oy) * s + ty
 
-    cols = int(math.ceil(dd_cols + shift[0] - 1e-9)) + 2 * margin
-    rows = int(math.ceil(dd_rows + shift[1] - 1e-9)) + 2 * margin
+    cols = int(math.ceil(dd_cols * s + shift[0] - 1e-9)) + 2 * margin
+    rows = int(math.ceil(dd_rows * s + shift[1] - 1e-9)) + 2 * margin
 
     walls: list[dict[str, Any]] = []
     iso_walls: list[Segment] = []
@@ -216,11 +220,11 @@ def extract(doc: dict[str, Any], margin: int, shift_arg: str, source: str) -> di
     lights: list[dict[str, Any]] = []
     for idx, l in enumerate(doc.get("lights", [])):
         lx, ly = iso(float(l["position"]["x"]), float(l["position"]["y"]))
-        nearest = min((math.hypot(lx - (s[0] + s[2]) * 0.5, ly - (s[1] + s[3]) * 0.5) for s in iso_walls), default=None)
+        nearest = min((math.hypot(lx - (seg[0] + seg[2]) * 0.5, ly - (seg[1] + seg[3]) * 0.5) for seg in iso_walls), default=None)
         lights.append({
             "id": f"light_{idx:02d}",
             "x": r3(lx), "y": r3(ly), "cell": [int(round(lx)), int(round(ly))],
-            "radius": float(l.get("range", 0)), "intensity": float(l.get("intensity", 1.0)),
+            "radius": r3(float(l.get("range", 0)) * s), "intensity": float(l.get("intensity", 1.0)),
             "color": srgb_hex_to_linear(str(l.get("color", "ffffffff"))), "hex": l.get("color"),
             "shadows": bool(l.get("shadows", True)),
             "nearestWallMidpoint": r3(nearest) if nearest is not None else None,
@@ -303,8 +307,12 @@ def extract(doc: dict[str, Any], margin: int, shift_arg: str, source: str) -> di
         "format": doc.get("format"),
         "dd": {"cols": dd_cols, "rows": dd_rows, "origin": [ox, oy], "pixelsPerGrid": res.get("pixels_per_grid")},
         "isomap": {
-            "margin": margin, "shift": shift, "cols": cols, "rows": rows,
-            "transform": f"iso = dd + [{r3(tx)}, {r3(ty)}]; cell = round(iso)",
+            "margin": margin, "subdivide": s, "shift": shift, "cols": cols, "rows": rows,
+            "transform": (
+                f"iso = (dd - [{r3(ox)}, {r3(oy)}]) * {s} + [{r3(tx)}, {r3(ty)}]; cell = round(iso)"
+                if s != 1 or ox != 0 or oy != 0
+                else f"iso = dd + [{r3(tx)}, {r3(ty)}]; cell = round(iso)"
+            ),
         },
         "alignment": {
             "wallPhaseVotes": vote, "autoShift": auto_shift,
@@ -335,7 +343,7 @@ def render_ascii(report: dict[str, Any]) -> str:
     region_rows = report["regionRows"]
     light_cells = {tuple(l["cell"]) for l in report["lights"]}
     out: list[str] = []
-    out.append(f"# {report['source']}: isomap grid {cols}x{rows} (margin {report['isomap']['margin']}, shift {report['isomap']['shift']})")
+    out.append(f"# {report['source']}: isomap grid {cols}x{rows} (subdivide {report['isomap']['subdivide']}, margin {report['isomap']['margin']}, shift {report['isomap']['shift']})")
     out.append("# Edge map: cell centres at odd columns/rows; '|' '-' wall, '%' portal, '*' light, letters = enclosed regions, '.' = open/exterior")
     pad = "    "
     out.append(pad + " " + "".join(f"{x // 10 if x % 10 == 0 else ' '} " for x in range(cols)))
@@ -381,11 +389,12 @@ def render_overlay(doc: dict[str, Any], report: dict[str, Any], out_path: str, p
 
     iso_cols, iso_rows = report["isomap"]["cols"], report["isomap"]["rows"]
     margin = report["isomap"]["margin"]
+    sub = int(report["isomap"].get("subdivide", 1))
     sx, sy = report["isomap"]["shift"]
     dd_cols, dd_rows = report["dd"]["cols"], report["dd"]["rows"]
     canvas = Image.new("RGBA", (iso_cols * ppc, iso_rows * ppc), (12, 14, 18, 255))
     with Image.open(io.BytesIO(base64.b64decode(doc["image"]))) as im:
-        scaled = im.convert("RGBA").resize((max(1, int(round(dd_cols * ppc))), max(1, int(round(dd_rows * ppc)))), Image.LANCZOS)
+        scaled = im.convert("RGBA").resize((max(1, int(round(dd_cols * sub * ppc))), max(1, int(round(dd_rows * sub * ppc)))), Image.LANCZOS)
     canvas.paste(scaled, (int(round((margin + sx) * ppc)), int(round((margin + sy) * ppc))))
     d = ImageDraw.Draw(canvas, "RGBA")
 
@@ -419,6 +428,7 @@ def main() -> None:
     ap.add_argument("dd2vtt", help="Path to a .dd2vtt / .uvtt / .df2vtt export.")
     ap.add_argument("--out-dir", default=None, help="Directory for <stem>.cells.json and <stem>.ascii.txt (default: alongside --stdout only).")
     ap.add_argument("--margin", type=int, default=1, help="Void margin in cells added on every side (default 1).")
+    ap.add_argument("--subdivide", type=int, default=1, help="Isomap cells per source square (default 1; use 2 when 1 dd2vtt square = 10 ft / 3-4 m for 5 ft combat scale).")
     ap.add_argument("--shift", default="auto", help="'auto' (default) or 'sx,sy' lattice shift in cells, each in [0, 1).")
     ap.add_argument("--image", action="store_true", help="Also write the embedded overhead image as <stem>.png.")
     ap.add_argument("--overlay", action="store_true", help="Also write <stem>.overlay.png (grid, cell indices, walls, portals, lights).")
@@ -427,12 +437,14 @@ def main() -> None:
     args = ap.parse_args()
     if args.margin < 0:
         ap.error("--margin must be >= 0")
+    if args.subdivide < 1:
+        ap.error("--subdivide must be >= 1")
     if not (args.out_dir or args.stdout):
         ap.error("give --out-dir and/or --stdout")
 
     with open(args.dd2vtt, "r", encoding="utf-8") as f:
         doc = json.load(f)
-    report = extract(doc, args.margin, args.shift, args.dd2vtt)
+    report = extract(doc, args.margin, args.shift, args.dd2vtt, args.subdivide)
     ascii_text = render_ascii(report)
     stem = os.path.splitext(os.path.basename(args.dd2vtt))[0]
     if args.out_dir:
@@ -449,11 +461,14 @@ def main() -> None:
             f.write(ascii_text)
         a = report["alignment"]
         print(
-            f"{stem}: isomap {report['isomap']['cols']}x{report['isomap']['rows']} shift={report['isomap']['shift']} "
+            f"{stem}: isomap {report['isomap']['cols']}x{report['isomap']['rows']} subdivide={report['isomap']['subdivide']} shift={report['isomap']['shift']} "
             f"walls={report['counts']['walls']} portals={report['counts']['portals']} lights={report['counts']['lights']} "
             f"regions={report['counts']['enclosedRegions']} onCellEdge={a['onCellEdgeFraction']} "
             f"offEdgePortals={len(a['offEdgePortals'])} -> {args.out_dir}"
         )
+        if args.subdivide == 1 and any(v.get("0.5", 0) > 0 for v in a["wallPhaseVotes"].values()):
+            print("  note: source has 0.5-square walls; if the room key uses 10 ft/square, re-run with --subdivide 2 for 5 ft/cell combat scale.")
+
     if args.stdout:
         sys.stdout.write(ascii_text)
 

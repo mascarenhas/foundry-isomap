@@ -57,13 +57,13 @@ Read the focused reference doc for the phase you are executing:
 
 ### Phase 1 — Choose Scale, Resolution & Surface Band Topology
 Read [`references/from-scratch-vs-overhead.md`](references/from-scratch-vs-overhead.md) (§1–4) and [`references/v2-format-pitfalls.md`](references/v2-format-pitfalls.md).
-1. **Grid scale:** Choose cell scale matching the RPG system (`5 ft` / `1.5 m` or `2 m` per cell) and keep `cols, rows <= 200` with a **1-cell solid void (`.`) perimeter margin** on all 4 sides.
+1. **Combat grid scale (`1 cell = 5 ft` or `1.5–2 m`):** Every `foundry-isomap` cell is the tactical footprint of one `1×1` Medium humanoid token (`5 ft` / `1.5–2 m`). **NEVER translate a `10 ft/square` (or `3–4 m/square`) overhead map or `.dd2vtt` 1:1 into isomap cells** — doing so cramps 20×20 ft rooms into 2×2 closets, makes human props/tokens 10 ft wide, turns `2×2` Large monsters into 20×20 ft giants, and puts Dungeondraft half-grid walls off-edge. Always verify the room key's grid scale first; for `10 ft/square` sources, subdivide **2×** (`--subdivide 2`) so each source square becomes `2 × 2` combat cells (`5 ft/cell`), keeping total `cols, rows <= 200` with a **1-cell solid void (`.`) perimeter margin** on all 4 sides.
 2. **Projection resolution:** Prefer **native `2×` HiDPI (`tileWidth: 256, tileHeight: 128`)** when generating `1024×1024` tiles — single-pass downsample to the `512×512` canonical authoring space preserves full crisp detail and matches `tile_size ~256` token spritesheets at 1:1 texel density. Use `1×` (`128×64`, `--scale 1`) only for tiny retro pixel sets.
-3. **Mode A from a `.dd2vtt` / `.uvtt` export:** run the extractor and read its overlay before fixing the grid:
+3. **Mode A from a `.dd2vtt` / `.uvtt` export:** check the room key's square size, then run the extractor (with `--subdivide 2` for `10 ft/sq` maps) and read its overlay before fixing the grid:
    ```bash
-   python3 .agent/skills/isomap-map-authoring/scripts/extract_dd2vtt.py <map>.dd2vtt --out-dir <map-dir>/design/dd2vtt --overlay
+   python3 .agent/skills/isomap-map-authoring/scripts/extract_dd2vtt.py <map>.dd2vtt --subdivide 2 --out-dir <map-dir>/design/dd2vtt --overlay
    ```
-   It applies `iso = dd + margin − 0.5 + shift`, reports which walls and portals still miss a cell edge, and emits ready-to-paste v2 `walls`, `doors`, and `lights` (see [`references/from-scratch-vs-overhead.md`](references/from-scratch-vs-overhead.md) §2).
+   It applies `iso = (dd − origin) * s + margin − 0.5 + shift`, scales light radii by `s`, turns Dungeondraft `0.5`-square walls into exact integer cell edges at `s = 2`, reports any remaining off-edge walls/portals, and emits ready-to-paste v2 `walls`, `doors`, and `lights` (see [`references/from-scratch-vs-overhead.md`](references/from-scratch-vs-overhead.md) §2).
 4. **Band split (`"base"` vs `passUnder: true` decks):**
    - Put lower terrain (water `~`, sunken shafts, under-bridge passages, caves) on Band 1 (`"base"`).
    - Put elevated walk-over bridges/catwalks/balconies on Band 2+ (`passUnder: true`, authored lowest-to-highest, max 4 total bands).
@@ -138,7 +138,9 @@ For complex multi-band or feature-heavy adventure maps, write a concise companio
 
 ## Non-Negotiable v2 Invariants (Quick Preflight)
 
+- **Combat cell scale (`5 ft` / `1.5–2 m` per cell):** Always match 1 cell = 1 `1×1` Medium token; subdivide `10 ft/sq` overhead/VTT sources with `--subdivide 2` (`lights[].radius` and `optics.bright` scale with cell count; human furniture, single doorways, and vertical elevations stay `1×`).
 - **Strict schema:** `"format": "foundry-isomap"`, `"version": 2`, strict JSON booleans/integers, finite numbers `|v| <= 1e6`, safe ASCII IDs `^[A-Za-z0-9_-]{1,64}$` (no JS/Foundry reserved names; `"base"` never used as a `passUnder` deck name).
+
 - **`2×` HiDPI scaling (`256×128`):** Scale `tiles.<name>.{rect, anchor}` and `lights[].height` by `×2`; **NEVER double `lights[].haloRadius`**, `lights[].radius`, `elevation`, `maxStep`, `offset`, `lightOffset`, `span`, `sortLine`, `depth`, or `footprint` (all auto-scaled or cell-space!).
 - **Post-`flipX` tile anchors:** When `tiles.<name>.flipX` is `true`, author `anchor = [rect_w - ax, ay]` (the loader does not auto-mirror definition anchors; placement-level `flipX` XORs and auto-mirrors once).
 - **Monotonic stacking:** On every `(x, y)` and every reachable feature truth assignment, overlapping bands satisfy `elev_lower + 1e-4 < elev_upper`, with at most 1 active support per deck band (`terrain` valid ONLY on `passUnder` deck supports, never on `"base"` or `floor: false`).

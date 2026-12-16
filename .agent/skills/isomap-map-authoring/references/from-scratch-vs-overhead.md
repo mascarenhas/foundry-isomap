@@ -23,8 +23,20 @@ expanding individual chambers or adding hidden passages via Mode B).
 
 ## 2. Mode A — Converting an Existing Overhead Map
 
-1. **Calibrate Grid Scale First:**
-   - Measure the reference grid pitch (e.g., `20 px = 1 cell = 2 m`, or `70 px = 1 cell = 5 ft`) and verify key distances from the room key (a `4 m` gap must span exactly `2` cells at `2 m/cell`; a `30 ft` hall must span `6` cells at `5 ft/cell`).
+1. **Calibrate Combat Grid Scale First (`1 cell = 5 ft` or `1.5–2 m`):**
+   - Measure the reference grid pitch AND check the room key's real-world square size (`5 ft`, `2 m`, or **`10 ft` OSR/Dungeondraft scale**).
+   - **Never translate a `10 ft/square` (or `3–4 m/square`) overhead map 1:1 into isomap cells.** Every `foundry-isomap` cell is sized for a `1×1` Medium humanoid token (`5 ft` / `1.5–2 m`) and human-scale furniture/doors. A literal 1:1 translation of a `10 ft/sq` map crushes a `20×20 ft` guardhouse into `2×2` cells (barely fitting 4 tokens instead of 9–16), fills `30×20 ft` huts with two pieces of furniture, makes `2×2` Large creatures `20×20 ft`, and forces unnecessary half-cell wall snaps.
+   - When the source map is `10 ft/square`, **subdivide 2×** (`1 source square = 2 × 2 isomap cells` at `5 ft/cell`; e.g., a `38×18` Dungeondraft `10 ft` map becomes `78×38` with a 1-cell border, comfortably under the `200×200` hard cap). Verify key distances against the room key: a `30 ft` hall spans `6` cells, a `20 ft` canal spans `4` cells, and a `10 ft` gate spans `2` cells.
+   - **What scales `×2` vs. stays `1×` when subdividing a `10 ft/sq` source to `5 ft/cell`:**
+
+     | Element | Action at `5 ft/cell` (`--subdivide 2`) | Why |
+     |---|---|---|
+     | Grid `(cols, rows)`, room interiors, corridors, canals, chasms, bridges, terraces | **Scale `×2`** | Real footage (`20×20 ft` = `4×4` cells, `30×20 ft` = `6×4` cells); Dungeondraft `0.5`-square walls land on exact integer cell edges. |
+     | `lights[].{x, y, radius}` and `optics.bright` | **Scale `×2`** | Radii are measured in cells (`30 ft` torch = `6` cells, not `3`); wall clearance also doubles naturally. |
+     | Genuinely oversized landmarks (`28 ft` glider, huge sacred tree, `20 ft` ritual circle, `10×10 ft` recessed pit) | **Scale via `derivedScaledProps` or split pieces** (`2×2`, `3×3`, `4×2`, etc.) | Standard `calibrate_base_tile` fits on a `512×512` `2×` canvas (max `256 px` at `1×`; anything larger triggers a calibration clipping warning). Use `tile-manifest.json`'s `derivedScaledProps` (`targetWidth1x`, `bottomInset1x`, `footprintOffsetY1x`, plus explicit `studio.tileDefaults`) to scale upright landmarks straight from `1024×1024` raw art, split large flat decals (`>256 px` `1×`) into seamless quadrants, and derive multi-cell pit edges (NW corner / N-wall / W-wall / flat floor) so interior walls do not cut across the pit. For exact registered placement inside the `512` canvas, pair explicit `expected1xSize`/`expected1xAnchor` with manifest `overrides: {"scale": 1.0, "dx": ...}`. |
+     | Single doorways (`door_*`), human furniture & props (cots, chairs, tables, chests, cauldrons, braziers, torches, crates, pillars, shrubs) | **Keep `1×` (`1×1` cell = `5×5 ft`)** | Sprites are already human-proportioned; rooms gain realistic furniture spacing and walking lanes. Use a 2-cell opening (double-leaf pair or wide archway) for keyed `10 ft` gates. |
+     | Vertical `elevation`, `maxStep`, wall heights (`176 px` ≈ 9 ft), rim skirts (`96 px` ≈ 5–6 ft) | **Keep `1×`** | Vertical elevation units are relative to human sprite height, not horizontal square width; existing wall/cliff/skirt sprites fit flush with zero gaps. |
+
    - Add a **1-cell solid void (`.`) border** around the entire map (`x = 0`, `x = cols-1`, `y = 0`, `y = rows-1`) so outer perimeter walls, overhangs, and camera bounds never clip.
 2. **Audit Source Discrepancies Before Placing a Single Cell:**
    - Cross-check the player map, GM map, and text key side-by-side. List every discrepancy explicitly in `layout-spec.md` (e.g., missing secret passages concealed on the player map, decorative bridges that shouldn't exist, wrong lift/stair orientation, or missing keyed props).
@@ -42,25 +54,31 @@ expanding individual chambers or adding hidden passages via Mode B).
 A Universal VTT file is JSON with the overhead image (base64) plus the geometry the map maker already drew: `resolution` (`map_size` in grid squares, `pixels_per_grid`), `line_of_sight` polylines, `portals` (doors), `lights`, and `environment`. Reuse it rather than re-deriving walls from pixels.
 
 ```bash
+# For 5 ft/sq (or 2 m/sq) source exports:
 python3 .agent/skills/isomap-map-authoring/scripts/extract_dd2vtt.py maps/keep.dd2vtt \
   --out-dir <map-dir>/design/dd2vtt --overlay            # add --image to also dump the embedded PNG
+
+# For 10 ft/sq (or 3-4 m/sq) source exports — ALWAYS subdivide 2x for 5 ft/cell combat scale:
+python3 .agent/skills/isomap-map-authoring/scripts/extract_dd2vtt.py maps/keep_10ft.dd2vtt \
+  --subdivide 2 --out-dir <map-dir>/design/dd2vtt --overlay
 ```
 
 | Output | Use |
 |---|---|
 | `<stem>.overlay.png` | The overhead image under the **isomap** cell grid with cell indices on all four sides, walls in red (magenta when off a cell edge), portals in green, lights in yellow with their radius. Read this first: it is how you assign keyed areas to cells. |
 | `<stem>.ascii.txt` | Edge map (`\|` `-` walls, `%` portals, `*` lights) and a one-character-per-cell region map; enclosed rooms get letters, open ground connected to the border is `.`. |
-| `<stem>.cells.json` | Grid sizes, the wall-phase vote, every wall, portal, and light in cell space with its source coordinates, enclosed regions with bounding boxes, and a `v2` block (`walls` merged collinearly, `doors` with `kind` / `x` / `y` / `a` / `b`, `lights` in linear RGB with `optics.intensity`). |
+| `<stem>.cells.json` | Grid sizes, subdivision factor, the wall-phase vote, every wall, portal, and light in cell space with its source coordinates, enclosed regions with bounding boxes, and a `v2` block (`walls` merged collinearly, `doors` with `kind` / `x` / `y` / `a` / `b`, `lights` in linear RGB with `optics.intensity`). |
 
-**Coordinate contract.** Universal VTT measures from the image's top-left corner, so square `(i, j)` spans `[i, i+1]`. An isomap cell is centred on integers and spans `±0.5`:
+**Coordinate contract.** Universal VTT measures from the image's top-left corner, so square `(i, j)` spans `[i, i+1]`. An isomap cell is centred on integers and spans `±0.5`. With `--subdivide s` (`s = 1` for `5 ft/sq`, `s = 2` for `10 ft/sq`):
 
 ```text
-iso = dd + margin − 0.5 + shift        cell = floor(dd + shift) + margin
+iso = (dd − origin) * s + margin − 0.5 + shift        cell = floor((dd − origin) * s + shift) + margin
 ```
 
-`--margin` (default `1`) is the void ring. `--shift` moves the lattice by a fraction of a cell per axis.
+`--margin` (default `1`) is the void ring. `--subdivide` scales cols, rows, walls, portals, light positions, and light radii together. `--shift` moves the lattice by a fraction of a cell per axis.
 
-**Why the shift matters.** Dungeondraft snaps to half-grid, so a building's walls often run through the middle of squares. In isomap, wall art and doors live on **cell edges**. `--shift auto` (default) votes per axis, weighting each axis-aligned wall by length, and picks `0` or `0.5` so most walls land on edges. The JSON records the vote (`alignment.wallPhaseVotes`), the on-edge fraction, and every wall and portal still off an edge. A shifted axis adds one column or row.
+**Why `--subdivide 2` and `--shift` matter.** Dungeondraft snaps to half-grid (`0.5` squares). On a `10 ft/sq` map, `--subdivide 2` turns every `0.5`-square wall directly into an exact integer cell edge (`0.5 * 2 = 1.0`), eliminating nearly all half-cell snaps while restoring true `5 ft` combat spacing. For `5 ft/sq` maps (`--subdivide 1`) where buildings still sit on half-squares, `--shift auto` (default) votes per axis by wall length and picks `0` or `0.5` so most walls land on edges. The JSON records `subdivide`, `alignment.wallPhaseVotes`, the on-edge fraction, and every wall and portal still off an edge.
+
 
 Deciding what to do with off-edge geometry:
 
