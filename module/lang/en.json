@@ -92,7 +92,8 @@
       "rotateLeft": "Isometric map: rotate facing counter-clockwise",
       "rotateRight": "Isometric map: rotate facing clockwise",
       "cutToken": "Isometric map: cut selected tokens for teleport",
-      "pasteToken": "Isometric map: teleport cut tokens to cursor",
+      "copyToken": "Isometric map: copy selected tokens",
+      "pasteToken": "Isometric map: place cut or copied tokens at the pointer",
       "point": "Isometric map: hold to point, click to mark",
       "dismissHud": "Isometric map: cancel a preview or walk, close the HUD or clear a marker"
     },
@@ -131,8 +132,14 @@
     },
     "Teleport": {
       "Cut": "Cut {count} token(s) for teleport; point and press Ctrl+V to place.",
-      "InvalidPaste": "Cannot teleport the cut formation there: one or more tokens would land outside valid floor."
+      "InvalidPaste": "Cannot teleport the cut formation there: one or more tokens would land outside valid floor.",
+      "InvalidCopy": "Cannot paste the copied tokens there: one or more would land outside valid floor.",
+      "PointAtMap": "Point at a place on the map, then press Ctrl+V.",
+      "Busy": "A cut token is still finishing its last step. Press Ctrl+V again in a moment.",
+      "Partial": "{count} of {total} cut token(s) could not be moved.",
+      "CopyDenied": "You do not have permission to create tokens, so you cannot copy them."
     },
+    "TokenLocked": "This token is locked: only a Gamemaster can move, cut or copy it.",
     "NeedsChrome": "Isometric Maps cannot show the Scene “{scene}” in this browser: it requires WebAssembly JavaScript Promise Integration (JSPI), which current Chrome and Chromium-based browsers (such as Edge) provide.",
     "SquareGrid": "Isometric Maps draws “{scene}” on a square grid; because this Scene's grid is not square, measured distances follow Foundry's grid rather than the map cells.",
     "FitView": "Show the whole isometric map",

@@ -150,14 +150,49 @@ local record Actor
   warned_unsupported: string
 end
 
--- A token captured by Ctrl+X (Cut for teleport) with its original cell position, band, & footprint.
-local record CutItem
-  const id: string
-  const x: float
-  const y: float
-  const band: integer
-  const width: float
-  const height: float
+-- Tokens the clipboard holds, as the parallel arrays `Map:shift_group_surface` takes: ground
+-- centers in cells, bands (0 = unknown here) and sizes. `ids` stays empty for copies: Foundry's
+-- own clipboard has those tokens, in the same order.
+local record Formation
+  const ids: {string}
+  const xs: {float}
+  const ys: {float}
+  const bands: {integer}
+  const widths: {float}
+  const heights: {float}
+  sum_x: float
+  sum_y: float
+  same_band: boolean
+end
+
+local function new_formation(): Formation
+  return Formation { ids = {}, xs = {}, ys = {}, bands = {}, widths = {}, heights = {},
+                     sum_x = 0.0, sum_y = 0.0, same_band = true }
+end
+
+local function Formation:clear()
+  for i = #self.ids, 1, -1 do self.ids[i] = nil end
+  for i = #self.xs, 1, -1 do
+    self.xs[i], self.ys[i], self.bands[i], self.widths[i], self.heights[i] = nil, nil, nil, nil, nil
+  end
+  self.sum_x, self.sum_y, self.same_band = 0.0, 0.0, true
+end
+
+local function Formation:add(x: float, y: float, band: integer, width: float, height: float)
+  const n = #self.xs + 1
+  self.xs[n], self.ys[n], self.bands[n], self.widths[n], self.heights[n] = x, y, band, width, height
+  self.sum_x, self.sum_y = self.sum_x + x, self.sum_y + y
+  if band ~= self.bands[1] then self.same_band = false end
+end
+
+-- Where a formation lands: every member moves by (`dx`, `dy`) cells, member `i` onto `bands[i]`
+-- (shorter when a member has no valid floor). `lift` is the floor under the pointer.
+local record Landing
+  const ok: boolean
+  const dx: integer
+  const dy: integer
+  const bands: {integer}
+  const lift: float
 end
 
 -- Actor drops arrive through the DOM, not the CUI pointer queue.
@@ -321,9 +356,12 @@ local record View
   surface_revision: integer
   last_hud_key: string
 
-  const cut_tokens: {CutItem}
-  cut_anchor_x: float
-  cut_anchor_y: float
+  -- Ctrl+X's tokens, and Foundry's copied ones with whether their landing preview shows.
+  const cut: Formation
+  const copied: Formation
+  copy_shown: boolean
+  -- `ambient_time` of the last notice about a locked token (held keys repeat).
+  locked_notice: float
   const actors: {string: Actor}
   const sheet_cache: {string: SheetEntry}
   -- Per-mount content-key RAM dedup + in-flight coalescing across distinct URLs with equal bytes.

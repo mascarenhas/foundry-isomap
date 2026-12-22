@@ -9,7 +9,7 @@
  * v2 doorStates + features, and Level-filtered templates), visible V14 Regions with raw
  * shape coordinates, and every Token (position, size, elevation, surface, rotation,
  * disposition, sight, spritesheet, semiGhost, movementAction, committed move correlation,
- * effects, statuses, dead, ownership, control, moved, lightAngle, inStartedCombat,
+ * effects, statuses, dead, ownership, lock, control, moved, lightAngle, inStartedCombat,
  * combatHidden, combatDefeated, moveSelf, moveFrom, moveKind, cancelPending, cancelOf, restOf).
  * Root combatId identifies the active started encounter. showCursor, showRuler, canPing
  * and reduceMotion drive transient activity, which is never part of this snapshot.
@@ -22,7 +22,9 @@ declare function snapshot(): string;
  * - `event("moveKey", "down:<direction>" | "up:<direction>" | "reset")` for movement keys
  * - `event("hud", "refresh")` when opening a HUD, even if the same token was just closed
  * - `event("rotate", "-1" | "1")` when the user cycles controlled Token facings with Ctrl+Left/Right
- * - `event("clipboard", "cut" | "paste")` when the user triggers Cut/Paste teleport
+ * - `event("clipboard", "cut" | "paste")` when the user cuts tokens or pastes the cut ones
+ * - `event("clipboard", "copy:" + json | "paste:" + json)` when the user copies tokens, or pastes
+ *   the copied ones; `[{x,y,width,height,surface}]` are Foundry's copied Tokens, centers in cells
  * - `event("templateConfig", json)` when template tool options (`coneAngle`, `lineWidth`) change
  * - `event("cancel", "escape" | "secondary" | "walk")` to cancel a gesture, chord or own walk
  * - `event("pointKey", "down" | "up" | "reset")` for the intentional pointer
@@ -81,6 +83,19 @@ declare function moveToken(
   surface: string,
   action: string,
 ): void;
+
+/**
+ * Teleports a cut formation in one Foundry operation (`Scene#moveTokens`), adding nothing to the
+ * movement tallies: JSON `[{id,x,y,surface}]` with top-left corners in Scene pixels and `surface`
+ * as in `moveToken`. Returns false, moving nobody and saying why, when one of them cannot move now.
+ */
+declare function moveTokens(movesJson: string): boolean;
+
+/**
+ * Pastes Foundry's copied Tokens (`TokenLayer#pasteObjects`) at JSON `[{x,y,surface}]`, one place
+ * per copied Token in the order of the clipboard event.
+ */
+declare function pasteTokens(placesJson: string): void;
 
 /** Retires this live walk. A nonnegative rest is the authorized combat arrival rotation. */
 declare function finishWalk(id: string, moveId: string, rest: number, combatId: string): void;

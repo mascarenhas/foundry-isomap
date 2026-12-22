@@ -147,6 +147,16 @@ Hooks.once("init", () => {
     },
     precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
   });
+  game.keybindings.register(MODULE_ID, "copyToken", {
+    name: "ISOMAP.Keys.copyToken",
+    editable: [{ key: "KeyC", modifiers: [CONTROL] }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge || window.getSelection?.().toString()) return false;
+      return stage.bridge.copyTokens();
+    },
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
   game.keybindings.register(MODULE_ID, "pasteToken", {
     name: "ISOMAP.Keys.pasteToken",
     editable: [{ key: "KeyV", modifiers: [CONTROL] }],

@@ -12,6 +12,11 @@ export function surfaceOf(document, levelId) {
   return (surface?.levelId ?? null) === levelId ? surface?.band ?? "" : "";
 }
 
+/** Whether this user may move, turn, cut or copy `doc`: a lock binds everyone but Gamemasters. */
+export function mayMove(doc) {
+  return doc.canUserModify(game.user, "update") && (game.user.isGM || !doc.locked);
+}
+
 export function participant(combat, doc) {
   if (!combat?.started) return;
   const c = combat.combatants.find(c => c.tokenId === doc.id && c.token === doc);
@@ -53,7 +58,7 @@ export class Movement {
   #eligible(doc) {
     const b = this.bridge;
     return !b.disposed && b.isCurrent() && b.token(doc.id) === doc && doc.object?.controlled
-      && (!b.level || doc.locatedInLevel(b.level)) && doc.canUserModify(game.user, "update");
+      && (!b.level || doc.locatedInLevel(b.level)) && mayMove(doc);
   }
 
   // Foundry can report the same movement through both updateToken and moveToken.
@@ -128,7 +133,7 @@ export class Movement {
   move(id, x, y, rotation, moved, teleport, surface, action) {
     const b = this.bridge;
     const doc = b.token(id);
-    if (!doc?.canUserModify(game.user, "update") || !b.isCurrent()) return;
+    if (!doc || !mayMove(doc) || !b.isCurrent()) return;
     if (pausedForUser(game.user)) {
       ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
       return;
@@ -181,6 +186,57 @@ export class Movement {
       if (t) this.#rejected(t);
       console.error(`${MODULE_ID} |`, error);
     });
+  }
+
+  /**
+   * Teleports a cut formation with one `Scene#moveTokens`. Returns false, moving nobody, when a
+   * member cannot move now: its last step may still be on its way to the server.
+   */
+  moveTokens(moves) {
+    const b = this.bridge;
+    if (!b.isCurrent()) return false;
+    const refuse = key => {
+      ui.notifications.warn(game.i18n.localize(key));
+      return false;
+    };
+    if (pausedForUser(game.user)) return refuse("GAME.PausedWarning");
+    const now = performance.now();
+    const instructions = {}, transfers = [], targets = [];
+    for (const { id, x, y, surface } of moves) {
+      const doc = b.token(id);
+      if (!doc) return refuse("ISOMAP.Teleport.InvalidPaste");
+      if (!mayMove(doc)) return refuse("ISOMAP.TokenLocked");
+      const active = this.tickets.get(id, now);
+      if (active && (!active.committed || active.cancelled)) return refuse("ISOMAP.Teleport.Busy");
+      const src = doc._source;
+      const p = x === src.x && y === src.y ? src : doc.getSnappedPosition({ x, y });
+      const extra = b.mapVersion >= 2 && surface && surface !== surfaceOf(doc, b.levelId)
+        ? { [SURFACE]: { levelId: b.levelId, band: surface } } : {};
+      if (p.x !== src.x || p.y !== src.y) {
+        instructions[id] = { destination: { x: p.x, y: p.y, action: "blink", snapped: true, ...extra } };
+      } else if (extra[SURFACE]) transfers.push({ _id: id, ...extra });
+      else continue;
+      targets.push({ doc, x: p.x, y: p.y, surface: extra[SURFACE] ? surface : null });
+    }
+    for (const { doc } of targets) this.tickets.discard(doc.id);
+    const options = { animate: false, autoRotate: false, showRuler: false };
+    const operations = [];
+    if (Object.keys(instructions).length) {
+      operations.push(b.scene.moveTokens(instructions, { ...options, isomapMove: "teleport",
+        constrainOptions: { ignoreWalls: true, ignoreCost: true } }));
+    }
+    if (transfers.length) {
+      operations.push(b.scene.updateEmbeddedDocuments("Token", transfers, { ...options, isomapMove: "transfer" }));
+    }
+    Promise.all(operations).then(() => {
+      // Another module or a Region can still hold a member back.
+      const left = targets.filter(({ doc, x, y, surface }) => b.scene.tokens.has(doc.id)
+        && (doc._source.x !== x || doc._source.y !== y || (surface && surfaceOf(doc, b.levelId) !== surface)));
+      if (left.length) {
+        ui.notifications.warn(game.i18n.format("ISOMAP.Teleport.Partial", { count: left.length, total: targets.length }));
+      }
+    }, error => console.error(`${MODULE_ID} |`, error));
+    return true;
   }
 
   #matches(t) {
