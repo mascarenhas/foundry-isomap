@@ -77,16 +77,16 @@ function iccProfile(text, unicode = false) {
   return webpChunk("ICCP", Buffer.concat([header, record, value]));
 }
 
-test("only the named, standalone SDK literals pass in both compressed Wasm images, and cross-app/MCP symbols fail closed", () => {
-  const prefix = "/tmp/luarocks_titan-browser-0.6.7-1-123456/titan/vendor/lpeglabel/lpl";
-  const allowed = ["/tmp/lua_%012llx", ...["cap", "vm", "tree", "code"].map(s => `${prefix}${s}.c`)];
-  const literals = `\0${allowed.join("\0")}\0`;
+test("only the single, standalone SDK literal passes in both compressed Wasm images, and cross-app/MCP symbols fail closed", () => {
+  const literal = "/tmp/lua_%012llx";
+  const literals = `\0${literal}\0`;
   scanAsset(mapWasmName, wasm(literals));
   scanAsset(tokenWasmName, wasm(literals));
 
   for (const name of [mapWasmName, tokenWasmName]) {
-    for (const value of [literals + literals, `${literals}/tmp/another`, `\0${prefix}new.c\0`,
-      `\0${prefix.replace("0.6.7", "0.6.8")}cap.c\0`, `\0X${allowed[0]}\0`, `\0${allowed[0]}suffix\0`, `\0${allowed[0]}`]) {
+    for (const value of [literals + literals, `${literals}/tmp/another`, `/tmp/another${literals}`,
+      "\0/tmp/luarocks_titan-browser-0.7.0-1-123456/titan/vendor/lpeglabel/lplcap.c\0",
+      `\0X${literal}\0`, `\0${literal}suffix\0`, `\0${literal}`, `${literal}\0`]) {
       assert.throws(() => scanAsset(name, wasm(value)), /temporary path/);
     }
     for (const forbidden of ["tools/list", "jsonrpc"]) assert.throws(() => scanAsset(name, wasm(forbidden)), /MCP/);
@@ -218,7 +218,7 @@ test("committed map and token WebP samples pass the privacy scan", () => {
 });
 
 test("verbatim third-party notice is pinned to both path and SHA-256", () => {
-  const sdk = `${execFileSync("titanc", ["--print-root"], { encoding: "utf8" }).trim()}/lib/titan-browser/0.6`;
+  const sdk = `${execFileSync("titanc", ["--print-root"], { encoding: "utf8" }).trim()}/lib/titan-browser/0.7`;
   const files = new Map();
   notices(sdk, (name, data) => { scanAsset(name, data); files.set(name, data); });
   const name = "licenses/LICENSE-Inter.txt";

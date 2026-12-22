@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { gzipSync } from "node:zlib";
 import { SITE_ORIGIN, renderPages } from "./pages.mjs";
 import { scanAsset } from "./privacy.mjs";
 import { wasmBin } from "../../studio/scripts/wasm-bin.mjs";
@@ -56,11 +55,11 @@ export function redirects() {
 
 function browserRuntime(stage, sdk, stem) {
   if (existsSync(`${studio}/${stem}.worker.mjs`)) throw Error(`Unexpected worker in static Studio: ${stem}`);
-  const traceBin = gzipSync(readFileSync(`${studio}/${stem}.wasm.trace`), { level: 9 });
   const runtime = new Map([
     [`${stem}.mjs`, readFileSync(`${studio}/${stem}.mjs`)],
     [`${stem}.wasm.bin`, wasmBin(`${studio}/${stem}.wasm`, stage)],
-    [`${stem}.wasm.trace.bin`, traceBin],
+    // titanc already gzips the trace; .bin keeps static hosts from declaring a Content-Encoding.
+    [`${stem}.wasm.trace.bin`, readFileSync(`${studio}/${stem}.wasm.trace.gz`)],
   ]);
   for (const key of ["cui/cui", "cui/cui-page", "cui/cui-webgl", "gpu/webgl"]) {
     const file = `${key}.bindings.mjs`;
@@ -175,7 +174,7 @@ function build() {
     files.add(name);
   };
   try {
-    const sdk = join(execFileSync("titanc", ["--print-root"], { encoding: "utf8" }).trim(), "lib/titan-browser/0.6");
+    const sdk = join(execFileSync("titanc", ["--print-root"], { encoding: "utf8" }).trim(), "lib/titan-browser/0.7");
     const mapRt = browserRuntime(stage, sdk, "map-editor");
     const tokenRt = browserRuntime(stage, sdk, "token-editor");
     const hashes = { map: mapRt.hash, token: tokenRt.hash };

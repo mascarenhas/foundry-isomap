@@ -17,8 +17,8 @@ The vendored source retains `COPYING`, `PATENTS`, and `AUTHORS` in
 ## titan-cui and titan-gpu
 
 The embedded Map Editor and Token Editor bundle
-[titan-cui](https://github.com/mascarenhas/titan-cui) v0.4.0 and
-[titan-gpu](https://github.com/mascarenhas/titan-gpu) v0.2.1, including their browser
+[titan-cui](https://github.com/mascarenhas/titan-cui) v0.5.0 and
+[titan-gpu](https://github.com/mascarenhas/titan-gpu) v0.3.0, including their browser
 providers. Both projects are MIT licensed. Their license texts ship as
 `licenses/titan-cui-LICENSE.txt` and `licenses/titan-gpu-LICENSE.txt`, under `wasm/`
 in the Foundry module.
