@@ -56,7 +56,8 @@ async function waitEditor(page, scope, predicate, label, timeout = 30000) {
   } catch (error) {
     const state = await page.evaluate(s => {
       const r = document.querySelector(s);
-      return r ? { ...r.dataset, alert: r.querySelector(".isomap-editor-alert")?.textContent } : null;
+      return r ? { ...r.dataset, alert: r.querySelector(".isomap-editor-alert")?.textContent,
+        contextLost: r.querySelector(".isomap-editor-panel canvas")?.getContext("webgl2")?.isContextLost() } : null;
     }, root(scope)).catch(() => "?");
     throw new Error(`${label}: ${error.message.split("\n")[0]}\n     editor: ${JSON.stringify(state)}`);
   }
@@ -97,7 +98,8 @@ async function eraseCells(page, from, to) {
 
 /**
  * Changes the token scale (a metadata-only edit) with a compact-layout preset: 1.25x, or 1.00x if
- * already 1.25x. Once the scale differs from the file's, a "Reset to file" row moves the presets down.
+ * already 1.25x. Once the scale differs from the file's, a "Reset to file" row moves the presets down:
+ * the editor publishes the new scale a frame before that, so this returns once the row is laid out.
  */
 async function rescaleSheet(page) {
   const box = await page.locator(`${TOKEN} .isomap-editor-panel canvas`).boundingBox();
@@ -105,6 +107,7 @@ async function rescaleSheet(page) {
   const target = Math.abs(f.scale - 1.25) < 0.02 ? 1 : 1.25;
   await page.mouse.click(box.x + (target === 1 ? 117 : 193), box.y + (f.dirty ? 499 : 472));
   await waitEditor(page, TOKEN, `f => Math.abs(f.scale - ${target}) < 0.02 && f.dirty === true`, `${target}x scale preset`);
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
 }
 
 /** Answers the open confirmation dialog ("yes" or "no"). */
@@ -664,8 +667,11 @@ export async function run({ run: runCase, browser, page, ids, reset }) {
 
     await run("72b. the Stage stays suspended while the Map Editor is open, even through canvas redraws", async () => {
       await reset();
+      const gl = await page.evaluateHandle(() => document.querySelector("#isomap-stage canvas").getContext("webgl2"));
       await openFromControls(page);
       assert.equal(await page.evaluate(`${API}.stage`), null);
+      assert.equal(await gl.evaluate(g => g.isContextLost()), true, "the Stage released its WebGL context");
+      await gl.dispose();
       await page.evaluate(() => canvas.draw());
       await page.waitForFunction(() => canvas.ready && !canvas.loading);
       await page.waitForTimeout(500);

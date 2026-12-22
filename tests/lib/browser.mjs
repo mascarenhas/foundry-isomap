@@ -6,13 +6,12 @@ import { port } from "./foundry-data.mjs";
 export const base = `http://localhost:${port}`;
 
 /**
- * Chromium flags per kind of WebGL2: "hardware" (this machine's GPU through ANGLE on EGL),
- * "software" (the SwiftShader CPU rasterizer: graphics acceleration turned off).
+ * Environment per kind of WebGL2, both through ANGLE on EGL: "hardware" (this machine's GPU) or
+ * "software" (Mesa's llvmpipe CPU rasterizer). Chrome 159 can pick the GPU's Vulkan driver even
+ * with its SwiftShader or --disable-gpu flags, so those don't select a CPU rasterizer.
  */
-const WEBGL_ARGS = {
-  hardware: ["--enable-gpu", "--use-angle=gl-egl", "--ignore-gpu-blocklist"],
-  software: ["--enable-unsafe-swiftshader"],
-};
+const WEBGL_ARGS = ["--enable-gpu", "--use-angle=gl-egl", "--ignore-gpu-blocklist"];
+const WEBGL_ENV = { hardware: {}, software: { LIBGL_ALWAYS_SOFTWARE: "1" } };
 
 /**
  * Takes WebGL2 away from a page (evaluate it there). Only after Foundry has loaded: without
@@ -29,7 +28,7 @@ export function withoutWebGL2() {
 export async function launch({ webgl = process.env.ISOMAP_TEST_WEBGL ?? "hardware" } = {}) {
   const executablePath = process.env.TITAN_CHROME;
   if (!executablePath) throw new Error("TITAN_CHROME is not set (source .wip-providers/env.sh)");
-  return chromium.launch({ executablePath, headless: true, args: WEBGL_ARGS[webgl] });
+  return chromium.launch({ executablePath, headless: true, args: WEBGL_ARGS, env: { ...process.env, ...WEBGL_ENV[webgl] } });
 }
 
 /** Opens a page in its own context (own cookies: its own Foundry session) and joins as `user`. */

@@ -605,6 +605,9 @@ export class Stage {
       console.error(`${MODULE_ID} |`, error);
     }
     this.listeners.abort();
+    // Freed now, not at some later garbage collection: past its limit of live WebGL contexts Chrome
+    // drops the oldest one, which may be an open editor's.
+    this.element?.querySelector("canvas").getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext();
     this.element?.remove();
     this.element = null;
     document.body.classList.remove("isomap-active");
