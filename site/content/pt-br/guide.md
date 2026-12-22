@@ -43,10 +43,11 @@ Todos os atalhos isométricos podem ser personalizados em **Configure Controls �
 | Passo baixo-direita (`+x`) | `ArrowRight`, `D`, `Numpad6` | Move em direção ao canto inferior direito da tela |
 | Passos diagonais | `Numpad7` / `9` / `1` / `3` | Move diretamente para cima, direita, esquerda ou baixo na tela |
 | Girar direção anti-horário / horário | `Ctrl+ArrowLeft` / `Ctrl+ArrowRight` | Avança uma pose direcional (`90°` em sheets de 4 dir., `45°` em 8 dir. ou peões) e salva mesmo com `lockRotation` |
-| Recortar tokens para teleporte | `Ctrl+X` | Captura tokens móveis selecionados no buffer de teleporte (esmaece para 65% sem apagar; cede quando há texto selecionado) |
-| Teleportar tokens recortados ao cursor | `Ctrl+V` | Teleporta a formação rígida centralizada no ponteiro, somando `0` aos contadores de movimento |
+| Recortar tokens para teleporte | `Ctrl+X` | Captura tokens móveis selecionados no Nível atual para o buffer de teleporte (esmaece para 65% sem apagar; cede quando há texto selecionado) |
+| Copiar tokens selecionados | `Ctrl+C` | Copia os tokens selecionados para a área de transferência do Foundry para duplicação em formação (exige permissão Criar Tokens; cede quando há texto selecionado) |
+| Posicionar tokens recortados ou copiados | `Ctrl+V` | Cola o mais recente entre `Ctrl+X` e `Ctrl+C` em formação rígida no ponteiro, somando `0` aos contadores (recortes movem uma vez; cópias repetem e funcionam entre Cenas; cede quando há texto selecionado) |
 | Apontar | Segurar `X` | Exibe mão apontadora compartilhada; clique segurando `X` para marcar um anel (`Ctrl+X` continua recortando) |
-| Cancelar | `Escape` | Cancela gesto ativo, cancela caminhada em andamento, fecha o Token HUD ou limpa régua, gabarito, buffer ou marcador |
+| Cancelar | `Escape` | Cancela gesto ativo, cancela caminhada em andamento, fecha o Token HUD, oculta a prévia de cópia (mantendo a área de transferência do Foundry) ou limpa régua, gabarito, buffer de recorte ou marcador |
 | Enquadrar mapa inteiro | `0`, `Home` | Enquadra todo o mapa na viewport |
 | Zerar contador de movimento | `M` | Limpa os contadores dos tokens controlados (ou de todos os tokens para o Mestre sem seleção) |
 
@@ -91,7 +92,10 @@ No **Combat Tracker** do Foundry, passar o mouse sobre uma linha contorna a pega
 - **Saltar (`movementAction: "jump"`):** salta sobre `x`, `_` e muretas `"walk"` até `#` ou `~` em linha de visão desobstruída.
 - **Nadar (`movementAction: "swim"`):** elimina a penalidade de água em células `~` (caminhar aplica preferência interna `+8` por piso seco sem inflar distâncias medidas) e prefere a água inferior em células empilhadas.
 - **Decks empilhados v2 e ligações verticais:** tokens caminhando sobem desníveis até `maxStep` (padrão `0.5` célula) automaticamente e cruzam desníveis maiores ou decks `passUnder` por `links[]` (escadas, elevadores). As rotas medem distância 3D XYZ real via `BaseGrid#measurePath`. Use a barra superior **Surface** para alternar localmente entre **Top**, **Base** e decks nomeados; sobre uma ligação vertical na mesma célula aparecem botões **Go: `<destino>`**.
-- **Teleporte (`Ctrl+Arraste`, `Ctrl+X`/`Ctrl+V` ou `blink` no HUD):** teleportes XY usam `TokenDocument#move` com `"blink"` e reproduzem a animação em duas fases (usando `"teleport"` da spritesheet ou o fallback procedural de `0,22 s`). Transferências verticais no mesmo XY usam `TokenDocument#update` (`isomapMove: "transfer"`) com transição suave de altura.
+- **Teleporte e área de transferência de tokens (`Ctrl+Arraste`, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` ou `blink` no HUD):** teleportes XY usam `TokenDocument#move` (ou uma única chamada `Scene#moveTokens` para grupos recortados) com `"blink"` e reproduzem a animação em duas fases (usando `"teleport"` da spritesheet ou o fallback procedural de `0,22 s`). Transferências verticais no mesmo XY usam `TokenDocument#update` / `updateEmbeddedDocuments` (`isomapMove: "transfer"`) com transição suave de altura.
+  - **Duplicação com `Ctrl+C` / `Ctrl+V`:** copia os tokens controlados para a área de transferência nativa do Foundry (exige a permissão **Criar Tokens** / `TOKEN_CREATE` do Foundry — Mestre Assistente ou superior por padrão) e cola as cópias em formação repetidamente e entre Cenas, com contador de movimento zerado (`moved` limpo), preservando dados de Ator vinculados ou desvinculados, arte, direção, estado oculto, luz e visão.
+  - **Prevalece o último, contornos de pouso e recorte em grupo seguro:** `Ctrl+V` posiciona o que tiver sido recortado ou copiado por último (um recorte move uma vez; uma cópia persiste entre colagens e trocas de Cena). Ao passar o cursor, contornos de pouso aparecem em **verde** (cópia), **roxo** (recorte) ou **vermelho** com `"blocked"` quando bloqueado, sem revelar piso não explorado aos jogadores. `Escape` oculta a prévia de cópia (mantendo a área de transferência do Foundry) ou cancela o recorte. Tokens de outros Níveis são ignorados no recorte; se algum token recortado ainda estiver concluindo um passo, nada se move e o recorte permanece ativo com aviso para tentar novamente, e qualquer token retido por outro módulo ou Região é informado.
+- **Tokens travados (`document.locked`):** jogadores não-Mestre não podem mover, teleportar, girar, trocar de deck, recortar, copiar nem colar um token travado, mas ainda podem selecioná-lo e abrir o Token HUD. Mestres permanecem sem restrição.
 
 ---
 
@@ -153,6 +157,17 @@ No Foundry **14.371+**, jogadores e Mestres na mesma Cena e Nível veem cursores
 
 - Sob Token Vision, cursores, pings e trajetos de arraste exigem visibilidade atual (se qualquer célula do trajeto não for vista, todo o trajeto é omitido); mãos, anéis e réguas também aparecem sobre terreno explorado.
 - **Nota de privacidade:** arrastes de tokens ocultos ou secretos (incluindo seleções mistas) são suprimidos antes da transmissão. Os demais ponteiros trafegam pelo canal transitório `userActivity` do Foundry — a filtragem oculta visualmente no cliente, mas não na rede; evite apontar diretamente para segredos estritos.
+
+---
+
+## Visualização e captura remota (`foundry-relay`)
+
+O Isometric Maps registra manipuladores exclusivos de Mestre (`isomap-view` e `isomap-image`) no gerenciador WebSocket do módulo `foundry-rest-api` sem modificá-lo (testado com `3.4.1`), permitindo que uma compilação do `foundry-relay` com as rotas `/isomap/*` consulte ou enquadre a câmera isométrica e capture imagens de navegadores de Mestre ao vivo ou headless:
+
+- **`GET /isomap/view`** lê a câmera isométrica atual, a superfície ativa e a seleção.
+- **`POST /isomap/view`** ajusta a visão usando `cellX`+`cellY`, `fit` ou `tokens` (mais `zoom`, `select` e `surface` opcionais) e responde assim que o quadro estiver na tela.
+- **`GET /isomap/image`** retorna o mapa sem a interface do Foundry (`format`: `png`, `jpeg` ou `base64`, além de `quality` e `width` opcionais). Veja `docs/api.md` no repositório `foundry-relay` para a referência completa das rotas.
+- **Privacidade e limites:** apenas um navegador de Mestre conectado responde. `POST /isomap/view` move a visão e a seleção reais desse Mestre, e `GET /isomap/image` captura tudo o que o Mestre enxerga (incluindo tokens ocultos — não seguro para jogadores). Abas em segundo plano retornam HTTP `400`, e imagens acima do limite de `16 MiB` do relay são recusadas. **Puxar Jogadores para a Visão** permanece inalterado.
 
 ---
 
