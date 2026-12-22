@@ -626,9 +626,9 @@ plans routes, and renders the Scene.
 
 ## Building
 
-Use **Titan 0.6.7+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
+Use **Titan 0.7.0+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
 Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
-**`titan-cui-browser` 0.4.0+** and **`titan-gpu-browser` 0.2.1+**:
+**`titan-cui-browser` 0.5.0+** and **`titan-gpu-browser` 0.3.0+**:
 
 ```sh
 luarocks install titan-cui-browser
@@ -636,7 +636,7 @@ luarocks install titan-gpu-browser
 ```
 
 By default, the `Makefile` resolves `cui.a`, `gpu.a`, and their `*.bindings.mjs` files from the
-installed Titan browser SDK (`$(titanc --print-root)/lib/titan-browser/0.6`). To build against
+installed Titan browser SDK (`$(titanc --print-root)/lib/titan-browser/0.7`). To build against
 uninstalled local provider trees instead, override `CUI_PROVIDER`, `GPU_PROVIDER`, and
 `BINDINGS` (or set `FOUNDRY_ISOMAP_CUI_PROVIDER`, `FOUNDRY_ISOMAP_GPU_PROVIDER`, and
 `FOUNDRY_ISOMAP_BINDINGS`).
@@ -655,7 +655,7 @@ make package      # creates build/release/foundry-isomap.zip and build/release/m
 `make build` builds the runtime WebAssembly image (linked against the decoder-only vendored
 `libwebpdec.a` archive, keeping all WebP encoder code out of `isomap.wasm`), strips
 `sourceMappingURL` via `tools/strip_source_map.titan`, stages the six allowlisted lazily loaded
-embedded editor files under `module/wasm/studio/` (zero `.wasm.trace` and zero raw `.wasm`), and
+embedded editor files under `module/wasm/studio/` (zero `.wasm.trace.gz` and zero raw `.wasm`), and
 copies third-party licenses (`libwebp`, `titan-cui`, `titan-gpu`) under `module/wasm/licenses/`.
 `make package` requires `zip` and ships only `module/`, not the examples, tools, or MCP binaries.
 
@@ -668,9 +668,11 @@ samples, testing, and packaging require no Python. The optional Python scripts i
 
 ### Standalone editors and the bilingual static site
 
-Install the matching native **`titan-cui` 0.4.0+** and **`titan-gpu` 0.2.1+** providers for
-desktop and MCP builds. Linux offscreen rendering uses Mesa's `libEGL.so.1` and OpenGL ES 3;
-it works without a display. Install Node dependencies with `npm ci` to generate the site.
+Install the matching native **`titan-cui` 0.5.0+** and **`titan-gpu` 0.3.0+** providers for
+desktop and MCP builds. Native Linux builds link with `ld.lld`; if it is not on `PATH`, set
+`TITAN_LLD` (for example, `TITAN_LLD="$WASI_SDK_PATH/bin/ld.lld"`). Linux offscreen rendering
+uses Mesa's `libEGL.so.1` and OpenGL ES 3; it works without a display. Install Node dependencies
+with `npm ci` to generate the site.
 
 ```sh
 make studio-native       # build/studio/native/{isomap-editor,isomap-token-editor,isomap-convert,...}
@@ -733,8 +735,8 @@ Use a free port for the scratch Foundry VTT **V14** server (default `30614`, ove
 - `FOUNDRY_ROOT` — local Foundry VTT V14 install (default: `~/foundryvtt`, read-only).
 - `FOUNDRY_LICENSE` — Foundry license file (default: `~/foundrydata/Config/license.json`,
   copied into scratch `build/foundry-data/`).
-- `ISOMAP_TEST_WEBGL=software` — optional; runs the main suite on SwiftShader instead of the
-  host GPU.
+- `ISOMAP_TEST_WEBGL=software` — optional; runs the main suite on Mesa `llvmpipe` instead of
+  the host GPU.
 
 `make test-scifi` uses the prebuilt [Sci-Fi Dungeon](examples/scifi-dungeon/) (with 13 in-world
 GM switches, 10 features, 12 doors, and 29 lights) and all seven spritesheets. It checks cold and

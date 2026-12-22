@@ -19,8 +19,8 @@ Switching to a normal Scene unmounts the WebAssembly renderer and restores Found
 
 ![Normal non-isometric Foundry Scene with the renderer unmounted](01-normal-scene.png)
 
-With graphics acceleration disabled, Chrome falls back to SwiftShader CPU rendering and displays
-a one-per-page warning explaining how to turn acceleration on.
+With graphics acceleration disabled, Chrome falls back to software CPU rendering (captured here
+under Mesa `llvmpipe`) and displays a one-per-page warning explaining how to turn acceleration on.
 
 ![Software WebGL warning banner over the rendered isometric map](01-software-webgl-warning.png)
 
