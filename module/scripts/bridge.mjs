@@ -244,6 +244,8 @@ export class Bridge {
     this.lastOwnedTokenId = null;
     /** Foundry's Token clipboard as the renderer is asked to place it, until it answers. */
     this.pasting = null;
+    /** Resolvers of `nextFrame`. */
+    this.frames = [];
     /** Loaded bundle schema version (1 or 2), set from `publish("map", ...)` before first snapshot. */
     this.mapVersion = 1;
     this.isCurrent = uiHooks.isCurrent;
@@ -535,6 +537,17 @@ export class Bridge {
       ui.notifications.error(error.message);
     });
     Hooks.off("pasteToken", hook);
+  }
+
+  /**
+   * Resolves while a newly drawn frame is on the canvas: read it right after the await, because
+   * WebGL clears it when the browser shows it. A hidden tab draws nothing, and never resolves.
+   */
+  nextFrame() {
+    return new Promise(resolve => {
+      this.frames.push(resolve);
+      this.send("frame", "");
+    });
   }
 
   /** Sends a priority Escape cancellation to the renderer (clears drag/ruler/template/cut buffer). */
@@ -910,6 +923,7 @@ export class Bridge {
         requestSwitch(this.scene, this.levelId, id, value).catch(error => console.error(`${MODULE_ID} |`, error));
       },
       resetMovement: id => this.resetMovement(id),
+      frameDrawn: () => { for (const resolve of this.frames.splice(0)) resolve(); },
       openTokenHud: id => this.openTokenHud(id),
       openActorSheet: id => this.openActorSheet(id),
       openTokenSheet: id => this.openTokenSheet(id),

@@ -382,6 +382,8 @@ local record View
   const texts: {string: string}
   -- Camera: iso-plane point at the canvas center, and points per iso pixel.
   pending_pull: CameraPull?
+  -- The page waits for `bridge.frame_drawn`.
+  frame_asked: boolean
   cam_x: float
   cam_y: float
   zoom: float

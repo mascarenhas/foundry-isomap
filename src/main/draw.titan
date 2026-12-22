@@ -561,6 +561,10 @@ local function View:render_frame(w: float, h: float, dt: float): boolean
     if not ui:is_closed() then ui:request_wakeup(LOSS_RETRY) end
     return false
   end
+  if drew and self.frame_asked then
+    self.frame_asked = false
+    bridge.frame_drawn()
+  end
   if drew and not self.first_frame_recorded then
     self.first_frame_recorded = true
     self.first_frame_sheet_count = self.last_frame_sheet_count

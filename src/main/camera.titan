@@ -160,8 +160,14 @@ catch
   return nil
 end
 
+-- Whether the page may move the camera now, rather than the user.
+local function View:can_set_camera(): boolean
+  return self.fitted and not self.closed and self.gesture == IDLE
+end
+
+-- Whether a Gamemaster may pull this player's camera.
 local function View:can_pull(): boolean
-  return self.fitted and not self.closed and not self.snap.is_gm and self.gesture == IDLE
+  return self:can_set_camera() and not self.snap.is_gm
      and self.mode ~= renderer.MODE_BLANK and (not self.snap.token_vision or #self.eye_sources > 0)
 end
 

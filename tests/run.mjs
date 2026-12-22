@@ -28,6 +28,7 @@ import { runWalkTests } from "./lib/walk-tests.mjs";
 import { runFrameTests } from "./lib/frame-tests.mjs";
 import { runPullTests } from "./lib/pull-tests.mjs";
 import { runReloadTests } from "./lib/reload-tests.mjs";
+import { runRemoteTests } from "./lib/remote-tests.mjs";
 import { runScifiTests } from "./lib/scifi-tests.mjs";
 import { runStudioTests } from "./lib/studio-tests.mjs";
 import { runV2Tests } from "./lib/v2-tests.mjs";
@@ -3600,6 +3601,7 @@ try {
   await runCombatTests(liveSuite);
   await runClipboardTests(liveSuite);
   await runPullTests(liveSuite);
+  await runRemoteTests(liveSuite);
   await runWalkTests(liveSuite);
   await runConditionTests(liveSuite);
   await runPresenceTests(liveSuite);

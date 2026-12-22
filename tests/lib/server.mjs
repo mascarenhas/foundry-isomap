@@ -1,6 +1,7 @@
 // The scratch Foundry VTT server the tests run against: reuses one already listening on the test
 // port, else prepares a fresh user-data directory and starts the local Foundry install.
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { dataPath, foundryRoot, port, prepare } from "./foundry-data.mjs";
 
@@ -13,10 +14,13 @@ async function listening() {
   }
 }
 
-/** Returns a function that stops the server if this call started it. */
-export async function ensureServer() {
+/** Returns a function that stops the server if this call started it. `modules` (ID to directory) are copied in. */
+export async function ensureServer({ modules = {} } = {}) {
   if (await listening()) return () => {};
   prepare({ fresh: true });
+  for (const [id, source] of Object.entries(modules)) {
+    fs.cpSync(source, path.join(dataPath, "Data/modules", id), { recursive: true });
+  }
   const child = spawn(process.execPath, [path.join(foundryRoot, "main.js"), `--dataPath=${dataPath}`],
     { cwd: foundryRoot, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";

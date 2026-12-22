@@ -39,6 +39,9 @@ declare function snapshot(): string;
  * - `event("view", "fit")` to show the whole map again
  * - `event("pullView", json)` with `{camX,camY,zoom}` in iso pixels and local scale.
  *   Returns true when queued, false if unavailable, busy, blank or invalid. Never changes planes.
+ * - `event("camera", json)` with the same camera for a Gamemaster's own view (`pullView` never
+ *   moves one); false for players, during a gesture or when invalid
+ * - `event("frame", "")` to draw a frame and answer with `frameDrawn`
  * - `event("fog", ...)` about the stored exploration ("load", "reset", "saved N", "failed N", "flush").
  * Other events return true. One subscriber lives until the page disposes the program.
  */
@@ -120,6 +123,12 @@ declare function openActorSheet(id: string): void;
 
 /** Opens the Token configuration sheet of Token `id`. */
 declare function openTokenSheet(id: string): void;
+
+/**
+ * Answers `event("frame", "")` while the new frame is being drawn. The page can read the canvas
+ * once the running script ends, but no later than this animation frame: WebGL then clears it.
+ */
+declare function frameDrawn(): void;
 
 /**
  * Fetches and rasterizes a status-effect icon (SVG, WebP, PNG, etc.) into a `size` x `size`

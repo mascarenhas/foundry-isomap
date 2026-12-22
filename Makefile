@@ -54,7 +54,7 @@ WEBP_RUNTIME_X := -X $(LIBWEBP_OUT)/wasm32-wasip1/libwebpdec.a
 WEBP_RUNTIME_FORBIDDEN := WebPEncode VP8LEncodeImage SharpYuvConvert image.webp_writer isomap.imagefile_writer isomap.bundle_writer
 
 .PHONY: all gen gen-check build lint check-js assets test test-unit test-packages test-packages-browser \
-        test-scifi install package clean check-sdk studio-stage module-licenses test-convert test-skills
+        test-scifi test-relay install package clean check-sdk studio-stage module-licenses test-convert test-skills
 
 all: build
 
@@ -184,6 +184,10 @@ test-unit: $(LIBWEBP_NATIVE)
 # Test 45 compiles the native cache suite itself and needs the native libwebp archives.
 test: build webp-native test-packages test-unit
 	node tests/run.mjs
+
+# The real foundry-relay binary and Foundry REST API module; this repository builds neither.
+test-relay: build
+	node tests/relay.mjs "$(RELAY)" "$(REST_API)"
 
 test-scifi: build
 	node tests/run.mjs '55. Sci-Fi Dungeon'

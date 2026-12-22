@@ -39,7 +39,7 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     pointer_dirty = false, presence_immediate = false, alt_down = false, alt_hover = false, hover_switch = "", press_switch = "",
     press_door = "", tracker_hover = "", tracker_center = "", tracker_pulse = "",
     ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
-    surface_dirty = true, surface_mode = -1, surface_revision = -1, pending_pull = nil,
+    surface_dirty = true, surface_mode = -1, surface_revision = -1, pending_pull = nil, frame_asked = false,
     last_surface_json = "", last_hud_key = "", cut = new_formation(), copied = new_formation(),
     copy_shown = false, locked_notice = -100.0,
     actors = {}, sheet_cache = {}, sheet_by_key = {}, sheet_flights = {}, sheet_tasks = {},
@@ -99,11 +99,14 @@ end
 
 -- What the page says between frames (see `watch` in bridge.d.ts).
 local function View:on_event(name: string, payload: string): boolean
-  if name == "pullView" then
-    if not self:can_pull() then return false end
+  if name == "pullView" or name == "camera" then
+    if not (name == "camera" and self.snap.is_gm and self:can_set_camera() or self:can_pull()) then return false end
     const pull? = decode_pull(payload)
     if pull == nil then return false end
     self.pending_pull = pull
+  elseif name == "frame" then
+    self.frame_asked = true
+    self.needs_redraw = true
   elseif name == "fog" then
     if payload == "flush" then
       -- The stage is going away: store what was explored now.
@@ -1336,7 +1339,8 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: 
   const pull? = self.pending_pull
   if pull ~= nil then
     self.pending_pull = nil
-    if self:can_pull() and not r.pressed and not r.clicked and wheel == 0.0
+    if (self.snap.is_gm and self:can_set_camera() or self:can_pull())
+       and not r.pressed and not r.clicked and wheel == 0.0
        and not ui:mouse_down(cui.MOUSE_RIGHT) and not ui:mouse_down(cui.MOUSE_MIDDLE)
        and not ui:mouse_clicked(cui.MOUSE_RIGHT) and not ui:mouse_clicked(cui.MOUSE_MIDDLE) then
       self:apply_pull(pull)

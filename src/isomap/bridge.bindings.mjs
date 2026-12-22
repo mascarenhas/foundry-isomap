@@ -3,7 +3,7 @@
 export const requestedImports = Object.freeze([]);
 export const requestedRoots = Object.freeze([]);
 export const requestedGlobalAnchors = Object.freeze([]);
-export const requiredCustomBindings = Object.freeze(["addTemplate", "clearTemplates", "controlToken", "controlTokens", "explored", "finishWalk", "loadIcon", "localize", "measurePath", "moveToken", "moveTokens", "notify", "openActorSheet", "openTokenHud", "openTokenSheet", "pasteTokens", "publish", "releaseTokens", "removeTemplate", "resetMovement", "resolveDrop", "saveExplored", "sendPresence", "setDoor", "setHudAnchor", "setMapPolicy", "setSurfaceChoices", "snapshot", "useSwitch", "watch"]);
+export const requiredCustomBindings = Object.freeze(["addTemplate", "clearTemplates", "controlToken", "controlTokens", "explored", "finishWalk", "frameDrawn", "loadIcon", "localize", "measurePath", "moveToken", "moveTokens", "notify", "openActorSheet", "openTokenHud", "openTokenSheet", "pasteTokens", "publish", "releaseTokens", "removeTemplate", "resetMovement", "resolveDrop", "saveExplored", "sendPresence", "setDoor", "setHudAnchor", "setMapPolicy", "setSurfaceChoices", "snapshot", "useSwitch", "watch"]);
 
 const __dts_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");
 
