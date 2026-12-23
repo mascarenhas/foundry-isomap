@@ -339,7 +339,6 @@ studio-install: studio-native
 	install -Dm755 $(STUDIO_NATIVE)/isomap-token-editor "$(PREFIX)/bin/isomap-token-editor"
 	$(if $(CONVERT_SRC),install -Dm755 $(STUDIO_NATIVE)/isomap-convert "$(PREFIX)/bin/isomap-convert")
 
-# The whole CPU suite runs in one image and needs more than titan-browser-run's default 30 s.
 test-studio-unit: STUDIO_ROOTS = $(STUDIO_TESTS)
 test-studio-unit-browser: STUDIO_ROOTS = $(STUDIO_PORTABLE)
 test-studio-unit: $(LIBWEBP_NATIVE)
@@ -353,7 +352,7 @@ test-studio-unit test-studio-unit-browser: | check-sdk
 	    $(STUDIO_TREES) $(WEBP_I) -t studio/tests -o $$dest/obj --exe $$exe $(STUDIO_ROOTS) \
 	    $(if $(filter test-studio-unit-browser,$@),$(WEBP_WASM_X),$(WEBP_NATIVE_X)); \
 	  test ! -e $$dest/suite.worker.mjs || { echo "Unexpected worker in CPU-only Studio tests"; exit 1; }; \
-	  $(call run-suite,$(if $(filter test-studio-unit-browser,$@),"$(SDK_BROWSER)/titan-browser-run" --engine node --timeout 120000) $$exe); \
+	  $(call run-suite,$(if $(filter test-studio-unit-browser,$@),"$(SDK_BROWSER)/titan-browser-run" --engine node) $$exe); \
 	  for root in $(STUDIO_ROOTS); do \
 	    printf '%s\n' "$$out" | grep -Fq "[ RUN      ] $$root." || { echo "No tests ran from $$root"; exit 1; }; \
 	  done

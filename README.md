@@ -668,7 +668,7 @@ plans routes, and renders the Scene.
 
 ## Building
 
-Use **Titan 0.7.0+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
+Use **Titan 0.7.1+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
 Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
 **`titan-cui-browser` 0.5.0+** and **`titan-gpu-browser` 0.3.0+**:
 
