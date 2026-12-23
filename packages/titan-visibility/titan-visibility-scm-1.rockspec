@@ -9,7 +9,7 @@ description = {
    summary = "2D visibility polygons and segment splitting for Titan",
    license = "All rights reserved",
 }
-dependencies = { "lua ~> 5.5", "titan >= 0.6.6, < 0.7" }
+dependencies = { "lua ~> 5.5", "titan ~> 0.7" }
 build = {
    type = "command",
    install_command = 'mkdir -p "$(PREFIX)/dist/modules/visibility" && cp src/visibility.titan "$(PREFIX)/dist/modules/" && cp src/visibility/segments.titan "$(PREFIX)/dist/modules/visibility/"',

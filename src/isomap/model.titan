@@ -3782,7 +3782,8 @@ end
 --- Band-aware rigid integer cell translation `(ok, dx, dy, dest_bands)` for multi-token Cut/Paste:
 -- clamps the combined bounding box rigidly inside `[0..cols-1] x [0..rows-1]`, targets `target_band`
 -- when `> 0` (else preserves each member's band if valid at the shifted destination, falling back to
--- `resolve_surface`), and prevalidates every member atomically.
+-- `resolve_surface`), and prevalidates every member atomically. When a member has no valid floor,
+-- `dx` and `dy` still say where the group would go, and `dest_bands` ends before that member.
 function Map:shift_group_surface(xs: const? {float}, ys: const? {float}, bands: const? {integer}, ws: const? {float},
                                  hs: const? {float}, anchor_x: float, anchor_y: float, target_x: float,
                                  target_y: float, target_band: integer, allow_void: boolean): (boolean, integer,
@@ -3833,11 +3834,11 @@ function Map:shift_group_surface(xs: const? {float}, ys: const? {float}, bands: 
         elseif allow_void then
           db = (orig_b >= 1 and orig_b <= self.band_count) and orig_b or 1
         else
-          return false, 0, 0, empty
+          return false, dx, dy, dest_bands
         end
       end
     end
-    if not self:can_stand_surface(nx, ny, db, ws[i], hs[i], mode) then return false, 0, 0, empty end
+    if not self:can_stand_surface(nx, ny, db, ws[i], hs[i], mode) then return false, dx, dy, dest_bands end
     dest_bands[i] = db
   end
   return true, dx, dy, dest_bands

@@ -9,7 +9,7 @@ description = {
    summary = "In-memory ZIP, raw DEFLATE and zlib readers and writers in Titan",
    license = "All rights reserved",
 }
-dependencies = { "lua ~> 5.5", "titan >= 0.6.6, < 0.7" }
+dependencies = { "lua ~> 5.5", "titan ~> 0.7" }
 build = {
    type = "command",
    install_command = 'mkdir -p "$(PREFIX)/dist/modules/archive" && cp src/archive/*.titan "$(PREFIX)/dist/modules/archive/"',

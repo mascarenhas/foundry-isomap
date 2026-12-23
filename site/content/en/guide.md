@@ -43,10 +43,11 @@ Every isometric keybinding is customizable under **Configure Controls → Isomet
 | Step down-right (`+x`) | `ArrowRight`, `D`, `Numpad6` | Move toward screen lower-right |
 | Step diagonals | `Numpad7` / `9` / `1` / `3` | Move directly screen up, right, left, or down |
 | Rotate facing CCW / CW | `Ctrl+ArrowLeft` / `Ctrl+ArrowRight` | Step one facing pose (`90°` for 4-dir sheets, `45°` for 8-dir sheets or pawns) and save, even with `lockRotation` |
-| Cut tokens for teleport | `Ctrl+X` | Capture selected movable tokens into the teleport buffer (dims to 65% without deleting; yields when text is selected) |
-| Teleport cut tokens to cursor | `Ctrl+V` | Rigidly teleport the formation centered at the pointer, adding `0` to movement tallies |
+| Cut tokens for teleport | `Ctrl+X` | Capture selected movable tokens on the viewed Level into the teleport buffer (dims to 65% without deleting; yields when text is selected) |
+| Copy selected tokens | `Ctrl+C` | Copy selected tokens to Foundry's clipboard for duplication in formation (requires Create Tokens permission; yields when text is selected) |
+| Place cut or copied tokens | `Ctrl+V` | Paste whichever of `Ctrl+X` or `Ctrl+C` ran last in rigid formation at the pointer, adding `0` to movement tallies (cuts move once; copies repeat and work across Scenes; yields when text is selected) |
 | Point | Hold `X` | Show a shared pointing hand; click while holding `X` to drop a ring (`Ctrl+X` still cuts tokens) |
-| Cancel | `Escape` | Cancel an active gesture, cancel an in-progress walk, close the Token HUD, or clear a ruler, template tool, cut buffer, or marker |
+| Cancel | `Escape` | Cancel an active gesture, cancel an in-progress walk, close the Token HUD, hide a copy landing preview (keeping Foundry's clipboard), or clear a ruler, template tool, cut buffer, or marker |
 | Fit whole map | `0`, `Home` | Fit the full map into the viewport |
 | Reset movement tally | `M` | Clear movement tallies on controlled tokens (or all tokens for GM when none are selected) |
 
@@ -91,7 +92,10 @@ In Foundry's **Combat Tracker**, hovering a row outlines the token's isometric f
 - **Jump** (`movementAction: "jump"`): leaps over `x`, `_`, and `"walk"` railings onto `#` or `~` along an unobstructed line of sight.
 - **Swim** (`movementAction: "swim"`): pays zero water penalty on v2 `~` cells (walking applies an internal `+8`-step routing preference toward dry paths without inflating measured distances) and prefers lower water on stacked cells.
 - **Stacked v2 decks and vertical links:** Walking tokens climb height changes up to `maxStep` (default `0.5` cells) automatically and cross larger drops or stacked `passUnder` decks through authored `links[]` (stairs, ladders, lifts). Routes measure true 3D XYZ distance via Foundry V14 `BaseGrid#measurePath`. Use the top **Surface** bar to switch client-local visibility between **Top**, **Base**, and named decks; standing on a same-cell vertical link adds **Go: `<target>`** buttons directly to the bar.
-- **Teleportation (`Ctrl+Drag`, `Ctrl+X`/`Ctrl+V`, or HUD `blink`):** XY teleports commit via Foundry V14 `TokenDocument#move` with `"blink"` and play a two-phase departure/arrival animation (using the sheet's `"teleport"` animation or a `0.22 s` fade fallback). Same-XY band transfers commit via `TokenDocument#update` (`isomapMove: "transfer"`) with a smooth height shift.
+- **Teleportation and token clipboard (`Ctrl+Drag`, `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, or HUD `blink`):** XY teleports commit via Foundry V14 `TokenDocument#move` (or a single `Scene#moveTokens` call for a cut group) with `"blink"` and play a two-phase departure/arrival animation (using the sheet's `"teleport"` animation or a `0.22 s` fade fallback). Same-XY band transfers commit via `TokenDocument#update` / `updateEmbeddedDocuments` (`isomapMove: "transfer"`) with a smooth height shift.
+  - **`Ctrl+C` / `Ctrl+V` duplication:** Copies controlled tokens to Foundry's native clipboard (requires Foundry's **Create Tokens** / `TOKEN_CREATE` permission, Assistant GM and up by default) and pastes copies in formation repeatedly and across Scenes with an empty movement tally (`moved` cleared), preserving linked/unlinked actor data, art, facing, hidden state, light, and sight.
+  - **Last-wins, landing outlines, and group cut safety:** `Ctrl+V` places whichever of `Ctrl+C` or `Ctrl+X` ran last (a cut moves once; a copy persists across pastes and Scene switches). Hovering shows landing outlines in **green** (copy), **purple** (cut), or **red** with `"blocked"` when invalid, without revealing unexplored floor to players. `Escape` hides the copy outline (keeping Foundry's clipboard) or cancels a cut buffer. Tokens from other Levels are skipped on cut; if a cut member still has a step in flight, nothing moves and the cut stays active with a retry warning, and any member held back by another module or Region is reported.
+- **Locked tokens (`document.locked`):** Non-GM players cannot move, teleport, rotate, change decks, cut, copy, or paste a locked token, though they can still select it and open its Token HUD. Gamemasters remain unrestricted.
 
 ---
 
@@ -157,6 +161,17 @@ On Foundry **14.371+**, players and GMs on the same Scene and Level see live cur
 
 - Under Token Vision, live cursors, tracker pings, and drag paths require current visibility (if any cell along a path is unseen, the whole path is omitted); hands, rings, and rulers also appear on explored ground.
 - **Privacy note:** Hidden or secret token drags (including mixed selections) are suppressed before transmission. Other pointers travel over Foundry's transient world-wide `userActivity` channel—client filtering hides them visually, not on the wire, so avoid pointing directly at secret locations you must keep strictly confidential.
+
+---
+
+## Remote view and scene capture (`foundry-relay`)
+
+Isometric Maps registers GM-only `isomap-view` and `isomap-image` handlers on the unmodified `foundry-rest-api` module's WebSocket manager (tested with `3.4.1`) so a `foundry-relay` build with `/isomap/*` routes can inspect or frame the isometric camera and capture screenshots from live or headless Gamemaster browsers:
+
+- **`GET /isomap/view`** reads the active isometric camera, surface, and selection.
+- **`POST /isomap/view`** sets the view with `cellX`+`cellY`, `fit`, or `tokens` (plus optional `zoom`, `select`, and `surface`) and replies once the result is on screen.
+- **`GET /isomap/image`** returns the map without Foundry's UI (`format`: `png`, `jpeg`, or `base64`, plus optional `quality` and `width`). See `docs/api.md` in `foundry-relay` for the complete route reference.
+- **Privacy and limits:** Only a connected Gamemaster browser answers. `POST /isomap/view` moves that GM's real view and selection, and `GET /isomap/image` shows everything that GM sees (including hidden tokens—not player-safe). Background/hidden tabs return HTTP `400`, and captures exceeding the relay's `16 MiB` message cap are refused. **Pull Players to View** is unchanged.
 
 ---
 

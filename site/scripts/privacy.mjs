@@ -4,7 +4,8 @@ import { crc32, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 
 const MiB = 1024 ** 2;
 const png = Buffer.from("89504e470d0a1a0a", "hex");
-const sdkPath = /^\/tmp\/luarocks_titan-browser-0\.6\.7-1-\d+\/titan\/vendor\/lpeglabel\/lpl(vm|tree|code|cap)\.c$/;
+// Lua's tmpname template: the only /tmp/ literal in images linked with titan-browser 0.7.1-1.
+const sdkLiteral = "/tmp/lua_%012llx";
 const maxExpanded = 256 * MiB;
 // Verbatim upstream OFL notice; the copyright line includes the author's address.
 const interLicense = "cc36dd53b88f8c7f138b9708e0c4b598816e4e52c7e252859e67e1e7edbcf117";
@@ -42,17 +43,10 @@ function scanText(text, name, wasm = false) {
   for (const [type, pattern] of privatePatterns) {
     if (pattern.test(text)) throw Error(`Private ${type} in ${name}`);
   }
-  const seen = new Set();
-  for (let at = text.indexOf("/tmp/"); at !== -1; at = text.indexOf("/tmp/", at + 1)) {
-    if (wasm && text[at - 1] === "\0") {
-      const end = text.indexOf("\0", at);
-      const literal = text.slice(at, end);
-      const key = literal === "/tmp/lua_%012llx" ? "lua" : sdkPath.exec(literal)?.[1];
-      if (end > at && key && !seen.has(key)) {
-        seen.add(key);
-        continue;
-      }
-    }
+  // A linked image may hold that literal once, as a whole NUL-delimited string.
+  const at = text.indexOf("/tmp/");
+  if (at === -1) return;
+  if (!wasm || text.slice(at - 1, at + sdkLiteral.length + 1) !== `\0${sdkLiteral}\0` || text.includes("/tmp/", at + 1)) {
     throw Error(`Private temporary path in ${name}`);
   }
 }

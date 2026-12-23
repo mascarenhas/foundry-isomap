@@ -11,7 +11,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.6.0).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.7.0).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -54,7 +54,7 @@ and importing legacy `.zip` bundles and `.png` sheets:
   `isomap-editor`, `isomap-token-editor`, and `isomap-convert` (schema-preserving batch converter
   from legacy `.zip`/`.png` to `.isomap.webp`/`.webp` with `--verify`, `--hash`, `--lossless`,
   and `--json`). The native `isomap-editor --mcp --root ./project` executable embeds the
-  display-free **24-tool** MCP server (including `tileset_export`, `serverInfo.version = "0.6.0"`).
+  display-free **24-tool** MCP server (including `tileset_export`, `serverInfo.version = "0.7.0"`).
   See the [Editors & CLI guide](doc/studio.md), [tileset format](doc/tileset-format.md), and
   [MCP tool reference](doc/mcp.md).
 
@@ -122,11 +122,14 @@ and importing legacy `.zip` bundles and `.png` sheets:
   secret doors via authenticated active-GM `User#query` requests, suppressing all unrevealed
   secret-door gameplay/UI affordances for non-GM players (the map bundle itself is still
   fetched by clients for local rendering).
-- **Teleportation, semi-ghost movement, and facing persistence:** Teleport (including across
-  stacked v2 surfaces) via `Ctrl+Left-Drag`, formation-preserving `Ctrl+X`/`Ctrl+V`, or HUD
-  `blink` mode with two-phase animation; enable **Semi-Ghost Movement** on large tokens to pass
-  interior props and narrow doorways while respecting walls and closed doors. `Ctrl+Left` and
-  `Ctrl+Right` cycle through the spritesheet's poses even when `lockRotation` is set.
+- **Token clipboard, teleportation, semi-ghost movement, and facing persistence:** Copy and
+  duplicate tokens across pastes and Scenes via `Ctrl+C`/`Ctrl+V` (using Foundry's clipboard), or
+  teleport tokens in formation (including across stacked v2 surfaces) via `Ctrl+Left-Drag`,
+  `Ctrl+X`/`Ctrl+V` with live landing outlines, or HUD `blink` mode with two-phase animation;
+  enable **Semi-Ghost Movement** on large tokens to pass interior props and narrow doorways while
+  respecting walls and closed doors. `Ctrl+Left` and `Ctrl+Right` cycle through the spritesheet's
+  poses even when `lockRotation` is set (locked tokens block non-GM movement, rotation, and
+  clipboard actions while leaving GMs unrestricted).
 - **Spell area templates:** Place Circle, Cone, and Line overlays (level-scoped via authenticated
   `User#query`), project visible read-only V14 non-behavior Regions, and clip templates
   pixel-exactly against Token Vision fog.
@@ -252,10 +255,11 @@ to Foundry's own bindings.
 | Step down | `Numpad3` | Diagonal `+x, +y` (screen down) |
 | Rotate facing counter-clockwise | `Ctrl+ArrowLeft` | Step back one pose (90° for four facings, 45° for eight facings or a pawn) |
 | Rotate facing clockwise | `Ctrl+ArrowRight` | Advance one pose and save the facing, even with `lockRotation` |
-| Cut selected tokens for teleport | `Ctrl+X` | Capture selected movable tokens into the teleport buffer (dims them to 65% opacity without deleting; yields when browser text is selected) |
-| Teleport cut tokens to cursor | `Ctrl+V` | Rigidly teleport the cut formation to the pointer cell, adding `0` to movement tallies (yields when browser text is selected) |
+| Cut selected tokens for teleport | `Ctrl+X` | Capture selected movable tokens on the viewed Level into the teleport buffer (dims them to 65% opacity without deleting; yields when browser text is selected) |
+| Copy selected tokens | `Ctrl+C` | Copy selected tokens to Foundry's clipboard for formation-preserving duplication (requires Create Tokens permission; yields when browser text is selected) |
+| Place cut or copied tokens at cursor | `Ctrl+V` | Paste whichever of `Ctrl+X` or `Ctrl+C` ran last as a rigid formation at the pointer, adding `0` to movement tallies (cuts move once; copies paste repeatedly and across Scenes; yields when browser text is selected) |
 | Point | Hold `X` (`KeyX`) | Show a large hand; release to stop pointing. `Ctrl+X` still cuts tokens |
-| Cancel | `Escape` | Cancel the held gesture first, then an ongoing walk, then close the Token HUD. With no window to dismiss, clear a measurement, template tool, cut buffer or marker |
+| Cancel | `Escape` | Cancel the held gesture first, then an ongoing walk, then close the Token HUD. With no window to dismiss, hide a copy landing preview (keeping Foundry's clipboard) or clear a measurement, template tool, cut buffer, or marker |
 | Show the whole map | `0` (`Digit0`), `Home` | Fits the entire map in the viewport |
 | Reset movement tally | `M` (`KeyM`) | Clears the movement tally on controlled tokens (or all tokens for GM when none are selected) |
 
@@ -361,13 +365,31 @@ to Foundry's own bindings.
     unchanged).
   - **HUD `blink` mode:** A normal drag or keyboard step teleports directly and
     **adds measured distance** to the movement tally.
-  - **`Ctrl+X` / `Ctrl+V`:** Teleports one or more cut tokens as a rigid formation centered at the
-    pointer, preserving relative offsets and each token's existing facing, adding **`0`** to
-    movement tallies (leaving existing tallies unchanged). Near map edges, the combined bounding
-    box is shifted rigidly back inside the grid before prevalidating every token's landing
-    (rejecting with a warning rather than partially pasting if any token would still land off valid
-    floor; GM *Unconstrained Movement* allows landing in void inside map bounds). Blocked for
-    non-GM players while paused.
+  - **`Ctrl+X`, `Ctrl+C`, and `Ctrl+V` (token clipboard & landing preview):**
+    - **`Ctrl+C` / `Ctrl+V` (duplicate):** Copies controlled tokens into Foundry's native clipboard
+      (requiring Foundry's **Create Tokens** / `TOKEN_CREATE` permission — Assistant GM and up by
+      default) and pastes copies in rigid formation centered at the pointer, repeatedly and across
+      Scenes. Copies land on the target map's decks with an empty movement tally (`moved` cleared)
+      and preserve linked/unlinked actor data, art, facing, hidden state, light, and sight.
+    - **`Ctrl+X` / `Ctrl+V` (group teleport):** Teleports one or more cut tokens on the viewed
+      Level as a rigid formation centered at the pointer in a single `Scene#moveTokens` operation
+      (or `updateEmbeddedDocuments` for same-XY band transfers), preserving relative offsets and
+      each token's existing facing and adding **`0`** to movement tallies. Tokens belonging to
+      other Levels are skipped on cut. If any cut token still has a previous step in flight,
+      nothing moves, the cut buffer stays intact, and a warning asks you to retry; if another
+      module or Region holds a member back, the count is reported.
+    - **Last-wins, landing outlines, and edge clamping:** `Ctrl+V` places whichever of `Ctrl+C` or
+      `Ctrl+X` ran last (a cut moves once; a copy persists across pastes and Scene switches; all
+      three shortcuts yield when browser text is selected). While a cut or copy is pending,
+      hovering the map previews the formation's landing footprint in **green** (copy), **purple**
+      (cut), or **red** with `"blocked"` when invalid — players learn nothing about unexplored
+      floor. Pressing `Escape` hides the copy preview (keeping Foundry's clipboard) or cancels a
+      cut buffer. Near map edges, the combined bounding box shifts rigidly back inside the grid
+      before prevalidating every landing (GM *Unconstrained Movement* allows landing in void inside
+      map bounds). Blocked for non-GM players while paused.
+- **Locked tokens (`document.locked`):** Non-GM players cannot move, teleport, rotate, change
+  decks, cut, copy, or paste a locked token, though they can still select it and open its Token
+  HUD. Gamemasters remain unrestricted on locked tokens.
 - **Integrated dead bloodsplats:** Tokens carrying Foundry's defeated/dead status render as a
   ground bloodsplat generated lazily in three size tiers (`<= 1`, `<= 2`, `> 2` cells), three
   deterministic variants per tier, and a 7-frame (`14 fps`) one-shot splash animation. Tokens
@@ -495,6 +517,26 @@ document or chat writes. Foundry distributes these packets world-wide. Scene, Le
 surface and sight filtering control what the map displays, **not** what a user inspecting
 network traffic can read. Do not point at a secret location you need to keep confidential.
 
+### Remote view and scene capture (`foundry-relay`)
+
+Isometric Maps registers GM-only `isomap-view` and `isomap-image` handlers on the unmodified
+`foundry-rest-api` module's WebSocket manager (tested with `3.4.1`) so a `foundry-relay` build
+with `/isomap/*` routes can inspect or frame the isometric camera and capture screenshots from
+either a live or headless Gamemaster browser:
+
+- **`GET /isomap/view`** reads the active isometric camera, surface, and selection.
+- **`POST /isomap/view`** updates the view using `cellX`+`cellY`, `fit`, or `tokens` (plus optional
+  `zoom`, `select`, and `surface`) and replies once the updated frame is on screen.
+- **`GET /isomap/image`** returns the isometric map without Foundry's UI chrome (`format`: `png`,
+  `jpeg`, or `base64`, plus optional `quality` and `width`). See `docs/api.md` in `foundry-relay`
+  for the full route specification.
+
+**Privacy and limits:** Only a connected Gamemaster browser answers (player browsers never
+respond). `POST /isomap/view` moves that GM's real view and selection, and `GET /isomap/image`
+captures everything that GM sees—including hidden tokens—so captured images are not player-safe. A
+hidden or background browser tab returns HTTP `400`, and captures exceeding the relay's `16 MiB`
+message limit are refused. **Pull Players to View** is unaffected.
+
 ## Troubleshooting
 
 **The map disappeared after I cancelled a reload.** Click once or press a key to restore
@@ -562,7 +604,7 @@ plans routes, and renders the Scene.
   On `canvasTearDown`, it flushes pending fog exploration, disposes the Wasm instance and HUD, and
   removes the stage. Foundry's `#board` stays alive and hidden underneath so `canvas.tokens`
   remains authoritative for selection.
-- **Live view:** [`bridge.d.ts`](src/isomap/bridge.d.ts) defines 28 bindings. The host sends a
+- **Live view:** [`bridge.d.ts`](src/isomap/bridge.d.ts) defines 31 bindings. The host sends a
   Scene snapshot and input events. Titan converts Scene units and reads flags in `state.titan`
   and `flags.titan`, combines movement keys in `keys.titan`, and asks Foundry to measure paths
   and apply changes. The host checks permissions against the live documents.
@@ -626,9 +668,9 @@ plans routes, and renders the Scene.
 
 ## Building
 
-Use **Titan 0.6.7+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
+Use **Titan 0.7.1+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
 Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
-**`titan-cui-browser` 0.4.0+** and **`titan-gpu-browser` 0.2.1+**:
+**`titan-cui-browser` 0.5.0+** and **`titan-gpu-browser` 0.3.0+**:
 
 ```sh
 luarocks install titan-cui-browser
@@ -636,7 +678,7 @@ luarocks install titan-gpu-browser
 ```
 
 By default, the `Makefile` resolves `cui.a`, `gpu.a`, and their `*.bindings.mjs` files from the
-installed Titan browser SDK (`$(titanc --print-root)/lib/titan-browser/0.6`). To build against
+installed Titan browser SDK (`$(titanc --print-root)/lib/titan-browser/0.7`). To build against
 uninstalled local provider trees instead, override `CUI_PROVIDER`, `GPU_PROVIDER`, and
 `BINDINGS` (or set `FOUNDRY_ISOMAP_CUI_PROVIDER`, `FOUNDRY_ISOMAP_GPU_PROVIDER`, and
 `FOUNDRY_ISOMAP_BINDINGS`).
@@ -655,7 +697,7 @@ make package      # creates build/release/foundry-isomap.zip and build/release/m
 `make build` builds the runtime WebAssembly image (linked against the decoder-only vendored
 `libwebpdec.a` archive, keeping all WebP encoder code out of `isomap.wasm`), strips
 `sourceMappingURL` via `tools/strip_source_map.titan`, stages the six allowlisted lazily loaded
-embedded editor files under `module/wasm/studio/` (zero `.wasm.trace` and zero raw `.wasm`), and
+embedded editor files under `module/wasm/studio/` (zero `.wasm.trace.gz` and zero raw `.wasm`), and
 copies third-party licenses (`libwebp`, `titan-cui`, `titan-gpu`) under `module/wasm/licenses/`.
 `make package` requires `zip` and ships only `module/`, not the examples, tools, or MCP binaries.
 
@@ -668,9 +710,11 @@ samples, testing, and packaging require no Python. The optional Python scripts i
 
 ### Standalone editors and the bilingual static site
 
-Install the matching native **`titan-cui` 0.4.0+** and **`titan-gpu` 0.2.1+** providers for
-desktop and MCP builds. Linux offscreen rendering uses Mesa's `libEGL.so.1` and OpenGL ES 3;
-it works without a display. Install Node dependencies with `npm ci` to generate the site.
+Install the matching native **`titan-cui` 0.5.0+** and **`titan-gpu` 0.3.0+** providers for
+desktop and MCP builds. Native Linux builds link with `ld.lld`; if it is not on `PATH`, set
+`TITAN_LLD` (for example, `TITAN_LLD="$WASI_SDK_PATH/bin/ld.lld"`). Linux offscreen rendering
+uses Mesa's `libEGL.so.1` and OpenGL ES 3; it works without a display. Install Node dependencies
+with `npm ci` to generate the site.
 
 ```sh
 make studio-native       # build/studio/native/{isomap-editor,isomap-token-editor,isomap-convert,...}
@@ -709,6 +753,7 @@ make test-packages          # native tests across archive, image (PNG + WebP), a
 make test-packages-browser  # the same package tests compiled to Wasm and run in Node.js
 make test-unit              # Native Titan application/container tests and Node host-policy tests
 make test-scifi             # build and run just the Sci-Fi Dungeon case
+make test-relay RELAY=/path/to/foundry-relay REST_API=/path/to/foundry-rest-api  # real relay view/capture test (outputs build/relay-test/)
 make studio-lint test-studio-unit test-studio-unit-browser
 make test-studio-mcp test-studio-desktop  # real Linux binary, headless EGL and Xvfb
 make test-studio-browser test-site        # real browser UI, downloads, links and privacy
@@ -733,8 +778,8 @@ Use a free port for the scratch Foundry VTT **V14** server (default `30614`, ove
 - `FOUNDRY_ROOT` — local Foundry VTT V14 install (default: `~/foundryvtt`, read-only).
 - `FOUNDRY_LICENSE` — Foundry license file (default: `~/foundrydata/Config/license.json`,
   copied into scratch `build/foundry-data/`).
-- `ISOMAP_TEST_WEBGL=software` — optional; runs the main suite on SwiftShader instead of the
-  host GPU.
+- `ISOMAP_TEST_WEBGL=software` — optional; runs the main suite on Mesa `llvmpipe` instead of
+  the host GPU.
 
 `make test-scifi` uses the prebuilt [Sci-Fi Dungeon](examples/scifi-dungeon/) (with 13 in-world
 GM switches, 10 features, 12 doors, and 29 lights) and all seven spritesheets. It checks cold and

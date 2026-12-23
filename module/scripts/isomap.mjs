@@ -17,6 +17,7 @@ import {
 } from "./stage.mjs";
 import { addSpritesheetField, semiGhostOf, spritesheetOf } from "./token-config.mjs";
 import { pullPlayersToView, registerPullView } from "./pull-view.mjs";
+import { registerRemote } from "./remote.mjs";
 
 /** The movement keybindings: the direction each steps, and its default keys (editable). */
 const MOVE_KEYS = {
@@ -147,6 +148,16 @@ Hooks.once("init", () => {
     },
     precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
   });
+  game.keybindings.register(MODULE_ID, "copyToken", {
+    name: "ISOMAP.Keys.copyToken",
+    editable: [{ key: "KeyC", modifiers: [CONTROL] }],
+    onDown: () => {
+      const stage = currentStage();
+      if (!stage?.bridge || window.getSelection?.().toString()) return false;
+      return stage.bridge.copyTokens();
+    },
+    precedence: CONST.KEYBINDING_PRECEDENCE.PRIORITY,
+  });
   game.keybindings.register(MODULE_ID, "pasteToken", {
     name: "ISOMAP.Keys.pasteToken",
     editable: [{ key: "KeyV", modifiers: [CONTROL] }],
@@ -208,6 +219,7 @@ Hooks.once("init", () => {
 
 Hooks.once("ready", () => {
   registerPolicyInvalidationHooks();
+  registerRemote(currentStage);
   void provisionAssetFolder();
   // Without WebGL Foundry draws no canvas at all, so no canvas hook would say why the Scene is
   // missing.

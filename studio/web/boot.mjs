@@ -360,7 +360,7 @@ function listen() {
     const files = Array.from(event.dataTransfer?.files ?? []);
     void transfer(appKind === "token" ? "sheet" : "auto", () => files);
   }, { signal });
-  // Titan 0.6.7 abandons parked JSPI drives on non-persisted pagehide. Don't destroy
+  // The Titan loader abandons parked JSPI drives on non-persisted pagehide. Don't destroy
   // unsaved buffers on a cancelled beforeunload or a page entering the BFCache.
   window.addEventListener("beforeunload", event => {
     if (dirty) { event.preventDefault(); event.returnValue = true; }

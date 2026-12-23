@@ -35,7 +35,8 @@ Installed rocks stage the same files:
 | Kind | Path |
 |---|---|
 | Headers | `include/titan-image/webp/{decode,encode,types}.h` |
-| Archives | `lib/titan-image/{native,wasm32-wasip1}/libwebp{dec,enc}.a` |
+| Native archives | `lib/titan-image/native/libwebp{dec,enc}.a` |
+| Browser archives | `wasm32-wasip1/libwebp{dec,enc}.a` in the rock directory (`luarocks show --rock-dir titan-image`) |
 | Licenses | `include/titan-image/licenses/` |
 
 ## Updating

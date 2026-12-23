@@ -23,9 +23,21 @@ local function View:move_mode(t: state.Token, force_teleport: boolean): integer
   return model.MOVE_NORMAL
 end
 
--- Whether the user may move token `t`.
-local function View:may_move(t: state.Token): boolean
+-- Whether the user may select token `t`'s HUD and act on it, locked or not.
+local function View:owns(t: state.Token): boolean
   return t.owner or self.snap.is_gm
+end
+
+-- Whether the user may move, turn, cut or copy token `t`: a lock binds everyone but a Gamemaster.
+local function View:may_move(t: state.Token): boolean
+  return self.snap.is_gm or (t.owner and not t.locked)
+end
+
+-- Says why nothing moved, at most once in a while: held keys and the wheel repeat.
+local function View:notify_locked()
+  if self.ambient_time - self.locked_notice < 3.0 then return end
+  self.locked_notice = self.ambient_time
+  self:notify("warn", self:text("TokenLocked"))
 end
 
 -- CUI queues modifier changes after a pointer release for the following frame.
@@ -39,19 +51,31 @@ end
 
 -- Whether token `id` is currently held in the cut-for-teleport buffer.
 local function View:is_cut(id: string): boolean
-  const cut = self.cut_tokens
-  for i = 1, #cut do
-    if cut[i].id == id then return true end
+  const ids = self.cut.ids
+  for i = 1, #ids do
+    if ids[i] == id then return true end
   end
   return false
 end
 
 -- Empties the cut-for-teleport buffer and requests a redraw if anything was held.
 local function View:clear_cut()
-  const cut = self.cut_tokens
-  if #cut == 0 then return end
-  for i = #cut, 1, -1 do cut[i] = nil end
+  if #self.cut.ids == 0 then return end
+  self.cut:clear()
   self.needs_redraw = true
+end
+
+-- Whether every cut token is still here, movable and as large as when it was cut.
+local function View:cut_valid(): boolean
+  const cut = self.cut
+  for i = 1, #cut.ids do
+    const t? = self:token(cut.ids[i])
+    if t == nil or not self:may_move(t) or not t.located
+       or t.width ~= cut.widths[i] or t.height ~= cut.heights[i] then
+      return false
+    end
+  end
+  return true
 end
 
 -- Formats a distance in the Scene's grid units.
@@ -437,7 +461,10 @@ local function View:nudge(dx: integer, dy: integer)
   local any = false
   for i = 1, #snap.tokens do
     const t = snap.tokens[i]
-    if t.controlled and self:may_move(t) then
+    if t.controlled and self:owns(t) and not self:may_move(t) then
+      any = true
+      self:notify_locked()
+    elseif t.controlled and self:may_move(t) then
       any = true
       const a? = self.actors[t.id]
       if a ~= nil then
@@ -475,7 +502,9 @@ local function View:rotate_step(delta: integer)
   for i = 1, #tokens do
     const t = tokens[i]
     const a? = self.actors[t.id]
-    if a ~= nil and t.controlled and self:may_move(t) then
+    if t.controlled and self:owns(t) and not self:may_move(t) then
+      self:notify_locked()
+    elseif a ~= nil and t.controlled and self:may_move(t) then
       const entry? = self.sheet_cache[t.sheet]
       local facing = (a.facing - 1 - delta) % 8 + 1
       if entry ~= nil and not entry.failed then
@@ -495,109 +524,148 @@ end
 -- Captures all controlled movable tokens into the cut-for-teleport buffer (does not delete them),
 -- remembering each token's original cell position, band, and footprint so offsets stay exact.
 local function View:cut_selection()
-  const had = #self.cut_tokens > 0
-  const cut = self.cut_tokens
-  for i = #cut, 1, -1 do cut[i] = nil end
-  local sum_x, sum_y = 0.0, 0.0
+  self:clear_cut()
+  self.copied:clear()
+  self.copy_shown = false
+  const cut = self.cut
   const tokens = self.snap.tokens
   for i = 1, #tokens do
     const t = tokens[i]
     const a? = self.actors[t.id]
-    if t.controlled and self:may_move(t) and a ~= nil then
-      cut[#cut + 1] = CutItem { id = t.id, x = a.tx, y = a.ty, band = a.tband, width = t.width, height = t.height }
-      sum_x = sum_x + a.tx
-      sum_y = sum_y + a.ty
+    -- `located`: a token merely visible from this Level belongs to another one's map.
+    if t.controlled and t.located and self:may_move(t) and a ~= nil then
+      cut.ids[#cut.ids + 1] = t.id
+      cut:add(a.tx, a.ty, a.tband, t.width, t.height)
     end
   end
-  if #cut == 0 then
-    if had then self.needs_redraw = true end
-    return
-  end
-  self.cut_anchor_x = sum_x / #cut
-  self.cut_anchor_y = sum_y / #cut
+  if #cut.ids == 0 then return end
   bridge.open_token_hud("")
   self.needs_redraw = true
-  self:notify("info", self:text("Teleport.Cut", json.encode({ ["count"] = #cut } as {string: value})))
+  self:notify("info", self:text("Teleport.Cut", json.encode({ ["count"] = #cut.ids } as {string: value})))
 end
 
--- Prevalidates the entire cut formation rigidly via `Map:shift_group_surface` using the recorded
--- cut offsets/bands and teleports it to the cell under the pointer; rejects and clears the whole
--- buffer if any member disappeared, lost move permission, or changed size (never partially pastes).
-local function View:paste_selection()
-  const cut = self.cut_tokens
-  if #cut == 0 then return end
-  if not self.pointer_inside or self.last_x < 0.0 or self.last_y < 0.0
-     or self.last_x > self.width or self.last_y > self.height then
-    return
-  end
-  const movable: {state.Token} = {}
-  const actors: {Actor} = {}
-  const xs: {float} = {}
-  const ys: {float} = {}
-  const bands: {integer} = {}
-  const ws: {float} = {}
-  const hs: {float} = {}
-  local same_band = true
-  const first_band = cut[1].band
-  for i = 1, #cut do
-    const item = cut[i]
-    const t? = self:token(item.id)
-    const a? = self.actors[item.id]
-    if t == nil or a == nil or not self:may_move(t) or t.width ~= item.width or t.height ~= item.height then
-      self:clear_cut()
-      self:notify("warn", self:text("Teleport.InvalidPaste"))
-      return
+local function decode_copies(payload: string): {value}?
+  const doc = jsonutil.decode(payload, "isomap.main", "clipboard")
+  if doc ~= nil and doc is {value} then return doc as {value} end
+  return nil
+catch
+  return nil
+end
+
+-- Reads the formation of Foundry's copied tokens (`event("clipboard", ...)` in bridge.d.ts).
+local function View:load_copies(payload: string): boolean
+  const copied = self.copied
+  copied:clear()
+  const list? = decode_copies(payload)
+  if list == nil then return false end
+  for i = 1, #list do
+    const item = list[i]
+    if not (item is {string: value}) then
+      copied:clear()
+      return false
     end
-    movable[i] = t
-    actors[i] = a
-    xs[i], ys[i], bands[i], ws[i], hs[i] = item.x, item.y, item.band, item.width, item.height
-    if item.band ~= first_band then same_band = false end
+    const obj = item as {string: value}
+    const x, y = jsonutil.number_or(obj["x"], 0.0), jsonutil.number_or(obj["y"], 0.0)
+    const w, h = jsonutil.number_or(obj["width"], 1.0), jsonutil.number_or(obj["height"], 1.0)
+    -- A deck this map does not have counts as unknown.
+    const band = self.map.version >= 2 and math.imax(0, self.map:band_of(jsonutil.text_or(obj["surface"], ""))) or 1
+    copied:add(x, y, band, w, h)
   end
-  const tx, ty, pband, _, phit = self:pick_at(self.last_x, self.last_y)
+  return #copied.xs > 0
+end
+
+local function View:pointer_on_map(): boolean
+  return self.pointer_inside and self.last_x >= 0.0 and self.last_y >= 0.0
+    and self.last_x <= self.width and self.last_y <= self.height
+end
+
+-- Where formation `f` lands with the pointer where it is. Both the preview and the paste use it,
+-- so what shows is what happens.
+local function View:plan_landing(f: Formation): Landing
+  const tx, ty, pband, plift, phit = self:pick_at(self.last_x, self.last_y)
+  const loose = self.snap.unconstrained
   local target_band = 1
+  local on_surface = true
   if self.map.version >= 2 then
-    if not phit and not self.snap.unconstrained then
-      self:notify("warn", self:text("Teleport.InvalidPaste"))
-      return
-    end
     const ep = self:effective_plane()
     if phit and pband >= 1 then
       if ep >= 1 then
         target_band = ep
-      elseif same_band then
-        target_band = pband
       else
-        target_band = 0
+        target_band = f.same_band and pband or 0
       end
-    elseif self.snap.unconstrained then
-      target_band = (ep >= 1) and ep or first_band
+    elseif loose then
+      target_band = (ep >= 1) and ep or f.bands[1]
+    else
+      on_surface = false
     end
   end
-  const ok, dx, dy, dest_bands = self.map:shift_group_surface(xs, ys, bands, ws, hs, self.cut_anchor_x,
-                                                              self.cut_anchor_y, tx, ty, target_band,
-                                                              self.snap.unconstrained)
-  if not ok then
+  -- The mean of the members' centers goes to the pointer.
+  const n = #f.xs
+  const ok, dx, dy, bands = self.map:shift_group_surface(f.xs, f.ys, f.bands, f.widths, f.heights, f.sum_x / n,
+                                                         f.sum_y / n, tx, ty, target_band, loose)
+  return Landing(ok and on_surface, dx, dy, bands, plift)
+end
+
+-- Member `i` of `f` at `landing`, as the bridge takes it: Scene pixels of its top-left corner.
+local function View:landing_place(f: Formation, landing: Landing, i: integer): {string: value}
+  const s = self.snap
+  const x = s.origin_x + (f.xs[i] + landing.dx + 0.5 - f.widths[i] * 0.5) * s.grid_size
+  const y = s.origin_y + (f.ys[i] + landing.dy + 0.5 - f.heights[i] * 0.5) * s.grid_size
+  const band = landing.bands[i]
+  const surface = (self.map.version >= 2 and band >= 1) and self.map:band_name(band) or ""
+  return { ["x"] = x, ["y"] = y, ["surface"] = surface }
+end
+
+-- Teleports the cut formation to the cell under the pointer, whole or not at all. It stays cut
+-- when it cannot land there, or when Foundry cannot take the move now.
+local function View:paste_cut()
+  const cut = self.cut
+  if #cut.ids == 0 then return end
+  if not self:pointer_on_map() then
+    self:notify("info", self:text("Teleport.PointAtMap"))
+    return
+  end
+  if not self:cut_valid() then
+    self:clear_cut()
+    self:notify("warn", self:text("Teleport.InvalidPaste"))
+    return
+  end
+  const landing = self:plan_landing(cut)
+  if not landing.ok then
     self:notify("warn", self:text("Teleport.InvalidPaste"))
     return
   end
   bridge.open_token_hud("")
-  const s = self.snap
-  for i = 1, #movable do
-    const t = movable[i]
-    const a = actors[i]
-    const nx = xs[i] + dx * 1.0
-    const ny = ys[i] + dy * 1.0
-    const nb = dest_bands[i]
-    if nx ~= a.tx or ny ~= a.ty or nb ~= a.tband then
-      const sx = s.origin_x + (nx + 0.5 - t.width * 0.5) * s.grid_size
-      const sy = s.origin_y + (ny + 0.5 - t.height * 0.5) * s.grid_size
-      const surface = (self.map.version >= 2 and nb >= 1) and self.map:band_name(nb) or ""
-      -- Preserve each token's existing facing (`rotation = -1.0`), 0 movement tally, teleport = true.
-      const action = (sx == t.x and sy == t.y) and "" or "blink"
-      bridge.move_token(t.id, sx, sy, -1.0, 0.0, true, surface, action)
+  const moves: {value} = {}
+  for i = 1, #cut.ids do
+    const a? = self.actors[cut.ids[i]]
+    if a == nil or cut.xs[i] + landing.dx ~= a.tx or cut.ys[i] + landing.dy ~= a.ty
+       or landing.bands[i] ~= a.tband then
+      const move = self:landing_place(cut, landing, i)
+      move["id"] = cut.ids[i]
+      moves[#moves + 1] = move
     end
   end
+  if #moves == 0 or bridge.move_tokens(json.encode(moves)) then self:clear_cut() end
+end
+
+-- Places new tokens like Foundry's copied ones at the cell under the pointer, in formation.
+local function View:paste_copies()
+  const copied = self.copied
   self:clear_cut()
+  if not self:pointer_on_map() then
+    self:notify("info", self:text("Teleport.PointAtMap"))
+    return
+  end
+  const landing = self:plan_landing(copied)
+  if not landing.ok then
+    self:notify("warn", self:text("Teleport.InvalidCopy"))
+    return
+  end
+  const places: {value} = {}
+  for i = 1, #copied.xs do places[i] = self:landing_place(copied, landing, i) end
+  bridge.paste_tokens(json.encode(places))
 end
 
 local function View:door(id: string): model.Door?
@@ -798,7 +866,7 @@ local function View:right_click(cx: float, cy: float)
   end
   const id = self:token_at(cx, cy)
   const t? = self:token(id)
-  if t ~= nil and self:may_move(t) then bridge.open_token_hud(id) else bridge.open_token_hud("") end
+  if t ~= nil and self:owns(t) then bridge.open_token_hud(id) else bridge.open_token_hud("") end
 end
 
 -- Lazily invalidates the flat `cols * rows` seen/remembered cache whenever sight, lights, fog
@@ -935,7 +1003,10 @@ local function View:rotate(ui: cui.Context, wheel: float): boolean
   const step = shift and 45.0 or 15.0
   for i = 1, #self.snap.tokens do
     const t = self.snap.tokens[i]
-    if t.controlled and self:may_move(t) then
+    if t.controlled and self:owns(t) and not self:may_move(t) then
+      any = true
+      self:notify_locked()
+    elseif t.controlled and self:may_move(t) then
       any = true
       local r = t.rotation + (wheel > 0.0 and -step or step)
       r = math.floor(r / step + 0.5) * step
@@ -1006,6 +1077,8 @@ end
 -- Capture from the same ordered hit test used by the cursor. Never reinterpret an
 -- expired Alt action as a normal press on a Token behind it.
 local function View:capture_press(mx: float, my: float)
+  -- Copies stay on Foundry's clipboard, but the user has turned to something else.
+  self.copy_shown = false
   self.press_x, self.press_y = mx, my
   self.press_switch, self.press_door = self.hover_switch, self.hover_door
   self.press_template, self.press_tally, self.press_token = self.hover_template, self.hover_tally, self.hover_token
@@ -1051,6 +1124,7 @@ local function View:input(ui: cui.Context, r: draw.CanvasResult, wheel: float, d
       if not chord then
         self.clipboard_cmd, self.point_down = "", false
         self:clear_cut()
+        self.copy_shown = false
         self:clear_presence()
       end
     end
@@ -1224,6 +1298,7 @@ local function View:left_drag(ui: cui.Context, mx: float, my: float)
       self.gesture = DRAGGING_TOKEN
       if not t.controlled then bridge.control_token(t.id, false) end
     elseif snap.tool == "select" then
+      if t ~= nil and self:owns(t) then self:notify_locked() end
       self.gesture = SELECTING
       self.needs_redraw = true
     end

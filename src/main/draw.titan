@@ -561,6 +561,10 @@ local function View:render_frame(w: float, h: float, dt: float): boolean
     if not ui:is_closed() then ui:request_wakeup(LOSS_RETRY) end
     return false
   end
+  if drew and self.frame_asked then
+    self.frame_asked = false
+    bridge.frame_drawn()
+  end
   if drew and not self.first_frame_recorded then
     self.first_frame_recorded = true
     self.first_frame_sheet_count = self.last_frame_sheet_count
@@ -655,14 +659,16 @@ local function label(ui: cui.Context, d: draw.DrawList, x: float, y: float, text
   label_box(ui, d, x, y, text, color, size)
 end
 
--- The drag/ruler destination stays above the scene so it remains legible at a blocked cell.
-local function View:diamond_at_lift(d: draw.DrawList, x: integer, y: integer, lift: float, color: cui.Color,
-                                    thickness: float)
+-- The outline of a `width` x `height` token centered at (x, y). Destinations are drawn above the
+-- scene so they remain legible at a blocked cell.
+local function View:footprint_at_lift(d: draw.DrawList, x: float, y: float, width: float, height: float,
+                                      lift: float, color: cui.Color, thickness: float)
   const m = self.map
-  const ax, ay = m:iso(x - 0.5, y - 0.5)
-  const bx, by = m:iso(x + 0.5, y - 0.5)
-  const cx, cy = m:iso(x + 0.5, y + 0.5)
-  const ex, ey = m:iso(x - 0.5, y + 0.5)
+  const hw, hh = width * 0.5, height * 0.5
+  const ax, ay = m:iso(x - hw, y - hh)
+  const bx, by = m:iso(x + hw, y - hh)
+  const cx, cy = m:iso(x + hw, y + hh)
+  const ex, ey = m:iso(x - hw, y + hh)
   const p1x, p1y = self:canvas_point(ax, ay - lift)
   const p2x, p2y = self:canvas_point(bx, by - lift)
   const p3x, p3y = self:canvas_point(cx, cy - lift)
@@ -1558,6 +1564,51 @@ local function View:draw_effect_icons(ui: cui.Context, d: draw.DrawList, t: stat
   end
 end
 
+-- Whether the user may learn what is under a token of this size centered at (x, y): a Gamemaster
+-- always, even while looking through a token; a player where every cell is seen or remembered.
+local function View:knows_footprint(x: float, y: float, width: float, height: float): boolean
+  if self.snap.is_gm then return true end
+  const ox, oy, w, h = model.footprint(width, height, x, y)
+  for cy = oy, oy + h - 1 do
+    for cx = ox, ox + w - 1 do
+      if not self:sees_or_remembers(cx, cy) then return false end
+    end
+  end
+  return true
+end
+
+-- Outlines where Ctrl+V would put the cut or copied tokens. The colors must not tell a player
+-- where there is floor they never saw: such places are left out, and then nothing is judged.
+local function View:draw_landing(ui: cui.Context, d: draw.DrawList)
+  const cutting = #self.cut.ids > 0
+  if not (cutting or self.copy_shown) or not self:pointer_on_map() then return end
+  const f = cutting and self.cut or self.copied
+  const landing = self:plan_landing(f)
+  local known = true
+  for i = 1, #f.xs do
+    if not self:knows_footprint(f.xs[i] + landing.dx, f.ys[i] + landing.dy, f.widths[i], f.heights[i]) then
+      known = false
+    end
+  end
+  local color = WHITE
+  if known then color = (not landing.ok) and BAD or (cutting and TELEPORT_COLOR or GOOD) end
+  for i = 1, #f.xs do
+    const x, y, w, h = f.xs[i] + landing.dx, f.ys[i] + landing.dy, f.widths[i], f.heights[i]
+    if known or self:knows_footprint(x, y, w, h) then
+      local lift = landing.lift
+      if known and i <= #landing.bands then
+        const ax, ay, _, _ = model.anchor_of(w, h, x, y)
+        const s? = self.map:surface_at(ax, ay, landing.bands[i])
+        if s ~= nil then lift = s.lift end
+      end
+      self:footprint_at_lift(d, x, y, w, h, lift, color, 2.5)
+    end
+  end
+  if known and not landing.ok then
+    label(ui, d, self.last_x, self.last_y - 26.0, self:text("PathBlocked"), BAD, 14.0)
+  end
+end
+
 -- What a picture without the map says: why there is nothing to see.
 local function View:blank_text(): string
   if self.controlled_count > 0 then return self:text("BlankCannotSee") end
@@ -1682,7 +1733,7 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
     const n = #self.path
     const ex, ey = model.cell_of(self.path[n - 1], self.path[n])
     const dest_floor_lift = (npts <= #self.path_lifts) and self.path_lifts[npts] or map:floor_lift(ex, ey)
-    self:diamond_at_lift(d, ex, ey, dest_floor_lift, color, 2.0)
+    self:footprint_at_lift(d, ex * 1.0, ey * 1.0, 1.0, 1.0, dest_floor_lift, color, 2.0)
     const text = self.path_ok and self.path_label or self:text("PathBlocked")
     if text ~= "" then
       const lx, ly = points[n - 1], points[n] - 26.0
@@ -1708,6 +1759,7 @@ local function View:overlay(ui: cui.Context, d: draw.DrawList, w: float, h: floa
 
   -- 4. Hover labels stay on top; the outline has already been painted on the floor.
   if self.gesture ~= IDLE and self.gesture ~= PRESSED then return end
+  self:draw_landing(ui, d)
 
   if self.hover_tally ~= "" or self.hover_template ~= "" then return end
   if self.hover_door ~= "" then

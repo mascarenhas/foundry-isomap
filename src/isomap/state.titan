@@ -101,8 +101,10 @@ record Token
   const in_started_combat: boolean
   const combat_hidden: boolean
   const combat_defeated: boolean
-  --- The user may control and move it.
+  --- The user may control it, and move it unless it is locked.
   const owner: boolean
+  --- Only a Gamemaster may move, cut or copy it.
+  const locked: boolean
   const controlled: boolean
   --- It stands on the viewed Level (not one merely visible from it): only these see.
   const located: boolean
@@ -373,6 +375,7 @@ local function token_of(t: {string: value}, unit: float, darkness: float, v2: bo
     cancel_pending = t["cancelPending"] == true, cancel_of = text_or(t["cancelOf"], ""),
     rest_of = text_or(t["restOf"], ""), in_started_combat = t["inStartedCombat"] == true,
     combat_hidden = t["combatHidden"] == true, combat_defeated = t["combatDefeated"] == true,
+    locked = flag_or(t["locked"], false),
     controlled = flag_or(t["controlled"], false), located = flag_or(t["located"], true),
     sees = flag_or(sight["sees"], false), sight_radius = range < 0.0 and -1.0 or radius(range, unit, half),
     sight_angle = number_or(sight["angle"], 360.0), vision_mode = text_or(sight["visionMode"], "basic"),

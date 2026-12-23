@@ -39,8 +39,9 @@ local function new_view(window: app.App, host: gcui.Host, vp: gcui.Viewport, map
     pointer_dirty = false, presence_immediate = false, alt_down = false, alt_hover = false, hover_switch = "", press_switch = "",
     press_door = "", tracker_hover = "", tracker_center = "", tracker_pulse = "",
     ignore_left = false, clipboard_cmd = "", view_plane = 0, traverse_cmd = "", pending_drops = {},
-    surface_dirty = true, surface_mode = -1, surface_revision = -1, pending_pull = nil,
-    last_surface_json = "", last_hud_key = "", cut_tokens = {}, cut_anchor_x = 0.0, cut_anchor_y = 0.0,
+    surface_dirty = true, surface_mode = -1, surface_revision = -1, pending_pull = nil, frame_asked = false,
+    last_surface_json = "", last_hud_key = "", cut = new_formation(), copied = new_formation(),
+    copy_shown = false, locked_notice = -100.0,
     actors = {}, sheet_cache = {}, sheet_by_key = {}, sheet_flights = {}, sheet_tasks = {},
     next_sheet_task_id = 0, sheet_preload_timed_out = false, initial_sheet_pending = 0,
     first_frame_recorded = false, first_frame_sheet_count = 0, first_frame_pending_pawns = 0,
@@ -98,11 +99,14 @@ end
 
 -- What the page says between frames (see `watch` in bridge.d.ts).
 local function View:on_event(name: string, payload: string): boolean
-  if name == "pullView" then
-    if not self:can_pull() then return false end
+  if name == "pullView" or name == "camera" then
+    if not (name == "camera" and self.snap.is_gm and self:can_set_camera() or self:can_pull()) then return false end
     const pull? = decode_pull(payload)
     if pull == nil then return false end
     self.pending_pull = pull
+  elseif name == "frame" then
+    self.frame_asked = true
+    self.needs_redraw = true
   elseif name == "fog" then
     if payload == "flush" then
       -- The stage is going away: store what was explored now.
@@ -156,7 +160,16 @@ local function View:on_event(name: string, payload: string): boolean
     self.cancel_pending = payload
     if payload == "walk" then self.stale = true end
   elseif name == "clipboard" then
-    if payload == "cut" or payload == "paste" then self.clipboard_cmd = payload end
+    if payload == "cut" or payload == "paste" then
+      self.clipboard_cmd = payload
+    elseif strings.sub(payload, 1, 6) == "paste:" then
+      if self:load_copies(strings.sub(payload, 7)) then self.clipboard_cmd = "pasteCopies" end
+    elseif strings.sub(payload, 1, 5) == "copy:" then
+      self:clear_cut()
+      self.clipboard_cmd = ""
+      self.copy_shown = self:load_copies(strings.sub(payload, 6))
+      self.needs_redraw = true
+    end
   elseif name == "surface" then
     if self.map.version >= 2 and self.map:has_active_decks() then
       if payload == "" then
@@ -337,7 +350,9 @@ local function View:refresh()
     self.needs_redraw = true
   end
   if snap.scene ~= old_scene or snap.level_id ~= old_level then
-    for i = #self.cut_tokens, 1, -1 do self.cut_tokens[i] = nil end
+    self.cut:clear()
+    self.copied:clear()
+    self.copy_shown = false
     for i = #self.pending_drops, 1, -1 do
       bridge.resolve_drop(self.pending_drops[i].request, 0.0, 0.0, "", false)
       self.pending_drops[i] = nil
@@ -517,19 +532,7 @@ local function View:refresh()
   self.walk_dirty = true
   -- Invalidate the entire cut-for-teleport buffer if any member disappeared, lost move permission,
   -- or changed footprint size (never leave a partial formation behind).
-  if #self.cut_tokens > 0 then
-    local valid_cut = true
-    for i = 1, #self.cut_tokens do
-      const item = self.cut_tokens[i]
-      const t? = self:token(item.id)
-      if t == nil or not self:may_move(t)
-         or t.width ~= item.width or t.height ~= item.height then
-        valid_cut = false
-        break
-      end
-    end
-    if not valid_cut then self:clear_cut() end
-  end
+  if not self:cut_valid() then self:clear_cut() end
 
   if self.hover_door ~= "" then
     const hd? = self:door(self.hover_door)
@@ -1336,7 +1339,8 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: 
   const pull? = self.pending_pull
   if pull ~= nil then
     self.pending_pull = nil
-    if self:can_pull() and not r.pressed and not r.clicked and wheel == 0.0
+    if (self.snap.is_gm and self:can_set_camera() or self:can_pull())
+       and not r.pressed and not r.clicked and wheel == 0.0
        and not ui:mouse_down(cui.MOUSE_RIGHT) and not ui:mouse_down(cui.MOUSE_MIDDLE)
        and not ui:mouse_clicked(cui.MOUSE_RIGHT) and not ui:mouse_clicked(cui.MOUSE_MIDDLE) then
       self:apply_pull(pull)
@@ -1359,7 +1363,9 @@ local function View:frame(ui: cui.Context, dt: float, elapsed: float, frame_ns: 
     if cmd == "cut" then
       self:cut_selection()
     elseif cmd == "paste" then
-      self:paste_selection()
+      self:paste_cut()
+    elseif cmd == "pasteCopies" then
+      self:paste_copies()
     end
   end
   const cam_anim = self:camera(dt)

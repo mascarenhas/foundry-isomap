@@ -3,7 +3,7 @@
 // documents or goes through their own APIs (Token#control, TokenDocument#move, TokenDocument#update,
 // sheets, BaseGrid#measurePath, FogExploration, CONFIG.queries), and each change reaches the
 // renderer back as an event.
-import { dispatchTemplateOp, mapFlags, requestDoor, requestSwitch, pausedForUser } from "./map-actions.mjs";
+import { SURFACE_FLAG, dispatchTemplateOp, mapFlags, requestDoor, requestSwitch, pausedForUser } from "./map-actions.mjs";
 import { Movement, participant, surfaceOf } from "./movement.mjs";
 import { Presence, capabilities } from "./presence.mjs";
 import { watchTracker } from "./tracker.mjs";
@@ -242,6 +242,10 @@ export class Bridge {
     this.selecting = false;
     this.selectionQueued = false;
     this.lastOwnedTokenId = null;
+    /** Foundry's Token clipboard as the renderer is asked to place it, until it answers. */
+    this.pasting = null;
+    /** Resolvers of `nextFrame`. */
+    this.frames = [];
     /** Loaded bundle schema version (1 or 2), set from `publish("map", ...)` before first snapshot. */
     this.mapVersion = 1;
     this.isCurrent = uiHooks.isCurrent;
@@ -459,13 +463,91 @@ export class Bridge {
     this.send("rotate", String(delta < 0 ? -1 : 1));
   }
 
-  /** Sends a clipboard teleport action ("cut" or "paste") to the renderer, blocked for paused players. */
+  /** Says so and returns true when a lock keeps this user from using one of `documents`. */
+  #lockedOut(documents) {
+    if (game.user.isGM || !documents.some(d => d.locked)) return false;
+    ui.notifications.warn(game.i18n.localize("ISOMAP.TokenLocked"));
+    return true;
+  }
+
+  /** Foundry's copied Tokens as the renderer reads them: centers and sizes in cells of their own Scene. */
+  #copiedFormation() {
+    return JSON.stringify(canvas.tokens.clipboard.objects.map(({ document }) => {
+      const { x, y, width, height } = document._source;
+      const { size, sceneX, sceneY } = document.parent.dimensions;
+      return { x: (x - sceneX) / size + width / 2 - 0.5, y: (y - sceneY) / size + height / 2 - 0.5, width, height,
+        surface: document.getFlag(MODULE_ID, SURFACE_FLAG)?.band ?? "" };
+    }));
+  }
+
+  /** Copies the controlled Tokens to Foundry's own clipboard. Returns false when none is controlled. */
+  copyTokens() {
+    const documents = canvas.tokens.controlled.map(t => t.document);
+    if (!documents.length) return false;
+    if (!game.user.can("TOKEN_CREATE")) ui.notifications.warn(game.i18n.localize("ISOMAP.Teleport.CopyDenied"));
+    else if (!this.#lockedOut(documents) && canvas.tokens.copyObjects().length) {
+      this.send("clipboard", `copy:${this.#copiedFormation()}`);
+    }
+    return true;
+  }
+
+  /**
+   * Cuts the controlled Tokens, or pastes what was cut or copied last. The renderer holds cut
+   * Tokens and Foundry's clipboard copied ones; each empties the other.
+   */
   clipboard(action) {
     if (pausedForUser(game.user)) {
       ui.notifications.warn(game.i18n.localize("GAME.PausedWarning"));
       return;
     }
+    const layer = canvas.tokens;
+    if (action === "cut") {
+      if (this.#lockedOut(layer.controlled.map(t => t.document))) return;
+      layer.clipboard = { objects: [], cut: false };
+    } else if (layer.clipboard.objects.length) {
+      if (this.#lockedOut(layer.clipboard.objects.map(t => t.document))) return;
+      this.pasting = layer.clipboard;
+      this.send("clipboard", `paste:${this.#copiedFormation()}`);
+      return;
+    }
     this.send("clipboard", action);
+  }
+
+  /** Has Foundry paste its copied Tokens, each at the place the renderer found for it. */
+  pasteTokens(places) {
+    const layer = canvas.tokens, { pasting } = this;
+    this.pasting = null;
+    if (!pasting || layer.clipboard !== pasting || pasting.objects.length !== places.length || !this.isCurrent()) return;
+    const v2 = this.mapVersion >= 2;
+    // Foundry calls this while `pasteObjects` runs, before it creates anything.
+    const hook = Hooks.on("pasteToken", (objects, data) => {
+      data.forEach((token, i) => {
+        const { x, y, surface } = places[i];
+        token.x = Math.round(x);
+        token.y = Math.round(y);
+        const flags = { ...token.flags?.[MODULE_ID] };
+        delete flags[MOVED_FLAG];
+        delete flags[SURFACE_FLAG];
+        if (v2 && surface) flags[SURFACE_FLAG] = { levelId: this.levelId, band: surface };
+        token.flags = { ...token.flags, [MODULE_ID]: flags };
+      });
+    });
+    layer.pasteObjects(places[0], { snap: false }).catch(error => {
+      console.error(`${MODULE_ID} |`, error);
+      ui.notifications.error(error.message);
+    });
+    Hooks.off("pasteToken", hook);
+  }
+
+  /**
+   * Resolves while a newly drawn frame is on the canvas: read it right after the await, because
+   * WebGL clears it when the browser shows it. A hidden tab draws nothing, and never resolves.
+   */
+  nextFrame() {
+    return new Promise(resolve => {
+      this.frames.push(resolve);
+      this.send("frame", "");
+    });
   }
 
   /** Sends a priority Escape cancellation to the renderer (clears drag/ruler/template/cut buffer). */
@@ -630,6 +712,7 @@ export class Bridge {
         statuses: Array.from(document.actor?.statuses ?? []),
         dead: isDead(document),
         owner: document.isOwner,
+        locked: document.locked,
         controlled: document.object?.controlled === true,
         located: !level || document.locatedInLevel(level),
         sight: sightOf(document),
@@ -829,6 +912,8 @@ export class Bridge {
       releaseTokens: () => this.releaseTokens(),
       moveToken: (id, x, y, rotation, moved, teleport, surface, action) =>
         this.movement.move(id, x, y, rotation, moved, teleport, surface, action),
+      moveTokens: movesJson => this.movement.moveTokens(JSON.parse(movesJson)),
+      pasteTokens: placesJson => this.pasteTokens(JSON.parse(placesJson)),
       finishWalk: (id, moveId, rest, combatId) => this.movement.finish(id, moveId, rest, combatId),
       sendPresence: (frameJson, immediate) => this.presence.send(frameJson, immediate),
       useSwitch: (id, expected) => {
@@ -838,6 +923,7 @@ export class Bridge {
         requestSwitch(this.scene, this.levelId, id, value).catch(error => console.error(`${MODULE_ID} |`, error));
       },
       resetMovement: id => this.resetMovement(id),
+      frameDrawn: () => { for (const resolve of this.frames.splice(0)) resolve(); },
       openTokenHud: id => this.openTokenHud(id),
       openActorSheet: id => this.openActorSheet(id),
       openTokenSheet: id => this.openTokenSheet(id),

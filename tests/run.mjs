@@ -17,6 +17,7 @@ import { diamond, mapBundle, png, publish, spritesheet } from "./lib/bundle.mjs"
 import { dataPath } from "./lib/foundry-data.mjs";
 import { ensureServer } from "./lib/server.mjs";
 import { runCacheTests } from "./lib/cache-tests.mjs";
+import { runClipboardTests } from "./lib/clipboard-tests.mjs";
 import { runCombatTests } from "./lib/combat-tests.mjs";
 import { runConditionTests } from "./lib/condition-tests.mjs";
 import { runPoseTests } from "./lib/pose-tests.mjs";
@@ -27,6 +28,7 @@ import { runWalkTests } from "./lib/walk-tests.mjs";
 import { runFrameTests } from "./lib/frame-tests.mjs";
 import { runPullTests } from "./lib/pull-tests.mjs";
 import { runReloadTests } from "./lib/reload-tests.mjs";
+import { runRemoteTests } from "./lib/remote-tests.mjs";
 import { runScifiTests } from "./lib/scifi-tests.mjs";
 import { runStudioTests } from "./lib/studio-tests.mjs";
 import { runV2Tests } from "./lib/v2-tests.mjs";
@@ -81,7 +83,7 @@ try {
       stage?.bridge?.send("tracker", JSON.stringify({ action: "out", id: "" }));
       const player = game.users.get(ids.player);
       const restore = {};
-      for (const k of ["SHOW_CURSOR", "SHOW_RULER", "PING_CANVAS", "QUERY_USER"]) {
+      for (const k of ["SHOW_CURSOR", "SHOW_RULER", "PING_CANVAS", "QUERY_USER", "TOKEN_CREATE"]) {
         if (player._source.permissions[k] !== defaults.permissions[k]) {
           restore[`permissions.${k}`] = defaults.permissions[k] ?? new foundry.data.operators.ForcedDeletion();
         }
@@ -151,17 +153,17 @@ try {
       const del = () => new foundry.data.operators.ForcedDeletion();
       const light = new foundry.data.LightData().toObject();
       await scene.updateEmbeddedDocuments("Token", [
-        { _id: ids.tokens.Hero, ...cell(5, 5), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
+        { _id: ids.tokens.Hero, ...cell(5, 5), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false, locked: false,
           actorLink: true, disposition: 1, level: defaults.level,
           light, movementAction: null, "sight.enabled": true, "sight.range": 30, "sight.angle": 360,
           "sight.visionMode": "basic", [`flags.${MODULE_ID}.spritesheet`]: ids.sheet,
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
-        { _id: ids.tokens.Goblin, ...cell(3, 6), elevation: 0, width: 1, height: 1, rotation: 270, lockRotation: false, hidden: false,
+        { _id: ids.tokens.Goblin, ...cell(3, 6), elevation: 0, width: 1, height: 1, rotation: 270, lockRotation: false, hidden: false, locked: false,
           actorLink: false, disposition: -1, level: defaults.level,
           light, movementAction: null, "sight.enabled": true, "sight.range": 15, "sight.angle": 120,
           [`flags.${MODULE_ID}.spritesheet`]: "",
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
-        { _id: ids.tokens.Scout, ...cell(14, 4), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false,
+        { _id: ids.tokens.Scout, ...cell(14, 4), elevation: 0, width: 1, height: 1, rotation: 0, lockRotation: false, hidden: false, locked: false,
           actorLink: false, disposition: 0, level: defaults.level, "sight.enabled": false, "sight.angle": 360,
           light, movementAction: null, [`flags.${MODULE_ID}.spritesheet`]: "",
           [`flags.${MODULE_ID}.moved`]: del(), [`flags.${MODULE_ID}.semiGhost`]: del(), [`flags.${MODULE_ID}.surface`]: del() },
@@ -3597,7 +3599,9 @@ try {
   const liveSuite = { run, browser, page, ids, reset };
   await runFrameTests(liveSuite);
   await runCombatTests(liveSuite);
+  await runClipboardTests(liveSuite);
   await runPullTests(liveSuite);
+  await runRemoteTests(liveSuite);
   await runWalkTests(liveSuite);
   await runConditionTests(liveSuite);
   await runPresenceTests(liveSuite);

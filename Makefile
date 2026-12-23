@@ -6,12 +6,11 @@
 # *.bindings.mjs.
 
 TITAN_ROOT_DIR := $(shell titanc --print-root 2>/dev/null)
-SDK_BROWSER    := $(TITAN_ROOT_DIR)/lib/titan-browser/0.6
+SDK_BROWSER    := $(TITAN_ROOT_DIR)/lib/titan-browser/0.7
 CUI_PROVIDER   ?= $(or $(FOUNDRY_ISOMAP_CUI_PROVIDER),$(SDK_BROWSER))
 GPU_PROVIDER   ?= $(or $(FOUNDRY_ISOMAP_GPU_PROVIDER),$(SDK_BROWSER))
 BINDINGS       ?= $(or $(FOUNDRY_ISOMAP_BINDINGS),$(SDK_BROWSER))
-PROFILE        := $(shell cat "$(SDK_BROWSER)/build-profile" 2>/dev/null)
-TITAN_ENV      := TITAN_BUILD_PROFILE=$(PROFILE) TITAN_PATH_0_6="$(CUI_PROVIDER);$(GPU_PROVIDER);;"
+TITAN_ENV      := TITAN_PATH_0_7="$(CUI_PROVIDER);$(GPU_PROVIDER);;"
 # titanc writes the image here; module/wasm/ gets only what the module loads.
 OUT            := build/wasm
 WASM           := module/wasm
@@ -22,8 +21,8 @@ APP_TREES      := -t src $(PKG_TREES)
 MEDIA_TREES    := -t packages/titan-archive/src -t packages/titan-image/src
 PACKAGE_SRC    := $(foreach dir,$(PACKAGE_DIRS),$(wildcard $(dir)/src/*.titan $(dir)/src/*/*.titan))
 SOURCES        := $(shell find src -name '*.titan' -o -name '*.d.ts' -o -name '*.bindings.mjs') $(PACKAGE_SRC)
-PROVIDERS      := $(CUI_PROVIDER)/cui.a $(GPU_PROVIDER)/gpu.a $(SDK_BROWSER)/build-profile \
-                  $(SDK_BROWSER)/titan-browser.mjs $(SDK_BROWSER)/titan-wasm-factory.mjs
+# The sealed target pack records the digests of the browser runtime archives and loader modules.
+PROVIDERS      := $(CUI_PROVIDER)/cui.a $(GPU_PROVIDER)/gpu.a $(SDK_BROWSER)/target.tpk
 BRIDGES        := isomap/bridge.d.ts isomap/authority_host.d.ts
 STAGED_BINDINGS := $(WASM)/cui/cui.bindings.mjs $(WASM)/cui/cui-panel.bindings.mjs $(WASM)/cui/cui-webgl.bindings.mjs \
                    $(WASM)/gpu/webgl.bindings.mjs $(BRIDGES:%.d.ts=$(WASM)/%.bindings.mjs)
@@ -55,22 +54,22 @@ WEBP_RUNTIME_X := -X $(LIBWEBP_OUT)/wasm32-wasip1/libwebpdec.a
 WEBP_RUNTIME_FORBIDDEN := WebPEncode VP8LEncodeImage SharpYuvConvert image.webp_writer isomap.imagefile_writer isomap.bundle_writer
 
 .PHONY: all gen gen-check build lint check-js assets test test-unit test-packages test-packages-browser \
-        test-scifi install package clean check-sdk studio-stage module-licenses test-convert test-skills
+        test-scifi test-relay install package clean check-sdk studio-stage module-licenses test-convert test-skills
 
 all: build
 
 check-sdk:
 	@test -n "$(TITAN_ROOT_DIR)" || { echo "titanc is not on PATH (install the Titan SDK)"; exit 1; }
-	@test -n "$(PROFILE)" || { echo "no browser build profile in $(SDK_BROWSER): install titan-browser"; exit 1; }
+	@test -f "$(SDK_BROWSER)/target.tpk" || { echo "no browser SDK in $(SDK_BROWSER): install titan-browser"; exit 1; }
 
 # The headless authority manifest does not grant any gameplay bindings.
 gen gen-check:
 	cd src && titan-dts-gen -q -o . $(if $(filter gen-check,$@),--check) $(BRIDGES)
 
-build: $(WASM)/isomap.mjs $(WASM)/isomap.wasm $(WASM)/isomap.wasm.trace $(WASM)/isomap.worker.mjs $(STAGED_BINDINGS) \
+build: $(WASM)/isomap.mjs $(WASM)/isomap.wasm $(WASM)/isomap.wasm.trace.gz $(WASM)/isomap.worker.mjs $(STAGED_BINDINGS) \
        studio-stage module-licenses
 
-$(OUT)/isomap.mjs $(OUT)/isomap.wasm $(OUT)/isomap.wasm.trace $(OUT)/isomap.worker.mjs &: $(SOURCES) $(PROVIDERS) \
+$(OUT)/isomap.mjs $(OUT)/isomap.wasm $(OUT)/isomap.wasm.trace.gz $(OUT)/isomap.worker.mjs &: $(SOURCES) $(PROVIDERS) \
     $(LIBWEBP_OUT)/wasm32-wasip1/libwebpdec.a | check-sdk
 	$(TITAN_ENV) titanc -q --incremental -T browser $(APP_TREES) $(WEBP_I) -o build/obj --exe $(OUT)/isomap.mjs main \
 	  $(WEBP_RUNTIME_X)
@@ -85,7 +84,7 @@ $(WASM)/isomap.wasm: $(OUT)/isomap.wasm $(STRIPPER)
 	mkdir -p $(WASM)
 	$(STRIPPER) $< $@
 
-$(WASM)/isomap.wasm.trace: $(OUT)/isomap.wasm.trace
+$(WASM)/isomap.wasm.trace.gz: $(OUT)/isomap.wasm.trace.gz
 	mkdir -p $(WASM)
 	cp $< $@
 
@@ -106,7 +105,7 @@ $(WASM)/isomap/%.bindings.mjs: src/isomap/%.bindings.mjs
 	cp $< $@
 
 # The embedded editors, loaded lazily (never during gameplay). The .wasm.bin bytes come from the same
-# routine as the public site's (studio/scripts/wasm-bin.mjs). No .wasm.trace and no raw .wasm.
+# routine as the public site's (studio/scripts/wasm-bin.mjs). No .wasm.trace.gz and no raw .wasm.
 STUDIO_STAGE   := $(WASM)/studio
 studio-stage: studio-browser $(STRIPPER)
 	@mkdir -p $(STUDIO_STAGE)/studio
@@ -170,8 +169,7 @@ test-packages test-packages-browser: | check-sdk
 	    webp='$(if $(filter test-packages-browser,$@),$(WEBP_WASM_X),$(WEBP_NATIVE_X))'; fi; \
 	  dest=build/package-tests/$$pkg/$(if $(filter test-packages-browser,$@),browser,native); \
 	  exe=$$dest/suite$(if $(filter test-packages-browser,$@),.mjs); \
-	  $(if $(filter test-packages-browser,$@),TITAN_BUILD_PROFILE=$(PROFILE)) titanc -q --incremental \
-	    $(if $(filter test-packages-browser,$@),-T browser) --test -t $$dir/src $$deps -t $$dir/tests \
+	  titanc -q --incremental $(if $(filter test-packages-browser,$@),-T browser) --test -t $$dir/src $$deps -t $$dir/tests \
 	    --test-dir $$dir/tests -o $$dest/obj --exe $$exe $$webp; \
 	  $(call run-suite,$(if $(filter test-packages-browser,$@),"$(SDK_BROWSER)/titan-browser-run" --engine node) $$exe); \
 	done
@@ -186,6 +184,10 @@ test-unit: $(LIBWEBP_NATIVE)
 # Test 45 compiles the native cache suite itself and needs the native libwebp archives.
 test: build webp-native test-packages test-unit
 	node tests/run.mjs
+
+# The real foundry-relay binary and Foundry REST API module; this repository builds neither.
+test-relay: build
+	node tests/relay.mjs "$(RELAY)" "$(REST_API)"
 
 test-scifi: build
 	node tests/run.mjs '55. Sci-Fi Dungeon'
@@ -217,7 +219,7 @@ package: build
 	cp module/module.json $(RELEASE)/module.json
 	@echo "packaged $(VERSION): $(RELEASE)/foundry-isomap.zip, $(RELEASE)/module.json"
 
-# Exactly these lazily loaded editor files ship under wasm/studio (no .wasm, .wasm.map or .wasm.trace).
+# Exactly these lazily loaded editor files ship under wasm/studio (no .wasm, .wasm.map or .wasm.trace.gz).
 PACKAGE_STUDIO_FILES := ./cui-page.bindings.mjs ./map-editor.mjs ./map-editor.wasm.bin ./studio/webio.bindings.mjs \
                         ./token-editor.mjs ./token-editor.wasm.bin
 

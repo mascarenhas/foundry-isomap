@@ -252,6 +252,8 @@ export class Stage {
     this.stageHooks = [];
     /** Last published plane name/index to detect plane switches for drop invalidation. */
     this.lastSurfaceSelected = "";
+    /** Surfaces the View selector offers now, "" (Top) first; empty on a map with one. */
+    this.surfaces = [];
     this.lastPlane = null;
     /** The renderer's last word on each topic: phase, map, view, stats. */
     this.state = { phase: { state: "mounting" } };
@@ -605,6 +607,9 @@ export class Stage {
       console.error(`${MODULE_ID} |`, error);
     }
     this.listeners.abort();
+    // Freed now, not at some later garbage collection: past its limit of live WebGL contexts Chrome
+    // drops the oldest one, which may be an open editor's.
+    this.element?.querySelector("canvas").getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext();
     this.element?.remove();
     this.element = null;
     document.body.classList.remove("isomap-active");
@@ -624,6 +629,7 @@ export class Stage {
       this.lastSurfaceSelected = selected;
       this.clearPendingDrops();
     }
+    this.surfaces = data?.choices?.map(c => c.id) ?? [];
     this.hud?.setSurfaceChoices(data);
   }
 

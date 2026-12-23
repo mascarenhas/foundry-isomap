@@ -1,8 +1,8 @@
 ---
-{"title":"Headless MCP Server","description":"Automate v2 .isomap.webp map creation, semantic editing, standalone .webp tileset export, spritesheet tuning, validation, and offscreen GPU PNG capture from AI agents using isomap-editor --mcp (v0.6.0, 24 tools).","reference":"mcp.md"}
+{"title":"Headless MCP Server","description":"Automate v2 .isomap.webp map creation, semantic editing, standalone .webp tileset export, spritesheet tuning, validation, and offscreen GPU PNG capture from AI agents using isomap-editor --mcp (v0.7.0, 24 tools).","reference":"mcp.md"}
 ---
 
-### Tool catalog at a glance (24 tools · `v0.6.0`)
+### Tool catalog at a glance (24 tools · `v0.7.0`)
 
 | Category | Tools |
 |---|---|

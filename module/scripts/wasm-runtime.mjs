@@ -177,7 +177,7 @@ export async function createWasmInstance(roots, customBindings, {
     let storageReady = false;
     let timedOut = false;
     let storageTimer;
-    // Titan 0.6.6 awaits storage.start() before invoking the imports factory. A precompiled
+    // The Titan loader awaits storage.start() before invoking the imports factory. A precompiled
     // image skips locateFile for both Wasm and trace, so neither URL can mark this boundary.
     const vfsInstance = create({
       ...options,

@@ -52,10 +52,6 @@ function titanEnv() {
 
 /** Compiles a tiny Titan browser Wasm helper that corrupts `.bin` files in `/cache` via Titan `fs`. */
 function buildOpfsCorruptorImage(tmpDir) {
-  const env = titanEnv();
-  const titanRoot = execFileSync("titanc", ["--print-root"], { cwd: repo, env, encoding: "utf8" }).trim();
-  const profilePath = path.join(titanRoot, "lib/titan-browser/0.6/build-profile");
-  const profile = fs.readFileSync(profilePath, "utf8").trim();
   const srcDir = path.join(tmpDir, "src");
   const outDir = path.join(tmpDir, "out");
   const objDir = path.join(tmpDir, "obj");
@@ -86,14 +82,14 @@ function buildOpfsCorruptorImage(tmpDir) {
     "--exe", path.join(outDir, "corrupt.mjs"), "corrupt_opfs",
   ], {
     cwd: repo,
-    env: { ...env, TITAN_BUILD_PROFILE: profile },
+    env: titanEnv(),
     stdio: "pipe",
   });
   return {
     "corrupt.mjs": { body: fs.readFileSync(path.join(outDir, "corrupt.mjs")), contentType: "text/javascript" },
     "corrupt.worker.mjs": { body: fs.readFileSync(path.join(outDir, "corrupt.worker.mjs")), contentType: "text/javascript" },
     "corrupt.wasm": { body: fs.readFileSync(path.join(outDir, "corrupt.wasm")), contentType: "application/wasm" },
-    "corrupt.wasm.trace": { body: fs.readFileSync(path.join(outDir, "corrupt.wasm.trace")), contentType: "application/octet-stream" },
+    "corrupt.wasm.trace.gz": { body: fs.readFileSync(path.join(outDir, "corrupt.wasm.trace.gz")), contentType: "application/gzip" },
   };
 }
 
@@ -1073,7 +1069,7 @@ export async function runCacheTests({ run, browser, ids }) {
         const url = new URL(req.url()).pathname;
         if (url.endsWith("/isomap.worker.mjs")) tab2WorkerReqs++;
         if (url.endsWith("/wasm/isomap.wasm")) imageFetches.wasm++;
-        if (url.endsWith("/wasm/isomap.wasm.trace")) imageFetches.trace++;
+        if (url.endsWith("/wasm/isomap.wasm.trace.gz")) imageFetches.trace++;
         if (url.endsWith(`/${offMapRel}`)) policyReads++;
       });
       await page2.goto(`${base}/game`);

@@ -4,7 +4,7 @@
 
 ## Installing in Foundry VTT V14
 
-Isometric Maps (`v0.6.0`) targets **Foundry VTT V14** (`minimum: 14`, `verified: 14`). Every release ships the compiled WebAssembly renderer, lazily loaded embedded Map and Token Editors (`0 B` transferred during gameplay), the CC0 sample map bundle (`modules/foundry-isomap/maps/arcane-library.isomap.webp`), and the sample token spritesheet (`modules/foundry-isomap/tokens/kenney-adventurer.webp`).
+Isometric Maps (`v0.7.0`) targets **Foundry VTT V14** (`minimum: 14`, `verified: 14`). Every release ships the compiled WebAssembly renderer, lazily loaded embedded Map and Token Editors (`0 B` transferred during gameplay), the CC0 sample map bundle (`modules/foundry-isomap/maps/arcane-library.isomap.webp`), and the sample token spritesheet (`modules/foundry-isomap/tokens/kenney-adventurer.webp`).
 
 1. Open Foundry VTT and go to **Add-on Modules → Install Module**.
 2. Paste the official manifest URL from the [latest release](https://github.com/mascarenhas/foundry-isomap/releases):

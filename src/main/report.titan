@@ -44,6 +44,7 @@ local record Report
   tpl_label: string
   template_count: integer
   cut_count: integer
+  copy_shown: boolean
   gesture: integer
   map_revision: integer
   memory_revision: integer
@@ -81,7 +82,7 @@ local function new_report(): Report
                   hover_door = "", hover_tally = "", hover_template = "", hover_cell = false, button = 0,
                   hover_switch = "", pointing = false,
                   path_points = -1, path_label = "", path_ok = false, path_teleport = false, tpl_label = "",
-                  template_count = -1, cut_count = -1, gesture = -1, map_revision = -1, memory_revision = -1,
+                  template_count = -1, cut_count = -1, copy_shown = false, gesture = -1, map_revision = -1, memory_revision = -1,
                   memory_saved = -1, animating = false, moving = false, teleporting = false, tool = "",
                   quads = -1, pieces = -1, occluded = -1, faded = -1,
                   cache_persistent = false, first_frame_sheet_count = -1, first_frame_pending_pawns = -1,
@@ -112,7 +113,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
   const st = sc.stats
   const same_figures = r:same_figures(self.figure_ids)
   const tpl_count = #self.snap.templates
-  const cut_count = #self.cut_tokens
+  const cut_count = #self.cut.ids
   const is_gm = self.snap.is_gm
   const q = is_gm and self.quality.index or -1
   const tw = is_gm and st.target_width or -1
@@ -146,6 +147,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
      and r.path_points == #self.path and r.path_label == self.path_label and r.path_ok == self.path_ok
      and r.path_teleport == self.path_teleport and r.tpl_label == self.tpl_label
      and r.template_count == tpl_count and r.cut_count == cut_count and r.gesture == self.gesture
+     and r.copy_shown == self.copy_shown
      and r.map_revision == self.map.revision and r.memory_revision == self.memory.revision
      and r.memory_saved == self.memory_saved and r.animating == self.animating and r.moving == moving
      and r.teleporting == teleporting and r.tool == self.snap.tool and r.quads == st.quads
@@ -170,6 +172,7 @@ local function View:report_changed(sc: renderer.Renderer, cs: cache.Stats, plane
   r.hover_template, r.hover_cell = self.hover_template, self.hover_x >= 0
   r.path_points, r.path_label, r.path_ok, r.path_teleport = #self.path, self.path_label, self.path_ok, self.path_teleport
   r.tpl_label, r.template_count, r.cut_count, r.gesture = self.tpl_label, tpl_count, cut_count, self.gesture
+  r.copy_shown = self.copy_shown
   r.map_revision, r.memory_revision, r.memory_saved = self.map.revision, self.memory.revision, self.memory_saved
   r.animating, r.moving, r.teleporting, r.tool = self.animating, moving, teleporting, self.snap.tool
   r.quads, r.pieces, r.occluded, r.faded = st.quads, st.pieces, st.occluded, st.faded
@@ -376,7 +379,7 @@ local function View:report_state()
      or self.hover_tally ~= "" or self.hover_template ~= "" then
     cursor = "pointer"
   end
-  const can_cancel = #self.path > 0 or #self.cut_tokens > 0 or self.gesture == DRAGGING_TOKEN
+  const can_cancel = #self.path > 0 or #self.cut.ids > 0 or self.copy_shown or self.gesture == DRAGGING_TOKEN
       or self.gesture == MEASURING or self.gesture == GESTURE_TEMPLATE or self.gesture == SELECTING
       or (self.gesture == PRESSED and self.button == 1) or self.point_down or self:has_halo()
   const fields: {string: value} = {
@@ -387,7 +390,8 @@ local function View:report_state()
     ["doors"] = doors, ["faded"] = st.faded, ["occluded"] = st.occluded, ["pieces"] = st.pieces,
     ["quads"] = st.quads, ["tool"] = self.snap.tool, ["path"] = self.path_label, ["pathOk"] = self.path_ok,
     ["pathTeleport"] = self.path_teleport, ["pathPoints"] = #self.path // 2,
-    ["templateLabel"] = self.tpl_label, ["templates"] = #self.snap.templates, ["cutCount"] = #self.cut_tokens,
+    ["templateLabel"] = self.tpl_label, ["templates"] = #self.snap.templates, ["cutCount"] = #self.cut.ids,
+    ["copyPreview"] = self.copy_shown,
     ["hoverToken"] = self.hover_token, ["hoverDoor"] = self.hover_door, ["hoverTally"] = self.hover_tally,
     ["hoverTemplate"] = self.hover_template, ["hoverCell"] = self.hover_x >= 0, ["gesture"] = self.gesture,
     ["moving"] = moving, ["teleporting"] = teleporting, ["settled"] = not self.animating,

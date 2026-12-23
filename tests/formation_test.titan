@@ -1,0 +1,44 @@
+--- Where a cut or copied group lands (`Map:shift_group_surface`), without a Wasm or Foundry host.
+local model = import "isomap.model"
+local test = import "test"
+
+-- 6 x 3 cells of floor with a pit at (4, 1), and a deck over (1, 1) and (2, 1).
+local function board(): model.Map
+  return model.parse('{"version":2,"format":"foundry-isomap","grid":{"cols":6,"rows":3},' ..
+      '"projection":{"tileWidth":128,"tileHeight":64},"tiles":{"a":{"image":"a.png","anchor":[0,0]}},' ..
+      '"cells":["######","####_#","######"],"layers":[{"kind":"ground","surface":"deck",' ..
+      '"passUnder":true,"elevation":1,"tiles":[{"tile":"a","x":1,"y":1},{"tile":"a","x":2,"y":1}]}]}')
+end
+
+local const BASE: integer = 1
+local const DECK: integer = 2
+
+-- Two 1 x 1 tokens at (0, 0) and (1, 0), with their middle taken to (x, y).
+local function pair(bands: {integer}, x: float, y: float, band: integer): (boolean, integer, integer, {integer})
+  return board():shift_group_surface({ 0.0, 1.0 }, { 0.0, 0.0 }, bands, { 1.0, 1.0 }, { 1.0, 1.0 }, 0.5, 0.0, x, y,
+                                     band, false)
+end
+
+function test_edges_push_the_whole_group_back(_: test.Context)
+  const ok, dx, dy, bands = pair({ BASE, BASE }, 5.0, 2.0, BASE)
+  test.assert(ok and dx == 4 and dy == 2 and #bands == 2, "the group stops at the edge with its shape")
+  const up, ux, uy, _ = pair({ BASE, BASE }, -3.0, -3.0, BASE)
+  test.assert(up and ux == 0 and uy == 0)
+end
+
+function test_mixed_bands_keep_theirs_where_they_can(_: test.Context)
+  const ok, dx, dy, bands = pair({ DECK, BASE }, 1.5, 1.0, 0)
+  test.assert(ok and dx == 1 and dy == 1 and bands[1] == DECK and bands[2] == BASE)
+  -- No deck at (0, 2): that member lands on the floor there.
+  const down, _, _, floor = pair({ DECK, BASE }, 0.5, 2.0, 0)
+  test.assert(down and floor[1] == BASE and floor[2] == BASE)
+  -- An unknown band (a copy from another map) takes the topmost surface.
+  const top, _, _, found = pair({ 0, 0 }, 2.5, 1.0, 0)
+  test.assert(top and found[1] == DECK and found[2] == BASE)
+end
+
+function test_a_rejected_group_still_says_where(_: test.Context)
+  const ok, dx, dy, bands = pair({ BASE, BASE }, 3.5, 1.0, BASE)
+  test.assert(not ok and dx == 3 and dy == 1, "the preview outlines the place it rejects")
+  test.assert(#bands == 1 and bands[1] == BASE, "only the member before the pit has a floor")
+end
