@@ -1,6 +1,6 @@
 # Isomap MCP Server Reference
 
-The Linux `isomap-editor` executable includes a built-in **Model Context Protocol (MCP)** server (`serverInfo.version = "0.6.0"`) over standard input and output exposing **24 tools** for both v2 isometric maps, standalone tilesets, and token spritesheets. Each process owns one workspace (`Session` for maps/sandbox + `SheetSession` for token spritesheets). It never opens a desktop window, never binds a network port, and never connects to Foundry. Offscreen PNG captures initialize a surfaceless Mesa EGL device lazily on first call. Browser builds (`map-editor.wasm.bin`, `token-editor.wasm.bin`) and `isomap-token-editor` do not contain the MCP server.
+The Linux `isomap-editor` executable includes a built-in **Model Context Protocol (MCP)** server (`serverInfo.version = "0.7.0"`) over standard input and output exposing **24 tools** for both v2 isometric maps, standalone tilesets, and token spritesheets. Each process owns one workspace (`Session` for maps/sandbox + `SheetSession` for token spritesheets). It never opens a desktop window, never binds a network port, and never connects to Foundry. Offscreen PNG captures initialize a surfaceless Mesa EGL device lazily on first call. Browser builds (`map-editor.wasm.bin`, `token-editor.wasm.bin`) and `isomap-token-editor` do not contain the MCP server.
 
 ## Start the server
 

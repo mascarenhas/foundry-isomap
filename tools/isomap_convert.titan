@@ -26,7 +26,7 @@ local nativeio = import "studio.nativeio"
 local tilesets = import "studio.tilesets"
 local tuner = import "studio.tuner"
 
-local const VERSION = "0.6.0"
+local const VERSION = "0.7.0"
 local const USAGE = [[usage: isomap-convert [options] <input>...
 
 Converts legacy foundry-isomap assets to WebP:

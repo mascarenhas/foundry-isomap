@@ -4,7 +4,7 @@
 
 ## Crie, ajuste e jogue sem sair da grade
 
-**Isometric Maps** (`v0.6.0`) renderiza cenas do Foundry VTT **V14** a partir de pacotes **`.isomap.webp`** autossuficientes (com total compatibilidade de leitura e importação para pacotes `.zip` e folhas `.png` legados) usando um motor WebAssembly e WebGL2 escrito em [Titan](https://titan-lang.dev). O Foundry permanece como a fonte única de verdade para atores, tokens, visão, iluminação, condições, encontros de combate, unidades de grade, regras diagonais e névoa explorada.
+**Isometric Maps** (`v0.7.0`) renderiza cenas do Foundry VTT **V14** a partir de pacotes **`.isomap.webp`** autossuficientes (com total compatibilidade de leitura e importação para pacotes `.zip` e folhas `.png` legados) usando um motor WebAssembly e WebGL2 escrito em [Titan](https://titan-lang.dev). O Foundry permanece como a fonte única de verdade para atores, tokens, visão, iluminação, condições, encontros de combate, unidades de grade, regras diagonais e névoa explorada.
 
 Dois aplicativos independentes escritos integralmente em `titan-cui` — o **[Editor de Mapas](/pt-br/editor/)** e o **[Editor de Tokens](/pt-br/tokens/)** — rodam **embutidos diretamente no Foundry VTT V14**, de forma independente no navegador (em **Português do Brasil** e **[English](/)**) ou nativamente no Linux (`isomap-editor`, `isomap-token-editor` e `isomap-convert`). Ambos salvam exclusivamente em contêineres **WebP RFC 9649** (~70–79% menores que PNG/ZIP com canal alpha sem perda, envio nativo pelo `FilePicker` do Foundry e zero recodificação de pixels em edições de metadados ou mapa via emenda de chunks RIFF). Nos aplicativos independentes no navegador, nenhum arquivo sai do seu dispositivo.
 
