@@ -68,6 +68,26 @@ function run(script, args, cwd, env) {
   return ((performance.now() - start) / 1000).toFixed(1);
 }
 
+function equalBytes(actual, expected, message) {
+  if (actual.equals(expected)) return;
+  let at = 0;
+  const limit = Math.min(actual.length, expected.length);
+  while (at < limit && actual[at] === expected[at]) at++;
+  assert.fail(`${message} (len ${actual.length} vs ${expected.length}, first diff at byte ${at})`);
+}
+
+function equalSnapshots(actual, expected, message) {
+  assert.deepEqual([...actual.keys()], [...expected.keys()], message);
+  for (const [key, data] of actual) equalBytes(data, expected.get(key), `${message}: ${key}`);
+}
+
+function equalChunks(actual, expected, message) {
+  assert.deepEqual(actual.map(([tag]) => tag), expected.map(([tag]) => tag), message);
+  for (let i = 0; i < actual.length; i++) {
+    equalBytes(actual[i][1], expected[i][1], `${message} [${actual[i][0]}]`);
+  }
+}
+
 const pixelTags = new Set(['ALPH', 'VP8 ', 'VP8L']);
 function pixels(data) { return chunks(data).filter(([tag]) => pixelTags.has(tag)); }
 function canonical(value) {
@@ -158,7 +178,7 @@ test('skills reproduce WebP assets without touching unrelated files', t => {
         assert.equal(current.get(path.join('sheets', 'notes.webp')).toString(), 'unrelated sheet WebP');
       }
       if (pass === 1) first[kind] = current;
-      else assert.deepEqual(current, first[kind], `${kind} outputs must be byte-identical across runs`);
+      else equalSnapshots(current, first[kind], `${kind} outputs must be byte-identical across runs`);
     }
   }
   assert.equal(existsSync(path.join(scratch, 'map/build/scifi-dungeon.zip')), false);
@@ -170,10 +190,10 @@ test('skills reproduce WebP assets without touching unrelated files', t => {
   // Compare the encoded pixels and placement multisets, not the curated ISOT/ISOM bytes.
   for (const [name, body] of compiled.entries) {
     if (name.endsWith('.webp')) {
-      assert.deepEqual(readFileSync(path.join(scratch, 'map/build/sheets', path.basename(name))), body, `${name} must be extracted verbatim`);
-      assert.deepEqual(pixels(body), pixels(committed.entries.get(name)), `${name} encoded pixels changed`);
-      assert.deepEqual(chunks(body).filter(([tag]) => tag !== 'ISOT'), chunks(committed.entries.get(name)).filter(([tag]) => tag !== 'ISOT'), `${name}: only ISOT may differ`);
-    } else assert.deepEqual(body, committed.entries.get(name));
+      equalBytes(readFileSync(path.join(scratch, 'map/build/sheets', path.basename(name))), body, `${name} must be extracted verbatim`);
+      equalChunks(pixels(body), pixels(committed.entries.get(name)), `${name} encoded pixels changed`);
+      equalChunks(chunks(body).filter(([tag]) => tag !== 'ISOT'), chunks(committed.entries.get(name)).filter(([tag]) => tag !== 'ISOT'), `${name}: only ISOT may differ`);
+    } else equalBytes(body, committed.entries.get(name), `${name} differs from committed entry`);
   }
   assert.equal(compiled.map.layers.length, committed.map.layers.length);
   for (let index = 0; index < compiled.map.layers.length; index++) {
@@ -184,8 +204,8 @@ test('skills reproduce WebP assets without touching unrelated files', t => {
   }
   for (const { id } of roster.characters ?? roster) {
     const actual = readFileSync(path.join(scratch, 'tokens/build', `${id}.webp`));
-    assert.deepEqual(actual, readFileSync(path.join(examples, 'tokens/build', `${id}.webp`)), `${id} differs from the committed token`);
-    assert.deepEqual(actual, readFileSync(path.join(scratch, 'deployed', `${id}.webp`)), `${id} deploy must copy the WebP`);
+    equalBytes(actual, readFileSync(path.join(examples, 'tokens/build', `${id}.webp`)), `${id} differs from the committed token`);
+    equalBytes(actual, readFileSync(path.join(scratch, 'deployed', `${id}.webp`)), `${id} deploy must copy the WebP`);
     assert.equal(existsSync(path.join(scratch, 'tokens/build', `${id}.png`)), false);
   }
   t.diagnostic(`validate-only ${run('isomap-map-authoring/scripts/compile_isomap_v2.py', ['--validate-only', 'map/build/scifi-dungeon.isomap.webp', '--plan', 'map/design/grid-plan.json'], scratch, env)}s`);

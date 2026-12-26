@@ -88,7 +88,7 @@ isomap-convert [opções] <entrada>...
       --overwrite      Substitui saídas existentes (padrão: recusa aquele item)
       --verify         Relê o arquivo temporário no disco e valida com os leitores semânticos antes de publicar
       --json           Resumo estruturado JSON em stdout; mensagens humanas em stderr
-  -h, --help / --version (0.7.0)
+  -h, --help / --version (0.7.1)
 ```
 
 - **Preservação de esquema e normalização:** converte apenas o contêiner — mapas v1 permanecem v1 e v2 permanecem v2 (`--upgrade-v1` não é flag de `isomap-convert`). Metadados de tileset (isolados ou aninhados) são normalizados para `ISOT` v2 sem campo `image`.

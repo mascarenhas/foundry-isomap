@@ -4,7 +4,7 @@
 
 ## Author, tune, and play without leaving the grid
 
-**Isometric Maps** (`v0.7.0`) renders Foundry VTT **V14** Scenes from self-contained **`.isomap.webp`** map bundles (with full read/import compatibility for legacy `.zip` bundles and `.png` sheets) using a WebAssembly and WebGL2 renderer written in [Titan](https://titan-lang.dev). Foundry stays the single source of truth for actors, tokens, sight, lighting settings, conditions, combat encounters, grid units, diagonal rules, and explored fog.
+**Isometric Maps** (`v0.7.1`) renders Foundry VTT **V14** Scenes from self-contained **`.isomap.webp`** map bundles (with full read/import compatibility for legacy `.zip` bundles and `.png` sheets) using a WebAssembly and WebGL2 renderer written in [Titan](https://titan-lang.dev). Foundry stays the single source of truth for actors, tokens, sight, lighting settings, conditions, combat encounters, grid units, diagonal rules, and explored fog.
 
 Two separate, local-first pure-`titan-cui` authoring apps—the **[Map Editor](/editor/)** and the **[Token Editor](/tokens/)**—run **embedded directly inside Foundry VTT V14**, standalone in your browser (in **English** and **[Português do Brasil](/pt-br/)**), or natively on Linux (`isomap-editor`, `isomap-token-editor`, and `isomap-convert`). Both editors save unified **RFC 9649 WebP** containers (~70–79% smaller than PNG/ZIP with lossless alpha, native Foundry `FilePicker` upload support, and zero pixel re-encoding on metadata/map edits via RIFF chunk splicing). In the standalone browser apps, every byte stays on your device.
 

@@ -4,7 +4,7 @@
 
 ## Instalação no Foundry VTT V14
 
-O **Isometric Maps** (`v0.7.0`) tem como alvo o **Foundry VTT V14** (`minimum: 14`, `verified: 14`). Cada versão já inclui o renderizador WebAssembly compilado, os editores de Mapas e Tokens embutidos carregados sob demanda (`0 B` transferidos durante a partida), o mapa de exemplo CC0 (`modules/foundry-isomap/maps/arcane-library.isomap.webp`) e a spritesheet de exemplo (`modules/foundry-isomap/tokens/kenney-adventurer.webp`).
+O **Isometric Maps** (`v0.7.1`) tem como alvo o **Foundry VTT V14** (`minimum: 14`, `verified: 14`). Cada versão já inclui o renderizador WebAssembly compilado, os editores de Mapas e Tokens embutidos carregados sob demanda (`0 B` transferidos durante a partida), o mapa de exemplo CC0 (`modules/foundry-isomap/maps/arcane-library.isomap.webp`) e a spritesheet de exemplo (`modules/foundry-isomap/tokens/kenney-adventurer.webp`).
 
 1. Abra o Foundry VTT e acesse **Add-on Modules → Install Module**.
 2. Cole a URL oficial do manifesto da [última versão](https://github.com/mascarenhas/foundry-isomap/releases):
