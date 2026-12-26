@@ -1,10 +1,10 @@
 ---
-{"title":"Servidor MCP Headless","description":"Automatize criação e edição semântica de mapas .isomap.webp v2, exportação de tilesets .webp, ajuste de spritesheets, validação e capturas PNG offscreen em GPU por agentes de IA usando isomap-editor --mcp (v0.7.0, 24 ferramentas)."}
+{"title":"Servidor MCP Headless","description":"Automatize criação e edição semântica de mapas .isomap.webp v2, exportação de tilesets .webp, ajuste de spritesheets, validação e capturas PNG offscreen em GPU por agentes de IA usando isomap-editor --mcp (v0.7.1, 24 ferramentas)."}
 ---
 
 ## Visão geral e configuração rápida
 
-O executável nativo Linux `isomap-editor` incorpora um servidor **Model Context Protocol (MCP)** (`serverInfo.version = "0.7.0"`) via stdio JSON-RPC 2.0 (`isomap-editor --mcp` ou `isomap-editor mcp`) com **24 ferramentas** cobrindo mapas isométricos v2 (`Session`), tilesets independentes e spritesheets de token (`SheetSession`). Ele não abre janela gráfica, não abre porta de rede e não se conecta ao Foundry. Capturas PNG offscreen inicializam um dispositivo Mesa EGL surfaceless sob demanda na primeira chamada. As versões web (`map-editor.wasm.bin`, `token-editor.wasm.bin`) e o binário `isomap-token-editor` não incluem o servidor MCP.
+O executável nativo Linux `isomap-editor` incorpora um servidor **Model Context Protocol (MCP)** (`serverInfo.version = "0.7.1"`) via stdio JSON-RPC 2.0 (`isomap-editor --mcp` ou `isomap-editor mcp`) com **24 ferramentas** cobrindo mapas isométricos v2 (`Session`), tilesets independentes e spritesheets de token (`SheetSession`). Ele não abre janela gráfica, não abre porta de rede e não se conecta ao Foundry. Capturas PNG offscreen inicializam um dispositivo Mesa EGL surfaceless sob demanda na primeira chamada. As versões web (`map-editor.wasm.bin`, `token-editor.wasm.bin`) e o binário `isomap-token-editor` não incluem o servidor MCP.
 
 Requer Linux 5.6+ (`openat2` + `RESOLVE_BENEATH` confina todo acesso a arquivos estritamente dentro de `--root`). Exemplo de configuração de cliente:
 

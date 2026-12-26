@@ -4,7 +4,7 @@ import { crc32, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 
 const MiB = 1024 ** 2;
 const png = Buffer.from("89504e470d0a1a0a", "hex");
-// Lua's tmpname template: the only /tmp/ literal in images linked with titan-browser 0.7.1-1.
+// Lua's tmpname template: the only /tmp/ literal in images linked with titan-browser 0.7.3-1.
 const sdkLiteral = "/tmp/lua_%012llx";
 const maxExpanded = 256 * MiB;
 // Verbatim upstream OFL notice; the copyright line includes the author's address.

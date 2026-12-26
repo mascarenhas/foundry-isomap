@@ -88,7 +88,7 @@ isomap-convert [options] <input>...
       --overwrite      Replace existing outputs (default: refuse that item)
       --verify         Re-read the staged file from disk and validate with semantic readers before publishing
       --json           Machine-readable JSON summary on stdout; human messages on stderr
-  -h, --help / --version (0.7.0)
+  -h, --help / --version (0.7.1)
 ```
 
 - **Schema-preserving maps & normalized tilesets:** `isomap-convert` converts containers only—`version: 1` maps stay `version: 1` and `version: 2` maps stay `version: 2` (`--upgrade-v1` is an `isomap-editor` flag, not an `isomap-convert` flag). Standalone and nested tileset metadata are normalized to `version: 2` `ISOT` with no `image` field so renamed or `--hash`-suffixed tilesets stay valid.

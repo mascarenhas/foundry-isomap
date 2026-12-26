@@ -81,7 +81,7 @@ export async function connect(root, { software = false, version = "2025-11-25", 
     assert.equal(result.protocolVersion, negotiated);
     assert.equal(result.capabilities.tools.listChanged, false);
     assert.equal(result.serverInfo.name, "isomap-editor");
-    assert.equal(result.serverInfo.version, "0.7.0");
+    assert.equal(result.serverInfo.version, "0.7.1");
   } catch (error) { child.kill(); throw error; }
   return { write, read, request, tool, call, close, ids, pid: child.pid };
 }

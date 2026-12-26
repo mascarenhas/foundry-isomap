@@ -11,7 +11,7 @@ The renderer runs inside WebGL2 as a WebAssembly program written in
 as the single source of truth for tokens, conditions, movement modes, vision, grid units,
 illumination, doors, templates, and fog.
 
-> **Status: prototype (0.7.0).** Requires a browser with WebAssembly JavaScript Promise
+> **Status: prototype (0.7.1).** Requires a browser with WebAssembly JavaScript Promise
 > Integration (JSPI) and WebGL2 (hardware-accelerated WebGL2 recommended; software rendering
 > falls back with a warning)—current **Chrome**, **Edge**, and other Chromium-based browsers
 > (including Foundry VTT's bundled Electron desktop client when 3D acceleration is enabled).
@@ -54,7 +54,7 @@ and importing legacy `.zip` bundles and `.png` sheets:
   `isomap-editor`, `isomap-token-editor`, and `isomap-convert` (schema-preserving batch converter
   from legacy `.zip`/`.png` to `.isomap.webp`/`.webp` with `--verify`, `--hash`, `--lossless`,
   and `--json`). The native `isomap-editor --mcp --root ./project` executable embeds the
-  display-free **24-tool** MCP server (including `tileset_export`, `serverInfo.version = "0.7.0"`).
+  display-free **24-tool** MCP server (including `tileset_export`, `serverInfo.version = "0.7.1"`).
   See the [Editors & CLI guide](doc/studio.md), [tileset format](doc/tileset-format.md), and
   [MCP tool reference](doc/mcp.md).
 
@@ -668,7 +668,7 @@ plans routes, and renders the Scene.
 
 ## Building
 
-Use **Titan 0.7.1+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
+Use **Titan 0.7.3+** with the matching browser SDK, WASI SDK 34, Binaryen 133, and Node.js 26+.
 Put `titanc` and `titan-dts-gen` on `PATH`. Install the browser providers
 **`titan-cui-browser` 0.5.0+** and **`titan-gpu-browser` 0.3.0+**:
 

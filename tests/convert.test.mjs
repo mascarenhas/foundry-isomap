@@ -298,7 +298,7 @@ test("usage errors exit 2", () => {
   assert.ok(!fs.existsSync(path.join(d, "hero.webp")));
   const v = convert(["--version"], { json: false });
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), "isomap-convert 0.7.0");
+  assert.equal(v.stdout.trim(), "isomap-convert 0.7.1");
   assert.match(convert(["--help"], { json: false }).stdout, /--recursive/);
 });
 
@@ -354,7 +354,7 @@ test("--json report schema", () => {
   const r = convert(["--verify", src, path.join(d, "missing.png")]);
   assert.deepEqual(Object.keys(r.report).sort(), ["items", "ok", "tool", "version"]);
   assert.equal(r.report.tool, "isomap-convert");
-  assert.equal(r.report.version, "0.7.0");
+  assert.equal(r.report.version, "0.7.1");
   const [ok, bad] = r.report.items;
   assert.deepEqual(Object.keys(ok).sort(), ["bytesIn", "bytesOut", "input", "kind", "output", "sha256", "status", "verified"]);
   assert.deepEqual(Object.keys(bad).sort(), ["bytesIn", "input", "reason", "status", "verified"]);
