@@ -106,6 +106,8 @@ Tokens vivos escolhem o clipe ativo nesta ordem:
    5. `"fly_idle"`, depois `"fly"`, quando `movementAction` é `"fly"`
    6. `"idle"`
 
+Animações paradas em loop iniciam em um quadro deslocado por token derivado do ID do token (evitando que cópias na mesma cena fiquem sincronizadas, mantendo a mesma cadência `1 / fps` de redesenho); animações sem loop sempre começam no quadro `0`, e o picking parado sempre consulta o quadro `0`.
+
 Tokens derrotados/mortos exibem o bloodsplat procedural animado no chão e restauram a spritesheet imediatamente ao reviver.
 
 ---

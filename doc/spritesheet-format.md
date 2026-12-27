@@ -109,6 +109,8 @@ Alive tokens choose their active animation in the following order:
    5. `"fly_idle"`, then `"fly"`, when the token's effective `movementAction` is `"fly"`.
    6. `"idle"`.
 
+Looping stationary animations start at a deterministic per-token frame offset derived from the token's ID (keeping copies out of lockstep while sharing the same `1 / fps` wakeup cadence); non-looping animations always play from frame `0`, and stationary picking always probes frame `0`.
+
 Tokens carrying Foundry's defeated/dead status render an integrated animated ground bloodsplat rather than their spritesheet; reviving the token restores spritesheet playback.
 
 ## `tile_size` auto-rescaling

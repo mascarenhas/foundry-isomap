@@ -1,5 +1,7 @@
+local math = import "math"
 local test = import "test"
 local pose = import "isomap.pose"
+local sheets = import "isomap.sheet"
 local state = import "isomap.state"
 
 function test_pose_visibility_and_disposition(_: test.Context)
@@ -25,4 +27,41 @@ function test_directional_rest_guard(_: test.Context)
   test.assert(not pose.omnidirectional(s.tokens[2]) and not pose.omnidirectional(s.tokens[3]))
   test.assert(pose.toward(0.0, 0.0) == 270.0 and pose.toward(0.5, 0.5) == 315.0)
   test.assert(pose.toward(-1.5, 1.5) == 45.0 and pose.toward(0.0, -2.0) == 180.0)
+end
+
+function test_idle_phase_and_loop_offset(_: test.Context)
+  const meta = '{"frame":[8,8],"anchor":[4,7],"facings":["s"],"animations":'
+               .. '{"idle":{"start":0,"count":8,"fps":6,"loop":true},'
+               .. '"prone":{"start":8,"count":3,"fps":4,"loop":false}}}'
+  const sh = sheets.Sheet.from_meta(11 * 8, 8, meta)
+
+  -- Default / zero offset keeps frame 0 at t=0.
+  test.assert(sh:frame_of("idle", 4, 0.0, false) == 1)
+  test.assert(sh:frame_of("idle", 4, 0.0, false, 0) == 1)
+  -- Looping offset shifts the starting frame and wraps cleanly across step boundaries and extreme ints.
+  test.assert(sh:frame_of("idle", 4, 0.0, false, 3) == 4)
+  test.assert(sh:frame_of("idle", 4, 5.0 / 6.0 + 0.01, false, 3) == 1)
+  test.assert(sh:frame_of("idle", 4, 0.0, false, -1) == 8)
+  const big = sh:frame_of("idle", 4, 0.0, false, math.maxinteger)
+  test.assert(big >= 1 and big <= 8, "extreme positive offset wraps into valid idle columns")
+  const neg = sh:frame_of("idle", 4, 0.0, false, math.mininteger)
+  test.assert(neg >= 1 and neg <= 8, "extreme negative offset wraps into valid idle columns")
+  -- Non-looping animations always ignore offset and start at frame 0 before clamping to the end frame.
+  test.assert(sh:frame_of("prone", 4, 0.0, false, 2) == 9)
+  test.assert(sh:frame_of("prone", 4, 1.0, false, 2) == 11)
+
+  -- phase_of is deterministic, non-negative, and spreads sequential and Foundry-like IDs across all 8 frames.
+  const seen: {integer: boolean} = {}
+  local distinct = 0
+  for i = 1, 64 do
+    const id = "tokCopy" .. i .. "AbCdEfGh"
+    const p = sheets.phase_of(id)
+    test.assert(p >= 0 and p == sheets.phase_of(id), "deterministic non-negative phase")
+    const slot = p % 8
+    if seen[slot] == nil then
+      seen[slot] = true
+      distinct = distinct + 1
+    end
+  end
+  test.assert(distinct == 8, "64 distinct token IDs hit all 8 idle frames")
 end

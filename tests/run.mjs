@@ -2408,6 +2408,63 @@ try {
     }
     assert.ok(sawIdle0 && sawIdle1, `quiet 2 fps idle advances with flicker off (f0=${sawIdle0}, f1=${sawIdle1})`);
 
+    // Multiple copies of the same 4-frame looping idle sheet desynchronize their starting frames.
+    const desyncRel = "isomap-tests/desync-idle.png";
+    const desyncCols = [
+      [20, 40, 250, 255],   // 0: blue
+      [20, 225, 95, 255],   // 1: emerald
+      [255, 115, 10, 255],  // 2: orange
+      [245, 20, 235, 255],  // 3: magenta
+    ];
+    const isDesyncMag = c => c[0] > 180 && c[2] > 170 && c[1] < 65;
+    const desyncPreds = [isIdle0, isIdle1, isOrange, isDesyncMag];
+    publish(dataPath, desyncRel, spritesheet({
+      frame: [64, 64], anchor: [32, 56], facings: ["s"],
+      animations: { idle: { start: 0, count: 4, fps: 2, loop: true }, run: { start: 0, count: 1, fps: 8 } },
+    }, 4, 1, (col, _row, lx, ly) => (Math.hypot(lx - 32, ly - 32) <= 14 ? desyncCols[col] : [0, 0, 0, 0])));
+    const copyCells = [[3, 2], [6, 2], [2, 3], [4, 3], [6, 3], [2, 5], [6, 5], [4, 6], [5, 6], [6, 6]];
+    const copyIds = await page.evaluate(async ({ actorId, sheet, cells, MODULE_ID }) => {
+      const level = canvas.level.id;
+      const actor = game.actors.get(actorId);
+      const docs = [];
+      for (const [x, y] of cells) {
+        const d = (await actor.getTokenDocument({ level, x: x * 100, y: y * 100 })).toObject();
+        d.flags = { ...(d.flags ?? {}), [MODULE_ID]: { spritesheet: sheet } };
+        docs.push(d);
+      }
+      const created = await canvas.scene.createEmbeddedDocuments("Token", docs);
+      return created.map(t => t.id);
+    }, { actorId: ids.goblin, sheet: desyncRel, cells: copyCells, MODULE_ID });
+    try {
+      await page.keyboard.press("Home");
+      await page.waitForTimeout(250);
+      await zoomAt(5, 5, 2);
+      await page.waitForTimeout(350);
+      await settle(page);
+      const groupShot = decodeShot(await page.screenshot());
+      const observedFrames = new Set();
+      const seenPerCell = [];
+      let classified = 0;
+      for (const [cx, cy] of copyCells) {
+        const pt = await cellPoint(page, cx, cy, 24);
+        const counts = desyncPreds.map(pred => count(groupShot, pt.x - 16, pt.y - 16, pt.x + 16, pt.y + 16, pred));
+        const best = counts.reduce((bi, n, i) => (n > counts[bi] ? i : bi), 0);
+        seenPerCell.push({ cell: [cx, cy], counts });
+        if (counts[best] > 40) {
+          classified++;
+          observedFrames.add(best);
+        }
+      }
+      assert.equal(classified, copyCells.length, `all ${copyCells.length} idle copies rendered cleanly (got ${classified}: ${JSON.stringify(seenPerCell)})`);
+      assert.ok(observedFrames.size >= 2, `idle copies must not stay synchronized on one frame (saw ${observedFrames.size} distinct frames)`);
+    } finally {
+      await page.evaluate(ids => canvas.scene.deleteEmbeddedDocuments("Token", ids), copyIds);
+      await page.keyboard.press("Home");
+      await page.waitForTimeout(250);
+      await zoomAt(5, 5, 5);
+      await settle(page);
+    }
+
     // Native Foundry V14 `stun` condition (same status toggled by Token HUD) maps to `"stunned"` (orange).
     await page.evaluate(id => game.actors.get(id).toggleStatusEffect("stun", { active: true }), ids.hero);
     await settle(page);

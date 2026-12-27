@@ -142,10 +142,12 @@ local record Actor
   dead_was: boolean
   dead_t: float
   dead_settled: boolean
-  -- Active idle/status spritesheet animation and its transition start on `ambient_time`.
+  -- Active idle/status spritesheet animation, its transition start on `ambient_time` (for
+  -- non-looping transitions), and per-token looping idle frame phase.
   idle_anim: string
   idle_sheet: string
   idle_start: float
+  const idle_phase: integer
   -- Last warned unsupported-support key (prevents repeating notices on unchanged vanished decks).
   warned_unsupported: string
 end
