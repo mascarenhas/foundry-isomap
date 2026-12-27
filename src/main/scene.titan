@@ -513,7 +513,8 @@ local function View:refresh()
         move_anim = "run", last_move_id = t.move_id, tp_phase = 0, tp_time = 0.0,
         tp_dur = TELEPORT_FALLBACK_DUR, tp_from_band = init_band, tp_from_lift = init_lift,
         dead_was = t.dead, dead_t = t.dead and bloodsplat.DURATION or 0.0, dead_settled = t.dead,
-        idle_anim = "", idle_sheet = "", idle_start = self.ambient_time, warned_unsupported = init_warn }
+        idle_anim = "", idle_sheet = "", idle_start = self.ambient_time,
+        idle_phase = sheets.phase_of(t.id), warned_unsupported = init_warn }
     end
 
     if t.sheet ~= "" and (snap.is_gm or not t.hidden or t.owner) and self.sheet_cache[t.sheet] == nil then

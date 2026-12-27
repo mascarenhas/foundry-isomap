@@ -24,6 +24,7 @@ local async = import "async"
 local iteration = import "iteration"
 local json = import "json"
 local math = import "math"
+local strings = import "string"
 local timer = import "timer"
 local atlas = import "isomap.atlas"
 local jsonutil = import "isomap.jsonutil"
@@ -535,10 +536,26 @@ function Sheet:loops(name: string): boolean
   return a.loop
 end
 
+--- Deterministic non-negative frame phase from a token `id` (FNV-1a + Mueller 32-bit mixer),
+-- spreading copies with distinct Foundry IDs uniformly across looping idle frames without
+-- shifting their shared `1 / fps` redraw cadence.
+function phase_of(id: string): integer
+  local h = 2166136261
+  for i = 1, #id do
+    h = ((h ~ (strings.byte(id, i) or 0)) * 16777619) & 0xffffffff
+  end
+  h = ((h ~ (h >> 16)) * 0x45d9f3b) & 0xffffffff
+  h = ((h ~ (h >> 16)) * 0x45d9f3b) & 0xffffffff
+  h = h ~ (h >> 16)
+  return h & 0x7fffffff
+end
+
 --- The 1-based frame number (see `frames`) of animation `name` (falling back to `"idle"`),
 -- facing `facing` (`1 .. 8`), at `time` seconds. Non-looping animations clamp to their final
--- frame; `reverse = true` plays from `count - 1` down to `0`.
-function Sheet:frame_of(name: string, facing: integer, time: float, reverse: boolean?): integer
+-- frame; `reverse = true` plays from `count - 1` down to `0`; `offset` shifts the starting
+-- frame of looping animations without altering their `1 / fps` step boundaries.
+function Sheet:frame_of(name: string, facing: integer, time: float, reverse: boolean?,
+                        offset: integer?): integer
   local f = facing
   if f < 1 or f > 8 then f = 4 end
   local a? = self.anims[name]
@@ -553,7 +570,9 @@ function Sheet:frame_of(name: string, facing: integer, time: float, reverse: boo
   end
   local step = 0
   if anim.loop then
-    step = (math.tointeger(math.floor(t * anim.fps)) or 0) % anim.count
+    const base = math.tointeger(math.floor(t * anim.fps)) or 0
+    const off = offset or 0
+    step = ((base % anim.count) + (off % anim.count)) % anim.count
   else
     const raw = t * anim.fps
     if raw >= anim.count then

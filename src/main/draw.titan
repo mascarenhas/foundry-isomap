@@ -284,7 +284,9 @@ local function View:figure_of(sc: renderer.Renderer, t: state.Token, a: Actor): 
           sprite = s:frame_of("teleport", a.facing, a.tp_time, a.tp_phase == 2)
           use_tp_fallback = false
         else
-          sprite = s:frame_of("idle", a.facing, self.still and 0.0 or self.ambient_time, false)
+          const elapsed = self.still and 0.0 or self.ambient_time
+          const phase = self.still and 0 or a.idle_phase
+          sprite = s:frame_of("idle", a.facing, elapsed, false, phase)
         end
       elseif a.moving then
         a.idle_anim = ""
@@ -298,8 +300,17 @@ local function View:figure_of(sc: renderer.Renderer, t: state.Token, a: Actor): 
           a.idle_sheet = t.sheet
           a.idle_start = self.ambient_time
         end
-        const elapsed = self.still and 0.0 or math.max(0.0, self.ambient_time - a.idle_start)
-        sprite = s:frame_of(idle_name, a.facing, elapsed, false)
+        local elapsed = 0.0
+        local phase = 0
+        if not self.still then
+          if s:loops(idle_name) then
+            elapsed = self.ambient_time
+            phase = a.idle_phase
+          else
+            elapsed = math.max(0.0, self.ambient_time - a.idle_start)
+          end
+        end
+        sprite = s:frame_of(idle_name, a.facing, elapsed, false, phase)
         self:note_ambient_anim(s, idle_name, elapsed)
       end
     end
